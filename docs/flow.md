@@ -284,7 +284,11 @@ names must have a verified attestation for the head's exact tree: the checks
 in `evidence.require`, every spelling of each configured proof among the
 head's checks, and the negative. Each needs a [CI attestation](ci-attestation.md) from that
 signer on its default branch, or a [service attestation](service-attestation.md)
-from a producer key trusted for that check. A docs-only PR needs no proofs,
+from a producer key trusted for that check. A proof's state on the head is
+its check runs alone: a commit status of a proof's name, whatever it says
+and whoever posted it, neither passes, fails nor runs it: with no run of
+its own, the proof reads pending and is prepared and run. A docs-only PR
+needs no proofs,
 and is docs-only only when its docs lane is green and the machine's class
 policy names every path it touches documentation: anyone's job can carry the
 docs lane's name on a change to code. Any other green check counts as
