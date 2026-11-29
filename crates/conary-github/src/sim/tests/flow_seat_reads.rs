@@ -281,8 +281,8 @@ fn a_held_over_seat_decided_out_leaves_though_its_revoke_is_refused() {
     assert!(c.hub.merged(REPO, 5).is_some());
 }
 
-/// A seat whose train label someone took off isn't renewed: the full path
-/// puts the label back, and the pass after renews it again.
+/// A renewed seat whose train label someone took off has it put back on
+/// the next pass, and writes no status for it.
 #[test]
 fn a_seat_whose_train_label_was_taken_off_is_labelled_again() {
     let c = train_repo();
@@ -303,11 +303,11 @@ fn a_seat_whose_train_label_was_taken_off_is_labelled_again() {
             .retain(|l| l["name"] != off.as_str());
     });
     assert!(!labels(&c).contains(&train));
+    let before = written(&c, &head(3));
     c.pass(jobs::now() + 3, false);
     assert!(labels(&c).contains(&train));
-    let before = written(&c, &head(3));
-    c.pass(jobs::now() + 4, false);
     assert_eq!(written(&c, &head(3)), before);
+    assert_eq!(settled(&c, &head(3)).unwrap().0, "success");
 }
 
 /// PR 3's labels on GitHub.

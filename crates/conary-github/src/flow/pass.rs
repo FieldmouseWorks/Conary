@@ -598,8 +598,21 @@ impl Pass<'_> {
                     if next.step == Step::LeaveTrain {
                         decided.out.push(pr);
                     }
-                    let effect = if renewed {
+                    // A renewed seat whose train label someone took off or
+                    // changed has it put back, alone: the label grants
+                    // nothing, but the tools that read the labels act on it.
+                    let effect = if renewed && labelled(&facts) {
                         Ok(Vec::new())
+                    } else if renewed {
+                        github
+                            .stage(
+                                &repo.to_string(),
+                                pr,
+                                Stage::Train,
+                                &facts.settings.stage_labels,
+                            )
+                            .map(|()| Vec::new())
+                            .map_err(|e| (Failure::Status, Box::new(e) as super::persist::Error))
                     } else {
                         let acted = super::execute::act(
                             self,
@@ -927,6 +940,18 @@ pub(super) fn plugin_kind(step: &Step) -> Option<&'static str> {
     }
 }
 
+/// Whether `f`'s read shows its train's stage label and none of the flow's
+/// other stage labels: what a renewed seat writes when it doesn't.
+fn labelled(f: &Facts) -> bool {
+    let labels = &f.settings.stage_labels;
+    let train = labels.label(Stage::Train);
+    train.is_none_or(|t| f.labels.iter().any(|l| l.eq_ignore_ascii_case(t)))
+        && f.labels
+            .iter()
+            .filter(|l| labels.owns(l))
+            .all(|l| train.is_some_and(|t| l.eq_ignore_ascii_case(t)))
+}
+
 /// Whether `record`'s live grant is a seat's in its train: its last decision
 /// was the wait a seated PR is granted ([`grants`]).
 fn seat_granted(record: &Record) -> bool {
@@ -939,20 +964,10 @@ fn seat_granted(record: &Record) -> bool {
 
 /// Whether `next`, decided on this pass's read of `f`, gives the seat's
 /// grant `record` holds again unchanged: the same head, the same wait in
-/// its train, granted, and the same status text, with the PR showing its
-/// train's stage label and no other. Only then is there nothing to
-/// withdraw, publish or label: a label someone took off or changed is put
-/// back by the full path, as the tools that read the labels need it.
+/// its train, granted, and the same status text. Only then is there nothing
+/// to withdraw or publish.
 fn renews(record: &Record, f: &Facts, next: &Next) -> bool {
-    let labels = &f.settings.stage_labels;
-    let train = labels.label(Stage::Train);
-    let labelled = train.is_none_or(|t| f.labels.iter().any(|l| l.eq_ignore_ascii_case(t)))
-        && f.labels
-            .iter()
-            .filter(|l| labels.owns(l))
-            .all(|l| train.is_some_and(|t| l.eq_ignore_ascii_case(t)));
-    labelled
-        && record.live.contains(&f.revision.head)
+    record.live.contains(&f.revision.head)
         && grants(next, f)
         && next.stage == Stage::Train
         && matches!(next.step, Step::Wait { .. })
