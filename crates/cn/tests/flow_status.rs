@@ -183,3 +183,37 @@ fn status_prints_each_prs_overdue_wait_and_owner_listing() {
         "{status}"
     );
 }
+
+/// A producer keys file that doesn't read stops only what needs a
+/// producer's word: the configuration still loads, and status answers.
+#[test]
+fn status_answers_when_the_producer_keys_file_doesnt_read() {
+    let data = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(data.path().join("flow/owner/repo")).unwrap();
+    let config = data.path().join("flow.json");
+    let missing = data.path().join("no-such-producers.json");
+    std::fs::write(
+        &config,
+        serde_json::json!({"evidence": {
+            "signer": "owner/ci/.github/workflows/gate.yml", "fresh": null,
+            "require": ["gate"], "negative": "negative", "producers": missing,
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_cn"))
+        .args(["flow", "status", "Owner/Repo", "--data"])
+        .arg(data.path())
+        .arg("--config")
+        .arg(&config)
+        .env_clear()
+        .env("GITHUB_API_URL", "http://127.0.0.1:1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
+}

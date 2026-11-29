@@ -70,13 +70,14 @@ impl Config {
     }
     /// Reads what the configuration names as files into what they hold:
     /// its seal keys, and its producer keys into [`Settings::producers`],
-    /// so every reader in a pass trusts the same producers. A file that's
-    /// named and doesn't read refuses the configuration.
+    /// so every reader in a pass trusts the same producers. A seal key file
+    /// that doesn't read refuses the configuration, as every PR's verdicts
+    /// are read with it. A producer keys file that doesn't read is kept as
+    /// why ([`super::ProducerKeys::Unread`]): it stops only what needs it.
     pub(crate) fn read_files(&mut self) -> Result<()> {
         self.settings.read_key_files()?;
         self.settings.producers = match self.evidence.as_ref().and_then(|e| e.producers.as_ref()) {
-            Some(path) => crate::attest::service::Producers::load(path)
-                .map_err(|e| format!("evidence.producers: {e}"))?,
+            Some(path) => super::ProducerKeys::read(path),
             None => Default::default(),
         };
         Ok(())
@@ -115,6 +116,11 @@ impl Pass<'_> {
         self.config.settings.validate_red_fix_branch()?;
         self.config.settings.validate_proof_names()?;
         self.config.settings.review_adapter.validate()?;
+        // Said once a pass, so the journal shows it: each PR that needs the
+        // keys waits on it, named ([`super::evidence::unread_keys`]).
+        if let Err(why) = self.config.settings.producers.keys() {
+            eprintln!("flow: {repo}: producer keys don't read: {why}");
+        }
         self.config.settings.deferred.validate(
             &self.config.settings,
             self.config.evidence.as_ref().map(|e| e.negative.as_str()),
@@ -380,6 +386,10 @@ impl Pass<'_> {
                 }
                 halt(github)?;
                 let hydrated = super::observe::hydrate(&mut facts, &record, self.now, self.dry_run);
+                facts.unreadable.extend(super::evidence::unread_keys(
+                    &facts,
+                    self.config.evidence.as_ref(),
+                ));
                 // What half-worked reading its answers, when occupancy read
                 // them and when this decision did: recorded even when the
                 // read failed otherwise.

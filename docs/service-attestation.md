@@ -32,7 +32,13 @@ For [flow](flow.md#producer-evidence), set machine-owned
 `evidence.producers` to that file's path. The existing CI signer and runner
 configuration still applies to CI evidence. An omitted producers file
 trusts no service; a configured file that is missing or invalid fails
-closed. Configuration is read for each pass or train invocation. Removing
+closed. For flow, the configuration still loads, and only what needs a
+producer's word stops: a PR whose decision needs a proof's or a required
+check's state waits, its decision naming why the keys don't read (by kind,
+never what the file holds), and starts no proof; the landing gate and the
+train's step refuse; every other PR is decided as before, and the pass says
+the cause once on stderr. Configuration is read for each pass or train
+invocation. Removing
 a key or its check scope prevents previously recorded service evidence
 from counting again, without changing or deleting its ledger record.
 

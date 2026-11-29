@@ -124,10 +124,10 @@ pub struct Settings {
     /// each time the configuration loads ([`super::Config::load`]), as the
     /// seal key files are: never part of the file's own text. A proof's
     /// state is only what these producers sign ([`super::ci`]), and the
-    /// landing gate counts only what they attest. None, none is trusted.
+    /// landing gate counts only what they attest.
     #[serde(skip)]
     #[schemars(skip)]
-    pub producers: crate::attest::service::Producers,
+    pub producers: ProducerKeys,
     /// Seconds a PR must sit unchanged before its review is posted.
     #[schemars(extend("x-spender" = false))]
     pub settle_delay: u64,
@@ -260,6 +260,46 @@ impl Default for Settings {
             renovate_run: 7200,
             renovate_sweep: false,
             deferred: Default::default(),
+        }
+    }
+}
+
+/// The producer keys the machine trusts ([`Settings::producers`]), or why
+/// the file it names doesn't read. No file named trusts nobody. A file that
+/// doesn't read stops only what needs a producer's word: a PR whose
+/// decision does waits on it, named, and the landing gate refuses; the rest
+/// of the pass goes on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProducerKeys {
+    Read(crate::attest::service::Producers),
+    /// Why the named file doesn't read, by its kind: never what it holds.
+    Unread(String),
+}
+
+impl Default for ProducerKeys {
+    fn default() -> Self {
+        Self::Read(Default::default())
+    }
+}
+
+impl ProducerKeys {
+    /// The keys, or why they don't read.
+    pub fn keys(&self) -> Result<&crate::attest::service::Producers, &str> {
+        match self {
+            Self::Read(keys) => Ok(keys),
+            Self::Unread(why) => Err(why),
+        }
+    }
+
+    /// The keys `path` holds, or why they don't: the file named and not
+    /// read, or not a producer keys file.
+    pub(crate) fn read(path: &std::path::Path) -> Self {
+        match std::fs::read(path) {
+            Err(e) => Self::Unread(format!("the file can't be read ({})", e.kind())),
+            Ok(bytes) => match crate::attest::service::Producers::parse(&bytes) {
+                Ok(keys) => Self::Read(keys),
+                Err(_) => Self::Unread("the file isn't a producer keys file".into()),
+            },
         }
     }
 }

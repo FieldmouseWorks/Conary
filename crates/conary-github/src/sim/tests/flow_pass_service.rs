@@ -301,11 +301,85 @@ fn service_evidence_counts_only_under_the_machines_own_producer_keys() {
     negative(&c, "fail");
     c.pass(jobs::now(), false);
     pending(&c, "an empty file");
-    // A file that's named and doesn't read refuses the configuration, as a
-    // seal key file that doesn't read does.
-    let (mut c, _keys) = unread(b"not json");
-    let refused = c.config.read_files().unwrap_err().to_string();
-    assert!(refused.starts_with("evidence.producers: "), "{refused}");
+    // A named file that isn't a producer keys file trusts nobody either:
+    // what needs a producer's word waits on why.
+    let (c, _keys) = case(b"not json");
+    proof(&c, &producer_key(), |_| {}, |t| t);
+    negative(&c, "fail");
+    c.pass(jobs::now(), false);
+    pending(&c, "an invalid file");
+}
+
+/// A producers file named `trusted` holds, or none there when `None`: the
+/// machine's configuration read as its load reads it.
+fn keys_file(c: &mut Case, trusted: Option<&[u8]>) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("producers.json");
+    if let Some(trusted) = trusted {
+        std::fs::write(&path, trusted).unwrap();
+    }
+    c.config.evidence.as_mut().unwrap().producers = Some(path);
+    c.config.read_files().unwrap();
+    dir
+}
+
+#[test]
+fn producer_keys_that_dont_read_hold_only_what_needs_them() {
+    for (why, file, says) in [
+        (
+            "unreadable",
+            None,
+            "producer keys don't read: the file can't be read (entity not found)",
+        ),
+        (
+            "invalid",
+            Some(&b"not json"[..]),
+            "producer keys don't read: the file isn't a producer keys file",
+        ),
+    ] {
+        // A PR at its proof stage waits on why, named, and no proof starts:
+        // one that could never read green would be wasted machine time.
+        let mut c = Case::new();
+        c.clean_review();
+        c.config.plugins.proof = Some(super::flow_pass_case::example());
+        c.config.settings.proofs.insert(PROOF.into(), recipe());
+        let _keys = keys_file(&mut c, file);
+        let reports = c.pass(jobs::now(), false);
+        let next = reports[0].next.as_ref().unwrap();
+        assert_eq!(
+            (next.stage, next.step.clone()),
+            (Stage::None, Step::Wait { until: None }),
+            "{why}"
+        );
+        assert!(
+            next.degraded.iter().any(|d| d.what
+                == Degraded::Lookup {
+                    check: PROOF.into()
+                }
+                && d.why == says),
+            "{why}: {:?}",
+            next.degraded
+        );
+        assert!(
+            next.description.contains(says),
+            "{why}: {}",
+            next.description
+        );
+        assert!(c.record().jobs.is_empty(), "{why}");
+        pending(&c, why);
+
+        // A PR whose repository needs no producer's word is decided as it
+        // is with keys that read.
+        let decided = |file: Option<&[u8]>| {
+            let mut c = Case::new();
+            c.clean_review();
+            c.config.evidence.as_mut().unwrap().require.clear();
+            let _keys = keys_file(&mut c, file);
+            let next = c.pass(jobs::now(), true)[0].next.clone().unwrap();
+            (next.stage, next.step, next.description, next.degraded)
+        };
+        assert_eq!(decided(file), decided(Some(&trusted())), "{why}");
+    }
 }
 
 #[test]

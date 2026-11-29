@@ -5,7 +5,6 @@
 //! refuses permission when it changed since.
 use super::persist::Result;
 use super::*;
-use crate::attest::service::Producers;
 use crate::attest::{Signer, Subject, Trust, attested, skipped};
 use conary_core::op::Outcome;
 use serde::{Deserialize, Serialize};
@@ -42,15 +41,21 @@ impl Evidence {
     /// Whose attestations count: the CI signer this names, and `producers`,
     /// the keys its `producers` file held when the configuration loaded
     /// ([`Settings::producers`]), so the landing gate and the CI reader
-    /// trust the same ones.
-    pub(crate) fn trust(&self, producers: &Producers) -> Result<Trust> {
+    /// trust the same ones. Keys that didn't read fail closed.
+    pub(crate) fn trust(&self, producers: &super::ProducerKeys) -> Result<Trust> {
         Ok(Trust {
             signer: self.signer.parse::<Signer>()?,
             fresh: self.fresh.clone(),
-            producers: producers.clone(),
+            producers: producers
+                .keys()
+                .map_err(|why| format!("producer keys don't read: {why}"))?
+                .clone(),
         })
     }
-    pub(crate) fn negatives(&self, producers: &Producers) -> Result<crate::train::Negatives> {
+    pub(crate) fn negatives(
+        &self,
+        producers: &super::ProducerKeys,
+    ) -> Result<crate::train::Negatives> {
         self.negatives_under(self.trust(producers)?)
     }
     fn negatives_under(&self, trust: Trust) -> Result<crate::train::Negatives> {
@@ -62,6 +67,27 @@ impl Evidence {
             trust,
         })
     }
+}
+/// What a PR whose decision needs a producer's word waits on when the
+/// machine's producer keys don't read: its proofs' state (`settings.proofs`)
+/// or its required evidence (`evidence.require`) can't be told, so it's
+/// none of them, never a pending proof to start. Named for the first check
+/// that needs them, with why the keys don't read. A PR that needs none, or
+/// keys that read, waits on nothing here.
+pub(super) fn unread_keys(f: &Facts, evidence: Option<&Evidence>) -> Option<super::Degradation> {
+    let why = f.settings.producers.keys().err()?;
+    let check = f
+        .settings
+        .proofs
+        .keys()
+        .chain(evidence.into_iter().flat_map(|e| &e.require))
+        .next()?;
+    Some(super::Degradation::new(
+        super::Degraded::Lookup {
+            check: check.clone(),
+        },
+        format!("producer keys don't read: {why}"),
+    ))
 }
 pub fn judgment_receipt(
     revision: &Revision,

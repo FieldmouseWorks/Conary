@@ -64,7 +64,7 @@ impl Case {
     pub fn produce(&mut self, name: &str, conclusion: Option<&str>) {
         self.trusted.insert(name.into());
         let trusted: Vec<_> = self.trusted.iter().map(String::as_str).collect();
-        self.settings.producers = crate::attest::testing::producers(&trusted);
+        self.settings.producers = ProducerKeys::Read(crate::attest::testing::producers(&trusted));
         let definition = self.settings.recipe(name).map(recipe_digest);
         let head = self.scope().head;
         self.hub.produce(REMI, &head, name, definition, conclusion);

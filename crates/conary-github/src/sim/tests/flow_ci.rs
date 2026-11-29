@@ -589,7 +589,7 @@ fn trusting(checks: &[&str]) -> Settings {
         producers: if spellings.is_empty() {
             Default::default()
         } else {
-            crate::attest::testing::producers(&spellings)
+            ProducerKeys::Read(crate::attest::testing::producers(&spellings))
         },
         ..crate::sim::settings()
     }

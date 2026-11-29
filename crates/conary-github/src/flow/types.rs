@@ -416,7 +416,9 @@ pub struct Facts {
     pub working: BTreeSet<String>,
     /// This PR's workers whose answers are there and don't read
     /// ([`super::degraded`]): each is taken as still running, and while
-    /// any is, nothing is granted.
+    /// any is, nothing is granted. And the machine's producer keys, when
+    /// this PR's decision needs them and they don't read
+    /// ([`super::evidence::unread_keys`]).
     pub unreadable: Vec<super::Degradation>,
     /// The reads of GitHub this decision went on past, failed or stopped
     /// short ([`super::degraded`]), each holding what it was for failed,

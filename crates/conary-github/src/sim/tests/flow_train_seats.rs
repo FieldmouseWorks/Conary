@@ -256,3 +256,27 @@ fn a_refused_evidence_lookup_lands_nothing_and_holds_no_train() {
     assert!(c.hub.merged(REPO, 3).is_none(), "{three:?}");
     assert_eq!(ops(&c, "leave").len(), 1, "{three:?}");
 }
+
+/// A seated PR whose producer evidence can't be read for want of the
+/// machine's producer keys keeps its seat, as an answer that doesn't read
+/// does (Conary#683): it waits, named, and nothing lands on it.
+#[test]
+fn producer_keys_that_dont_read_keep_a_seated_prs_seat() {
+    let mut c = train_repo();
+    seated_and_gating(&c);
+    assert_eq!(joined(&c), 1);
+    let dir = tempfile::tempdir().unwrap();
+    c.config.evidence.as_mut().unwrap().producers = Some(dir.path().join("none.json"));
+    c.config.read_files().unwrap();
+    let reports = c.pass(jobs::now() + 1, false);
+    let report = reports.iter().find(|r| r.pr == 3).unwrap();
+    let next = report.next.as_ref().unwrap();
+    assert!(
+        next.degraded
+            .iter()
+            .any(|d| d.why.starts_with("producer keys don't read: ")),
+        "{next:?}"
+    );
+    assert_eq!(joined(&c), 1, "{next:?}");
+    assert_eq!(c.hub.count(Call::Land), 0);
+}

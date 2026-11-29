@@ -164,7 +164,7 @@ impl Case {
     pub(super) fn trust(&mut self, name: &str) {
         self.trusted.insert(name.into());
         let trusted: Vec<_> = self.trusted.iter().map(String::as_str).collect();
-        self.config.settings.producers = testing::producers(&trusted);
+        self.config.settings.producers = ProducerKeys::Read(testing::producers(&trusted));
     }
     pub(super) fn pass(&self, now: u64, dry: bool) -> Vec<flow::Report> {
         if !dry {

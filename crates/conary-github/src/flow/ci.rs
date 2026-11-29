@@ -342,13 +342,16 @@ pub(super) fn checks(
     // nothing of the proof, which reads pending below and is run. Dropped
     // here, it's in none of what the read gives: checks, effective runs,
     // stops, timeouts or lost runners.
+    // Keys that don't read verify nothing: the decision that needs them
+    // waits on why ([`super::evidence::unread_keys`]).
     let named = repo.parse::<conary_core::op::Repo>().ok();
+    let keys = settings.producers.keys().ok();
     let raw_runs = raw_runs.into_iter().filter(|r| {
         !proofs.contains(&r.name.to_lowercase())
-            || named.as_ref().is_some_and(|named| {
+            || named.as_ref().zip(keys).is_some_and(|(named, keys)| {
                 crate::attest::service::signed(
                     r,
-                    &settings.producers,
+                    keys,
                     named,
                     head,
                     settings
