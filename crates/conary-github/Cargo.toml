@@ -43,3 +43,7 @@ path = "tests/support/execution_plugin.rs"
 test = false
 bench = false
 doc = false
+
+[dev-dependencies]
+# tests/workflows.rs reads the repository's workflows: the least YAML a test needs.
+serde_yaml_ng = "0.10.0"

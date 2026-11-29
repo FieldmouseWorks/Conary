@@ -200,6 +200,10 @@ by smoke-testing the release tarball and `SHA256SUMS` produced by
     cargo test --workspace --locked
     cargo build --release --locked --bin cn --bin conaryd --bin conary-mcp
 
+It runs all of them on each merge train candidate, where it is one of the
+candidate's checks, so the standalone build gates every landing, and on
+`main`; a PR runs the first two, formatting and clippy, for a fast answer.
+
 For standalone Linux installation from release tarballs or plain Cargo, the
 sample non-NixOS systemd unit
 ([`packaging/systemd/conaryd.service`](packaging/systemd/conaryd.service)),

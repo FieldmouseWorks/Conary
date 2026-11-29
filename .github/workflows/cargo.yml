@@ -1,6 +1,13 @@
 # Plain-Cargo Linux CI: builds, lints and tests Conary on stock ubuntu-latest
 # with no Nix and no FieldmouseWorks/burrow dependency, using the toolchain
 # pinned in rust-toolchain.toml via the runner's stock rustup.
+#
+# The whole of it (`cargo`) runs on what lands: each merge train candidate (a
+# push to a conary/train/ branch), where it is one of the candidate's checks,
+# so the train lands nothing it failed on, and main. A PR gets the fast part
+# alone (`lint`: formatting and clippy), so its author hears of either within a
+# minute or two of a push; the tree that lands is the candidate's, and that is
+# where the tests and the release build run (FieldmouseWorks/Conary#706).
 name: cargo
 on:
   pull_request:
@@ -8,18 +15,34 @@ on:
     # or body edit runs nothing (the job's `if`).
     types: [opened, synchronize, reopened, edited]
   push:
-    branches: [main]
+    branches: [main, "conary/train/**"]
 # A PR's new run (a push, a reopen or a retarget) cancels its previous
-# in-progress run; push runs on main, and title or body edits, are independent
-# and never cancel another run.
+# in-progress run; push runs, and title or body edits, are independent and
+# never cancel another run.
 concurrency:
   group: ${{ format('{0} {1}', github.workflow, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
   cancel-in-progress: true
 permissions:
   contents: read
 jobs:
+  lint:
+    if: github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Verify toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
   cargo:
-    if: github.event.action != 'edited' || github.event.changes.base
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
