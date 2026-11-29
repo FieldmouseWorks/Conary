@@ -2,177 +2,15 @@
 //! burrow's `burrow-ledger-sync` reads them (0 synced, 75 booked for five
 //! minutes on, anything else failed).
 
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::Path;
-use std::process::{Command, Output};
-use std::sync::{Arc, Mutex};
+use serde_json::Value;
 
-use serde_json::{Value, json};
-
-const ANCHOR: &str = "FieldmouseWorks/ledger";
-
-/// How a repo's PR list answers.
-#[derive(Clone, Copy)]
-enum Pulls {
-    /// With no PRs.
-    Empty,
-    /// 503: GitHub unavailable.
-    Unavailable,
-    /// 404: refused, which asking again won't change.
-    Missing,
-    /// With no PRs, and GitHub unavailable for every read of a ref after.
-    ThenDown,
-}
-
-/// GitHub's refs and their commits, as the ledger's anchor moves them, and
-/// each repo's PR list.
-#[derive(Default)]
-struct State {
-    refs: HashMap<String, String>,
-    commits: HashMap<String, Value>,
-    made: usize,
-    pulls: HashMap<String, Pulls>,
-    /// Refs can't be read: GitHub went down.
-    down: bool,
-}
-
-/// Serves GitHub's API on localhost until the test ends; its root URL.
-fn github(pulls: &[(&str, Pulls)]) -> String {
-    let state = Arc::new(Mutex::new(State {
-        pulls: pulls.iter().map(|(r, p)| (r.to_string(), *p)).collect(),
-        ..State::default()
-    }));
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let state = Arc::clone(&state);
-            std::thread::spawn(move || serve(stream.unwrap(), &state));
-        }
-    });
-    url
-}
-
-fn serve(stream: TcpStream, state: &Mutex<State>) {
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
-    let mut first = String::new();
-    reader.read_line(&mut first).unwrap();
-    let mut length = 0;
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        if line.trim().is_empty() {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-        {
-            length = value.trim().parse().unwrap();
-        }
-    }
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body).unwrap();
-    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let mut words = first.split_whitespace();
-    let (method, path) = (words.next().unwrap(), words.next().unwrap());
-    let (status, answer) = answer(&mut state.lock().unwrap(), method, path, &body);
-    let text = answer.to_string();
-    let mut stream = stream;
-    write!(
-        stream,
-        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
-        text.len()
-    )
-    .unwrap();
-}
-
-fn answer(state: &mut State, method: &str, path: &str, body: &Value) -> (u16, Value) {
-    let missing = (404, json!({"message": "Not Found"}));
-    let (path, _) = path.split_once('?').unwrap_or((path, ""));
-    let rest = path.strip_prefix("/repos/").unwrap();
-    let parts: Vec<&str> = rest.splitn(3, '/').collect();
-    let (repo, rest) = (format!("{}/{}", parts[0], parts[1]), parts[2]);
-    let commit = |state: &State, sha: &str| state.commits.get(sha).cloned();
-    match (method, rest) {
-        ("GET", "pulls") => match state.pulls.get(&repo) {
-            Some(Pulls::Empty) => (200, json!([])),
-            Some(Pulls::ThenDown) => {
-                state.down = true;
-                (200, json!([]))
-            }
-            Some(Pulls::Unavailable) => (503, json!({"message": "Service Unavailable"})),
-            Some(Pulls::Missing) | None => missing,
-        },
-        ("GET", r) if r.starts_with("git/ref/") && state.down => {
-            (503, json!({"message": "Service Unavailable"}))
-        }
-        ("GET", r) if r.starts_with("git/ref/") => {
-            let name = format!("refs/{}", &r["git/ref/".len()..]);
-            match state.refs.get(&format!("{repo} {name}")) {
-                Some(sha) => (200, json!({"ref": name, "object": {"sha": sha}})),
-                None => missing,
-            }
-        }
-        ("GET", r) if r.starts_with("git/commits/") => {
-            commit(state, &r["git/commits/".len()..]).map_or(missing, |c| (200, c))
-        }
-        ("POST", "git/trees") => (201, json!({"sha": "e".repeat(40)})),
-        ("POST", "git/commits") => {
-            state.made += 1;
-            let sha = format!("{:040x}", state.made);
-            let parents: Vec<Value> = body["parents"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|p| json!({"sha": p}))
-                .collect();
-            let c = json!({"sha": sha, "message": body["message"], "parents": parents, "tree": {"sha": body["tree"]}});
-            state.commits.insert(sha.clone(), c);
-            (201, json!({"sha": sha}))
-        }
-        ("POST", "git/refs") => {
-            let name = body["ref"].as_str().unwrap();
-            let sha = body["sha"].as_str().unwrap();
-            state.refs.insert(format!("{repo} {name}"), sha.into());
-            (201, json!({"ref": name, "object": {"sha": sha}}))
-        }
-        ("PATCH", r) if r.starts_with("git/refs/") => {
-            let name = format!("refs/{}", &r["git/refs/".len()..]);
-            let sha = body["sha"].as_str().unwrap();
-            state.refs.insert(format!("{repo} {name}"), sha.into());
-            (200, json!({"ref": name, "object": {"sha": sha}}))
-        }
-        _ => missing,
-    }
-}
-
-fn cn(ledger: &Path, url: &str, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_cn"))
-        .args(args)
-        .env_clear()
-        .env("CONARY_LEDGER", ledger)
-        .env("GITHUB_API_URL", url)
-        .env("CONARY_ANCHOR_REPO", ANCHOR)
-        .env("CONARY_REVIEWERS", "fieldmouse-steward")
-        .env("CONARY_OWN_CONTEXTS", "review-settled")
-        .env("GH_TOKEN", "a token")
-        .output()
-        .unwrap()
-}
-
-/// A ledger set up against GitHub at `url`.
-fn ledger(url: &str) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    let init = cn(dir.path(), url, &["init"]);
-    assert!(init.status.success(), "{init:?}");
-    dir
-}
+#[path = "support/github.rs"]
+mod hub;
+use hub::{Pulls, cn, ledger};
 
 /// `cn sync` of `repos`: its exit status, and each line's repo and outcome.
 fn sync(github: &[(&str, Pulls)], repos: &[&str]) -> (Option<i32>, Vec<(String, String)>) {
-    let url = self::github(github);
+    let url = hub::github(github);
     let dir = ledger(&url);
     let mut args = vec!["sync"];
     args.extend(repos);
@@ -245,4 +83,42 @@ fn several_repos_each_get_a_line_and_the_exit_says_the_worst() {
         sync(&all, &[c, c]),
         (Some(0), ended(&[(c, "done"), (c, "done")]))
     );
+}
+
+/// `cn sync` keeps GitHub's answers in the ledger's store and asks on
+/// condition after; where the store can't be made, it asks every read in
+/// full, says so once, and syncs all the same.
+#[test]
+fn a_sync_runs_with_no_store_when_the_store_cant_be_kept() {
+    let r = "o/r";
+    let run = |blocked: bool| {
+        let (url, state) = hub::github_with(&[(r, Pulls::Empty)]);
+        let dir = ledger(&url);
+        if blocked {
+            let store = dir.path().join("etags");
+            if store.is_dir() {
+                std::fs::remove_dir_all(&store).unwrap();
+            }
+            std::fs::write(&store, "not a directory").unwrap();
+        }
+        let mut said = Vec::new();
+        for _ in 0..2 {
+            let out = cn(dir.path(), &url, &["sync", r]);
+            assert!(out.status.success(), "{out:?}");
+            said.push(String::from_utf8(out.stderr).unwrap());
+        }
+        let conditional = state.lock().unwrap().conditional;
+        (conditional, said)
+    };
+    let (kept, _) = run(false);
+    assert!(kept > 0, "a store kept nothing to ask on condition");
+    let (plain, said) = run(true);
+    assert_eq!(plain, 0, "asked on condition with no store");
+    for stderr in said {
+        assert_eq!(
+            stderr.matches("GitHub's answers aren't kept").count(),
+            1,
+            "{stderr}"
+        );
+    }
 }

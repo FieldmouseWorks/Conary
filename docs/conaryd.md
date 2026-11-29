@@ -208,10 +208,14 @@ round trip, so the reads just before a merge are as current as a full
 answer, and the merge itself names the head it checked. An entry missing,
 corrupt, or whose kept body doesn't parse is a miss, asked again plainly. The
 store holds what the token reads, private repositories' answers included, so
-it is mode 0700 (made so if it isn't), the flow's user's alone, apart from
-the ledger writer's store beside the ledger, and nothing of an answer is
-written outside it. Entries no read has used for two weeks are dropped at
-each pass.
+it is mode 0700 (made so only if it isn't), the flow's user's alone, apart
+from the ledger writer's store beside the ledger, and nothing of an answer is
+written outside it. A store that can't be made, or made its reader's alone,
+isn't used: conaryd's worker, `cn flow` and `cn`'s GitHub commands then ask
+every read in full, say so once on stderr by the cause's kind, and run all
+the same. Each store holds a `CACHEDIR.TAG`, so a backup that honours the
+cache-directory convention leaves it out; a sweep never takes it. Entries no
+read has used for two weeks are dropped at each pass.
 
 A whole-repository pass that fails before its reports (GitHub unavailable, a
 token command failing) books a durable recovery for that repository instead of
