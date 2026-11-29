@@ -343,6 +343,31 @@ impl Hub {
             .push(v);
     }
 
+    /// A proof's producer answering on `sha`, as a service posts its check
+    /// run: `name` completed with `conclusion`, or still running without
+    /// one, in no suite and attested by nothing. It replaces the producer's
+    /// earlier answer there under any spelling of `name`.
+    pub(crate) fn produce(&self, sha: &str, name: &str, conclusion: Option<&str>) {
+        if let Some(checks) = self.world.borrow_mut().checks.get_mut(sha) {
+            checks.retain(|c| {
+                c.get("check_suite").is_some()
+                    || !c["name"]
+                        .as_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            });
+        }
+        let id = self.run_id();
+        let status = if conclusion.is_some() {
+            "completed"
+        } else {
+            "in_progress"
+        };
+        self.add_check(
+            sha,
+            json!({"id": id, "name": name, "status": status, "conclusion": conclusion}),
+        );
+    }
+
     pub(crate) fn remove_check(&self, sha: &str, name: &str) {
         if let Some(checks) = self.world.borrow_mut().checks.get_mut(sha) {
             checks.retain(|c| c["name"].as_str() != Some(name));

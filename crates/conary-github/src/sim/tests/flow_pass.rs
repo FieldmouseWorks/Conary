@@ -316,8 +316,6 @@ fn pass_proof_names_the_tree_and_canned_output_never_grants_permission() {
         .proofs
         .insert("machine".into(), Recipe::Run(vec!["check".into()]));
     c.clean_review();
-    c.hub
-        .post_status(&head(3), json!({"context":"machine","state":"pending"}));
     let now = flow::jobs::now();
     let tree = crate::branches::Branches::tree(&c.hub, REPO, &head(3)).unwrap();
     let invocation = |at: usize| -> flow::jobs::Invocation {

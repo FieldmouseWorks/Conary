@@ -135,8 +135,7 @@ fn unsigned_machine_success_cannot_replace_a_running_proof() {
         .settings
         .proofs
         .insert("machine".into(), Recipe::Run(vec!["check".into()]));
-    c.hub
-        .post_status(&head(3), json!({"context":"machine","state":"success"}));
+    c.hub.produce(&head(3), "machine", Some("success"));
     let report = c.pass(crate::flow::jobs::now(), false);
     assert!(
         report[0]
