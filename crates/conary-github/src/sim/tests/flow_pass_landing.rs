@@ -397,17 +397,13 @@ fn a_train_pr_still_needs_its_head_s_attested_negative_to_join() {
 
 #[test]
 fn a_pr_that_lands_itself_needs_the_gate_attested_on_its_head() {
-    // Landing directly: the gate is asked of the head that lands.
+    // Landing directly: the gate is asked of the head that lands. With no
+    // run of it there that could attest it, it's pending: the PR waits on
+    // CI, not on the landing gate's refusal every pass.
     let c = gate_on_candidates_only(false);
     let n = next(&c.pass(jobs::now(), true));
-    assert_eq!(
-        (n.stage, n.step),
-        (Stage::Proof, Step::Wait { until: None })
-    );
-    assert_eq!(
-        n.description,
-        "fresh / check: no attested check run (statuses cannot attest)"
-    );
+    assert_eq!((n.stage, n.step), (Stage::Ci, Step::Wait { until: None }));
+    assert!(n.description.contains("fresh / check"), "{}", n.description);
     // And a train repo's PR is asked it too, for any grant but the train's.
     let c = gate_on_candidates_only(true);
     let facts = read(

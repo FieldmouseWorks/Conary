@@ -309,7 +309,12 @@ branch) it's the candidate: the train's gate (its step's `--require`,
 these same checks, [the train](#the-train)) asks them of the candidate,
 attested on the tree that lands, so joining the train and
 waiting in it ask the head only for its proofs and negative, and a repo's
-gate may run on candidates alone. Verification uses the CI reader's effective workflow
+gate may run on candidates alone. A required check's state, on a head or a
+candidate, comes only from a run that may attest it: a GitHub Actions job,
+or one whose producer's signed statement holds. A status of its name, or
+another App's unsigned run, says nothing of it, failed or passed or still
+going; on a head that lands itself, a required check with no such run is
+pending, so the PR waits on CI for it. Verification uses the CI reader's effective workflow
 and target selection: replaced cancellations, obsolete target suites and
 skipped jobs are not reintroduced as evidence requirements. Producer receipts
 verify the latest effective issuance, including across workflow changes,

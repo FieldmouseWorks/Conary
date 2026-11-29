@@ -835,3 +835,25 @@ fn producer_keys_that_dont_read_keep_no_deferred_check_from_being_read() {
     assert_eq!(step(&unread, now), Step::StartDeferred(vec![HEAVY.into()]));
     assert_eq!(step(&c(), now), Step::StartDeferred(vec![HEAVY.into()]));
 }
+
+#[test]
+fn a_deferred_check_the_evidence_also_requires_lands_on_its_own_dispatch() {
+    // Named in `evidence.require` too, a deferred check is still proven by
+    // its own dispatch's record, as the landing gate takes it: the CI read
+    // never holds it pending for a run it doesn't read.
+    let c = configured();
+    let mut c = c;
+    c.config
+        .evidence
+        .as_mut()
+        .unwrap()
+        .require
+        .push(HEAVY.into());
+    c.clean_review();
+    let now = jobs::now();
+    assert_eq!(step(&c, now), Step::StartDeferred(vec![HEAVY.into()]));
+    let n = dispatch_id(&c);
+    report(&c, &head(3), &n, "success");
+    assert_eq!(step(&c, now + 1), Step::Merge);
+    assert_eq!(c.hub.count(Call::Land), 1);
+}

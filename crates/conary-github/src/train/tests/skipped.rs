@@ -35,7 +35,7 @@ fn gating_one(store: &mut Store, hub: &Hub) -> (CandidateId, String, String) {
 fn gate(hub: &Hub, commit: &str, tree: &str, skipped: &[&str]) {
     hub.add_check(
         commit,
-        json!({"id": 41, "name": GATE, "status": "completed", "conclusion": "success",
+        json!({"id": 41, "name": GATE, "app": {"slug": "github-actions"}, "status": "completed", "conclusion": "success",
                "html_url": "https://github.com/FieldmouseWorks/remi/actions/runs/41"}),
     );
     let statement = testing::statement(commit, tree, "pass").replace(

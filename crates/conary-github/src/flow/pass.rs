@@ -68,6 +68,18 @@ impl Config {
         config.read_files()?;
         Ok(config)
     }
+    /// The settings a read of a PR goes by: the configuration's own, with
+    /// the checks its evidence requires attested ([`Settings::required`]),
+    /// taken from `evidence.require`, their one home, at each read.
+    pub fn settings(&self) -> Settings {
+        Settings {
+            required: self
+                .evidence
+                .as_ref()
+                .map_or_else(Vec::new, |e| e.require.clone()),
+            ..self.settings.clone()
+        }
+    }
     /// Reads what the configuration names as files into what they hold:
     /// its seal keys, and its producer keys into [`Settings::producers`],
     /// so every reader in a pass trusts the same producers. A seal key file
@@ -335,7 +347,7 @@ impl Pass<'_> {
                     repo,
                     pr,
                     self.policy,
-                    self.config.settings.clone(),
+                    self.config.settings(),
                     &self.config.trusted_authors,
                 );
                 // A read that met the limit is no fact: nothing is decided
