@@ -2,7 +2,7 @@
 //! its deadline clock while waiting, while still honoring cancellation and its
 //! active deadline once running.
 use conary_core::plugin::{
-    Answer, CONTRACT, Context, Limits, Plugin, Task, WAITING_ENV, WaitWatch,
+    Answer, CONTRACT, Context, Failure, Limits, Plugin, Task, WAITING_ENV, WaitWatch,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -66,7 +66,10 @@ sleep 0.05"#
     .with_deadline(Duration::from_millis(300));
     let marker = dir.path().join("job.waiting");
     let mut events = Vec::new();
-    let mut on_change = |waiting: bool, waited: Duration| events.push((waiting, waited));
+    let mut on_change = |waiting: bool, waited: Duration| {
+        events.push((waiting, waited));
+        Ok(())
+    };
     let mut watch = WaitWatch {
         marker: &marker,
         on_change: &mut on_change,
@@ -112,7 +115,10 @@ sleep 1.0"#
     .with_deadline(Duration::from_millis(250));
     let marker = dir.path().join("job.waiting");
     let mut final_state = None;
-    let mut on_change = |waiting: bool, waited: Duration| final_state = Some((waiting, waited));
+    let mut on_change = |waiting: bool, waited: Duration| {
+        final_state = Some((waiting, waited));
+        Ok(())
+    };
     let mut watch = WaitWatch {
         marker: &marker,
         on_change: &mut on_change,
@@ -151,7 +157,7 @@ sleep 5"#,
     .unwrap()
     .with_deadline(Duration::from_secs(10));
     let marker = dir.path().join("job.waiting");
-    let mut on_change = |_: bool, _: Duration| {};
+    let mut on_change = |_: bool, _: Duration| Ok(());
     let mut watch = WaitWatch {
         marker: &marker,
         on_change: &mut on_change,
@@ -167,6 +173,38 @@ sleep 5"#,
         )
         .unwrap_err();
     assert!(err.0.contains("cancelled"), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(!marker.exists());
+}
+
+#[test]
+fn wait_observer_failure_aborts_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_path = write_plugin(
+        dir.path(),
+        "wait-err",
+        &format!(r#"touch "${WAITING_ENV}"; sleep 5"#),
+    );
+    let plugin = Plugin::describe(
+        &plugin_path,
+        Limits {
+            deadline: Duration::from_secs(5),
+            response_bytes: 65_536,
+        },
+    )
+    .unwrap()
+    .with_deadline(Duration::from_secs(10));
+    let marker = dir.path().join("job.waiting");
+    let mut on_change = |_: bool, _: Duration| Err(Failure("cannot persist wait".into()));
+    let mut watch = WaitWatch {
+        marker: &marker,
+        on_change: &mut on_change,
+    };
+    let started = Instant::now();
+    let err = plugin
+        .call_watched(proof_task(), None, Context::Fresh, None, Some(&mut watch))
+        .unwrap_err();
+    assert!(err.0.contains("cannot persist wait"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(!marker.exists());
 }

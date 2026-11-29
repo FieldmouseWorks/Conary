@@ -17,8 +17,8 @@ pub struct WaitWatch<'a> {
     pub marker: &'a Path,
     /// Called with `(waiting, total_waited)` when waiting starts or ends, and
     /// once with `(false, total_waited)` when execution finishes if any wait
-    /// was observed.
-    pub on_change: &'a mut dyn FnMut(bool, Duration),
+    /// was observed. Returning `Err` aborts the plugin immediately.
+    pub on_change: &'a mut dyn FnMut(bool, Duration) -> Result<(), Failure>,
 }
 
 fn bad<T>(why: &str) -> Result<T, Failure> {
@@ -507,7 +507,7 @@ fn execute(
                 let now_waiting = w.marker.exists();
                 if now_waiting != waiting {
                     waiting = now_waiting;
-                    (w.on_change)(waiting, waited);
+                    (w.on_change)(waiting, waited)?;
                 }
             }
             if output.metadata()?.len() > limits.response_bytes as u64 {
@@ -523,7 +523,7 @@ fn execute(
                 if let Some(w) = wait.as_deref_mut() {
                     let _ = std::fs::remove_file(w.marker);
                     if waiting || !waited.is_zero() {
-                        (w.on_change)(false, waited);
+                        let _ = (w.on_change)(false, waited);
                     }
                 }
                 return Err(e);
@@ -533,7 +533,7 @@ fn execute(
     if let Some(w) = wait {
         let _ = std::fs::remove_file(w.marker);
         if waiting || !waited.is_zero() {
-            (w.on_change)(false, waited);
+            (w.on_change)(false, waited)?;
         }
     }
     if !status.success() {

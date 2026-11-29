@@ -218,16 +218,18 @@ pub fn worker(path: &Path) -> Result<()> {
         }
         // Describe and call share an absolute deadline.
         let plugin = plugin.with_deadline(Duration::from_secs(remaining));
-        let mut on_change = |waiting: bool, waited: Duration| {
-            total_waited = waited;
-            let state = Wait {
-                // Round fractional waited time up so `collect` and
-                // `wake_deadline` never cut a still-valid worker short.
-                waited: ceil_secs(waited),
-                waiting_since: waiting.then(now),
+        let mut on_change =
+            |waiting: bool, waited: Duration| -> std::result::Result<(), plugin::Failure> {
+                total_waited = waited;
+                let state = Wait {
+                    // Round fractional waited time up so `collect` and
+                    // `wake_deadline` never cut a still-valid worker short.
+                    waited: ceil_secs(waited),
+                    waiting_since: waiting.then(now),
+                };
+                persist::save(&wait_file, &state)
+                    .map_err(|e| plugin::Failure(format!("failed to persist wait state: {e}")))
             };
-            let _ = persist::save(&wait_file, &state);
-        };
         let mut watch = plugin::WaitWatch {
             marker: &marker,
             on_change: &mut on_change,

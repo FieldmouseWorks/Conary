@@ -659,3 +659,84 @@ fn non_timeout_error_after_fractional_wait_is_not_a_deadline_hit() {
         "early non-timeout error must not count as a deadline hit: {completion:?}"
     );
 }
+
+#[test]
+fn wait_state_persistence_failure_aborts_worker_without_deadline_hit() {
+    use conary_core::plugin::{CONTRACT, WAITING_ENV};
+    use conary_github::flow::{Job, JobState, Recipe, Revision};
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("proof-wait-persist-fail");
+    let head = "2".repeat(40);
+    let tree = "1".repeat(40);
+    let describe = format!(
+        r#"{{"contract":"conary-plugin v1","by":{{"engine":"wait-proof","session":null}},"kind":"describe","versions":["{CONTRACT}"],"kinds":["proof"],"v2_kinds":[],"v4_kinds":[],"models":[],"capabilities":{{"sandbox":"none","network":false,"devices":[],"mcp":false}},"meters":[]}}"#
+    );
+    let script = format!(
+        "#!/bin/sh\nreq=$(cat)\ncase \"$req\" in\n  *'\"kind\":\"describe\"'*)\n    printf '%s\\n' '{describe}'\n    exit 0\n    ;;\nesac\ntouch \"${WAITING_ENV}\"\nsleep 5\n"
+    );
+    let wrote = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"printf %s "$1" > "$0" && chmod 755 "$0""#)
+        .arg(&plugin)
+        .arg(&script)
+        .status()
+        .unwrap();
+    assert!(wrote.success());
+
+    let started = jobs::now();
+    let deadline = started + 10;
+    let path = dir.path().join("3-3.job");
+    // Make `<job>.wait` a directory so persisting `.wait` fails atomically.
+    std::fs::create_dir(path.with_extension("wait")).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&jobs::Invocation {
+            executable: plugin,
+            choice: None,
+            task: Task::Proof {
+                repo: "owner/repo".into(),
+                head: head.clone(),
+                tree: tree.clone(),
+                checks: vec!["machine".into()],
+            },
+            deadline,
+            response_bytes: 65_536,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    jobs::worker(&path).unwrap();
+
+    let work = jobs::Work {
+        purpose: jobs::Purpose::Proof,
+        job: Job {
+            id: "3-3".into(),
+            revision: Revision {
+                head,
+                base: "main".into(),
+                description: String::new(),
+            },
+            state: JobState::Running,
+            started,
+            repeated: false,
+        },
+        path: path.clone(),
+        deadline,
+        posted: false,
+        recipes: [("machine".to_string(), Recipe::Run(vec!["check".into()]))].into(),
+        tree: Some(tree),
+        slotless: false,
+        sized: None,
+        handed: vec![],
+        sent: Default::default(),
+    };
+    let completion = jobs::completion(&work, jobs::now()).unwrap();
+    assert!(
+        matches!(&completion.result, Some(Err(why)) if why.contains("failed to persist wait state")),
+        "{completion:?}"
+    );
+    assert!(!work.reached_deadline(&completion), "{completion:?}");
+    assert!(!path.with_extension("waiting").exists());
+}
