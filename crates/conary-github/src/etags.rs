@@ -98,7 +98,8 @@ impl Etags {
         }
         let etags = Self { dir };
         etags.tag()?;
-        etags.sweep()?;
+        // Only upkeep: what can't be swept stays.
+        etags.sweep();
         Ok(etags)
     }
 
@@ -123,19 +124,28 @@ impl Etags {
     /// A temporary file in the store, to write one whole under before it's
     /// renamed into place.
     fn temporary(&self) -> io::Result<tempfile::NamedTempFile> {
+        let (prefix, random, suffix) = TEMPORARY;
         tempfile::Builder::new()
-            .prefix(".")
-            .suffix(".new")
+            .prefix(prefix)
+            .rand_bytes(random)
+            .suffix(suffix)
             .tempfile_in(&self.dir)
     }
 
-    /// Drops the entries no read has used for two weeks. A store kept open
-    /// for long, as conaryd's is, is swept again at each pass.
-    pub fn sweep(&self) -> io::Result<()> {
+    /// Drops the entries no read has used for two weeks (never the store's
+    /// tag), and a temporary its writer was stopped before renaming, an hour
+    /// old: no lock covers the store's writers, so a younger one may be
+    /// being put in place right now ([`conary_core::leftover`]). A store kept
+    /// open for long, as conaryd's is, is swept again at each pass. It's
+    /// only upkeep, so it fails nothing: what it can't read or remove stays.
+    pub fn sweep(&self) {
         let dir = &self.dir;
+        conary_core::leftover::sweep(dir, is_temporary, conary_core::leftover::STALE);
         let now = SystemTime::now();
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
             // The store's tag is no entry: it's never read, so never used.
             if entry.file_name() == TAG {
                 continue;
@@ -148,7 +158,6 @@ impl Etags {
                 _ = fs::remove_file(entry.path());
             }
         }
-        Ok(())
     }
 
     fn path(&self, url: &str) -> PathBuf {
@@ -194,6 +203,16 @@ impl Etags {
         f.sync_all()?;
         tmp.persist(&path).map(drop).map_err(|e| e.error)
     }
+}
+
+/// The prefix, random letters and digits, and suffix of a put's temporary:
+/// no entry's name, a hash in hex, is one.
+const TEMPORARY: (&str, usize, &str) = (".", 6, ".new");
+
+/// Whether `name` is a put's temporary.
+fn is_temporary(name: &str) -> bool {
+    let (prefix, random, suffix) = TEMPORARY;
+    conary_core::leftover::named(name, prefix, random, suffix)
 }
 
 /// Whether `etag` can go back as `If-None-Match`: one line of visible
@@ -326,7 +345,7 @@ mod tests {
             .unwrap()
             .set_times(FileTimes::new().set_modified(old))
             .unwrap();
-        etags.sweep().unwrap();
+        etags.sweep();
         assert_eq!(etags.get("https://x/old"), None);
     }
 
@@ -368,7 +387,7 @@ mod tests {
         let tag = tag_of(&etags.dir);
         assert!(tag.exists(), "no tag");
         aged(&tag, KEEP + Duration::from_secs(60));
-        etags.sweep().unwrap();
+        etags.sweep();
         assert!(tag.exists(), "the sweep took the tag");
         Etags::open(dir.path()).unwrap();
         assert!(tag.exists(), "opening took the tag");
@@ -439,6 +458,29 @@ mod tests {
         assert!(opened.is_err());
         assert!(kept(opened, "test").is_none());
         assert!(kept(Etags::open(dir.path()), "test").is_some());
+    }
+
+    #[test]
+    fn a_put_stopped_before_its_rename_leaves_a_temporary_swept_an_hour_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let etags = Etags::flow(dir.path()).unwrap();
+        etags.put("https://x/a", "\"1\"", b"1").unwrap();
+        let left = etags.temporary().unwrap().keep().unwrap().1;
+        let name = left.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(is_temporary(&name), "{name}");
+        let young = etags.dir.join(".abc123.new");
+        fs::write(&young, "x").unwrap();
+        let old = SystemTime::now() - conary_core::leftover::STALE - Duration::from_secs(1);
+        File::options()
+            .write(true)
+            .open(&left)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(old))
+            .unwrap();
+        etags.sweep();
+        assert!(!left.exists(), "the leftover stayed");
+        assert!(young.exists(), "a put in progress was swept");
+        assert!(etags.get("https://x/a").is_some());
     }
 
     #[test]

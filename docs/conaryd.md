@@ -215,7 +215,8 @@ isn't used: conaryd's worker, `cn flow` and `cn`'s GitHub commands then ask
 every read in full, say so once on stderr by the cause's kind, and run all
 the same. Each store holds a `CACHEDIR.TAG`, so a backup that honours the
 cache-directory convention leaves it out; a sweep never takes it. Entries no
-read has used for two weeks are dropped at each pass.
+read has used for two weeks are dropped at each pass, and so is a temporary
+its writer was stopped before renaming, once it's an hour old.
 
 A whole-repository pass that fails before its reports (GitHub unavailable, a
 token command failing) books a durable recovery for that repository instead of
@@ -249,6 +250,18 @@ scan or polling timer. Already elapsed deadlines are not rebooked by an
 unchanged report. The mailbox, status receipts, failure backoffs, repository recoveries and delivery cache are mutable JSON files in
 `data`, beside `flow/` memory, with atomic rename and file/directory sync;
 they are separate from the append-only ledger.
+A write stopped between its temporary and its rename (a restart is enough)
+leaves the temporary, a whole copy of what it was to replace. Each writer
+sweeps its own, by the exact names it gives them and nothing else
+([`leftover.rs`](../crates/conary-core/src/leftover.rs)). In `data` itself
+the mailbox sweeps them as it opens, under its lock: every writer there is
+the daemon's, so each is a leftover, whatever its age. A repository's
+`flow/` directory is swept as each pass takes its lock, of temporaries an
+hour old: its plugin workers and `cn flow pause` write there without that
+lock, and a write takes well under a second, so a younger one may be one
+being put in place. The ledger's directory is swept the same way as a
+writer takes the ledger's lock, as the key's public half is put in place
+without it.
 
 ### GitHub's rate limit
 

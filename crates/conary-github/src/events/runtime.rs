@@ -208,8 +208,8 @@ impl Runtime {
         etags: Option<&Etags>,
     ) -> Result<Vec<flow::Report>> {
         if let Some(etags) = etags {
-            // Only a cache: one that can't be swept keeps what it holds.
-            _ = etags.sweep();
+            // Only upkeep of a cache: what can't be swept stays.
+            etags.sweep();
         }
         let api =
             Api::new(&self.api, Tokens::command(&self.token_command)?).with_store(etags.cloned());
