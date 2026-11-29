@@ -84,6 +84,10 @@ pub struct ApiError {
     said: Option<Box<str>>,
     /// Typed cause of the failure, safe for permanent ledger records and logs.
     cause: Option<ApiCause>,
+    /// For a rate limit, the seconds GitHub asked to be left alone, at most
+    /// [`super::limit::MAX_WAIT`], which a `u16` holds: an error stays small
+    /// enough to return by value. A wait of none is none.
+    retry_after: Option<std::num::NonZeroU16>,
 }
 
 impl ApiError {
@@ -93,6 +97,7 @@ impl ApiError {
             unavailable: false,
             said: None,
             cause: None,
+            retry_after: None,
         }
     }
 
@@ -104,6 +109,7 @@ impl ApiError {
             unavailable: true,
             said: None,
             cause: Some(cause),
+            retry_after: None,
         }
     }
 
@@ -127,6 +133,33 @@ impl ApiError {
     /// The typed cause of the failure, when known.
     pub fn cause(&self) -> Option<&ApiCause> {
         self.cause.as_ref()
+    }
+
+    /// The same error, GitHub asking to be left alone `seconds`, cut to
+    /// [`super::limit::MAX_WAIT`]. Asked to wait none, it waits none.
+    pub(crate) fn waiting(mut self, seconds: u64) -> Self {
+        let seconds =
+            u16::try_from(seconds.min(super::limit::MAX_WAIT)).expect("an hour fits a u16");
+        self.retry_after = std::num::NonZeroU16::new(seconds);
+        self
+    }
+
+    /// For a rate limit, the seconds GitHub asked to be left alone, when it
+    /// said.
+    pub fn retry_after(&self) -> Option<u64> {
+        self.retry_after.map(|s| u64::from(s.get()))
+    }
+
+    /// Whether this is GitHub's rate limit, primary, secondary or GraphQL's.
+    pub fn limited(&self) -> bool {
+        matches!(
+            self.cause,
+            Some(
+                ApiCause::PrimaryRateLimit(_)
+                    | ApiCause::SecondaryRateLimit(_)
+                    | ApiCause::GraphQlRateLimit
+            )
+        )
     }
 
     /// Whether asking again later may answer: GitHub unavailable for a

@@ -189,7 +189,7 @@ impl crate::branches::Branches for Api {
         match response.status().as_u16() {
             // 422 is GitHub's answer for a ref that isn't there.
             200..=299 | 404 | 422 => Ok(()),
-            _ => Err(failed(&url, &mut response)),
+            _ => Err(self.failed(&url, &mut response)),
         }
     }
 
@@ -221,7 +221,7 @@ impl crate::branches::Branches for Api {
             }
             204 => Ok(Merged::Already),
             409 => Ok(Merged::Conflict),
-            _ => Err(failed(&url, &mut response)),
+            _ => Err(self.failed(&url, &mut response)),
         }
     }
 
@@ -314,7 +314,7 @@ impl crate::train::Forge for Api {
                         .unwrap_or_else(|| format!("http status {status}")),
                 ))
             }
-            _ => Err(failed(&url, &mut response)),
+            _ => Err(self.failed(&url, &mut response)),
         }
     }
 }

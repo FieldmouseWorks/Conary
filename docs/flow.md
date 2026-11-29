@@ -615,6 +615,21 @@ paths it records:
     response body, a URL or a token. Each entry of `degraded` says `since`
     when the ledger has held it, and `conaryd` logs each PR's degraded
     paths on stderr.
+- **GitHub's rate limit** (a 403 or 429 its headers or message call one,
+  or GraphQL's `RATE_LIMITED`) is no degraded read: it stops the pass where
+  it's met. The pass's API fails every call after it unasked, so the pass
+  asks GitHub nothing more, and the pass checks for it before anything is
+  decided on a read, before permission is decided on a lookup, after each
+  PR's effect and around the train's step. A pass stopped there decides
+  nothing on what it didn't read, records nothing of a decision's read the
+  limit met, and grants, joins, lands and steps nothing because it
+  stopped; what it did before the limit stands. A limit an effect meets is
+  that effect failing, as when GitHub refuses it for anything else: a
+  re-read before its permission is used withdraws it, and a write that
+  isn't a seated PR's wait is tried again. It fails as a whole, its reports dropped, with
+  the wait GitHub gave ([conaryd](conaryd.md#githubs-rate-limit)), and
+  publishes no anchor: the next pass's publish moves it, this pass's ops
+  and all.
 
 A pass records each path once while it lasts, against the PR's revision as
 the ledger has it, and appends `restored` when the same path works again: a
