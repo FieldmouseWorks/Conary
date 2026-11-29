@@ -449,7 +449,7 @@ pub(super) fn checks(
                 } else {
                     Reading::Checks
                 },
-                "a check run's suite wasn't in the snapshot".into(),
+                super::degraded::UNSHOWN.into(),
             );
         }
         let after = if cancelled(run) {

@@ -159,6 +159,17 @@ fn degraded_reads_keep_the_api_errors_cause_without_response_bodies() {
             ),
             "HTTP 403 secondary rate limit",
         ),
+        // The primary limit's message, without its header: primary, not
+        // secondary (Conary#678).
+        (
+            "403 primary body",
+            error_with(
+                "403 Forbidden",
+                "X-RateLimit-Remaining: 4990\r\n",
+                r#"{"message":"API rate limit exceeded for installation ID 1."}"#,
+            ),
+            "HTTP 403 primary rate limit",
+        ),
         (
             "404 refusal",
             error_with("404 Not Found", "", body),

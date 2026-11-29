@@ -274,6 +274,7 @@ pub fn status(root: &Path, repo: &Repo, config: &Config, now: u64) -> Result<Sta
                 degradation: super::Degradation {
                     what,
                     why: super::degraded::why(&**e),
+                    since: None,
                 },
             })
         };

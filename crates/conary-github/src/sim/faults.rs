@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use crate::api::{ApiError, PER_PAGE, Page, READ_FOR, paged};
+use crate::api::{ApiCause, ApiError, PER_PAGE, Page, READ_FOR, paged};
 use crate::train::Mark;
 
 use super::{Hub, World};
@@ -74,6 +74,7 @@ pub(crate) struct On {
     repo: Option<String>,
     pr: Option<u64>,
     mark: Option<Mark>,
+    arg: Option<String>,
 }
 
 impl From<Call> for On {
@@ -83,6 +84,7 @@ impl From<Call> for On {
             repo: None,
             pr: None,
             mark: None,
+            arg: None,
         }
     }
 }
@@ -113,8 +115,15 @@ impl On {
         self
     }
 
-    fn covers(&self, asked: &Asked<'_>) -> bool {
-        self.call == asked.call
+    /// Only calls one of whose arguments is `arg`: a head's, say.
+    pub(crate) fn with(mut self, arg: &str) -> Self {
+        self.arg = Some(arg.into());
+        self
+    }
+
+    fn covers(&self, asked: &Asked<'_>, args: &[&str]) -> bool {
+        self.arg.as_deref().is_none_or(|a| args.contains(&a))
+            && self.call == asked.call
             && self.repo.as_deref().is_none_or(|r| r == asked.repo)
             && self.pr.is_none_or(|n| Some(n) == asked.pr)
             && self.mark.is_none_or(|m| Some(m) == asked.mark)
@@ -246,24 +255,30 @@ impl Hub {
             let mut races = self.faults.races.borrow_mut();
             races
                 .iter()
-                .position(|(on, _)| on.covers(asked))
+                .position(|(on, _)| on.covers(asked, args))
                 .map(|i| races.remove(i).1)
         };
         if let Some(race) = race {
             race(self);
         }
-        if self.faults.failing.borrow().iter().any(|f| f.covers(asked)) {
-            return Err(ApiError::unavailable(format!(
-                "{:?}: Server Error",
-                asked.call
-            )));
+        if self
+            .faults
+            .failing
+            .borrow()
+            .iter()
+            .any(|f| f.covers(asked, args))
+        {
+            return Err(ApiError::unavailable(
+                ApiCause::HttpStatus(500),
+                format!("{:?}: Server Error", asked.call),
+            ));
         }
         if let Some((_, said)) = self
             .faults
             .refusing
             .borrow()
             .iter()
-            .find(|(f, _)| f.covers(asked))
+            .find(|(f, _)| f.covers(asked, args))
         {
             return Err(
                 ApiError::new(format!("{:?}: http status: 403: {said}", asked.call)).saying(said),
@@ -281,7 +296,7 @@ impl Hub {
     ) -> Result<T, ApiError> {
         self.begin(&asked, args)?;
         let stale = self.faults.stale.borrow();
-        if let Some((_, then)) = stale.iter().find(|(on, _)| on.covers(&asked)) {
+        if let Some((_, then)) = stale.iter().find(|(on, _)| on.covers(&asked, args)) {
             return answer(then);
         }
         drop(stale);
@@ -319,11 +334,17 @@ impl Hub {
     ) -> Result<T, ApiError> {
         self.begin(&asked, args)?;
         let made = make()?;
-        if self.faults.losing.borrow().iter().any(|f| f.covers(&asked)) {
-            return Err(ApiError::unavailable(format!(
-                "{:?}: answer lost",
-                asked.call
-            )));
+        if self
+            .faults
+            .losing
+            .borrow()
+            .iter()
+            .any(|f| f.covers(&asked, args))
+        {
+            return Err(ApiError::unavailable(
+                ApiCause::Io(std::io::ErrorKind::ConnectionReset),
+                format!("{:?}: answer lost", asked.call),
+            ));
         }
         Ok(made)
     }

@@ -127,6 +127,7 @@ fn cant(read: super::Reading, why: String) -> super::persist::Error {
     Box::new(CantTell(super::Degradation {
         what: super::Degraded::Read { read },
         why,
+        since: None,
     }))
 }
 /// A read `check` needed that GitHub didn't answer is a lookup that
@@ -139,6 +140,7 @@ fn told<T>(check: &str, read: Result<T>) -> Result<T> {
                     check: check.to_owned(),
                 },
                 why: super::degraded::why(&*e),
+                since: None,
             })) as super::persist::Error
         } else {
             e

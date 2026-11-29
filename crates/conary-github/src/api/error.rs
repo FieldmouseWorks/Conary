@@ -32,6 +32,8 @@ pub enum ApiCause {
     Proxy(Option<u16>),
     /// The token command exited 75 (temporarily unavailable).
     TokenUnavailable,
+    /// GitHub took what the flow sent and doesn't show it yet.
+    Lagging,
     /// The token command failed permanently.
     TokenFailed,
     /// GitHub's JSON response failed to parse.
@@ -59,10 +61,11 @@ impl std::fmt::Display for ApiCause {
             Self::BodyStalled => f.write_str("response body stalled"),
             Self::ConnectionFailed => f.write_str("connection failed"),
             Self::HostNotFound => f.write_str("host not found"),
-            Self::Io(kind) => write!(f, "connection I/O ({kind:?})"),
+            Self::Io(kind) => write!(f, "I/O {kind:?}"),
             Self::Proxy(Some(s)) => write!(f, "proxy HTTP {s}"),
             Self::Proxy(None) => f.write_str("proxy failed"),
             Self::TokenUnavailable => f.write_str("token command exited 75"),
+            Self::Lagging => f.write_str("not shown yet"),
             Self::TokenFailed => f.write_str("token command failed"),
             Self::InvalidJson(cat) => write!(f, "invalid JSON ({cat:?})"),
             Self::Transport => f.write_str("transport error"),
@@ -93,12 +96,14 @@ impl ApiError {
         }
     }
 
-    pub fn unavailable(what: impl Into<String>) -> Self {
+    /// GitHub couldn't be asked just now, for `cause`: every such error
+    /// says which, so a degraded read can (Conary#678).
+    pub fn unavailable(cause: ApiCause, what: impl Into<String>) -> Self {
         Self {
             what: what.into(),
             unavailable: true,
             said: None,
-            cause: None,
+            cause: Some(cause),
         }
     }
 
@@ -122,6 +127,13 @@ impl ApiError {
     /// The typed cause of the failure, when known.
     pub fn cause(&self) -> Option<&ApiCause> {
         self.cause.as_ref()
+    }
+
+    /// Whether asking again later may answer: GitHub unavailable for a
+    /// cause that passes. A paged read not read in full in its time may be
+    /// cut short by the size of what it reads, the same each time.
+    pub fn passes(&self) -> bool {
+        self.unavailable && !matches!(self.cause, Some(ApiCause::PagedTimeout { .. }))
     }
 }
 

@@ -111,6 +111,9 @@ impl Pass<'_> {
             Some(Data::open(self.root, repo)?)
         };
         let mut recovery = Vec::new();
+        // The PRs whose cleanup failed only for what passes
+        // (`degraded::passes`).
+        let mut passing = std::collections::BTreeSet::new();
         // Records owning deferred dispatches, for those whose PR is closed.
         let mut owning = Vec::new();
         if let Some(data) = &data {
@@ -162,6 +165,7 @@ impl Pass<'_> {
                                         read: super::Reading::Pull,
                                     },
                                     why: super::degraded::why(&e),
+                                    since: None,
                                 });
                                 true
                             }
@@ -181,6 +185,9 @@ impl Pass<'_> {
                     cancelled.and(reconciled).and(recorded).and(cleaned)
                 })();
                 if let Err(error) = result {
+                    if super::degraded::passes(&*error) {
+                        passing.insert(pr);
+                    }
                     recovery.push((pr, error.to_string()));
                 }
             }
@@ -330,7 +337,9 @@ impl Pass<'_> {
                 super::approval::labeller(github, &mut facts, &record.memory);
                 facts.stuck_role = self.config.plugins.job.is_some();
                 report.revision = Some(facts.revision.clone());
-                if let Some((_, error)) = recovery.iter().find(|(number, _)| *number == pr) {
+                let before = (record.failed, record.failed_why.clone());
+                let cleanup = recovery.iter().find(|(number, _)| *number == pr);
+                if let Some((_, error)) = cleanup {
                     // Keep advancing strikes while cleanup blocks effects.
                     record.failed = Some(Failure::Status);
                     record.failed_why = Some(error.clone());
@@ -394,6 +403,7 @@ impl Pass<'_> {
                                 read: super::Reading::Pause,
                             },
                             why: super::degraded::why(&*e),
+                            since: None,
                         };
                         let mut met = vec![found];
                         met.extend(facts.reads.met.iter().cloned());
@@ -411,6 +421,13 @@ impl Pass<'_> {
                 occupancy.apply(&mut facts, self.now)?;
                 if let Some(ledger) = store.as_deref().map(Store::ledger).or(self.ledger) {
                     super::observe::train(&mut facts, ledger);
+                }
+                // Unless it keeps a seated PR in its train: GitHub couldn't be
+                // asked just now, which says nothing of the PR, and a retry
+                // would take it out (Conary#678). Its error books the next
+                // pass, which cleans up again.
+                if cleanup.is_some() && passing.contains(&pr) && facts.train.seat.is_some() {
+                    (record.failed, record.failed_why) = before;
                 }
                 super::observe::issuances(&mut facts, &record.memory);
                 facts.failed = record.failed.take();
@@ -470,7 +487,7 @@ impl Pass<'_> {
                     }
                 {
                     if let Some(cant) = why.downcast_ref::<super::evidence::CantTell>() {
-                        cant_tell = true;
+                        cant_tell = super::degraded::later(&cant.0);
                         if !lookups.iter().any(|l| l.what == cant.0.what) {
                             lookups.push(cant.0.clone());
                         }
@@ -497,14 +514,15 @@ impl Pass<'_> {
                     repo,
                     pr,
                 );
-                // A record, answer or mark that didn't read — or a degraded
-                // read/lookup that kept a seated train PR from its grant —
-                // books the pass again to read it again, and keeps the train
-                // from stepping while it can't be read.
+                // A record, answer or mark that didn't read — or a read or
+                // lookup that couldn't be made just now, which kept a seated
+                // train PR from its grant (`train::kept`) — books the pass
+                // again to read it again, and keeps the train from stepping
+                // while it can't be read.
                 let seated_degraded = facts.train.seat.is_some()
                     && !grants(&next, &facts)
                     && !matches!(next.step, Step::LeaveTrain)
-                    && (!facts.reads.met.is_empty() || cant_tell);
+                    && (super::train::kept(&facts).is_some() || cant_tell);
                 if (!failed.is_empty() || seated_degraded) && report.error.is_none() {
                     report.error = Some(next.description.clone());
                 }
@@ -560,8 +578,19 @@ impl Pass<'_> {
                             // read that failed before permission was used
                             // (`Withdrawn`) is degraded, not a failed effect:
                             // its error books the pass again without putting
-                            // the PR into retry backoff.
+                            // the PR into retry backoff. Nor does a seated
+                            // PR's own wait that failed for what says nothing
+                            // of it (`degraded::passes`): a retry would take
+                            // it out of the train, and hold no one's landing
+                            // but its own (Conary#678). Its next pass decides
+                            // on what it reads then, and writes what wasn't
+                            // written; the queue's backoff on its error
+                            // bounds how soon.
+                            let kept = facts.train.seat.is_some()
+                                && matches!(next.step, Step::Wait { .. })
+                                && super::degraded::passes(&*error);
                             if !error.is::<super::degraded::Withdrawn>()
+                                && !kept
                                 && !(matches!(next.step, Step::CancelDeferred(_))
                                     && kind == Failure::Deferred
                                     && error.downcast_ref::<crate::ApiError>().is_some())
