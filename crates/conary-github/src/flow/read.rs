@@ -66,8 +66,13 @@ pub trait Read: Source + crate::branches::Branches {
         since: u64,
     ) -> Result<Vec<crate::api::WorkflowRun>, ApiError>;
     /// The rate limit a call met, once one has: every call after it fails
-    /// with it unasked, and the pass stops where it is.
-    fn limited(&self) -> Option<ApiError>;
+    /// with it unasked, and the pass stops where it is. None unless a reader
+    /// says otherwise: one that doesn't stop at a limit has met none to stop
+    /// at, and a reader written outside this crate, before this was asked of
+    /// it, still builds.
+    fn limited(&self) -> Option<ApiError> {
+        None
+    }
 }
 
 /// Why a read GitHub answered with something that doesn't parse degraded.
