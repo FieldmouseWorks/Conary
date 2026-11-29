@@ -27,7 +27,7 @@ use crate::op::Op;
 
 use super::open::{hash_prefix, prefix_matches};
 use super::verified::Mark;
-use super::{Anchor, LOG_FILE, LogError, Tail, verify, verify_split};
+use super::{Anchor, LOG_FILE, LogError, Tail, verify_split};
 
 /// What a reader verified of the log, to read it forward from.
 #[derive(Clone)]
@@ -143,10 +143,22 @@ impl Follow {
         // `file` is at `len` now.
         let mut tail = Vec::new();
         file.read_to_end(&mut tail)?;
-        // Whole lines only: a last one still being written waits.
         let end = tail.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let (whole, rest) = tail.split_at(end);
+        // Validate any trailing bytes as a whole read does: a torn write waits,
+        // corrupt bytes fail, and a complete unterminated op restarts.
+        let (ops, kind) = verify_split(
+            whole,
+            rest,
+            key,
+            self.ids.len(),
+            self.ids.last().copied(),
+            0,
+        )?;
+        if kind == Tail::Unterminated {
+            return Ok(Next::Restart);
+        }
         tail.truncate(end);
-        let (ops, _) = verify(&tail, key, self.ids.len(), self.ids.last().copied(), None)?;
         Ok(Next::Read(Step { ops, bytes: tail }))
     }
 

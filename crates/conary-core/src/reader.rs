@@ -473,6 +473,83 @@ mod tests {
         assert_eq!(reader.refresh().map(drop).map_err(|e| e.to_string()), whole);
     }
 
+    /// Trailing bytes without a newline that are not a valid torn JSON write
+    /// fail a refresh just as a whole read fails, and do not cache the new
+    /// stamp so later refreshes keep failing instead of serving a stale ledger.
+    #[test]
+    fn a_corrupt_unterminated_tail_fails_the_refresh_and_is_not_cached() {
+        // Malformed non-JSON bytes and invalid UTF-8 without a newline.
+        for junk in [b"not json".as_slice(), b"\xff\xfe".as_slice()] {
+            let (dir, _store, public) = ledger_of(3);
+            let mut reader = Reader::open(dir.path(), public).unwrap();
+            let path = log::log_path(dir.path());
+            let mut file = fs::File::options().append(true).open(&path).unwrap();
+            std::io::Write::write_all(&mut file, junk).unwrap();
+            drop(file);
+            let whole = read(dir.path(), &public)
+                .map(drop)
+                .map_err(|e| e.to_string());
+            assert!(whole.is_err());
+            assert_eq!(
+                reader.refresh().map(drop).map_err(|e| e.to_string()),
+                whole,
+                "first refresh disagreed on {junk:?}"
+            );
+            assert_eq!(
+                reader.refresh().map(drop).map_err(|e| e.to_string()),
+                whole,
+                "second refresh served cached snapshot on {junk:?}"
+            );
+        }
+
+        // Complete op with a bad signature and no trailing newline, preceded by
+        // a valid appended line so both `whole` and `rest` are non-empty.
+        let (dir, mut store, public) = ledger_of(3);
+        let mut reader = Reader::open(dir.path(), public).unwrap();
+        observe(&mut store, 9);
+        observe(&mut store, 10);
+        let path = log::log_path(dir.path());
+        let text = fs::read_to_string(&path).unwrap();
+        let (kept, last) = text.trim_end().rsplit_once('\n').unwrap();
+        let at = last.find("\"sig\":\"").unwrap() + 7;
+        let digit = if &last[at..=at] == "0" { "1" } else { "0" };
+        fs::write(
+            &path,
+            format!("{kept}\n{}{digit}{}", &last[..at], &last[at + 1..]),
+        )
+        .unwrap();
+        let whole = read(dir.path(), &public)
+            .map(drop)
+            .map_err(|e| e.to_string());
+        assert!(whole.is_err());
+        assert_eq!(reader.refresh().map(drop).map_err(|e| e.to_string()), whole);
+        assert_eq!(reader.refresh().map(drop).map_err(|e| e.to_string()), whole);
+        assert_eq!(reader.ledger().changes().count(), 3);
+    }
+
+    /// A complete valid op appended without a trailing newline is included by
+    /// `refresh` just as by a whole read, and terminating it later does not
+    /// duplicate it.
+    #[test]
+    fn a_complete_unterminated_op_appended_is_read_by_refresh() {
+        let (dir, mut store, public) = ledger_of(3);
+        observe(&mut store, 9);
+        let path = log::log_path(dir.path());
+        let text = fs::read_to_string(&path).unwrap();
+        let (kept, last) = text.trim_end().rsplit_once('\n').unwrap();
+        fs::write(&path, format!("{kept}\n")).unwrap();
+        let mut reader = Reader::open(dir.path(), public).unwrap();
+        let mut file = fs::File::options().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut file, last.as_bytes()).unwrap();
+        assert_eq!(reader.refresh().unwrap().changes().count(), 4);
+        assert_eq!(
+            reader.refresh().unwrap().head(),
+            read(dir.path(), &public).unwrap().head()
+        );
+        std::io::Write::write_all(&mut file, b"\n").unwrap();
+        assert_eq!(reader.refresh().unwrap().changes().count(), 4);
+    }
+
     thread_local! {
         static AFTER_LOG_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };

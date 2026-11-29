@@ -166,6 +166,80 @@ fn a_bad_signature_appended_is_refused_as_by_a_whole_read() {
     );
 }
 
+/// Trailing bytes without a newline that are not a torn JSON write — malformed
+/// bytes, invalid UTF-8, or a complete op with a bad signature — are refused by
+/// a forward read just as by a whole read.
+#[test]
+fn an_unterminated_corrupt_tail_is_refused_as_by_a_whole_read() {
+    let public = key().verifying_key();
+    let said = |e: LogError| e.to_string();
+
+    // Malformed non-JSON bytes and invalid UTF-8 appended without a newline.
+    for junk in [b"not json".as_slice(), b"\xff\xfe".as_slice()] {
+        let dir = tempfile::tempdir().unwrap();
+        ledger(dir.path(), 2);
+        let (follow, _) = Follow::start(dir.path(), &public).unwrap();
+        let mut file = fs::File::options()
+            .append(true)
+            .open(log_path(dir.path()))
+            .unwrap();
+        file.write_all(junk).unwrap();
+        drop(file);
+        let whole = crate::log::read(dir.path(), &public, None);
+        let forward = follow.next(dir.path(), &public);
+        assert!(whole.is_err());
+        assert_eq!(
+            forward.err().map(said),
+            whole.err().map(said),
+            "forward read disagreed with whole read on {junk:?}"
+        );
+    }
+
+    // Complete op with a bad signature and no trailing newline.
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = ledger(dir.path(), 2);
+    let (follow, _) = Follow::start(dir.path(), &public).unwrap();
+    observe(&mut store, 5);
+    let log = log_path(dir.path());
+    let text = fs::read_to_string(&log).unwrap();
+    let (kept, last) = text.trim_end().rsplit_once('\n').unwrap();
+    let at = last.find("\"sig\":\"").unwrap() + 7;
+    let digit = if &last[at..=at] == "0" { "1" } else { "0" };
+    let forged = format!("{}{digit}{}", &last[..at], &last[at + 1..]);
+    fs::write(&log, format!("{kept}\n{forged}")).unwrap();
+    let whole = crate::log::read(dir.path(), &public, None);
+    let forward = follow.next(dir.path(), &public);
+    assert!(whole.is_err());
+    assert_eq!(
+        forward.err().map(said),
+        whole.err().map(said),
+        "forward read disagreed with whole read on unterminated forged op"
+    );
+}
+
+/// A complete valid op appended without a trailing newline causes a restart
+/// rather than being silently discarded.
+#[test]
+fn a_complete_unterminated_op_restarts_instead_of_being_discarded() {
+    let public = key().verifying_key();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = ledger(dir.path(), 2);
+    observe(&mut store, 5);
+    let log = log_path(dir.path());
+    let text = fs::read_to_string(&log).unwrap();
+    let (kept, last) = text.trim_end().rsplit_once('\n').unwrap();
+    fs::write(&log, format!("{kept}\n")).unwrap();
+    let (follow, ops) = Follow::start(dir.path(), &public).unwrap();
+    assert_eq!(ops.len(), 2);
+    let mut file = fs::File::options().append(true).open(&log).unwrap();
+    file.write_all(last.as_bytes()).unwrap();
+    drop(file);
+    assert!(
+        restarts(&follow, dir.path()),
+        "a complete unterminated op must restart, not be skipped"
+    );
+}
+
 #[test]
 fn the_anchor_is_checked_against_what_was_read_and_appended() {
     let dir = tempfile::tempdir().unwrap();
