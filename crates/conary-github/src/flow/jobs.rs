@@ -141,6 +141,10 @@ pub fn now() -> u64 {
         .as_secs()
 }
 
+fn ceil_secs(d: Duration) -> u64 {
+    d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0))
+}
+
 fn waited_secs(total: Duration, at: u64, deadline: u64, ok: bool) -> u64 {
     let secs = total.as_secs();
     if !ok || total.is_zero() {
@@ -149,8 +153,7 @@ fn waited_secs(total: Duration, at: u64, deadline: u64, ok: bool) -> u64 {
     // A passing run stayed inside its active deadline, so any overrun past
     // `deadline + secs` is at most one second of fractional wait rounding
     // across Unix-second boundaries.
-    let ceil = secs.saturating_add(u64::from(total.subsec_nanos() > 0));
-    secs.max(at.saturating_sub(deadline)).min(ceil)
+    secs.max(at.saturating_sub(deadline)).min(ceil_secs(total))
 }
 
 /// Workers lock their own invocation: duplicate launches never run it twice.
@@ -187,7 +190,9 @@ pub fn worker(path: &Path) -> Result<()> {
         let mut on_change = |waiting: bool, waited: Duration| {
             total_waited = waited;
             let state = Wait {
-                waited: waited.as_secs(),
+                // Round fractional waited time up so `collect` and
+                // `wake_deadline` never cut a still-valid worker short.
+                waited: ceil_secs(waited),
                 waiting_since: waiting.then(now),
             };
             let _ = persist::save(&wait_file, &state);
@@ -444,5 +449,28 @@ fn mark(work: &Work, marker: &[u8]) -> Result<()> {
         Ok(_) => Ok(()),
         Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fractional_slot_wait_rounds_up_for_live_deadlines() {
+        assert_eq!(ceil_secs(Duration::ZERO), 0);
+        assert_eq!(ceil_secs(Duration::from_secs(2)), 2);
+        assert_eq!(ceil_secs(Duration::from_millis(1_900)), 2);
+        assert_eq!(ceil_secs(Duration::from_millis(1)), 1);
+
+        // Passing near a deadline after a 1.9s wait uses at most ceil (2s).
+        assert_eq!(waited_secs(Duration::from_millis(1_900), 102, 100, true), 2);
+        assert_eq!(waited_secs(Duration::from_millis(1_900), 101, 100, true), 1);
+        // A timed-out run keeps floored seconds so `reached_deadline` holds.
+        assert_eq!(
+            waited_secs(Duration::from_millis(1_900), 101, 100, false),
+            1
+        );
+        assert_eq!(waited_secs(Duration::ZERO, 101, 100, true), 0);
     }
 }

@@ -560,6 +560,10 @@ fn worker_excludes_machine_slot_wait_from_deadline_and_records_waited() {
         ),
         "{completion:?}"
     );
+    let wait: jobs::Wait =
+        serde_json::from_slice(&std::fs::read(path.with_extension("wait")).unwrap()).unwrap();
+    assert!(wait.waited >= 4, "fractional 3.2s wait rounds up: {wait:?}");
+    assert_eq!(wait.waiting_since, None);
     assert!(completion.waited >= 3, "{completion:?}");
     assert!(
         completion
