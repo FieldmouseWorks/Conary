@@ -325,6 +325,9 @@ fn a_proof_waiting_for_a_machine_slot_is_not_lost_and_is_timed_from_running() {
             waiting_since: Some(proof.job.started),
         },
     );
+    // Its wake is booked for its wait's cap, `proof_timeout` in all, read
+    // two seconds late for the worker's whole-second rounding.
+    let cap = proof.job.started + TIMEOUT + 2;
     for at in [
         proof.deadline,
         proof.deadline + 500,
@@ -333,8 +336,14 @@ fn a_proof_waiting_for_a_machine_slot_is_not_lost_and_is_timed_from_running() {
         for dry in [true, false] {
             let next = c.pass(at, dry)[0].next.clone().unwrap();
             assert_eq!(next.stage, Stage::Proof, "{next:?}");
-            assert_eq!(next.step, Step::Wait { until: None }, "{next:?}");
-            assert_eq!(next.wait_until, None, "{next:?}");
+            assert_eq!(
+                next.step,
+                Step::Wait {
+                    until: Some(cap + 300)
+                },
+                "{next:?}"
+            );
+            assert_eq!(next.wait_until, Some(cap), "{next:?}");
             assert_eq!(next.overdue_at, None, "{next:?}");
             assert_eq!(next.queued, Some(proof.job.started), "{next:?}");
             assert!(
@@ -501,4 +510,71 @@ fn an_unreadable_wait_file_is_degraded() {
         "{next:?}"
     );
     assert!(!proof.path.with_extension("answer").exists());
+}
+
+/// Issue #679: a wait for a machine slot is free only up to `proof_timeout`
+/// in all. A proof whose worker keeps its marker past that is lost at the
+/// cap, counted as a deadline its retry is sized from, and its hold on the
+/// proof slot and on the stall clock ends there.
+#[test]
+fn a_proof_waiting_past_its_cap_is_lost_at_the_cap() {
+    let c = case();
+    seed(&c, &timed(RUN));
+    let mut t = jobs::now();
+    let stuck = start(&c, &mut t, 1);
+    set_wait(
+        &stuck,
+        &jobs::Wait {
+            waited: 0,
+            waiting_since: Some(stuck.job.started),
+        },
+    );
+    let cap = stuck.job.started + TIMEOUT;
+    // Under the cap the wait costs nothing.
+    let queued = c.pass(cap - 1, false)[0].next.clone().unwrap();
+    assert_eq!(queued.queued, Some(stuck.job.started), "{queued:?}");
+    assert_eq!(queued.overdue_at, None, "{queued:?}");
+    assert!(!stuck.path.with_extension("answer").exists());
+
+    // Past it the proof is lost, however long its marker stays.
+    let past = c.pass(cap + 60, false)[0].next.clone().unwrap();
+    let cut: Completion = serde_json::from_slice(
+        &std::fs::read(stuck.path.with_extension("answer"))
+            .expect("a proof waiting past its cap must be lost"),
+    )
+    .unwrap();
+    assert!(matches!(cut.result, Some(Err(_))), "{cut:?}");
+    assert!((cap..=cap + 2).contains(&cut.at), "{cut:?}");
+    assert!(stuck.reached_deadline(&cut), "{cut:?}");
+    // Its stall clock runs again from the loss, as a proof's cut at its
+    // deadline does.
+    assert_eq!(past.queued, None, "{past:?}");
+    assert!(past.overdue_at.is_some_and(|due| due > cap), "{past:?}");
+
+    t = cap + 60;
+    let retry = start(&c, &mut t, 2);
+    assert_eq!(
+        retry.sized,
+        Some(Sized {
+            seconds: TIMEOUT,
+            from: Source::Reached
+        })
+    );
+    // A second loss at the cap on the same tree is the stall on its
+    // deadlines: overdue at once.
+    set_wait(
+        &retry,
+        &jobs::Wait {
+            waited: 0,
+            waiting_since: Some(retry.job.started),
+        },
+    );
+    let again = retry.job.started + TIMEOUT + 60;
+    let stalled = c.pass(again, false)[0].next.clone().unwrap();
+    assert!(retry.path.with_extension("answer").exists(), "{stalled:?}");
+    assert_eq!(stalled.queued, None, "{stalled:?}");
+    assert!(
+        stalled.overdue_at.is_some_and(|due| due <= again),
+        "{stalled:?}"
+    );
 }

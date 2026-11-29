@@ -605,7 +605,7 @@ impl Pass<'_> {
                             .jobs
                             .iter()
                             .filter(|w| !w.posted)
-                            .filter_map(super::jobs::wake_deadline)
+                            .map(super::jobs::wake_deadline)
                             .filter(|&deadline| deadline > self.now),
                     )
                     .chain(super::deferred::deadline(
@@ -746,6 +746,9 @@ impl Pass<'_> {
             _ => facts.settings.job_timeout,
         };
         let deadline = self.now.saturating_add(timeout);
+        // Waiting for a machine slot is free up to `proof_timeout` in all,
+        // fixed now as its deadline is.
+        let wait_cap = Some(facts.settings.proof_timeout);
         let tree = match &task {
             conary_core::plugin::Task::Prepare { tree, .. }
             | conary_core::plugin::Task::Proof { tree, .. } => Some(tree.clone()),
@@ -763,6 +766,7 @@ impl Pass<'_> {
                 choice,
                 deadline,
                 response_bytes: 1_048_576,
+                wait_cap,
             },
         )?;
         // Only a proof its preparation said needs no slot holds none.
@@ -771,6 +775,7 @@ impl Pass<'_> {
             purpose,
             slotless,
             sized,
+            wait_cap,
             job: Job {
                 id,
                 revision: facts.revision.clone(),

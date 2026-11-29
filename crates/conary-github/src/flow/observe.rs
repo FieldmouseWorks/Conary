@@ -204,6 +204,7 @@ fn hydrate_with(
                                 work.deadline.saturating_sub(work.job.started),
                             )
                         }),
+                        runs_out: work.runs_out(&wait).0,
                         wait,
                     });
                 }
@@ -226,6 +227,7 @@ fn hydrate_with(
                 ended: completion.result.is_some().then_some(completion.at),
                 job,
                 recipes: work.recipes.clone(),
+                runs_out: work.runs_out(&wait).0,
                 wait,
             }),
         }
