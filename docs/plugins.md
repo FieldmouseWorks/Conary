@@ -360,7 +360,18 @@ machine slot creates that file while waiting and removes it once it runs.
 While the file exists, the runner pauses the active deadline clock and
 accumulates the wait time without changing the wire contract; cancellation
 and stdout size checks still run on every poll, and the runner removes any
-leftover marker when the invocation ends.
+leftover marker when the invocation ends. The wait is free only up to the
+caller's cap on the total wait (`WaitWatch::cap`; a flow worker's is the
+`proof_timeout` its job started with): a plugin still waiting when its wait
+reaches the cap is ended there (`EXCEEDED_WAIT`), and the flow counts that
+as the work reaching its deadline.
+
+The marker is the producer's own report, so a producer must not pass
+`CONARY_PLUGIN_WAITING` or the marker's path into the work it runs: unset
+the variable in the environment of whatever it starts, and never hand that
+work the path. Anything that can create the file stops its own deadline
+clock, and the code under test could then keep its proof running, holding
+its proof slot and hidden from the stall watch, until the cap.
 
 The runner does not create a sandbox, constrain stderr, isolate descendants
 or verify signatures. The deployment must provide the plugin's own sandbox
