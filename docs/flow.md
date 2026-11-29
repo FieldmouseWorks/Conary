@@ -896,9 +896,13 @@ same wait in its train, the same status text), it stands, and nothing is
 withdrawn, published or read again for it; the step's own looks under the
 train lock, before stepping and before each landing, guard what the train
 does with it. Any other decision, and a decision that doesn't come (its read
-failed, it errored, it's no longer open), withdraws it before the step. A pass
-that stops before then leaves it standing until the next one, as it stands
-between two passes. Validation re-reads review coverage and findings, sealed
+failed, it errored, it's no longer open), withdraws it before the step, and a
+grant the step's own look withdrew is forgotten, so the next decision
+publishes it afresh. A pass that stops before then (one that meets GitHub's
+rate limit halts) leaves it standing until the next pass, at most the hour a
+limit holds the repository, as it stands between two passes: nothing lands on
+it meanwhile, since the train lands only in a full pass's step, which looks
+again under its lock, and a halted pass steps nothing. Validation re-reads review coverage and findings, sealed
 judgment and dependency generations (including conflicts and tombstones),
 local worker results, checks and policy inputs both after publication and
 before using the permission.

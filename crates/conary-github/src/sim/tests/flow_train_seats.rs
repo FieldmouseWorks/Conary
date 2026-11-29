@@ -11,14 +11,18 @@ use crate::flow::*;
 use crate::sim::{Call, Hub, On};
 use serde_json::json;
 
-/// PR 3 seated in a gating candidate, and PR 5 seated behind it.
-fn two_seated(c: &Case) -> conary_core::CandidateId {
+/// PR 3 seated in a gating candidate, and PR 5 seated behind it, `arm`
+/// done before the pass that first publishes PR 3's wait in its train.
+fn two_seated(c: &Case, arm: fn(&Hub)) -> conary_core::CandidateId {
     let (id, _) = seated_and_gating(c);
+    // PR 5 is made from PR 3's snapshot, so before `arm` touches it.
     super::flow_pass_slots::another(c, 5);
     c.hub
         .post_status(&head(5), json!({"context": "machine", "state": "success"}));
+    arm(&c.hub);
+    // PR 5 joins; PR 3 may already be leaving on what `arm` did.
     c.pass(jobs::now() + 2, false);
-    assert_eq!(joined(c), 2);
+    assert!(joined(c) >= 1);
     id
 }
 
@@ -54,8 +58,10 @@ fn what_never_answers_takes_a_pr_out_and_the_next_candidate_lands() {
     let mut failed = Vec::new();
     for (what, arm) in rows {
         let c = train_repo();
-        let first = two_seated(&c);
-        arm(&c.hub);
+        // Armed before PR 3's wait is published: a seat whose grant is given
+        // again unchanged writes nothing (Conary#680), so a refusal that
+        // only starts then refuses nothing until it must be published again.
+        let first = two_seated(&c, *arm);
         let now = jobs::now();
         let mut said = None;
         for t in [3, 4, 5, 6] {
