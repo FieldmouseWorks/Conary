@@ -18,7 +18,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 use super::{LogError, hex, parse_sig, replace};
 
-const MARK_FILE: &str = "verified";
+pub(super) const MARK_FILE: &str = "verified";
 /// Opens every mark's signed message, which so is never an op id's 32 bytes.
 const HEADER: &str = "conary op log verified prefix v1";
 

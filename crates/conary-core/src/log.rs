@@ -29,6 +29,7 @@ const LOG_FILE: &str = "ops.jsonl";
 const LOCK_FILE: &str = "lock";
 const ANCHOR_FILE: &str = "anchor";
 const KEY_FILE: &str = "key";
+const PUBLIC_SUFFIX: &str = ".pub";
 
 #[derive(Debug)]
 pub enum LogError {
@@ -152,7 +153,7 @@ pub fn load_or_create_key(path: &Path) -> Result<SigningKey, LogError> {
     publish_dir(dir)?;
     let key = match fs::read(path) {
         Ok(bytes) => load_key(path, bytes)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => create_key(path, dir)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => create_key(path)?,
         Err(e) => return Err(e.into()),
     };
     // Whoever made it, this caller or one racing it, may not have finished
@@ -177,9 +178,8 @@ fn write_public_key(path: &Path, key: &SigningKey) -> Result<(), LogError> {
 /// Puts `text` at `path` whole: written under a name of its own, synced and
 /// renamed into place, so a reader never sees part of it.
 fn replace(path: &Path, text: &str) -> Result<(), LogError> {
-    let mut nonce = [0u8; 8];
-    getrandom::fill(&mut nonce).map_err(|e| LogError::Io(io::Error::other(e)))?;
-    let tmp = replacement(path, &nonce);
+    let suffix = getrandom::u64().map_err(|e| LogError::Io(io::Error::other(e)))?;
+    let tmp = replacement(path, suffix);
     fs::write(&tmp, text)?;
     File::open(&tmp)?.sync_all()?;
     fs::rename(&tmp, path)?;
@@ -188,22 +188,41 @@ fn replace(path: &Path, text: &str) -> Result<(), LogError> {
 }
 
 /// The name [`replace`] writes `path`'s new text under first: the path, a
-/// dot, `nonce` in hex, and `.new`.
-fn replacement(path: &Path, nonce: &[u8; 8]) -> std::ffi::OsString {
+/// dot, `suffix` in 16 lowercase hex digits, and `.new`.
+fn replacement(path: &Path, suffix: u64) -> PathBuf {
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.new", hex(nonce)));
-    tmp
+    tmp.push(format!(".{suffix:016x}.new"));
+    PathBuf::from(tmp)
 }
 
-/// Whether `name` is one [`replacement`] gives: a file's name, a dot,
-/// sixteen lowercase hex digits, and `.new`.
+/// The name [`create_key`] writes `path`'s secret key under before
+/// hard-linking it into place: a dot, the file's name, a dot, `suffix` in 16
+/// lowercase hex digits, and `.new`.
+fn key_replacement(path: &Path, suffix: u64) -> PathBuf {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    replacement(&parent_of(path).join(name), suffix)
+}
+
+/// Whether `file` is one of the ledger directory's own files that [`replace`]
+/// or [`create_key`] stages under `<file>.<16 hex>.new`.
+fn is_replacement_target(file: &str) -> bool {
+    file == ANCHOR_FILE
+        || file == verified::MARK_FILE
+        || file.strip_prefix(KEY_FILE) == Some(PUBLIC_SUFFIX)
+        || file.strip_prefix('.') == Some(KEY_FILE)
+}
+
+/// Whether `name` is one [`replace`] or [`create_key`] writes in the ledger
+/// directory: one of the ledger's own staged basenames (`anchor`, `verified`,
+/// `key.pub`, `.key`), a dot, sixteen lowercase hex digits, and `.new`.
 fn is_replacement(name: &str) -> bool {
     name.strip_suffix(".new")
         .and_then(|rest| rest.rsplit_once('.'))
-        .is_some_and(|(file, nonce)| {
-            !file.is_empty()
-                && nonce.len() == 16
-                && nonce
+        .is_some_and(|(file, suffix)| {
+            is_replacement_target(file)
+                && suffix.len() == 16
+                && suffix
                     .bytes()
                     .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         })
@@ -212,7 +231,7 @@ fn is_replacement(name: &str) -> bool {
 /// Where the public half of the key at `path` is kept.
 pub fn public_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
-    name.push(".pub");
+    name.push(PUBLIC_SUFFIX);
     PathBuf::from(name)
 }
 
@@ -232,16 +251,14 @@ pub fn load_public_key(path: &Path) -> Result<VerifyingKey, LogError> {
     VerifyingKey::from_bytes(&bytes).map_err(|_| bad())
 }
 
-fn create_key(path: &Path, dir: &Path) -> Result<SigningKey, LogError> {
+fn create_key(path: &Path) -> Result<SigningKey, LogError> {
     let mut secret = [0u8; 32];
-    let mut nonce = [0u8; 8];
     getrandom::fill(&mut secret).map_err(|e| LogError::Io(io::Error::other(e)))?;
-    getrandom::fill(&mut nonce).map_err(|e| LogError::Io(io::Error::other(e)))?;
+    let suffix = getrandom::u64().map_err(|e| LogError::Io(io::Error::other(e)))?;
     // Written whole under a name of its own, then linked into place, so the
     // key's path never holds part of a key. When two callers race, the first
     // link wins and the other loads it.
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = dir.join(format!(".{name}.{}.new", hex(&nonce)));
+    let tmp = key_replacement(path, suffix);
     let written = (|| {
         let mut file = OpenOptions::new()
             .write(true)
@@ -624,9 +641,10 @@ impl Drop for Lock {
 
 impl Lock {
     /// Makes `dir` if it isn't there yet, and waits for any other writer.
-    /// Then it sweeps the ledger's own temporaries [`replace`] left in it,
-    /// stopped before its rename ([`crate::leftover`]): by age, as the
-    /// key's public half is put in place without the lock.
+    /// Then it sweeps the ledger's own temporaries [`replace`] or
+    /// [`create_key`] left in it, stopped before its rename or link
+    /// ([`crate::leftover`]): by age, as the key and its public half are put
+    /// in place without the lock.
     pub fn take(dir: &Path) -> Result<Self, LogError> {
         publish_dir(dir)?;
         let lock = Self::again(dir)?;
