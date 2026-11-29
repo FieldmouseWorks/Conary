@@ -7,7 +7,11 @@
 # Conary lands through its merge train (docs/m6-cutover.md, "Every repository
 # lands through its train"): a push to a conary/train/ branch is a candidate,
 # main with the PRs in it on top, and the gate on it attests the tree that
-# lands, which is the only run conaryd counts for a required check.
+# lands, which is the only run conaryd counts for a required check. So a PR
+# into main runs no gate of its own (pr-gate off): its run checks its commits
+# and its negative, and the gate runs once, on the candidate that would land
+# it (FieldmouseWorks/Conary#706). A PR into any other branch, which the train
+# doesn't land, still runs the whole gate.
 name: flake
 on:
   # A PR retargeted onto another branch runs from flake-retarget.yml.
@@ -25,6 +29,8 @@ jobs:
       id-token: write
       attestations: write
     with:
+      # The train gates what lands; a PR into main checks only its commits.
+      pr-gate: false
       # Names this gate in what it attests, so a later push of the same tree
       # can be matched to it; only main's push asks remi's lookup
       # (docs/gate-reuse.md) and, on a hit, builds nothing.
