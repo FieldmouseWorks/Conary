@@ -47,7 +47,29 @@ pub(super) fn apply(f: &Facts, decision: Decision) -> Decision {
         );
     }
     if let Some(seat) = &f.train.seat {
+        let stays = by_train
+            && seat.head == f.revision.head
+            && f.open
+            && !f.draft
+            && f.paused.is_none()
+            && !f.labels.contains(&f.settings.hold_label);
         if !by_train || step != Step::JoinTrain {
+            // A prior step's retry backoff does not say the PR became
+            // unsettled; keep its seat without granting permission until the
+            // next clean decision.
+            if stays && matches!(step, Step::Retry { .. }) {
+                return (stage, step, description);
+            }
+            // A read, lookup, answer or mark that failed or stopped short
+            // says nothing about the PR: keep its seat without granting
+            // permission or taking backwards action, and wait to read again.
+            if stays && (!f.reads.met.is_empty() || !f.unreadable.is_empty()) {
+                return (
+                    Stage::None,
+                    Step::Wait { until: None },
+                    format!("In the train, waiting to read again: {description}"),
+                );
+            }
             return (
                 stage,
                 Step::LeaveTrain,
@@ -174,9 +196,19 @@ fn held<G: Write>(
         .iter()
         .filter_map(|m| ledger.change(m.change).map(|c| c.pr))
         .collect();
-    // As the steward: a PR in the train whose decision failed may not be
-    // settled any more. One no longer open has no decision to fail.
-    let unseen = |pr: &u64| reports.iter().any(|r| r.pr == *pr && r.error.is_some());
+    // As the steward: a PR in the train whose decision failed or is backing
+    // off to retry may not be settled any more; wait for a clean read rather
+    // than landing it or taking it out. One no longer open has no decision
+    // to fail.
+    let unseen = |pr: &u64| {
+        reports.iter().any(|r| {
+            r.pr == *pr
+                && (r.error.is_some()
+                    || r.next
+                        .as_ref()
+                        .is_some_and(|n| matches!(n.step, Step::Retry { .. })))
+        })
+    };
     let paused = || pause::read(pass.root, repo).map(|paused| paused.is_some());
     // A paused repository has no step to look again for.
     if seated.iter().any(unseen) || paused()? {

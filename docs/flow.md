@@ -584,7 +584,16 @@ paths it records:
   - A read that fails or stops short after the decision and before its
     permission is used withdraws the permission, as any other changed
     input does, and is recorded: the decision saved waits on it at no
-    stage, naming it.
+    stage, naming it, without putting the PR into retry backoff.
+  - A degraded read, lookup, answer or mark — or a prior step's retry
+    backoff — never moves a PR seated in a merge train out of the train or
+    breaks its candidate: it keeps its seat without granting permission,
+    and the train waits to step until it reads cleanly again.
+  - Each degraded GitHub read records the error's typed cause (`HTTP 502`,
+    `HTTP 403 primary rate limit`, `HTTP 403 secondary rate limit`,
+    `GraphQL RATE_LIMITED`, `timeout`, `connection I/O`, `token command
+    exited 75`, and so on) without keeping GitHub's response body, URL or
+    token, and `conaryd` logs each PR's degraded paths on stderr.
 
 A pass records each path once while it lasts, against the PR's revision as
 the ledger has it, and appends `restored` when the same path works again: a

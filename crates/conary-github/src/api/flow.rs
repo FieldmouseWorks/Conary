@@ -295,13 +295,16 @@ impl Api {
         if let Some(errors) = envelope.errors.filter(|e| !e.is_empty()) {
             return Err(if errors.iter().any(|e| e["type"] == "RATE_LIMITED") {
                 ApiError::unavailable("GitHub GraphQL rate limit")
+                    .with_cause(super::ApiCause::GraphQlRateLimit)
             } else {
                 ApiError::new("GitHub GraphQL returned errors instead of a complete snapshot")
+                    .with_cause(super::ApiCause::GraphQlErrors)
             });
         }
-        envelope
-            .data
-            .ok_or_else(|| ApiError::new("GitHub GraphQL returned no data"))
+        envelope.data.ok_or_else(|| {
+            ApiError::new("GitHub GraphQL returned no data")
+                .with_cause(super::ApiCause::GraphQlErrors)
+        })
     }
 
     /// GitHub's GraphQL endpoint beside this REST root, Enterprise's too.

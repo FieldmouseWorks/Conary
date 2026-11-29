@@ -56,10 +56,14 @@ pub(crate) fn why(error: &(dyn std::error::Error + 'static)) -> String {
     } else if let Some(e) = error.downcast_ref::<std::io::Error>() {
         format!("it can't be read: {:?}", e.kind())
     } else if let Some(e) = error.downcast_ref::<crate::ApiError>() {
-        if e.unavailable {
-            "GitHub couldn't be asked just now".into()
+        let base = if e.unavailable {
+            "GitHub couldn't be asked just now"
         } else {
-            "GitHub refused the read".into()
+            "GitHub refused the read"
+        };
+        match e.cause() {
+            Some(cause) => format!("{base}: {cause}"),
+            None => base.into(),
         }
     } else {
         "the read failed".into()

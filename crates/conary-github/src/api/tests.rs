@@ -120,6 +120,128 @@ fn tells_github_unavailable_from_a_request_refused() {
 }
 
 #[test]
+fn degraded_reads_keep_the_api_errors_cause_without_response_bodies() {
+    use crate::flow::Read as _;
+    use crate::flow::degraded::why;
+
+    let body = r#"{"message":"secret-body-text-must-not-leak"}"#;
+    let secondary =
+        r#"{"message":"You have exceeded a secondary rate limit. secret-body-text-must-not-leak"}"#;
+
+    let cases: Vec<(&str, ApiError, &str)> = vec![
+        ("502", error_with("502 Bad Gateway", "", body), "HTTP 502"),
+        (
+            "503",
+            error_with("503 Service Unavailable", "", body),
+            "HTTP 503",
+        ),
+        (
+            "429",
+            error_with("429 Too Many Requests", "", body),
+            "HTTP 429",
+        ),
+        (
+            "403 primary",
+            error_with("403 Forbidden", "X-RateLimit-Remaining: 0\r\n", body),
+            "HTTP 403 primary rate limit",
+        ),
+        (
+            "403 secondary header",
+            error_with("403 Forbidden", "Retry-After: 60\r\n", body),
+            "HTTP 403 secondary rate limit",
+        ),
+        (
+            "403 secondary body",
+            error_with(
+                "403 Forbidden",
+                "X-RateLimit-Remaining: 4990\r\n",
+                secondary,
+            ),
+            "HTTP 403 secondary rate limit",
+        ),
+        (
+            "404 refusal",
+            error_with("404 Not Found", "", body),
+            "HTTP 404",
+        ),
+        (
+            "403 refusal",
+            error_with("403 Forbidden", "X-RateLimit-Remaining: 4999\r\n", body),
+            "HTTP 403",
+        ),
+    ];
+    for (name, err, want) in cases {
+        let reason = why(&err);
+        assert!(
+            reason.contains(want),
+            "{name}: got {reason:?}, want {want:?}"
+        );
+        assert!(
+            !reason.contains("secret-body-text-must-not-leak"),
+            "{name}: leaked body in {reason:?}"
+        );
+    }
+
+    // GraphQL RATE_LIMITED.
+    let gql = whole(
+        "200 OK",
+        r#"{"errors":[{"type":"RATE_LIMITED","message":"secret-body-text-must-not-leak"}]}"#,
+    );
+    let (base, _) = github(vec![gql.leak()]);
+    let err = Api::new(&base, Tokens::given("t"))
+        .snapshot("o/r", 7)
+        .unwrap_err();
+    let reason = why(&err);
+    assert!(reason.contains("GraphQL RATE_LIMITED"), "{reason:?}");
+    assert!(
+        !reason.contains("secret-body-text-must-not-leak"),
+        "{reason:?}"
+    );
+
+    // Call timeout.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut head = [0; 1024];
+        _ = conn.read(&mut head);
+        thread::sleep(std::time::Duration::from_secs(5));
+    });
+    let err = Api::through(
+        &base,
+        Tokens::given("t"),
+        None,
+        std::time::Duration::from_millis(100),
+    )
+    .pull("o/r", 7)
+    .unwrap_err();
+    let reason = why(&err);
+    assert!(reason.contains("timeout"), "{reason:?}");
+
+    // Connection failure (closed port).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let err = Api::new(&base, Tokens::given("t"))
+        .pull("o/r", 7)
+        .unwrap_err();
+    let reason = why(&err);
+    assert!(
+        reason.contains("connection") || reason.contains("I/O"),
+        "{reason:?}"
+    );
+
+    // Token command exit 75.
+    let dir = tempfile::tempdir().unwrap();
+    let script = crate::tokens::tests::script(dir.path(), "exit 75");
+    let err = Api::new("http://127.0.0.1:1", Tokens::command(&script).unwrap())
+        .pull("o/r", 7)
+        .unwrap_err();
+    let reason = why(&err);
+    assert!(reason.contains("token command exited 75"), "{reason:?}");
+}
+
+#[test]
 fn a_refusal_keeps_what_github_said_of_it() {
     // A write GitHub won't take says which of its causes it was.
     let invalid = r#"{"message":"Invalid tree info","errors":[{"resource":"Tree","field":"base_tree","code":"invalid"}],"documentation_url":"https://docs.github.com"}"#;

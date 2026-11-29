@@ -460,6 +460,7 @@ impl Pass<'_> {
                 // The reads it went on past, or that stopped short, have
                 // each held what they were for failed already.
                 let mut lookups = facts.reads.met.clone();
+                let mut cant_tell = false;
                 if grants(&next, &facts)
                     && let Err(why) = if store.is_none() && (!self.dry_run || self.ledger.is_none())
                     {
@@ -468,10 +469,11 @@ impl Pass<'_> {
                         super::evidence::authorize(self, github, &facts, &next.step, &mut looked)
                     }
                 {
-                    if let Some(cant) = why.downcast_ref::<super::evidence::CantTell>()
-                        && !lookups.iter().any(|l| l.what == cant.0.what)
-                    {
-                        lookups.push(cant.0.clone());
+                    if let Some(cant) = why.downcast_ref::<super::evidence::CantTell>() {
+                        cant_tell = true;
+                        if !lookups.iter().any(|l| l.what == cant.0.what) {
+                            lookups.push(cant.0.clone());
+                        }
                     }
                     next.step = Step::Wait { until: None };
                     next.stage = Stage::Proof;
@@ -495,9 +497,15 @@ impl Pass<'_> {
                     repo,
                     pr,
                 );
-                // A record, answer or mark that didn't read books the pass
-                // again, to read it again.
-                if !failed.is_empty() && report.error.is_none() {
+                // A record, answer or mark that didn't read — or a degraded
+                // read/lookup that kept a seated train PR from its grant —
+                // books the pass again to read it again, and keeps the train
+                // from stepping while it can't be read.
+                let seated_degraded = facts.train.seat.is_some()
+                    && !grants(&next, &facts)
+                    && !matches!(next.step, Step::LeaveTrain)
+                    && (!facts.reads.met.is_empty() || cant_tell);
+                if (!failed.is_empty() || seated_degraded) && report.error.is_none() {
                     report.error = Some(next.description.clone());
                 }
                 if let Step::HandFix(kind) = next.step
@@ -548,10 +556,15 @@ impl Pass<'_> {
                         // saved waits on it, naming it.
                         Err((kind, error)) => {
                             // A stop request has its own persisted attempt
-                            // deadline; PR backoff would starve other runs.
-                            if !(matches!(next.step, Step::CancelDeferred(_))
-                                && kind == Failure::Deferred
-                                && error.downcast_ref::<crate::ApiError>().is_some())
+                            // deadline; PR backoff would starve other runs. A
+                            // read that failed before permission was used
+                            // (`Withdrawn`) is degraded, not a failed effect:
+                            // its error books the pass again without putting
+                            // the PR into retry backoff.
+                            if !error.is::<super::degraded::Withdrawn>()
+                                && !(matches!(next.step, Step::CancelDeferred(_))
+                                    && kind == Failure::Deferred
+                                    && error.downcast_ref::<crate::ApiError>().is_some())
                             {
                                 record.failed = Some(kind);
                                 record.failed_why = Some(error.to_string());
