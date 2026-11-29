@@ -12,7 +12,7 @@ use conary_core::plugin::FixResult;
 const GATE: &str = "fresh / check";
 
 /// A repo whose gate runs only in its train's candidates, as remi's does.
-fn train_repo() -> Case {
+pub(super) fn train_repo() -> Case {
     let mut c = Case::new();
     c.clean_review();
     c.config.settings.train = true;
@@ -25,14 +25,14 @@ fn repo() -> conary_core::op::Repo {
 }
 
 /// The candidate in flight, and the commit its gate runs on.
-fn in_flight(c: &Case) -> Option<(conary_core::CandidateId, String)> {
+pub(super) fn in_flight(c: &Case) -> Option<(conary_core::CandidateId, String)> {
     let store = c.store.borrow();
     let ledger = store.ledger();
     let id = ledger.train(&repo())?.in_flight()?;
     Some((id, ledger.candidate(id).unwrap().commit.to_string()))
 }
 
-fn state(c: &Case, id: conary_core::CandidateId) -> State {
+pub(super) fn state(c: &Case, id: conary_core::CandidateId) -> State {
     c.store
         .borrow()
         .ledger()
@@ -42,7 +42,7 @@ fn state(c: &Case, id: conary_core::CandidateId) -> State {
         .clone()
 }
 
-fn joined(c: &Case) -> usize {
+pub(super) fn joined(c: &Case) -> usize {
     c.store
         .borrow()
         .ledger()
@@ -52,7 +52,7 @@ fn joined(c: &Case) -> usize {
 
 /// The candidate's gate finished on its commit: a pass attested by its
 /// producer, or a failure.
-fn gate(c: &Case, commit: &str, conclusion: &str) {
+pub(super) fn gate(c: &Case, commit: &str, conclusion: &str) {
     c.hub.ci(commit, &[(GATE, conclusion)]);
     if conclusion == "success" {
         for run in c.hub.checks_on(commit) {
@@ -97,7 +97,7 @@ fn attest_passes(c: &Case, commit: &str) {
 
 /// Seated by the first pass, which steps the train after it: its
 /// candidate is built and gating on its train branch.
-fn seated_and_gating(c: &Case) -> (conary_core::CandidateId, String) {
+pub(super) fn seated_and_gating(c: &Case) -> (conary_core::CandidateId, String) {
     let now = jobs::now();
     let reports = c.pass(now, false);
     assert_eq!(reports[0].error, None);
@@ -433,12 +433,9 @@ fn a_failed_read_leaves_a_pr_in_its_gating_candidate_and_it_still_lands() {
             |c| c.hub.heal(Call::CompareCommits),
             2,
         ),
-        (
-            "incomplete snapshot",
-            |c, _| c.hub.edit_flow(REPO, 3, |s| s.complete = false),
-            |c| c.hub.edit_flow(REPO, 3, |s| s.complete = true),
-            2,
-        ),
+        // A snapshot cut short for its size may be cut the same way every
+        // time, so it takes the PR out rather than stall the train
+        // (Conary#678): `flow_train_seats` holds it.
         (
             "unsuited check run",
             |c, _| {

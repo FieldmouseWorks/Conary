@@ -61,6 +61,7 @@ fn hydrate_with(
                         kind: work.purpose.kind(),
                     },
                     why: super::degraded::why(&*e),
+                    since: None,
                 });
                 (None, Completion::default(), jobs::Wait::default())
             }

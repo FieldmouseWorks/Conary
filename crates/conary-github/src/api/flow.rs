@@ -294,8 +294,10 @@ impl Api {
         let envelope: Envelope<D> = parse(&url, &body)?;
         if let Some(errors) = envelope.errors.filter(|e| !e.is_empty()) {
             return Err(if errors.iter().any(|e| e["type"] == "RATE_LIMITED") {
-                ApiError::unavailable("GitHub GraphQL rate limit")
-                    .with_cause(super::ApiCause::GraphQlRateLimit)
+                ApiError::unavailable(
+                    super::ApiCause::GraphQlRateLimit,
+                    "GitHub GraphQL rate limit",
+                )
             } else {
                 ApiError::new("GitHub GraphQL returned errors instead of a complete snapshot")
                     .with_cause(super::ApiCause::GraphQlErrors)

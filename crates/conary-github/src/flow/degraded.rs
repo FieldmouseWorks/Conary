@@ -18,6 +18,20 @@ pub struct Degradation {
     pub what: Degraded,
     /// What failed, by its kind ([`why`]).
     pub why: String,
+    /// Since when the ledger has held it degraded, in seconds, when it
+    /// does: so a wait on it says how long it has lasted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+}
+
+impl Degradation {
+    pub(crate) fn new(what: Degraded, why: String) -> Self {
+        Self {
+            what,
+            why,
+            since: None,
+        }
+    }
 }
 
 impl std::fmt::Display for Degradation {
@@ -37,8 +51,56 @@ impl std::fmt::Display for Unparsed {
 }
 impl std::error::Error for Unparsed {}
 
+/// How [`why`] begins when GitHub couldn't be asked for a cause that
+/// passes ([`crate::ApiError::passes`]), followed by the cause.
+const LATER: &str = "GitHub unavailable: ";
+
+/// Why a check run's read degraded when its suite isn't in the snapshot,
+/// read a moment apart, yet: GitHub lagging, which passes.
+pub(crate) const UNSHOWN: &str = "a check run's suite wasn't in the snapshot";
+
+/// Whether `d` failed only for a cause that says "try later" (Conary#678):
+/// GitHub couldn't be asked just now, or a snapshot that doesn't show a
+/// run's suite yet. It says nothing of the PR. A read GitHub refused, one
+/// cut short by its size, or an answer that doesn't parse may fail the same
+/// way every time.
+pub(crate) fn later(d: &Degradation) -> bool {
+    d.why.starts_with(LATER) || d.why == UNSHOWN
+}
+
+/// What scope's look again found changed since the decision read it, so
+/// the decision's permission doesn't stand: the next decision reads it.
+#[derive(Debug)]
+pub(crate) struct Changed(pub &'static str);
+impl std::fmt::Display for Changed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Changed {}
+
+/// Whether an effect's `error` says nothing of the PR that the next
+/// decision won't read for itself (Conary#678): GitHub couldn't be asked
+/// just now for a cause that passes, a read before its permission was used
+/// that degraded only for one ([`later`]), or what the decision read
+/// changed since ([`Changed`]). Anything else, GitHub refusing the effect
+/// first, is a failed step.
+pub(crate) fn passes(error: &(dyn std::error::Error + 'static)) -> bool {
+    if let Some(withdrawn) = error.downcast_ref::<Withdrawn>() {
+        return withdrawn.0.iter().all(later);
+    }
+    if error.is::<Changed>() {
+        return true;
+    }
+    let mut chain = std::iter::successors(Some(error), |e| e.source());
+    let api = chain.find_map(|e| e.downcast_ref::<crate::ApiError>());
+    api.is_some_and(crate::ApiError::passes)
+}
+
 /// What failed, from the error's kind alone: never the text a file, a
-/// plugin or GitHub put in it, since the ledger keeps it for good.
+/// plugin or GitHub put in it, since the ledger keeps it for good. GitHub
+/// unavailable says its cause ([`crate::api::ApiCause`]): a status and a
+/// kind, never a header, a URL or a token.
 pub(crate) fn why(error: &(dyn std::error::Error + 'static)) -> String {
     let error = match error.downcast_ref::<super::jobs::Unreadable>() {
         Some(e) => &*e.0,
@@ -56,14 +118,16 @@ pub(crate) fn why(error: &(dyn std::error::Error + 'static)) -> String {
     } else if let Some(e) = error.downcast_ref::<std::io::Error>() {
         format!("it can't be read: {:?}", e.kind())
     } else if let Some(e) = error.downcast_ref::<crate::ApiError>() {
-        let base = if e.unavailable {
-            "GitHub couldn't be asked just now"
+        let base = if e.passes() {
+            LATER
+        } else if e.unavailable {
+            "GitHub couldn't answer it whole: "
         } else {
-            "GitHub refused the read"
+            "GitHub refused the read: "
         };
         match e.cause() {
-            Some(cause) => format!("{base}: {cause}"),
-            None => base.into(),
+            Some(cause) => format!("{base}{cause}"),
+            None => base.trim_end_matches(": ").into(),
         }
     } else {
         "the read failed".into()
@@ -95,7 +159,7 @@ impl Reads {
     }
     fn meet(&mut self, what: Degraded, why: String) {
         if !self.met.iter().any(|d| d.what == what) {
-            self.met.push(Degradation { what, why });
+            self.met.push(Degradation::new(what, why));
         }
     }
     /// `read` was taken and answered in full.
@@ -161,7 +225,7 @@ impl Reads {
 /// answered, which are recorded and cleared with it.
 #[derive(Debug)]
 pub struct ReadError {
-    pub degradation: Degradation,
+    pub degradation: Box<Degradation>,
     pub error: crate::ApiError,
     pub reads: Box<Reads>,
 }
@@ -174,10 +238,7 @@ impl ReadError {
     /// reason `why`.
     pub(crate) fn with(read: Reading, why: String, error: crate::ApiError) -> Self {
         Self {
-            degradation: Degradation {
-                what: Degraded::Read { read },
-                why,
-            },
+            degradation: Box::new(Degradation::new(Degraded::Read { read }, why)),
             error,
             reads: Box::default(),
         }
@@ -185,7 +246,7 @@ impl ReadError {
     /// Everything this read met: it, then the reads before it that
     /// degraded.
     pub(crate) fn met(&self) -> Vec<Degradation> {
-        let mut met = vec![self.degradation.clone()];
+        let mut met = vec![(*self.degradation).clone()];
         met.extend(
             self.reads
                 .met
@@ -282,6 +343,7 @@ pub(crate) fn held(ledger: Option<&conary_core::Ledger>, repo: &Repo, pr: u64) -
         .map(|d| Degradation {
             what: d.what.clone(),
             why: d.why.clone(),
+            since: u64::try_from(d.at / 1000).ok(),
         })
         .collect()
 }
@@ -388,5 +450,22 @@ pub(crate) fn name(
             named.push(d);
         }
     }
+    dated(&mut named, ledger, repo, pr);
     next.degraded = named;
+}
+
+/// Each of `named` the ledger holds degraded for the PR's current
+/// revision, dated from when it was recorded.
+pub(crate) fn dated(
+    named: &mut [Degradation],
+    ledger: Option<&conary_core::Ledger>,
+    repo: &Repo,
+    pr: u64,
+) {
+    let held = held(ledger, repo, pr);
+    for d in named.iter_mut() {
+        if let Some(h) = held.iter().find(|h| h.what == d.what) {
+            d.since = h.since;
+        }
+    }
 }

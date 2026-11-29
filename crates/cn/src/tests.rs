@@ -251,7 +251,13 @@ fn a_refusal_exits_apart_from_a_run_that_stopped() {
         (false, false)
     );
     assert_eq!(
-        boxed(Stopped::from(UndoError::Api(ApiError::unavailable("limit"))).into()),
+        boxed(
+            Stopped::from(UndoError::Api(ApiError::unavailable(
+                conary_github::api::ApiCause::PrimaryRateLimit(403),
+                "limit"
+            )))
+            .into()
+        ),
         (false, true)
     );
     assert_eq!(boxed("no token".into()), (false, false));
@@ -271,12 +277,22 @@ fn a_refusal_exits_apart_from_a_run_that_stopped() {
 #[test]
 fn github_unavailable_is_told_through_whatever_wraps_it() {
     let boxed = |e: Box<dyn std::error::Error>| unavailable(&*e);
-    assert!(boxed(ApiError::unavailable("limit").into()));
     assert!(boxed(
-        IngestError::Api(ApiError::unavailable("limit")).into()
+        ApiError::unavailable(conary_github::api::ApiCause::PrimaryRateLimit(403), "limit").into()
     ));
     assert!(boxed(
-        AnchorError::Api(ApiError::unavailable("limit")).into()
+        IngestError::Api(ApiError::unavailable(
+            conary_github::api::ApiCause::PrimaryRateLimit(403),
+            "limit"
+        ))
+        .into()
+    ));
+    assert!(boxed(
+        AnchorError::Api(ApiError::unavailable(
+            conary_github::api::ApiCause::PrimaryRateLimit(403),
+            "limit"
+        ))
+        .into()
     ));
     assert!(!boxed(IngestError::Api(ApiError::new("refused")).into()));
     assert!(!boxed(AnchorError::Lost("gone".into()).into()));

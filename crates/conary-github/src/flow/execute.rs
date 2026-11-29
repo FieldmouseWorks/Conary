@@ -55,9 +55,25 @@ pub(crate) fn act<G: Write>(
     } else {
         &next.description
     };
-    github
-        .status(&repo, &f.revision.head, false, text)
-        .map_err(|e| (Failure::Status, Box::new(e) as Error))?;
+    if let Err(e) = github.status(&repo, &f.revision.head, false, text) {
+        // Leaving the train takes nothing forward, so a status GitHub won't
+        // take doesn't keep a PR in it and stall the train behind it
+        // (Conary#678). The status is still owed: the error books it again.
+        if next.step == Step::LeaveTrain
+            && let Some(store) = store.as_deref_mut()
+        {
+            crate::train::leave(
+                store,
+                github,
+                github,
+                &f.repo,
+                f.number,
+                conary_core::op::Left::Unready,
+            )
+            .map_err(|e| (Failure::Merge, Box::new(e) as Error))?;
+        }
+        return Err((Failure::Status, Box::new(e) as Error));
+    }
     record.cleanup.remove(&f.revision.head);
     data.save(f.number, record)
         .map_err(|e| (Failure::Status, e))?;
@@ -554,6 +570,7 @@ pub(super) fn permission<G: Write>(
                             read: super::Reading::Reviews,
                         },
                         why: super::degraded::why(&*e),
+                        since: None,
                     }])) as super::persist::Error
                 } else {
                     e

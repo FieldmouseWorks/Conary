@@ -93,8 +93,10 @@ fn run(argv: &[String], repo: &str) -> Result<String, ApiError> {
     match out.status.code() {
         Some(0) => {}
         Some(UNAVAILABLE) => {
-            return Err(ApiError::unavailable(format!("{asked}: exit 75"))
-                .with_cause(ApiCause::TokenUnavailable));
+            return Err(ApiError::unavailable(
+                ApiCause::TokenUnavailable,
+                format!("{asked}: exit 75"),
+            ));
         }
         _ => {
             return Err(

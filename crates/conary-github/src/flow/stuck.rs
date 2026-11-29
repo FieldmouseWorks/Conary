@@ -404,7 +404,11 @@ pub(super) fn concede<G: Write>(
         }
     }
     if read()?.iter().any(|&(shown, resolved)| !shown || !resolved) {
-        return Err(crate::api::ApiError::unavailable("not every answer is on GitHub yet").into());
+        return Err(crate::api::ApiError::unavailable(
+            crate::api::ApiCause::Lagging,
+            "not every answer is on GitHub yet",
+        )
+        .into());
     }
     Ok(())
 }

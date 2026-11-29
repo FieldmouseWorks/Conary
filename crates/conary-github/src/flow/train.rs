@@ -54,20 +54,18 @@ pub(super) fn apply(f: &Facts, decision: Decision) -> Decision {
             && f.paused.is_none()
             && !f.labels.contains(&f.settings.hold_label);
         if !by_train || step != Step::JoinTrain {
-            // A prior step's retry backoff does not say the PR became
-            // unsettled; keep its seat without granting permission until the
-            // next clean decision.
-            if stays && matches!(step, Step::Retry { .. }) {
-                return (stage, step, description);
-            }
-            // A read, lookup, answer or mark that failed or stopped short
-            // says nothing about the PR: keep its seat without granting
-            // permission or taking backwards action, and wait to read again.
-            if stays && (!f.reads.met.is_empty() || !f.unreadable.is_empty()) {
+            // What couldn't be read just now says nothing about the PR: it
+            // keeps its seat, granted nothing, and waits to read again,
+            // naming what and why ([`kept`]). A retry of a step that failed
+            // takes it out, saying why, as one that failed only for what
+            // passes books none (`Pass::run`), and the rest may fail the
+            // same way every time: kept, they would stall the train
+            // (Conary#678).
+            if stays && let Some(unread) = kept(f) {
                 return (
                     Stage::None,
                     Step::Wait { until: None },
-                    format!("In the train, waiting to read again: {description}"),
+                    format!("Degraded: {unread}"),
                 );
             }
             return (
@@ -124,6 +122,23 @@ pub(super) fn apply(f: &Facts, decision: Decision) -> Decision {
         );
     }
     (stage, step, description)
+}
+
+/// What a seated PR's decision couldn't read that keeps its seat: the first
+/// of its reads that failed or stopped short, when each did only for a cause
+/// that passes ([`super::degraded::later`]), or else an answer or record
+/// that didn't read. A read GitHub refused, or one cut short by its size,
+/// keeps none.
+pub(super) fn kept(f: &Facts) -> Option<&super::Degradation> {
+    match f.reads.met.first() {
+        Some(first) => f
+            .reads
+            .met
+            .iter()
+            .all(super::degraded::later)
+            .then_some(first),
+        None => f.unreadable.first(),
+    }
 }
 
 /// One step of the repo's train (`crate::train::step`), at the end of a pass
@@ -196,19 +211,12 @@ fn held<G: Write>(
         .iter()
         .filter_map(|m| ledger.change(m.change).map(|c| c.pr))
         .collect();
-    // As the steward: a PR in the train whose decision failed or is backing
-    // off to retry may not be settled any more; wait for a clean read rather
-    // than landing it or taking it out. One no longer open has no decision
-    // to fail.
-    let unseen = |pr: &u64| {
-        reports.iter().any(|r| {
-            r.pr == *pr
-                && (r.error.is_some()
-                    || r.next
-                        .as_ref()
-                        .is_some_and(|n| matches!(n.step, Step::Retry { .. })))
-        })
-    };
+    // As the steward: a PR in the train whose decision failed, or that
+    // keeps its seat on what couldn't be read, may not be settled any more;
+    // wait for a clean read rather than landing it or taking it out. One
+    // no longer open has no decision to fail. A seated PR in a step's retry
+    // is about to leave, and doesn't hold the others' landings for it.
+    let unseen = |pr: &u64| reports.iter().any(|r| r.pr == *pr && r.error.is_some());
     let paused = || pause::read(pass.root, repo).map(|paused| paused.is_some());
     // A paused repository has no step to look again for.
     if seated.iter().any(unseen) || paused()? {
