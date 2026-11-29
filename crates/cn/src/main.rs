@@ -24,6 +24,7 @@ mod attest;
 mod flow;
 mod lessons;
 mod plugin;
+mod reuse;
 mod sync;
 mod train;
 
@@ -252,6 +253,11 @@ enum Command {
     Attest {
         #[command(subcommand)]
         command: attest::AttestCommand,
+    },
+    /// Gate reuse asked on the machine itself (docs/gate-reuse.md).
+    GateReuse {
+        #[command(subcommand)]
+        command: reuse::GateReuseCommand,
     },
 }
 
@@ -561,6 +567,7 @@ fn run(cli: &Cli) -> Result<()> {
         }
         Command::Train { command } => train::run(cli, command)?,
         Command::Attest { command } => attest::run(cli, command)?,
+        Command::GateReuse { command } => reuse::run(cli, command)?,
         Command::Plugin { command } => plugin::run(command)?,
     }
     Ok(())

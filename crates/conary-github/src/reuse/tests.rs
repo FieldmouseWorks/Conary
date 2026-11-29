@@ -83,9 +83,23 @@ fn passes_with(
     claim: impl FnOnce(&mut Value),
     statement: impl FnOnce(String) -> String,
 ) -> u64 {
+    passes_checking(hub, ran, gate, skipped, None, claim, statement)
+}
+
+/// The same, its predicate naming `checks` as the checks it evaluated, or
+/// not saying with `None`.
+fn passes_checking(
+    hub: &Hub,
+    ran: Ran,
+    gate: &Value,
+    skipped: &[&str],
+    checks: Option<&Value>,
+    claim: impl FnOnce(&mut Value),
+    statement: impl FnOnce(String) -> String,
+) -> u64 {
     let Ran { base, commit, tree } = ran;
     let run = hub.check_run(commit, CHECK, "success", None);
-    let s = gate_statement(base, commit, tree, gate, skipped);
+    let s = testing::gate_statement_checking(base, commit, tree, gate, skipped, checks);
     let sha = if base.is_some() { MERGE } else { commit };
     let mut c = claims(REPO, sha, run, &s);
     c["job_workflow_sha"] = gate["workflow"]["commit"].clone();
@@ -217,31 +231,48 @@ fn the_pushs_own_earlier_attested_pass_is_a_hit() {
     assert_eq!(ask(&hub, &g), hit(run));
 }
 
-#[test]
-fn a_train_candidates_attested_pass_on_the_tree_is_a_hit() {
-    use crate::train::{self, Now};
-    use conary_core::Policy;
-    use conary_core::store::Store;
+/// The train settings the machine steps `Acme/app`'s train with: [`CHECK`]
+/// required, attested as [`config`] trusts.
+fn train_settings() -> crate::train::Settings {
+    crate::train::Settings {
+        size: 8,
+        require: vec![CHECK.into()],
+        trust: config().trust,
+    }
+}
 
-    let hub = Hub::new(REPO, TRUNK);
-    let head = "0000000000000000000000000000000000000008";
-    hub.pr(REPO, 8, head);
-    let dir = tempfile::tempdir().unwrap();
-    let lock = conary_core::log::Lock::take(dir.path()).unwrap();
-    let mut store =
-        Store::open(lock, ed25519_dalek::SigningKey::from_bytes(&[5; 32]), None).unwrap();
-    let steward = crate::ingest::Config {
+/// The steward who settled PR #8.
+fn steward() -> crate::ingest::Config {
+    crate::ingest::Config {
         reviewers: vec![crate::sim::STEWARD.into()],
         review_authors: vec![],
         review_adapter: Default::default(),
         own_contexts: vec!["review-settled".into()],
-    };
+    }
+}
+
+/// PR #8, open at `head` on [`TRUNK`], settled and joined to its train,
+/// whose first candidate is gating: the store holding the ledger, in
+/// `dir`, and the candidate.
+fn gating(
+    hub: &Hub,
+    dir: &std::path::Path,
+    head: &str,
+) -> (conary_core::store::Store, conary_core::CandidateId) {
+    use crate::train::{self, Now};
+    use conary_core::Policy;
+    use conary_core::store::Store;
+
+    hub.pr(REPO, 8, head);
+    let lock = conary_core::log::Lock::take(dir).unwrap();
+    let mut store =
+        Store::open(lock, ed25519_dalek::SigningKey::from_bytes(&[5; 32]), None).unwrap();
     let policy = Policy::parse(br#"{"r2": []}"#).unwrap();
     train::join(
         &mut store,
-        &hub,
-        &hub,
-        &steward,
+        hub,
+        hub,
+        &steward(),
         &repo(),
         8,
         head,
@@ -250,15 +281,20 @@ fn a_train_candidates_attested_pass_on_the_tree_is_a_hit() {
         None,
     )
     .unwrap();
-    let settings = train::Settings {
-        size: 8,
-        require: vec![CHECK.into()],
-        trust: config().trust,
-    };
-    let stepped = train::step(&mut store, &hub, &hub, &steward, &repo(), &settings).unwrap();
+    let stepped =
+        train::step(&mut store, hub, hub, &steward(), &repo(), &train_settings()).unwrap();
     let Now::Gating { candidate, .. } = stepped.now else {
         panic!("not gating: {:?}", stepped.now);
     };
+    (store, candidate)
+}
+
+#[test]
+fn a_train_candidates_attested_pass_on_the_tree_is_a_hit() {
+    let hub = Hub::new(REPO, TRUNK);
+    let head = "0000000000000000000000000000000000000008";
+    let dir = tempfile::tempdir().unwrap();
+    let (store, candidate) = gating(&hub, dir.path(), head);
     let ledger = store.ledger();
     let c = ledger.candidate(candidate).unwrap();
     let (commit, tree) = (c.commit.to_string(), c.tree.to_string());
@@ -738,3 +774,5 @@ fn the_machines_settings_read_into_a_config() {
                      "signer": testing::SIGNER});
     assert!(serde_json::from_value::<Settings>(bad).is_err());
 }
+
+mod covers;

@@ -83,6 +83,62 @@ neither does a run of the signer at a PR's merge. So in the signer's own
 repository, where PRs run the workflow from the PR, only pushes' and train
 candidates' passes can be hits.
 
+## Asking locally
+
+A process on the machine itself asks for itself, with no request and no
+token: a deploy step that may trust what the merge train already gated on
+the tree it deploys, rather than build those checks again
+(FieldmouseWorks/Conary#707).
+
+    cn gate-reuse covers --config PATH --ledger DIR \
+      --repo OWNER/NAME --commit C --tree T --checks a,b,...
+
+`--config` is the [gate-reuse configuration](#running-it) conaryd's lookup
+reads (`CONARY_GATE_REUSE_CONFIG`), so the two trust the same `signer` and
+`fresh` runners and read GitHub with the same `token_command`: one
+verifier. `--ledger` is conaryd's ledger (`CONARY_LEDGER`); without it `cn`
+reads the caller's own default, which for root is no ledger, and every
+answer is `unknown`. It reads the ledger, verified against its public key,
+and writes nothing anywhere, so root may run it beside conaryd.
+
+It prints one line of JSON and exits 0, whatever the answer:
+`{"evidence":"hit","run":URL}`, or `miss` or `unknown` with its `why`.
+Arguments that don't read (a commit or tree that isn't a full lowercase
+object id, a repository that isn't `OWNER/NAME`, an empty check name) exit 2
+and print nothing.
+
+**What's a hit.** One check run's pass, found where [the
+lookup](#whats-a-hit) looks, under its rules 2, 3, 4 and 6 and the same
+code, but for these differences:
+
+- Rule 1 is gone: nobody asks over the network, and nothing is recorded
+  for the asker.
+- Rule 2 needs only that GitHub says `C` holds `T`. When GitHub answers
+  that `C` holds another tree, or that it has no commit `C` (404), that's a
+  `miss`, each with its own `why`: a caller asking about its own commit gets
+  a definite no, where the lookup can't tell a remote requester's claim from
+  a lie. Only GitHub not answering leaves it `unknown`.
+- Rule 3 reads the attested gate's `source`, since there's no request gate.
+- Rule 5, "the same gate", becomes "this pass covers these checks". The
+  predicate's `checks` (burrow's gate writes it, FieldmouseWorks/burrow#1691)
+  names every check the gate evaluated, built, cached or skipped. Each
+  named check must be there, and none in its `skipped` or its gate's
+  `inputs.build-skip`. A predicate without `checks` says nothing of what it
+  ran, so it covers nothing. The gate's own integrity still holds: it names
+  the signer at the commit its token names, and that commit holds the
+  workflow tree it says.
+- One pass covers every named check, or it's a miss: two passes, each
+  covering some, never add up.
+
+`checks` is no part of the gate's identity: the lookup over HTTP matches a
+pass whose predicate carries it as one without it.
+
+**What it trusts.** The ledger only says where to look. A candidate it
+names is read on GitHub like any other commit, so a ledger that lies can
+hide a hit and never make one. GitHub not answering, a ledger that doesn't
+read, a configuration that doesn't read, or a repository it doesn't name
+is `unknown`. Every hit rests on GitHub's signature, verified again.
+
 ## Running it
 
 conaryd serves the lookup when it's given `--gate-reuse-config PATH`
