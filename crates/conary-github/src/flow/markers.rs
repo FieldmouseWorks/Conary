@@ -1,6 +1,6 @@
 //! Sealed judge and dependency-sweep verdicts. A quoted marker, even posted
 //! by the shared author account, is not the job's attested answer.
-use super::{Basis, Judged, Judgment, Major, Revision, Settings, fingerprint};
+use super::{Basis, Judged, Judgment, Major, Revision, Settings};
 use crate::api::{Comment, PullRequest};
 use ring::hmac;
 use std::fmt;
@@ -259,9 +259,6 @@ pub(super) fn read(
     let pat =
         regex::Regex::new(r"(?m)^<!-- (autoland-judgment|major-verdict):(v2|v3) ([^\n]*) -->$")
             .expect("constant regex");
-    let legacy =
-        regex::Regex::new(r"<!-- autoland-judgment: ([a-z]+) ([0-9a-f]{40}) ([0-9a-f]{32}) -->")
-            .expect("constant regex");
     // A judgment's words are its issued JSON, or None for an authenticated
     // issuance that breaks its version's format: a tombstone.
     let mut judges = BTreeMap::<u64, BTreeSet<Option<String>>>::new();
@@ -272,31 +269,6 @@ pub(super) fn read(
             .is_some_and(|u| settings.verdict_authors.contains(&u.login))
     }) {
         let body = c.body.as_deref().unwrap_or("");
-        // Old seals cannot distinguish a new issuance from a replay. They
-        // may establish that a judge was requested, never a landing verdict.
-        if let Some(key) = &settings.judge_key {
-            for m in legacy.captures_iter(body) {
-                if m[2] == pull.head.sha
-                    && [
-                        pull.base.name.clone(),
-                        format!(
-                            "{} {}",
-                            pull.base.name,
-                            fingerprint(pull.body.as_deref().unwrap_or(""))
-                        ),
-                    ]
-                    .iter()
-                    .any(|on| {
-                        verified(
-                            key.seal(repo, pull.number, "autoland-judgment", &m[1], &m[2], on),
-                            &m[3],
-                        )
-                    })
-                {
-                    result.judge_asked = true;
-                }
-            }
-        }
         for m in pat.captures_iter(body) {
             let name = &m[1];
             let version = if &m[2] == "v3" {
@@ -372,8 +344,7 @@ pub(super) fn read(
                 Version::V2
             };
             let basis = issued.basis(version).ok()?;
-            let verdict =
-                legacy_word(&issued.verdict).or_else(|| Judgment::from_word(&issued.verdict))?;
+            let verdict = Judgment::from_word(&issued.verdict)?;
             Some(Judged {
                 revision: current,
                 verdict,
@@ -393,16 +364,6 @@ fn latest<T: Ord>(
     map.into_iter().next_back().and_then(|(_, words)| {
         (words.len() == 1).then(|| words.into_iter().next().expect("one verdict"))
     })
-}
-
-/// Markers the steward wrote before the contract's words are read once.
-/// Delete with the steward (Conary#256 slice 5).
-fn legacy_word(word: &str) -> Option<Judgment> {
-    match word {
-        "land" => Some(Judgment::Pass),
-        "failed" => Some(Judgment::Fail),
-        _ => None,
-    }
 }
 
 fn verified(expected: String, tag: &str) -> bool {

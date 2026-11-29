@@ -27,22 +27,45 @@ fn a_judge_already_asked_for_still_decides_when_ci_appears_or_description_change
     assert_eq!(c.pass(900).step, Step::Judge(vec![]));
 }
 #[test]
-fn legacy_base_only_seals_owe_a_judge_but_are_not_verdicts_on_the_description() {
-    // handle.py:739: old seals keep the judgment owed, never permission to land.
-    for verdict in ["pass", "owner", "fail"] {
-        let mut c = Case::new();
-        let key = SealKey::from_hex(&"a".repeat(64)).unwrap();
-        c.settings.judge_key = Some(key.clone());
-        c.settings.verdict_authors.insert("owner".into());
-        let scope = c.scope();
-        let tag = key.seal(REMI, 3, "autoland-judgment", verdict, &scope.head, "main");
-        c.hub.flow_comment(
-            REMI,
-            3,
-            "owner",
-            &format!("<!-- autoland-judgment: {verdict} {} {tag} -->", scope.head),
-        );
-        assert_eq!(c.view(900).step, Step::Judge(vec![Trigger::Asked]));
+fn an_older_landers_v1_judgment_marker_counts_for_nothing() {
+    // The older lander's v1 seal named no generation and no basis, and
+    // nothing writes one any more. One left on a PR, sealed with the
+    // machine's judge key by a trusted verdict author, is no pass, no block
+    // and no judge request.
+    for verdict in ["land", "failed", "owner", "pass", "fail"] {
+        for on in ["main".to_string(), format!("main {}", fingerprint(""))] {
+            let why = format!("{verdict} on {on}");
+            let mut c = Case::new();
+            let key = SealKey::from_hex(&"a".repeat(64)).unwrap();
+            c.settings.judge_key = Some(key.clone());
+            c.settings.verdict_authors.insert("owner".into());
+            let scope = c.scope();
+            let tag = key.seal(REMI, 3, "autoland-judgment", verdict, &scope.head, &on);
+            c.hub.flow_comment(
+                REMI,
+                3,
+                "owner",
+                &format!("<!-- autoland-judgment: {verdict} {} {tag} -->", scope.head),
+            );
+            let f = c.facts();
+            assert_eq!(f.judgment, None, "{why}");
+            assert_eq!(f.judgment_generation, None, "{why}");
+            assert!(!f.judge_asked, "{why}");
+            assert_eq!(c.view(900).step, Step::Merge, "{why}");
+            // Where the flow owes a judgment for a reason of its own, the
+            // marker passes nothing and asks for nothing more.
+            c.hub.commit_details(
+                &scope.head,
+                Some("change: code\n\nEngine: codex\n"),
+                Some("author@example.org"),
+                Some("author@example.org"),
+            );
+            assert_eq!(
+                c.view(900).step,
+                Step::Judge(vec![Trigger::AuthorEngine]),
+                "{why}"
+            );
+        }
     }
 }
 #[test]

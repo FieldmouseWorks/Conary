@@ -99,9 +99,8 @@ policy or criteria the judgment must apply. A finding is:
 `misdescribed` is its own verdict, not a `fail` with a reason: it says the
 change is sound but its description is wrong, and the flow hands that to a
 different fix than failing code. This is the only vocabulary for a judge's
-verdict; the flow writes and reads these same words in its markers. Markers
-the steward wrote in the old words `land` and `failed` are read once, as
-`pass` and `fail`; that reader goes with the steward (Conary#256 slice 5).
+verdict; the flow writes and reads these same words in its markers, and no
+others: a marker in any other word is no judgment.
 
 Severity is `p0`, `p1`, `p2` or `p3`, highest first. Path and text must be
 nonblank, and line must be positive. A fix problem is one of:

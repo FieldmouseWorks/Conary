@@ -311,30 +311,6 @@ fn issuance_metadata_is_authenticated_and_conflicting_generations_fail_closed() 
     assert_eq!(c.pass(8400).step, Step::Merge);
 }
 #[test]
-fn legacy_body_only_seals_are_not_upgraded_to_full_scope() {
-    let mut c = Case::new();
-    let scope = c.scope();
-    let key = SealKey::from_hex(&"a".repeat(64)).unwrap();
-    c.settings.judge_key = Some(key.clone());
-    c.settings.verdict_authors.insert("owner".into());
-    let tag = key.seal(
-        REMI,
-        3,
-        "autoland-judgment",
-        "land",
-        &scope.head,
-        &format!("main {}", fingerprint("")),
-    );
-    c.hub.flow_comment(
-        REMI,
-        3,
-        "owner",
-        &format!("<!-- autoland-judgment: land {} {tag} -->", scope.head),
-    );
-    assert_eq!(c.view(8000).step, Step::Judge(vec![Trigger::Asked]));
-}
-
-#[test]
 fn mixed_proof_kinds_use_case_insensitive_membership_and_configured_plan_names() {
     use std::collections::BTreeMap;
     for selected in ["Build", "Run"] {

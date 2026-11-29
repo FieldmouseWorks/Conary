@@ -142,14 +142,17 @@ fn judge_verdicts_are_read_from_sealed_comments() {
         ("pass", Step::Merge),
         ("owner", Step::ListOwner(Door::Judge)),
         ("fail", Step::HandFix(Kind::JudgeFailure)),
-        // Old steward words, read once until Conary#256 slice 5 deletes them.
-        // A v2 issuance doesn't say what it was judged on, so its land is
-        // no pass: the flow asks again. Its failure still stands.
+        // The older lander's words are no judgment, neither a pass nor a
+        // block: its sealed v2 issuance on the head still says a judge was
+        // asked, so the flow asks its own judge again.
         (
             "land",
             Step::Judge(vec![Trigger::AuthorEngine, Trigger::Asked]),
         ),
-        ("failed", Step::HandFix(Kind::JudgeFailure)),
+        (
+            "failed",
+            Step::Judge(vec![Trigger::AuthorEngine, Trigger::Asked]),
+        ),
         // An unknown word is no judgment: the flow asks the judge again.
         (
             "approve",
@@ -207,6 +210,7 @@ fn a_judge_plugin_answer_round_trips_through_its_marker_to_a_decision() {
 #[test]
 fn wrong_author_or_missing_seal_never_counts_as_a_judgment() {
     // gates.py: a quoted well-formed marker is not the producer's verdict.
+    let tag = regex::Regex::new(r#""tag":"[0-9a-f]+""#).unwrap();
     for who in ["outside", "owner[bot]", "owner"] {
         let (h, m) = setup();
         let s = settings();
@@ -216,10 +220,15 @@ fn wrong_author_or_missing_seal_never_counts_as_a_judgment() {
             Some("a"),
             Some("a"),
         );
+        // A sealed pass, by an account the flow doesn't trust for verdicts;
+        // by one it does, the same pass whose seal doesn't verify.
+        let sealed = marker(&h, &s, "autoland-judgment", "pass");
         let body = if who == "owner" {
-            format!("<!-- autoland-judgment: land {} -->", head(3))
+            let forged = tag.replace(&sealed, format!(r#""tag":"{}""#, "0".repeat(32)));
+            assert_ne!(forged, sealed);
+            forged.into_owned()
         } else {
-            marker(&h, &s, "autoland-judgment", "land")
+            sealed
         };
         h.flow_comment(REMI, 3, who, &body);
         let f = read_f(&h, s);
@@ -236,7 +245,9 @@ fn a_seal_from_another_head_base_description_or_pr_is_not_reused() {
     for change in 0..6 {
         let (h, m) = setup();
         let s = settings();
-        let mut body = marker(&h, &s, "autoland-judgment", "land");
+        // A pass, sealed in scope, would be a judgment: each change below
+        // takes it out of scope, so it must be none.
+        let mut body = marker(&h, &s, "autoland-judgment", "pass");
         match change {
             0 => {
                 h.push(REMI, 3, &head(4));
@@ -257,7 +268,7 @@ fn a_seal_from_another_head_base_description_or_pr_is_not_reused() {
                     if change == 4 { "other/repo" } else { REMI },
                     if change == 3 { 99 } else { 3 },
                     "autoland-judgment",
-                    "land",
+                    "pass",
                     &Revision::from(&p),
                     1,
                 );
