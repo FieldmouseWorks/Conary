@@ -24,39 +24,44 @@ pub const STALE: Duration = Duration::from_secs(60 * 60);
 /// writer's temporaries, last written more than `older_than` ago: zero
 /// under a lock every writer of `dir` takes, [`STALE`] otherwise. The ones
 /// it removed; one another sweep removed first isn't among them.
-pub fn sweep(
+///
+/// It's only upkeep beside what its caller is there to do, so it fails
+/// nothing: a directory it can't read is left as it is, and an entry it
+/// can't read or remove stays, the rest still swept.
+pub fn sweep(dir: &Path, own: impl Fn(&str) -> bool, older_than: Duration) -> Vec<String> {
+    sweep_with(dir, own, older_than, |path| fs::remove_file(path))
+}
+
+/// [`sweep`], removing each through `remove`.
+fn sweep_with(
     dir: &Path,
     own: impl Fn(&str) -> bool,
     older_than: Duration,
-) -> io::Result<Vec<String>> {
+    remove: impl Fn(&Path) -> io::Result<()>,
+) -> Vec<String> {
     let now = SystemTime::now();
     let mut removed = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return removed;
+    };
+    for entry in entries.flatten() {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
         if !own(&name) {
             continue;
         }
-        let meta = match entry.metadata() {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
+        let Ok(meta) = entry.metadata() else {
+            continue;
         };
         let old = meta
             .modified()
             .is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age >= older_than));
-        if !meta.is_file() || !old {
-            continue;
-        }
-        match fs::remove_file(entry.path()) {
-            Ok(()) => removed.push(name),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        if meta.is_file() && old && remove(&entry.path()).is_ok() {
+            removed.push(name);
         }
     }
-    Ok(removed)
+    removed
 }
 
 /// Whether `name` is `prefix`, then `random` ASCII letters and digits, then
@@ -103,7 +108,7 @@ mod tests {
         );
         fs::create_dir(dir.path().join(".tmpDir123")).unwrap();
         // Under a lock every writer takes, any age.
-        let mut removed = sweep(dir.path(), own, Duration::ZERO).unwrap();
+        let mut removed = sweep(dir.path(), own, Duration::ZERO);
         removed.sort();
         assert_eq!(removed, [".tmpAbC123", ".tmpOld999"]);
         let mut left: Vec<_> = fs::read_dir(dir.path())
@@ -133,7 +138,29 @@ mod tests {
             &dir.path().join(".tmpOld123"),
             STALE + Duration::from_secs(1),
         );
-        assert_eq!(sweep(dir.path(), own, STALE).unwrap(), [".tmpOld123"]);
+        assert_eq!(sweep(dir.path(), own, STALE), [".tmpOld123"]);
         assert!(dir.path().join(".tmpNew123").exists());
+    }
+
+    /// One it can't remove stays, and the rest are still swept; a
+    /// directory it can't read is no sweep and no error.
+    #[test]
+    fn what_it_cant_remove_stays_and_the_rest_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = |n: &str| named(n, ".tmp", 6, "");
+        for name in [".tmpStuck1", ".tmpGone11", ".tmpGone22"] {
+            fs::write(dir.path().join(name), "x").unwrap();
+        }
+        let mut removed = sweep_with(dir.path(), own, Duration::ZERO, |path| {
+            if path.ends_with(".tmpStuck1") {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                fs::remove_file(path)
+            }
+        });
+        removed.sort();
+        assert_eq!(removed, [".tmpGone11", ".tmpGone22"]);
+        assert!(dir.path().join(".tmpStuck1").exists());
+        assert!(sweep(&dir.path().join("missing"), own, Duration::ZERO).is_empty());
     }
 }

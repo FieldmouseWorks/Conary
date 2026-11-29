@@ -114,8 +114,9 @@ impl Queue {
         // A write of the mailbox or the delivery record stopped before its
         // rename (a restart is enough) left its temporary here. Every writer
         // of this directory is this process's, under this lock, so each is a
-        // leftover, whatever its age (Conary#693).
-        conary_core::leftover::sweep(data, persist::is_temporary, Duration::ZERO)?;
+        // leftover, whatever its age (Conary#693). Only upkeep: one that
+        // can't be swept stays.
+        conary_core::leftover::sweep(data, persist::is_temporary, Duration::ZERO);
         let path = data.join("events.json");
         let mut state: State = persist::load(&path)?;
         // Every pass that was running when the last conaryd stopped runs

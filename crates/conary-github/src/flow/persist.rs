@@ -156,7 +156,8 @@ impl Data {
         let dir = dir(root, repo);
         fs::create_dir_all(&dir)?;
         let lock = LocalLock::take(&dir.join("lock"))?;
-        conary_core::leftover::sweep(&dir, is_temporary, conary_core::leftover::STALE)?;
+        // Only upkeep: one that can't be swept stays.
+        conary_core::leftover::sweep(&dir, is_temporary, conary_core::leftover::STALE);
         Ok(Self { dir, _lock: lock })
     }
     pub(crate) fn records(&self) -> Result<Vec<u64>> {

@@ -204,8 +204,8 @@ impl Runtime {
         queue: &std::sync::Arc<Queue>,
         etags: &Etags,
     ) -> Result<Vec<flow::Report>> {
-        // Only a cache: one that can't be swept keeps what it holds.
-        _ = etags.sweep();
+        // Only upkeep of a cache: what can't be swept stays.
+        etags.sweep();
         let api =
             Api::new(&self.api, Tokens::command(&self.token_command)?).with_etags(etags.clone());
         self.pass_through(api, ledger, work, queue)

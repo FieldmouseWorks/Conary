@@ -630,7 +630,8 @@ impl Lock {
     pub fn take(dir: &Path) -> Result<Self, LogError> {
         publish_dir(dir)?;
         let lock = Self::again(dir)?;
-        crate::leftover::sweep(dir, is_replacement, crate::leftover::STALE)?;
+        // Only upkeep: one that can't be swept stays.
+        crate::leftover::sweep(dir, is_replacement, crate::leftover::STALE);
         Ok(lock)
     }
 

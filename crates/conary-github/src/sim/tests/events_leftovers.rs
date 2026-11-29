@@ -116,3 +116,27 @@ fn the_flows_temporaries_are_named_as_the_sweep_knows_them() {
         assert!(!is_temporary(kept), "{kept}");
     }
 }
+
+/// A leftover this user can't remove from a repository's flow directory
+/// (read-only to it) stays, and the directory still opens for the pass: the
+/// sweep is only upkeep.
+#[test]
+fn a_leftover_that_cant_be_removed_doesnt_keep_a_pass_from_opening() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let repo: conary_core::op::Repo = "o/r".parse().unwrap();
+    drop(Data::open(dir.path(), &repo).unwrap());
+    let flow = crate::flow::persist::dir(dir.path(), &repo);
+    fs::write(flow.join(".tmpStuck1"), "x").unwrap();
+    aged(
+        &flow.join(".tmpStuck1"),
+        Duration::from_secs(60 * 60) + Duration::from_secs(1),
+    );
+    fs::set_permissions(&flow, fs::Permissions::from_mode(0o500)).unwrap();
+    // One who can write here anyway, root, removes it; anyone else can't.
+    let privileged = fs::write(flow.join("probe"), "").is_ok();
+    let opened = Data::open(dir.path(), &repo);
+    fs::set_permissions(&flow, fs::Permissions::from_mode(0o700)).unwrap();
+    opened.unwrap();
+    assert!(privileged || flow.join(".tmpStuck1").exists());
+}

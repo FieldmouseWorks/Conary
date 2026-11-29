@@ -51,3 +51,31 @@ fn taking_the_lock_sweeps_the_ledgers_own_leftovers_an_hour_old() {
     assert!(Path::new(&new).exists());
     assert!(theirs.exists());
 }
+
+/// A leftover this user can't remove (its directory read-only to it) stays,
+/// and the lock is still taken: the sweep is only upkeep, and every ledger
+/// write takes the lock.
+#[test]
+fn a_leftover_that_cant_be_removed_doesnt_keep_the_lock_from_being_taken() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    drop(Lock::take(dir.path()).unwrap());
+    let stuck = replacement(&dir.path().join(ANCHOR_FILE), &[3; 8]);
+    fs::write(&stuck, "x").unwrap();
+    File::options()
+        .write(true)
+        .open(&stuck)
+        .unwrap()
+        .set_times(
+            FileTimes::new()
+                .set_modified(SystemTime::now() - crate::leftover::STALE - Duration::from_secs(1)),
+        )
+        .unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+    // One who can write here anyway, root, removes it; anyone else can't.
+    let privileged = fs::write(dir.path().join("probe"), "").is_ok();
+    let taken = Lock::take(dir.path());
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    taken.unwrap();
+    assert!(privileged || Path::new(&stuck).exists());
+}

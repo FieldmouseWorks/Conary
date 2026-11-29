@@ -58,7 +58,8 @@ impl Etags {
         // Made by something else, or before: it's this reader's alone now.
         fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
         let etags = Self { dir };
-        etags.sweep()?;
+        // Only upkeep: what can't be swept stays.
+        etags.sweep();
         Ok(etags)
     }
 
@@ -66,13 +67,16 @@ impl Etags {
     /// temporary its writer was stopped before renaming, an hour old: no
     /// lock covers the store's writers, so a younger one may be being put
     /// in place right now ([`conary_core::leftover`]). A store kept open for
-    /// long, as conaryd's is, is swept again at each pass.
-    pub fn sweep(&self) -> io::Result<()> {
+    /// long, as conaryd's is, is swept again at each pass. It's only
+    /// upkeep, so it fails nothing: what it can't read or remove stays.
+    pub fn sweep(&self) {
         let dir = &self.dir;
-        conary_core::leftover::sweep(dir, is_temporary, conary_core::leftover::STALE)?;
+        conary_core::leftover::sweep(dir, is_temporary, conary_core::leftover::STALE);
         let now = SystemTime::now();
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
             let stale = entry
                 .metadata()
                 .and_then(|m| m.modified())
@@ -81,7 +85,6 @@ impl Etags {
                 _ = fs::remove_file(entry.path());
             }
         }
-        Ok(())
     }
 
     fn path(&self, url: &str) -> PathBuf {
@@ -257,7 +260,7 @@ mod tests {
             .unwrap()
             .set_times(FileTimes::new().set_modified(old))
             .unwrap();
-        etags.sweep().unwrap();
+        etags.sweep();
         assert_eq!(etags.get("https://x/old"), None);
     }
 
@@ -287,7 +290,7 @@ mod tests {
             .unwrap()
             .set_times(FileTimes::new().set_modified(old))
             .unwrap();
-        etags.sweep().unwrap();
+        etags.sweep();
         assert!(!left.exists(), "the leftover stayed");
         assert!(young.exists(), "a put in progress was swept");
         assert!(etags.get("https://x/a").is_some());
