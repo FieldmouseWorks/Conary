@@ -555,7 +555,7 @@ pub(crate) fn stopped(work: &Work) -> std::result::Result<Option<super::pause::S
 fn mark(work: &Work, marker: &[u8]) -> Result<()> {
     use std::io::Write;
     let path = work.path.with_extension("cancel");
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("job path has no parent")?)?;
+    let mut temp = super::persist::temporary(path.parent().ok_or("job path has no parent")?)?;
     temp.write_all(marker)?;
     temp.as_file().sync_all()?;
     match temp.persist_noclobber(&path) {

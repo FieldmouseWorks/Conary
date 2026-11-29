@@ -1,0 +1,118 @@
+//! Temporaries a write-then-rename left in the flow's directories when it
+//! was stopped before its rename are swept as the worker starts, and as a
+//! pass opens a repository's directory: only the flow's own, and none a
+//! live writer may be putting in place (FieldmouseWorks/Conary#693).
+use crate::events::Queue;
+use crate::flow::persist::Data;
+use std::fs::{self, File, FileTimes};
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+/// Files directly in `dir`, by name, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn aged(path: &Path, by: Duration) {
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(SystemTime::now() - by))
+        .unwrap();
+}
+
+/// The data directory a restart left a temporary in, a copy of the
+/// deliveries file it was putting in place: once the worker's mailbox
+/// opens, under its lock, it's gone, whatever its age, and every file that
+/// isn't one of the flow's temporaries is untouched.
+#[test]
+fn a_leftover_temporary_in_the_data_directory_is_gone_once_the_worker_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    fs::write(data.join("deliveries.json"), "{}").unwrap();
+    fs::write(data.join(".tmpQ7xk2P"), "{\"a\":1}").unwrap();
+    for theirs in [
+        "notes.txt",
+        ".tmp12345",
+        ".tmpQ7xk2Pz",
+        ".tmp-a_b1",
+        "deliveries.json.bak",
+    ] {
+        fs::write(data.join(theirs), "x").unwrap();
+    }
+    let queue = Queue::open(data).unwrap();
+    assert_eq!(
+        names(data),
+        [
+            ".tmp-a_b1",
+            ".tmp12345",
+            ".tmpQ7xk2Pz",
+            "deliveries.json",
+            "deliveries.json.bak",
+            "events.json",
+            "events.lock",
+            "notes.txt",
+        ]
+    );
+    drop(queue);
+}
+
+/// A repository's flow directory, which plugin workers and `cn flow pause`
+/// write in without its lock: a pass opening it sweeps the flow's own
+/// temporaries an hour old, and leaves a younger one, which a worker may be
+/// putting in place right now.
+#[test]
+fn a_pass_sweeps_its_repositorys_old_leftovers_and_leaves_a_live_writers() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo: conary_core::op::Repo = "o/r".parse().unwrap();
+    let flow = crate::flow::persist::dir(dir.path(), &repo);
+    fs::create_dir_all(&flow).unwrap();
+    for name in [".tmpOld111", ".tmpNew222", "3.json", "3-1.job", "notes"] {
+        fs::write(flow.join(name), "x").unwrap();
+    }
+    aged(
+        &flow.join(".tmpOld111"),
+        conary_core::leftover::STALE + Duration::from_secs(1),
+    );
+    let data = Data::open(dir.path(), &repo).unwrap();
+    assert_eq!(
+        names(&flow),
+        [".tmpNew222", "3-1.job", "3.json", "lock", "notes"]
+    );
+    drop(data);
+}
+
+/// Every temporary the flow writes under is one the sweep knows, and no
+/// file the flow keeps is.
+#[test]
+fn the_flows_temporaries_are_named_as_the_sweep_knows_them() {
+    use crate::flow::persist::{is_temporary, temporary};
+    let dir = tempfile::tempdir().unwrap();
+    for _ in 0..20 {
+        let (_, path) = temporary(dir.path()).unwrap().keep().unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(is_temporary(name), "{name}");
+    }
+    for kept in [
+        "events.json",
+        "events.lock",
+        "deliveries.json",
+        "3.json",
+        "3-1.job",
+        "3-1.answer",
+        "3-1.cancel",
+        "3-1.wait",
+        "lock",
+        "pause",
+        "open",
+        "durations.json",
+    ] {
+        assert!(!is_temporary(kept), "{kept}");
+    }
+}

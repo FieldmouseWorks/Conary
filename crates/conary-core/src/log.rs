@@ -179,13 +179,34 @@ fn write_public_key(path: &Path, key: &SigningKey) -> Result<(), LogError> {
 fn replace(path: &Path, text: &str) -> Result<(), LogError> {
     let mut nonce = [0u8; 8];
     getrandom::fill(&mut nonce).map_err(|e| LogError::Io(io::Error::other(e)))?;
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.new", hex(&nonce)));
+    let tmp = replacement(path, &nonce);
     fs::write(&tmp, text)?;
     File::open(&tmp)?.sync_all()?;
     fs::rename(&tmp, path)?;
     sync_dir(parent_of(path))?;
     Ok(())
+}
+
+/// The name [`replace`] writes `path`'s new text under first: the path, a
+/// dot, `nonce` in hex, and `.new`.
+fn replacement(path: &Path, nonce: &[u8; 8]) -> std::ffi::OsString {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.new", hex(nonce)));
+    tmp
+}
+
+/// Whether `name` is one [`replacement`] gives: a file's name, a dot,
+/// sixteen lowercase hex digits, and `.new`.
+fn is_replacement(name: &str) -> bool {
+    name.strip_suffix(".new")
+        .and_then(|rest| rest.rsplit_once('.'))
+        .is_some_and(|(file, nonce)| {
+            !file.is_empty()
+                && nonce.len() == 16
+                && nonce
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 /// Where the public half of the key at `path` is kept.
@@ -603,9 +624,14 @@ impl Drop for Lock {
 
 impl Lock {
     /// Makes `dir` if it isn't there yet, and waits for any other writer.
+    /// Then it sweeps the ledger's own temporaries [`replace`] left in it,
+    /// stopped before its rename ([`crate::leftover`]): by age, as the
+    /// key's public half is put in place without the lock.
     pub fn take(dir: &Path) -> Result<Self, LogError> {
         publish_dir(dir)?;
-        Self::again(dir)
+        let lock = Self::again(dir)?;
+        crate::leftover::sweep(dir, is_replacement, crate::leftover::STALE)?;
+        Ok(lock)
     }
 
     /// Waits for any other writer, in a directory the lock was taken in

@@ -6,6 +6,8 @@ use std::cell::RefCell;
 // negative run (docs/ci-attestation.md) has these tests to fail.
 pub(super) mod marks;
 
+mod leftovers;
+
 thread_local! {
     /// Every directory this thread synced, in order.
     static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };

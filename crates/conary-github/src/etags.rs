@@ -62,10 +62,14 @@ impl Etags {
         Ok(etags)
     }
 
-    /// Drops the entries no read has used for two weeks. A store kept open
-    /// for long, as conaryd's is, is swept again at each pass.
+    /// Drops the entries no read has used for two weeks, and a put's
+    /// temporary its writer was stopped before renaming, an hour old: no
+    /// lock covers the store's writers, so a younger one may be being put
+    /// in place right now ([`conary_core::leftover`]). A store kept open for
+    /// long, as conaryd's is, is swept again at each pass.
     pub fn sweep(&self) -> io::Result<()> {
         let dir = &self.dir;
+        conary_core::leftover::sweep(dir, is_temporary, conary_core::leftover::STALE)?;
         let now = SystemTime::now();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -115,9 +119,11 @@ impl Etags {
             return Ok(());
         }
         let path = self.path(url);
+        let (prefix, random, suffix) = TEMPORARY;
         let mut tmp = tempfile::Builder::new()
-            .prefix(".")
-            .suffix(".new")
+            .prefix(prefix)
+            .rand_bytes(random)
+            .suffix(suffix)
             .tempfile_in(&self.dir)?;
         let f = tmp.as_file_mut();
         f.write_all(etag.as_bytes())?;
@@ -126,6 +132,16 @@ impl Etags {
         f.sync_all()?;
         tmp.persist(&path).map(drop).map_err(|e| e.error)
     }
+}
+
+/// The prefix, random letters and digits, and suffix of a put's temporary:
+/// no entry's name, a hash in hex, is one.
+const TEMPORARY: (&str, usize, &str) = (".", 6, ".new");
+
+/// Whether `name` is a put's temporary.
+fn is_temporary(name: &str) -> bool {
+    let (prefix, random, suffix) = TEMPORARY;
+    conary_core::leftover::named(name, prefix, random, suffix)
 }
 
 /// Whether `etag` can go back as `If-None-Match`: one line of visible
@@ -243,6 +259,38 @@ mod tests {
             .unwrap();
         etags.sweep().unwrap();
         assert_eq!(etags.get("https://x/old"), None);
+    }
+
+    #[test]
+    fn a_put_stopped_before_its_rename_leaves_a_temporary_swept_an_hour_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let etags = Etags::flow(dir.path()).unwrap();
+        etags.put("https://x/a", "\"1\"", b"1").unwrap();
+        let (prefix, random, suffix) = TEMPORARY;
+        let left = tempfile::Builder::new()
+            .prefix(prefix)
+            .rand_bytes(random)
+            .suffix(suffix)
+            .tempfile_in(&etags.dir)
+            .unwrap()
+            .keep()
+            .unwrap()
+            .1;
+        let name = left.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(is_temporary(&name), "{name}");
+        let young = etags.dir.join(".abc123.new");
+        fs::write(&young, "x").unwrap();
+        let old = SystemTime::now() - conary_core::leftover::STALE - Duration::from_secs(1);
+        File::options()
+            .write(true)
+            .open(&left)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(old))
+            .unwrap();
+        etags.sweep().unwrap();
+        assert!(!left.exists(), "the leftover stayed");
+        assert!(young.exists(), "a put in progress was swept");
+        assert!(etags.get("https://x/a").is_some());
     }
 
     #[test]

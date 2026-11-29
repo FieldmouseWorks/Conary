@@ -111,6 +111,11 @@ impl Queue {
     pub fn open(data: &Path) -> Result<Self> {
         std::fs::create_dir_all(data)?;
         let lock = persist::LocalLock::take(&data.join("events.lock"))?;
+        // A write of the mailbox or the delivery record stopped before its
+        // rename (a restart is enough) left its temporary here. Every writer
+        // of this directory is this process's, under this lock, so each is a
+        // leftover, whatever its age (Conary#693).
+        conary_core::leftover::sweep(data, persist::is_temporary, Duration::ZERO)?;
         let path = data.join("events.json");
         let mut state: State = persist::load(&path)?;
         // Every pass that was running when the last conaryd stopped runs

@@ -148,10 +148,15 @@ impl Data {
         self._lock.duplicate()
     }
 
+    /// The repository's directory, its lock taken. The flow's temporaries
+    /// a write stopped before its rename left in it go
+    /// ([`conary_core::leftover`]), an hour old: its workers and `cn flow
+    /// pause` write in it without the lock.
     pub fn open(root: &Path, repo: &conary_core::op::Repo) -> Result<Self> {
         let dir = dir(root, repo);
         fs::create_dir_all(&dir)?;
         let lock = LocalLock::take(&dir.join("lock"))?;
+        conary_core::leftover::sweep(&dir, is_temporary, conary_core::leftover::STALE)?;
         Ok(Self { dir, _lock: lock })
     }
     pub(crate) fn records(&self) -> Result<Vec<u64>> {
@@ -202,9 +207,31 @@ pub(crate) fn load<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Res
         Err(e) => Err(e.into()),
     }
 }
+/// The prefix, random letters and digits, and suffix of every temporary the
+/// flow writes a file under before renaming it into place ([`temporary`]).
+const TEMPORARY: (&str, usize, &str) = (".tmp", 6, "");
+
+/// A temporary file in `dir`, to write a file whole under before renaming it
+/// into place, named as [`is_temporary`] knows it.
+pub(crate) fn temporary(dir: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    let (prefix, random, suffix) = TEMPORARY;
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .rand_bytes(random)
+        .suffix(suffix)
+        .tempfile_in(dir)
+}
+
+/// Whether `name` is one [`temporary`] gives: what a write stopped before
+/// its rename leaves, and nothing else the flow keeps.
+pub(crate) fn is_temporary(name: &str) -> bool {
+    let (prefix, random, suffix) = TEMPORARY;
+    conary_core::leftover::named(name, prefix, random, suffix)
+}
+
 fn staged(path: &Path, value: &impl Serialize) -> Result<tempfile::NamedTempFile> {
     let parent = path.parent().ok_or("state path has no parent")?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut temp = temporary(parent)?;
     serde_json::to_writer(&mut temp, value)?;
     temp.write_all(b"\n")?;
     temp.as_file().sync_all()?;
