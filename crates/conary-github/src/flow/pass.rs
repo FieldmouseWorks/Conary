@@ -604,8 +604,9 @@ impl Pass<'_> {
                         record
                             .jobs
                             .iter()
-                            .filter(|w| !w.posted && w.deadline > self.now)
-                            .map(|w| w.deadline),
+                            .filter(|w| !w.posted)
+                            .filter_map(super::jobs::wake_deadline)
+                            .filter(|&deadline| deadline > self.now),
                     )
                     .chain(super::deferred::deadline(
                         &facts,

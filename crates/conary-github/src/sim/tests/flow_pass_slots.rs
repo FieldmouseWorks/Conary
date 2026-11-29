@@ -260,6 +260,7 @@ fn a_prepare_answer_cannot_post_or_count_a_verdict() {
     let prepare = work(&c, 3, |p| matches!(p, Purpose::Prepare)).remove(0);
     let completion = crate::flow::jobs::Completion {
         at: now,
+        waited: 0,
         result: Some(Ok(conary_core::plugin::Response {
             contract: conary_core::plugin::CONTRACT.into(),
             by: conary_core::plugin::Identity {
@@ -372,6 +373,7 @@ fn dry_runs_reserve_virtual_slots_only_for_proof() {
     let failed = work(&c, 3, |p| matches!(p, Purpose::Prepare)).remove(0);
     let completion = crate::flow::jobs::Completion {
         at: now,
+        waited: 0,
         result: Some(Err("the cache was unreachable".into())),
     };
     std::fs::write(

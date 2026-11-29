@@ -10,6 +10,17 @@ pub struct Limits {
     pub response_bytes: usize,
 }
 
+/// Where a plugin reports that it is waiting for a machine slot, and how the
+/// caller observes wait transitions and accumulated wait duration.
+pub struct WaitWatch<'a> {
+    /// Passed to the plugin in [`WAITING_ENV`]. Existing means waiting.
+    pub marker: &'a Path,
+    /// Called with `(waiting, total_waited)` when waiting starts or ends, and
+    /// once with `(false, total_waited)` when execution finishes if any wait
+    /// was observed. Returning `Err` aborts the plugin immediately.
+    pub on_change: &'a mut dyn FnMut(bool, Duration) -> Result<(), Failure>,
+}
+
 fn bad<T>(why: &str) -> Result<T, Failure> {
     Err(Failure(why.into()))
 }
@@ -46,7 +57,14 @@ impl Plugin {
         limits: Limits,
         cancelled: Option<&Path>,
     ) -> Result<Self, Failure> {
-        let response = execute(path, limits, &Request::describe(), CONTRACT_V1, cancelled)?;
+        let response = execute(
+            path,
+            limits,
+            &Request::describe(),
+            CONTRACT_V1,
+            cancelled,
+            None,
+        )?;
         valid_identity(&response.by)?;
         let Answer::Describe {
             versions,
@@ -159,6 +177,20 @@ impl Plugin {
         context: Context,
         cancelled: Option<&Path>,
     ) -> Result<Response, Failure> {
+        self.call_watched(task, choice, context, cancelled, None)
+    }
+
+    /// Like [`Self::call_with`], with an optional [`WaitWatch`] so time the
+    /// plugin reports spending queued for a machine slot is excluded from its
+    /// deadline.
+    pub fn call_watched(
+        &self,
+        task: Task,
+        choice: Option<Choice>,
+        context: Context,
+        cancelled: Option<&Path>,
+        wait: Option<&mut WaitWatch<'_>>,
+    ) -> Result<Response, Failure> {
         let _call = self
             .calls
             .lock()
@@ -243,7 +275,14 @@ impl Plugin {
         if let Some(execution) = &request.execution {
             self.sessions.prepare(&task, &execution.context)?;
         }
-        let response = match execute(&self.path, self.limits, &request, self.contract, cancelled) {
+        let response = match execute(
+            &self.path,
+            self.limits,
+            &request,
+            self.contract,
+            cancelled,
+            wait,
+        ) {
             Ok(response) => {
                 if request.execution.is_some() {
                     self.sessions.observe(&task, &response)?;
@@ -422,6 +461,7 @@ fn execute(
     request: &Request,
     contract: &str,
     cancelled: Option<&Path>,
+    mut wait: Option<&mut WaitWatch<'_>>,
 ) -> Result<Response, Failure> {
     // File-backed stdio avoids deadlocks from a child that never reads stdin,
     // fills stdout before reading, or exits leaving a descendant holding a pipe.
@@ -430,21 +470,45 @@ fn execute(
     input.write_all(b"\n")?;
     input.rewind()?;
     let mut output = tempfile::tempfile()?;
-    let start = Instant::now();
+    let mut command = Command::new(path);
+    command
+        .stdin(input)
+        .stdout(output.try_clone()?)
+        .stderr(Stdio::inherit());
+    if let Some(w) = wait.as_deref() {
+        let _ = std::fs::remove_file(w.marker);
+        command.env(WAITING_ENV, w.marker);
+    } else {
+        command.env_remove(WAITING_ENV);
+    }
+    let mut last = Instant::now();
+    let mut active = Duration::ZERO;
+    let mut waited = Duration::ZERO;
+    let mut waiting = false;
     // Its own process group, so that ending it ends whatever it started too.
-    let mut child = crate::group::spawn(
-        Command::new(path)
-            .stdin(input)
-            .stdout(output.try_clone()?)
-            .stderr(Stdio::inherit()),
-    )?;
+    let mut child = crate::group::spawn(&mut command)?;
     let status = loop {
+        let now = Instant::now();
+        let step = now.saturating_duration_since(last);
+        last = now;
+        if waiting {
+            waited = waited.saturating_add(step);
+        } else {
+            active = active.saturating_add(step);
+        }
         let result = (|| {
             if cancelled.is_some_and(Path::exists) {
                 return bad("plugin cancelled");
             }
-            if start.elapsed() >= limits.deadline {
+            if active >= limits.deadline {
                 return bad("plugin exceeded deadline");
+            }
+            if let Some(w) = wait.as_deref_mut() {
+                let now_waiting = w.marker.exists();
+                if now_waiting != waiting {
+                    waiting = now_waiting;
+                    (w.on_change)(waiting, waited)?;
+                }
             }
             if output.metadata()?.len() > limits.response_bytes as u64 {
                 return bad("plugin response too large");
@@ -456,10 +520,22 @@ fn execute(
             Ok(None) => std::thread::sleep(Duration::from_millis(2)),
             Err(e) => {
                 crate::group::kill(&mut child);
+                if let Some(w) = wait.as_deref_mut() {
+                    let _ = std::fs::remove_file(w.marker);
+                    if waiting || !waited.is_zero() {
+                        let _ = (w.on_change)(false, waited);
+                    }
+                }
                 return Err(e);
             }
         }
     };
+    if let Some(w) = wait {
+        let _ = std::fs::remove_file(w.marker);
+        if waiting || !waited.is_zero() {
+            (w.on_change)(false, waited)?;
+        }
+    }
     if !status.success() {
         return bad("plugin exited unsuccessfully");
     }

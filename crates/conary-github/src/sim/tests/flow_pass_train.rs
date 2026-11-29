@@ -67,6 +67,7 @@ fn fix_ended(c: &Case, result: FixResult) {
     for path in c.deferred.0.borrow_mut().drain(..) {
         let completion = jobs::Completion {
             at: jobs::now(),
+            waited: 0,
             result: Some(Ok(conary_core::plugin::Response {
                 contract: conary_core::plugin::CONTRACT.into(),
                 by: conary_core::plugin::Identity {

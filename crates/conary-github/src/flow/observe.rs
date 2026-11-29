@@ -35,17 +35,25 @@ fn hydrate_with(
         let read: Result<_> = jobs::stopped(work)
             .map_err(super::persist::Error::from)
             .and_then(|stop| {
-                Ok(
-                    if working.is_some_and(|ids| ids.contains(&work.job.id)) && stop.is_some() {
-                        (stop, Completion::default())
-                    } else if dry_run {
-                        (stop, jobs::inspect(work, now)?)
-                    } else {
-                        (stop, jobs::completion(work, now)?)
-                    },
-                )
+                if working.is_some_and(|ids| ids.contains(&work.job.id)) && stop.is_some() {
+                    return Ok((stop, Completion::default(), jobs::Wait::default()));
+                }
+                let completion = if dry_run {
+                    jobs::inspect(work, now)?
+                } else {
+                    jobs::completion(work, now)?
+                };
+                let wait = if completion.result.is_none() {
+                    jobs::wait(work).map_err(super::persist::Error::from)?
+                } else {
+                    jobs::Wait {
+                        waited: completion.waited,
+                        waiting_since: None,
+                    }
+                };
+                Ok((stop, completion, wait))
             });
-        let (stop, completion) = match read {
+        let (stop, completion, wait) = match read {
             Err(e) if e.is::<jobs::Unreadable>() => {
                 f.unreadable.push(super::Degradation {
                     what: super::Degraded::Answer {
@@ -54,7 +62,7 @@ fn hydrate_with(
                     },
                     why: super::degraded::why(&*e),
                 });
-                (None, Completion::default())
+                (None, Completion::default(), jobs::Wait::default())
             }
             read => read?,
         };
@@ -103,7 +111,7 @@ fn hydrate_with(
                     check: check.clone(),
                     recipe: recipe.clone(),
                     tree: tree.clone(),
-                    at: work.deadline,
+                    at: work.effective_deadline(&completion),
                 }));
         }
         match &work.purpose {
@@ -196,6 +204,7 @@ fn hydrate_with(
                                 work.deadline.saturating_sub(work.job.started),
                             )
                         }),
+                        wait,
                     });
                 }
             }
@@ -217,6 +226,7 @@ fn hydrate_with(
                 ended: completion.result.is_some().then_some(completion.at),
                 job,
                 recipes: work.recipes.clone(),
+                wait,
             }),
         }
     }

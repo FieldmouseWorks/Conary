@@ -245,6 +245,7 @@ fn posted_answer(c: &mut Case, seated: bool, now: u64) -> std::path::PathBuf {
     let answer = path.with_extension("answer");
     let completion = jobs::Completion {
         at: now,
+        waited: 0,
         result: Some(Ok(conary_core::plugin::Response {
             contract: conary_core::plugin::CONTRACT.into(),
             by: conary_core::plugin::Identity {

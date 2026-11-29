@@ -80,6 +80,7 @@ fn record(c: &Case, id: &str, started: u64) -> ProofRecord {
         verdicts: None,
         note_needed: false,
         sized: crate::flow::durations::Sized::configured(10_800),
+        wait: Default::default(),
     }
 }
 fn holder(record: &ProofRecord) -> ProofHolder {

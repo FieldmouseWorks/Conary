@@ -40,6 +40,7 @@ fn respond_to(path: &std::path::Path, at: u64, answer: Answer) {
     {
         let completion = flow::jobs::Completion {
             at,
+            waited: 0,
             result: Some(Ok(plugin::Response {
                 contract: plugin::CONTRACT.into(),
                 by: Identity {

@@ -726,17 +726,24 @@ pub(super) fn work(f: &Facts, m: &mut Memory, now: u64, kind: Kind) -> Decision 
 
 fn job_wake(f: &Facts, kind: Kind, job: &Job, now: u64) -> u64 {
     // A proof is a program: a model-run check is never one. Its deadline
-    // is the one it started with.
-    let timeout = if kind == Kind::Proof {
+    // is the one it started with, excluding any time spent waiting for a
+    // machine slot.
+    let (timeout, waited) = if kind == Kind::Proof {
         f.proof_data
             .records
             .iter()
             .find(|r| r.job.id == job.id)
-            .map_or(f.settings.proof_timeout, |r| r.sized.seconds)
+            .map_or((f.settings.proof_timeout, 0), |r| {
+                (r.sized.seconds, r.wait.waited)
+            })
     } else {
-        f.settings.job_timeout
+        (f.settings.job_timeout, 0)
     };
-    let deadline = job.started.saturating_add(timeout).saturating_add(300);
+    let deadline = job
+        .started
+        .saturating_add(waited)
+        .saturating_add(timeout)
+        .saturating_add(300);
     if now < deadline {
         deadline
     } else {

@@ -25,6 +25,9 @@ pub const CONTRACT_V4: &str = "conary-plugin v4";
 pub const CONTRACT: &str = "conary-plugin v5";
 /// Every contract, oldest first; a contract's version is its position plus one.
 pub const CONTRACTS: [&str; 5] = [CONTRACT_V1, CONTRACT_V2, CONTRACT_V3, CONTRACT_V4, CONTRACT];
+/// Environment variable naming the marker file a plugin creates while waiting
+/// for a machine slot and removes once it runs.
+pub const WAITING_ENV: &str = "CONARY_PLUGIN_WAITING";
 
 /// The version number of a contract string, when it is one of [`CONTRACTS`].
 pub fn version(contract: &str) -> Option<u8> {

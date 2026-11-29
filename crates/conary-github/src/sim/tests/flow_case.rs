@@ -211,6 +211,7 @@ impl Case {
                 recipes: crate::flow::selected(&f),
                 ended: Some(0),
                 answer: Some(answer.clone()),
+                wait: Default::default(),
             });
         }
         if let Some(p) = &self.proof {
@@ -259,6 +260,7 @@ impl Case {
             recipes,
             ended,
             answer,
+            wait: Default::default(),
         });
     }
     /// A finished preparation that says proving may start, and whether it

@@ -40,7 +40,8 @@ pub struct Run {
     /// none is timed apart, as it may run on inputs already proved.
     pub slot: bool,
     pub job: String,
-    /// From its start to its answer.
+    /// From its start to its answer, excluding time spent waiting for a
+    /// machine slot.
     pub seconds: u64,
     /// When it answered.
     pub at: u64,
@@ -157,7 +158,10 @@ pub(crate) fn ran(work: &jobs::Work, completion: &jobs::Completion) -> Option<Ru
         recipes: work.recipes.clone(),
         slot: !work.slotless,
         job: work.job.id.clone(),
-        seconds: completion.at.saturating_sub(work.job.started),
+        seconds: completion
+            .at
+            .saturating_sub(work.job.started)
+            .saturating_sub(completion.waited),
         at: completion.at,
     })
 }
