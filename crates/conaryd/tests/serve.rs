@@ -14,7 +14,6 @@ use conary_core::Store;
 use conary_core::id::ChangeId;
 use conary_core::log;
 use conary_core::op::{Actor, ActorKind, Body};
-use conary_core::reader::Reader;
 use conaryd::Limits;
 
 fn observe(store: &mut Store, pr: u64) {
@@ -44,9 +43,9 @@ fn daemon_with(dir: &Path, socket: &Path, limits: Limits) -> Store {
     log::save_anchor(&lock, None, "c0").unwrap();
     let mut store = Store::open(lock, key, None).unwrap();
     observe(&mut store, 1);
-    let reader = Reader::open(dir, public).unwrap();
+    let ledger = std::sync::Arc::new(conaryd::Shared::opened(dir, public).unwrap());
     let bound = conaryd::bind(socket).unwrap();
-    thread::spawn(move || conaryd::serve(&bound.listener, reader, limits));
+    thread::spawn(move || conaryd::serve(&bound.listener, ledger, limits));
     store
 }
 
@@ -256,4 +255,28 @@ fn webhook_http_queues_before_a_pass_and_refuses_bad_requests() {
     assert!(request("POST", signature, body.len(), body).starts_with("HTTP/1.1 202"));
     assert!(before.elapsed() < Duration::from_secs(2));
     assert!(queue.take(1).unwrap().is_some());
+}
+
+/// One ledger for the socket and the gate-reuse lookup: unopened, it reads
+/// nothing until the first call, and then both read the one reader it
+/// opened.
+#[test]
+fn the_socket_and_the_lookup_share_one_reader_opened_at_the_first_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
+    let lock = log::Lock::take(dir.path()).unwrap();
+    log::save_anchor(&lock, None, "c0").unwrap();
+    let mut store = Store::open(lock, key.clone(), None).unwrap();
+    observe(&mut store, 1);
+    let socket = std::sync::Arc::new(conaryd::Shared::unopened(dir.path(), key.verifying_key()));
+    let lookup = std::sync::Arc::clone(&socket);
+    let before = log::lines_read();
+    assert!(!socket.is_open());
+    assert_eq!(log::lines_read(), before, "read before a call");
+    let first = socket.refresh().unwrap();
+    assert!(lookup.is_open());
+    assert_eq!(log::lines_read() - before, 1);
+    let again = lookup.refresh().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first, &again), "a second reader");
+    assert_eq!(log::lines_read() - before, 1, "read twice");
 }

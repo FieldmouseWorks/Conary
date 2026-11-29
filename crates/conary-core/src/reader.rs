@@ -1,5 +1,8 @@
 //! Reading the ledger: once, as `cn` does, or kept in memory and read again
-//! only when the log has changed, as conaryd does.
+//! only when the log has changed, as conaryd does. Read again, it's read
+//! forward: what was appended since is read and verified, once what was read
+//! before is proved still the log's ([`log::Follow`]); anything else reads it
+//! whole again.
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -49,6 +52,8 @@ pub struct Reader {
     key: VerifyingKey,
     ledger: Arc<Ledger>,
     stamp: Stamp,
+    /// What it verified, to read forward from.
+    follow: log::Follow,
 }
 
 fn stamp(dir: &Path) -> Stamp {
@@ -61,7 +66,7 @@ fn stamp(dir: &Path) -> Stamp {
 
 /// The ledger at `dir`, verified against `key` and the anchor beside it.
 pub fn read(dir: &Path, key: &VerifyingKey) -> Result<Ledger, ReadError> {
-    replay(&log::read_anchored(dir, key)?)
+    whole(dir, key).map(|(_, ledger)| ledger)
 }
 
 /// The same, as it stood at `at`, in milliseconds since the Unix epoch
@@ -87,16 +92,27 @@ fn until(ops: &[Op], at: i64) -> &[Op] {
     &ops[..ops.iter().position(|o| o.op.at > at).unwrap_or(ops.len())]
 }
 
+/// The ledger at `dir` read whole, as [`read`] reads it, and what was read
+/// of the log, to follow it forward from.
+fn whole(dir: &Path, key: &VerifyingKey) -> Result<(log::Follow, Ledger), ReadError> {
+    let (follow, ops) = log::Follow::start(dir, key)?;
+    if let Some(anchor) = log::load_anchor(dir)? {
+        anchor.check(&ops)?;
+    }
+    Ok((follow, replay(&ops)?))
+}
+
 impl Reader {
     /// The ledger at `dir`, verified against `key` and the anchor beside it.
     pub fn open(dir: &Path, key: VerifyingKey) -> Result<Self, ReadError> {
         let stamp = stamp(dir);
-        let ledger = Arc::new(read(dir, &key)?);
+        let (follow, ledger) = whole(dir, &key)?;
         Ok(Self {
             dir: dir.to_owned(),
             key,
-            ledger,
+            ledger: Arc::new(ledger),
             stamp,
+            follow,
         })
     }
 
@@ -107,23 +123,63 @@ impl Reader {
         (self.dir.clone(), self.key)
     }
 
-    /// The ledger as it was last read, without reading the log again.
+    /// The ledger as it was last read, without reading the log again. After
+    /// a refresh that failed on an op that verified but doesn't apply, it
+    /// holds the ops before that one: every later refresh fails as a whole
+    /// read of that log does.
     pub fn ledger(&self) -> Arc<Ledger> {
         Arc::clone(&self.ledger)
     }
 
     /// The ledger as the log now holds it, read again only if the log or
-    /// the anchor beside it changed since the last read. A read that fails
-    /// keeps nothing of it: the next one tries again. What it returns is a
-    /// snapshot, so a call can go on reading it while the next refresh
-    /// reads the log again.
+    /// the anchor beside it changed since the last read. It's read forward
+    /// ([`log::Follow`]): only what was appended, every line of it verified,
+    /// and the anchor beside the log checked against it, once what was read
+    /// before is proved still the log's. A log replaced, cut short or edited,
+    /// or any check of a forward read that fails, reads it whole again, and
+    /// that read decides. A read that fails keeps nothing of it: the next one
+    /// tries again. What it returns is a snapshot, so a call can go on
+    /// reading it while the next refresh reads the log again; one still held
+    /// is never changed under it.
     pub fn refresh(&mut self) -> Result<Arc<Ledger>, ReadError> {
         let now = stamp(&self.dir);
         if now != self.stamp {
-            self.ledger = Arc::new(read(&self.dir, &self.key)?);
+            if !matches!(self.forward(), Ok(true)) {
+                let (follow, ledger) = whole(&self.dir, &self.key)?;
+                self.follow = follow;
+                self.ledger = Arc::new(ledger);
+            }
             self.stamp = now;
         }
         Ok(Arc::clone(&self.ledger))
+    }
+
+    /// Reads forward: `false` when what it holds may not be the log's, so it
+    /// starts again from the beginning. An error is a check of the forward
+    /// read that failed, which a whole read then decides.
+    fn forward(&mut self) -> Result<bool, ReadError> {
+        let log::Next::Read(step) = self.follow.next(&self.dir, &self.key)? else {
+            return Ok(false);
+        };
+        if let Some(anchor) = log::load_anchor(&self.dir)? {
+            self.follow.holds(&step, anchor)?;
+        }
+        if !step.ops.is_empty() {
+            // A snapshot a call still holds is copied, never changed.
+            let ledger = Arc::make_mut(&mut self.ledger);
+            for op in &step.ops {
+                if let Err(e) = ledger.check(&op.op.body) {
+                    self.follow.forget();
+                    return Err(ReadError::Invalid(format!(
+                        "op {} in the log doesn't apply: {e}",
+                        op.id
+                    )));
+                }
+                ledger.apply(op);
+            }
+        }
+        self.follow.take(&step);
+        Ok(true)
     }
 }
 
@@ -300,5 +356,110 @@ mod tests {
         let text = fs::read_to_string(&log).unwrap();
         fs::write(&log, text.replace("someone", "somebody")).unwrap();
         assert!(reader.refresh().is_err());
+    }
+
+    /// A ledger in a directory of its own, `n` ops in it, its writer and
+    /// its key's public half.
+    fn ledger_of(n: u64) -> (tempfile::TempDir, Store, VerifyingKey) {
+        let dir = tempfile::tempdir().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
+        let public = key.verifying_key();
+        let lock = log::Lock::take(dir.path()).unwrap();
+        log::save_anchor(&lock, None, "c0").unwrap();
+        let mut store = Store::open(lock, key, None).unwrap();
+        for pr in 0..n {
+            observe(&mut store, pr);
+        }
+        (dir, store, public)
+    }
+
+    /// A refresh after a small append reads that append and nothing it
+    /// read before; with nothing appended, nothing.
+    #[test]
+    fn a_refresh_reads_forward_only_what_was_appended() {
+        let (dir, mut store, public) = ledger_of(20);
+        let before = log::lines_read();
+        let mut reader = Reader::open(dir.path(), public).unwrap();
+        assert_eq!(log::lines_read() - before, 20);
+        observe(&mut store, 100);
+        let before = log::lines_read();
+        assert_eq!(reader.refresh().unwrap().changes().count(), 21);
+        assert_eq!(log::lines_read() - before, 1, "read more than the append");
+        // Its anchor copy moved, and nothing else: no op read.
+        let head = store.head().unwrap();
+        log::save_anchor(store.writer().unwrap().lock(), Some(head), "c1").unwrap();
+        let before = log::lines_read();
+        reader.refresh().unwrap();
+        assert_eq!(log::lines_read() - before, 0);
+        // The ledger a whole read gives: the same head and changes.
+        let (forward, whole) = (
+            reader.refresh().unwrap(),
+            read(dir.path(), &public).unwrap(),
+        );
+        assert_eq!(forward.head(), whole.head());
+        let ids = |l: &Ledger| l.changes().map(|c| (c.id, c.pr)).collect::<Vec<_>>();
+        assert_eq!(ids(&forward), ids(&whole));
+    }
+
+    /// A log replaced, even by the very same bytes, is read whole again.
+    #[test]
+    fn a_replaced_log_is_read_whole_again() {
+        let (dir, mut store, public) = ledger_of(5);
+        let mut reader = Reader::open(dir.path(), public).unwrap();
+        observe(&mut store, 9);
+        let path = log::log_path(dir.path());
+        let copy = dir.path().join("copy");
+        fs::copy(&path, &copy).unwrap();
+        fs::rename(&copy, &path).unwrap();
+        let before = log::lines_read();
+        assert_eq!(reader.refresh().unwrap().changes().count(), 6);
+        assert_eq!(log::lines_read() - before, 6, "not read whole");
+    }
+
+    /// A line still being written is left for the next refresh: no error,
+    /// and nothing of it read or mended.
+    #[test]
+    fn a_line_still_being_written_is_left_for_the_next_refresh() {
+        let (dir, mut store, public) = ledger_of(3);
+        observe(&mut store, 9);
+        let path = log::log_path(dir.path());
+        let text = fs::read_to_string(&path).unwrap();
+        let (kept, last) = text.trim_end().rsplit_once('\n').unwrap();
+        fs::write(&path, format!("{kept}\n")).unwrap();
+        let mut reader = Reader::open(dir.path(), public).unwrap();
+        let mut file = fs::File::options().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut file, &last.as_bytes()[..last.len() / 2]).unwrap();
+        let size = fs::metadata(&path).unwrap().len();
+        assert_eq!(reader.refresh().unwrap().changes().count(), 3);
+        assert_eq!(fs::metadata(&path).unwrap().len(), size, "mended");
+        std::io::Write::write_all(&mut file, &last.as_bytes()[last.len() / 2..]).unwrap();
+        std::io::Write::write_all(&mut file, b"\n").unwrap();
+        assert_eq!(reader.refresh().unwrap().changes().count(), 4);
+    }
+
+    /// An op appended whose signature doesn't verify fails a refresh as it
+    /// fails a whole read, and keeps failing it.
+    #[test]
+    fn a_bad_signature_appended_fails_the_refresh_as_a_whole_read() {
+        let (dir, mut store, public) = ledger_of(3);
+        let mut reader = Reader::open(dir.path(), public).unwrap();
+        observe(&mut store, 9);
+        let path = log::log_path(dir.path());
+        let text = fs::read_to_string(&path).unwrap();
+        let (kept, last) = text.trim_end().rsplit_once('\n').unwrap();
+        let at = last.find("\"sig\":\"").unwrap() + 7;
+        let digit = if &last[at..=at] == "0" { "1" } else { "0" };
+        fs::write(
+            &path,
+            format!("{kept}\n{}{digit}{}\n", &last[..at], &last[at + 1..]),
+        )
+        .unwrap();
+        let whole = read(dir.path(), &public)
+            .map(drop)
+            .map_err(|e| e.to_string());
+        let refreshed = reader.refresh().map(drop).map_err(|e| e.to_string());
+        assert!(whole.is_err());
+        assert_eq!(refreshed, whole);
+        assert_eq!(reader.refresh().map(drop).map_err(|e| e.to_string()), whole);
     }
 }
