@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use crate::api::{ApiError, PER_PAGE, Page, READ_FOR, paged};
+use crate::api::{ApiCause, ApiError, PER_PAGE, Page, READ_FOR, Stop, paged};
 use crate::train::Mark;
 
 use super::{Hub, World};
@@ -160,6 +160,12 @@ pub(super) struct Faults {
     failing: RefCell<Vec<On>>,
     /// Calls GitHub refuses, doing nothing, in the words given, until healed.
     refusing: RefCell<Vec<(On, String)>>,
+    /// Calls that meet GitHub's secondary rate limit, with the wait it gives
+    /// if any, until healed.
+    limiting: RefCell<Vec<(On, Option<u64>)>>,
+    /// The first rate limit met: every call after it fails with it, unasked
+    /// and unlogged, as the flow's API does.
+    pub(super) stop: Stop,
     /// Writes that are done, and their answer lost, until healed.
     losing: RefCell<Vec<On>>,
     /// Reads that answer from GitHub as it was, until fresh again.
@@ -185,6 +191,22 @@ impl Hub {
             .push((on.into(), said.into()));
     }
 
+    /// Calls `on` covers meet GitHub's secondary rate limit, doing nothing,
+    /// GitHub asking to be left alone `retry_after` seconds if it says, until
+    /// [`Hub::heal`]ed. Once one is met, every call fails with it unasked.
+    pub(crate) fn limit(&self, on: impl Into<On>, retry_after: Option<u64>) {
+        self.faults
+            .limiting
+            .borrow_mut()
+            .push((on.into(), retry_after));
+    }
+
+    /// A new pass asks through an API of its own: the limit the last one
+    /// met is forgotten, and what's limiting still limits.
+    pub(crate) fn new_pass(&self) {
+        self.faults.stop.forget();
+    }
+
     /// Writes `on` covers are done, and GitHub's answer is lost, until
     /// [`Hub::heal`]ed.
     pub(crate) fn lose(&self, on: impl Into<On>) {
@@ -199,6 +221,10 @@ impl Hub {
             .borrow_mut()
             .retain(|(f, _)| f.call != call);
         self.faults.losing.borrow_mut().retain(|f| f.call != call);
+        self.faults
+            .limiting
+            .borrow_mut()
+            .retain(|(f, _)| f.call != call);
     }
 
     /// Reads `on` covers answer from GitHub as it is now, whatever
@@ -234,6 +260,9 @@ impl Hub {
     /// Runs what watches, logs a call, runs what races it, and fails it if
     /// it's failing.
     fn begin(&self, asked: &Asked<'_>, args: &[&str]) -> Result<(), ApiError> {
+        if let Some(limit) = self.faults.stop.met() {
+            return Err(limit);
+        }
         let watch = self.faults.watch.take();
         if let Some(watch) = watch {
             watch(self);
@@ -251,6 +280,26 @@ impl Hub {
         };
         if let Some(race) = race {
             race(self);
+        }
+        let limit = self
+            .faults
+            .limiting
+            .borrow()
+            .iter()
+            .find(|(f, _)| f.covers(asked))
+            .map(|(_, wait)| *wait);
+        if let Some(wait) = limit {
+            let limit = ApiError::unavailable(format!(
+                "{:?}: http status: 403: secondary rate limit",
+                asked.call
+            ))
+            .with_cause(ApiCause::SecondaryRateLimit(403));
+            let limit = match wait {
+                Some(seconds) => limit.waiting(seconds),
+                None => limit,
+            };
+            self.faults.stop.meet(&limit);
+            return Err(limit);
         }
         if self.faults.failing.borrow().iter().any(|f| f.covers(asked)) {
             return Err(ApiError::unavailable(format!(

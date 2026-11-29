@@ -127,7 +127,8 @@ pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
         std::env::var("GH_TOKEN").ok().as_deref(),
         std::env::var("GITHUB_TOKEN").ok().as_deref(),
     )?;
-    let api = Api::new(&args.api, tokens);
+    // One pass: it stops at the first rate limit it meets.
+    let api = Api::new(&args.api, tokens).stopping_at_limits();
     let needs_ledger =
         config.settings.train || config.evidence.is_some() || args.anchor_repo.is_some();
     let mut anchored = if needs_ledger && !dry_run {
@@ -172,6 +173,11 @@ pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
         )
         .map_err(|e| -> Box<dyn std::error::Error> { e });
     // Any ledger ops recorded before a per-PR failure still get anchored.
+    // A pass that met GitHub's rate limit fails with it, asking nothing
+    // more: the next pass's publish anchors its ops.
+    if let Some(limit) = api.limited() {
+        return Err(limit.into());
+    }
     if let Some(anchored) = &mut anchored {
         anchored.publish(&api)?;
     }

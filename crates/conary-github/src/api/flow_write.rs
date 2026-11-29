@@ -16,7 +16,7 @@ impl Api {
             .send_json(json!({"query":query,"variables":variables}))
             .map_err(|e| unreachable(&url, e))?;
         if !response.status().is_success() {
-            return Err(failed(&url, &mut response));
+            return Err(self.failed(&url, &mut response));
         }
         let result: Value = parse(&url, &read(&url, &mut response)?)?;
         if result.get("errors").is_some() {
@@ -39,7 +39,7 @@ impl Api {
             .send_json(body)
             .map_err(|e| unreachable(&url, e))?;
         if !response.status().is_success() {
-            return Err(failed(&url, &mut response));
+            return Err(self.failed(&url, &mut response));
         }
         Ok(())
     }
@@ -56,7 +56,7 @@ impl Api {
             .send_json(body)
             .map_err(|e| unreachable(&url, e))?;
         if !response.status().is_success() {
-            return Err(failed(&url, &mut response));
+            return Err(self.failed(&url, &mut response));
         }
         Ok(())
     }
@@ -114,7 +114,7 @@ impl Write for Api {
                     .call()
                     .map_err(|e| unreachable(&url, e))?;
                 if !response.status().is_success() && response.status().as_u16() != 404 {
-                    return Err(failed(&url, &mut response));
+                    return Err(self.failed(&url, &mut response));
                 }
             }
         }

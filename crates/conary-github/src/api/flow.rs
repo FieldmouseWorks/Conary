@@ -278,24 +278,26 @@ impl Api {
         let mut response = self
             .agent
             .post(&url)
-            .header(
-                "Authorization",
-                &format!("Bearer {}", self.tokens.of(repo)?),
-            )
+            .header("Authorization", &format!("Bearer {}", self.token(repo)?))
             .config()
             .timeout_global(self.cut(left))
             .build()
             .send_json(serde_json::json!({"query": query, "variables": variables}))
             .map_err(|e| unreachable(&url, e))?;
         if !response.status().is_success() {
-            return Err(failed(&url, &mut response));
+            return Err(self.failed(&url, &mut response));
         }
+        let wait = waited(&response);
         let body = read(&url, &mut response)?;
         let envelope: Envelope<D> = parse(&url, &body)?;
         if let Some(errors) = envelope.errors.filter(|e| !e.is_empty()) {
             return Err(if errors.iter().any(|e| e["type"] == "RATE_LIMITED") {
-                ApiError::unavailable("GitHub GraphQL rate limit")
-                    .with_cause(super::ApiCause::GraphQlRateLimit)
+                let limit = ApiError::unavailable("GitHub GraphQL rate limit")
+                    .with_cause(super::ApiCause::GraphQlRateLimit);
+                self.met(match wait {
+                    Some(seconds) => limit.waiting(seconds),
+                    None => limit,
+                })
             } else {
                 ApiError::new("GitHub GraphQL returned errors instead of a complete snapshot")
                     .with_cause(super::ApiCause::GraphQlErrors)
@@ -318,6 +320,10 @@ impl Api {
 }
 
 impl Read for Api {
+    fn limited(&self) -> Option<ApiError> {
+        Api::limited(self)
+    }
+
     fn pushes(&self, repo: &str, branch: &str) -> Result<BTreeMap<String, User>, ApiError> {
         #[derive(Deserialize)]
         struct Push {

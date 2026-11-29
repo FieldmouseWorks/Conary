@@ -292,6 +292,9 @@ pub(crate) fn runner_lost(annotations: &[Annotation]) -> bool {
 }
 
 pub use error::{ApiCause, ApiError, unavailable};
+#[cfg(test)]
+pub(crate) use limit::Stop;
+pub use limit::{MAX_WAIT, limit};
 
 /// Which of a repo's PRs to list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,6 +339,9 @@ pub struct Api {
     tokens: Tokens,
     etags: Option<Etags>,
     event_queue: Option<std::sync::Arc<crate::events::Queue>>,
+    /// For an API serving one pass, the first rate limit it met, which every
+    /// call after it fails with unasked.
+    stop: Option<limit::Stop>,
     /// The longest one call may take, and one paged read, all its pages.
     call_for: Duration,
     read_for: Duration,
@@ -387,6 +393,7 @@ impl Api {
             tokens,
             etags: None,
             event_queue: None,
+            stop: None,
             call_for,
             read_for: READ_FOR,
         }
@@ -406,11 +413,47 @@ impl Api {
         self
     }
 
+    /// For an API serving one pass: once a call meets GitHub's rate limit,
+    /// every call after it fails with that limit unasked, so the pass asks
+    /// nothing more of a GitHub that asked to be left alone, and stops.
+    pub fn stopping_at_limits(mut self) -> Self {
+        self.stop = Some(limit::Stop::default());
+        self
+    }
+
+    /// The rate limit this API met, when it stops at limits and met one.
+    pub fn limited(&self) -> Option<ApiError> {
+        self.stop.as_ref()?.met()
+    }
+
+    /// The token for `repo`, unless this API stopped at a limit: every call
+    /// with a token asks for it first.
+    fn token(&self, repo: &str) -> Result<String, ApiError> {
+        match self.limited() {
+            Some(limit) => Err(limit),
+            None => self.tokens.of(repo),
+        }
+    }
+
     /// The Authorization header for `path`: its repository's token.
     fn authorization(&self, path: &str) -> Result<String, ApiError> {
         let repo = repo_of(path)
             .ok_or_else(|| ApiError::new(format!("{}{path}: not a repository's", self.base)))?;
-        Ok(format!("Bearer {}", self.tokens.of(repo)?))
+        Ok(format!("Bearer {}", self.token(repo)?))
+    }
+
+    /// An error status, as [`status_error`] names it, kept as the limit this
+    /// API stops at when it's one.
+    fn failed(&self, url: &str, response: &mut Response) -> ApiError {
+        self.met(status_error(url, response))
+    }
+
+    /// `error`, kept as the limit this API stops at when it's the first.
+    fn met(&self, error: ApiError) -> ApiError {
+        if let Some(stop) = &self.stop {
+            stop.meet(&error);
+        }
+        error
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
@@ -470,7 +513,7 @@ impl Api {
                 }
                 body
             }
-            _ => return Err(failed(&url, &mut response)),
+            _ => return Err(self.failed(&url, &mut response)),
         };
         parse(&url, &body).map(Some)
     }
@@ -495,7 +538,7 @@ impl Api {
             .send_json(body)
             .map_err(|e| unreachable(&url, e))?;
         if !response.status().is_success() {
-            return Err(failed(&url, &mut response));
+            return Err(self.failed(&url, &mut response));
         }
         let bytes = read(&url, &mut response)?;
         if path.split('/').nth(4) == Some("statuses")
@@ -654,11 +697,13 @@ fn etag(response: &Response) -> Option<&str> {
 /// spent, a secondary one's Retry-After) or whose message does: a secondary
 /// limit can come with neither header, and a 403's message lost to the
 /// network leaves it unknown, so unavailable too. Anything else refused, a
-/// permission or validation failure, stays refused.
-fn failed(url: &str, response: &mut Response) -> ApiError {
+/// permission or validation failure, stays refused. A limit carries the wait
+/// GitHub asked for, when it gave one ([`limit::asked`]).
+fn status_error(url: &str, response: &mut Response) -> ApiError {
     let status = response.status().as_u16();
     let remaining_zero = header(response, "x-ratelimit-remaining") == Some("0");
     let retry_after = header(response, "retry-after").is_some();
+    let wait = waited(response);
     let said = said(url, response);
     let mut what = format!("{url}: http status: {status}");
     let mut words = None;
@@ -712,10 +757,24 @@ fn failed(url: &str, response: &mut Response) -> ApiError {
         ApiError::new(what)
     }
     .with_cause(cause);
+    let error = match wait {
+        Some(seconds) if error.limited() => error.waiting(seconds),
+        _ => error,
+    };
     match words {
         Some(words) => error.saying(words),
         None => error,
     }
+}
+
+/// The wait a response's headers ask for, from now ([`limit::asked`]).
+fn waited(response: &Response) -> Option<u64> {
+    limit::asked(
+        header(response, "retry-after"),
+        header(response, "x-ratelimit-remaining"),
+        header(response, "x-ratelimit-reset"),
+        crate::flow::jobs::now(),
+    )
 }
 
 /// What GitHub said of an error status: its message ("API rate limit
@@ -767,7 +826,7 @@ impl Source for Api {
             .call()
             .map_err(|e| unreachable(&url, e))?;
         if !response.status().is_success() {
-            return Err(failed(&url, &mut response));
+            return Err(self.failed(&url, &mut response));
         }
         String::from_utf8(read(&url, &mut response)?)
             .map_err(|_| ApiError::new("GitHub diff is not UTF-8"))
@@ -885,6 +944,7 @@ pub(crate) use flow::ThreadNode;
 mod flow_write;
 mod history;
 pub use history::History;
+mod limit;
 mod writes;
 
 #[cfg(test)]

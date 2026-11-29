@@ -409,6 +409,7 @@ mod flow_pass_settled;
 ))]
 mod flow_pass_wait;
 
+mod flow_pass_limit;
 mod flow_pass_train;
 
 mod flow_pass_r3;
@@ -432,6 +433,8 @@ mod flow_uncertain;
 
 mod events;
 mod events_concurrent;
+mod events_limit;
 mod events_recovery;
+mod github_http;
 
 mod events_revision;

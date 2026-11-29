@@ -180,6 +180,7 @@ impl Pass<'_> {
                     // permission: revocation and cleanup still run above.
                     cancelled.and(reconciled).and(recorded).and(cleaned)
                 })();
+                halt(github)?;
                 if let Err(error) = result {
                     recovery.push((pr, error.to_string()));
                 }
@@ -204,6 +205,7 @@ impl Pass<'_> {
                         self.now,
                     )
                 });
+                halt(github)?;
                 if let Err(error) = result {
                     recovery.push((pr, format!("stopping its deferred runs: {error}")));
                 }
@@ -234,6 +236,7 @@ impl Pass<'_> {
             store.as_deref().map(Store::ledger).or(self.ledger),
             &durations,
         );
+        halt(github)?;
         // What half-worked for a PR this pass doesn't visit is recorded
         // now; a visited PR's once its revision is.
         if !self.dry_run
@@ -299,6 +302,9 @@ impl Pass<'_> {
                     self.config.settings.clone(),
                     &self.config.trusted_authors,
                 );
+                // A read that met the limit is no fact: nothing is decided
+                // on it, not even that it degraded.
+                halt(github)?;
                 // Cancellation is independent of whichever intention wins
                 // below, and precedes hydration's deadline bookkeeping. A
                 // held PR is read in full, so a hold whose read fails still
@@ -328,6 +334,9 @@ impl Pass<'_> {
                     }
                 };
                 super::approval::labeller(github, &mut facts, &record.memory);
+                // Each step that asks GitHub is checked before what's
+                // written after it.
+                halt(github)?;
                 facts.stuck_role = self.config.plugins.job.is_some();
                 report.revision = Some(facts.revision.clone());
                 if let Some((_, error)) = recovery.iter().find(|(number, _)| *number == pr) {
@@ -346,6 +355,7 @@ impl Pass<'_> {
                 {
                     super::ledger::classify(self, github, &mut facts, &mut record, store)?;
                 }
+                halt(github)?;
                 let hydrated = super::observe::hydrate(&mut facts, &record, self.now, self.dry_run);
                 // What half-worked reading its answers, when occupancy read
                 // them and when this decision did: recorded even when the
@@ -367,6 +377,7 @@ impl Pass<'_> {
                     self.now,
                 )?;
                 super::uncertain::hydrate(github, &mut facts, self.config.evidence.as_ref());
+                halt(github)?;
                 if !self.dry_run
                     && seen.apply(&mut record)
                     && let Some(data) = &data
@@ -416,6 +427,8 @@ impl Pass<'_> {
                 facts.failed = record.failed.take();
                 facts.failed_why = record.failed_why.take();
                 facts.succeeded = std::mem::take(&mut record.succeeded);
+                // Every read the decision is made on was answered.
+                halt(github)?;
                 let approved = facts.owner_approved;
                 facts.judge_reason =
                     super::approval::judge_reason(&record, &facts.revision, self.now);
@@ -479,6 +492,8 @@ impl Pass<'_> {
                     next.stage = Stage::Proof;
                     next.description = why.to_string().chars().take(140).collect();
                 }
+                // Nor is permission decided on a lookup the limit cut short.
+                halt(github)?;
                 let again = |what: &super::Degraded| {
                     looked.contains(what) || facts.reads.answered.contains(what)
                 };
@@ -628,6 +643,8 @@ impl Pass<'_> {
                 }
                 Ok(())
             })();
+            // What the PR's effect met stops the pass before the next PR.
+            halt(github)?;
             if let Err(error) = result {
                 report.error = Some(error.to_string());
             }
@@ -652,6 +669,7 @@ impl Pass<'_> {
             && let Some(store) = store
         {
             super::train::step(self, github, repo, data, &granted, store, &mut reports)?;
+            halt(github)?;
         }
         reports.sort_by_key(|r| r.pr);
         Ok(reports)
@@ -808,6 +826,18 @@ pub(super) fn plugin_kind(step: &Step) -> Option<&'static str> {
         Step::Prepare | Step::Prove => Some("proof"),
         Step::Stuck(..) => Some("job"),
         _ => None,
+    }
+}
+
+/// Stops a pass that met GitHub's rate limit, failing it with that limit:
+/// every call after it fails unasked, so nothing after it is read, and
+/// nothing is decided, granted or stepped on what the limit kept back. What
+/// the pass did before it stands; its reports are dropped, and the mailbox
+/// books its repository's retry from the limit.
+fn halt<G: super::Read + ?Sized>(github: &G) -> Result<()> {
+    match github.limited() {
+        Some(limit) => Err(limit.into()),
+        None => Ok(()),
     }
 }
 

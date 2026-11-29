@@ -206,7 +206,25 @@ meanwhile stay queued, and its PR bookings stay unspent, and all of them run
 in that one retry. Other repositories go on advancing, and the ledger socket
 keeps answering. The recovery, the held kicks and the bookings survive restart.
 The log names the repository, its failures in a row and its retry time, never
-the error's text. Only a mailbox that can't be written stops the worker, once
+the error's text.
+
+### GitHub's rate limit
+
+A pass that meets GitHub's rate limit stops there ([flow](flow.md#degraded-paths))
+and fails with the wait GitHub asked for: its `Retry-After` seconds, or, its
+primary limit spent, until its `X-RateLimit-Reset`, at most an hour
+(`MAX_WAIT` in [`api/limit.rs`](../crates/conary-github/src/api/limit.rs)):
+the primary window is an hour, and a longer value isn't trusted to hold every
+repository, a cut one costing one call an hour into the limit. Every
+repository's passes share one token command, and every pass asks the anchor's
+repository, so the mailbox holds every repository, not only the one that met
+it: no pass starts before that time, kicks, bookings and recoveries waiting
+for it, and the hold survives restart. A later limit keeps the later time.
+The limited repository's recovery is the later of its backoff and that time.
+Passes already running when it's met go on, each stopping at the limit
+itself. A limit that gave no wait (no `Retry-After`, no spent primary limit)
+is a failed pass like any other: its own backoff, and nothing else held. The
+log names the limit's typed cause and wait, and the time the hold lets go. Only a mailbox that can't be written stops the worker, once
 the passes running end, and the daemon with it, so the service manager can restart it. Errors never print
 webhook content.
 

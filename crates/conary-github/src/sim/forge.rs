@@ -509,6 +509,10 @@ impl Forge for Hub {
 }
 
 impl crate::flow::Read for Hub {
+    fn limited(&self) -> Option<ApiError> {
+        self.faults.stop.met()
+    }
+
     fn pushes(
         &self,
         repo: &str,
