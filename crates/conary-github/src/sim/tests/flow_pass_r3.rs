@@ -314,8 +314,6 @@ fn corrupt_proof_answers_are_one_unknown_holder_and_do_not_break_other_prs() {
         .proofs
         .insert("machine".into(), Recipe::Run(vec!["check".into()]));
     c.clean_review();
-    c.hub
-        .post_status(&head(3), json!({"context":"machine","state":"pending"}));
     run(&c, Some(3), false);
     c.prepared(true, Some(3));
     run(&c, Some(3), false);
@@ -333,8 +331,6 @@ fn corrupt_proof_answers_are_one_unknown_holder_and_do_not_break_other_prs() {
         assert!(matches!(next.step, Step::Wait { .. }), "{:?}", next.step);
     }
     c.hub.flow_review(REPO, 5, Verdict::Clean, 0);
-    c.hub
-        .post_status(&head(5), json!({"context":"machine","state":"pending"}));
     run(&c, Some(5), false);
     c.prepared(true, Some(5));
     for slots in [1, 2] {
@@ -357,8 +353,6 @@ fn excluded_prs_can_cancel_obsolete_work_without_a_scope_mismatch() {
         .proofs
         .insert("machine".into(), Recipe::Run(vec!["check".into()]));
     c.clean_review();
-    c.hub
-        .post_status(&head(3), json!({"context":"machine","state":"pending"}));
     run(&c, Some(3), false);
     let path = c.record().jobs[0].path.clone();
     c.hub.push(REPO, 3, &head(4));

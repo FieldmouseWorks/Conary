@@ -284,7 +284,13 @@ names must have a verified attestation for the head's exact tree: the checks
 in `evidence.require`, every spelling of each configured proof among the
 head's checks, and the negative. Each needs a [CI attestation](ci-attestation.md) from that
 signer on its default branch, or a [service attestation](service-attestation.md)
-from a producer key trusted for that check. A docs-only PR needs no proofs,
+from a producer key trusted for that check. A proof's state on the head is
+its check runs alone: a commit status of a proof's name, whatever it says
+and whoever posted it, neither passes, fails nor runs it: with no run of
+its own, the proof reads pending and is prepared and run. So no proof may
+take a context the flow keeps for its own word, `review-settled` or a
+`conary/` name: a configuration that names one is refused. A docs-only PR
+needs no proofs,
 and is docs-only only when its docs lane is green and the machine's class
 policy names every path it touches documentation: anyone's job can carry the
 docs lane's name on a change to code. Any other green check counts as
@@ -709,6 +715,23 @@ PR, while the repository is paused, or when the decision of a PR in the
 train failed in this pass, as it may not be settled any more; nor
 when the train has nothing in it or in flight and its last candidate
 finished, unless it holds a PR out as red alone, which only a step releases.
+A PR whose decision saved this pass takes it out of the train doesn't keep
+the step from being taken, whatever GitHub refused its effect (the revoke
+of its `review-settled`, which its retry still owes, or a write after it):
+the step takes it out itself, on the train's own status, from the flow's
+decision rather than what GitHub shows. One still joined, gating or
+waiting, goes before anything is built or gated, so no gate runs for it;
+one a green candidate has left to land goes in its turn, once a merge
+GitHub already took of it is settled (shown merged, or found on trunk with
+its head marked landing), and never through the look or merge that lands
+the rest (Conary#684). With every status on its head refused, the train's
+own too, it can't be taken out, and the train waits on it, landing
+nothing of it. The single-call sweep over a PR decided out of an open
+landing (`sim/tests/flow_train_leaving_sweep.rs`) fails each call of that
+pass in turn; one shard of it runs with every test run, and whoever changes
+`train/land.rs`, the step in `train.rs` or `flow/train.rs` runs all of it
+before opening their PR:
+`cargo test -p conary-github --lib -- --include-ignored flow_train_leaving_sweep`.
 A step that changed what a PR is (landed, red, released, refused, out) books that PR's next pass at once, since the
 train's own statuses start none; a step that failed says so on each PR in
 the train, which books it again. conaryd's passes are always of the whole

@@ -182,14 +182,17 @@ pub fn step(
     repo: &Repo,
     settings: &Settings,
 ) -> Result<Stepped, TrainError> {
-    step_before_land(store, forge, source, config, repo, settings, &mut |_, _| {
-        Ok(true)
-    })
+    let before_land = &mut |_: &mut Store, _: u64| Ok(true);
+    let look = &mut Look {
+        out: &[],
+        before_land,
+    };
+    step_before_land(store, forge, source, config, repo, settings, look)
 }
 
-/// [`step`], calling `before_land` right before each PR is marked landing and
-/// merged (after the last ledger write ahead of the merge). Returning `false`
-/// stops the step without marking or merging that PR.
+/// [`step`], taking out the PRs `look` says its owner decided out, and
+/// looking again right before each PR is marked landing and merged
+/// ([`Look`]).
 pub(crate) fn step_before_land(
     store: &mut Store,
     forge: &dyn Forge,
@@ -197,13 +200,13 @@ pub(crate) fn step_before_land(
     config: &Config,
     repo: &Repo,
     settings: &Settings,
-    before_land: &mut dyn FnMut(&mut Store, u64) -> Result<bool, TrainError>,
+    look: &mut Look<'_>,
 ) -> Result<Stepped, TrainError> {
     if settings.require.is_empty() {
         return Err(TrainError::NothingRequired);
     }
     holding_repo(store, repo, |store| {
-        held_step(store, forge, source, config, repo, settings, before_land)
+        held_step(store, forge, source, config, repo, settings, look)
     })
     .map_err(TrainError::Lock)?
 }

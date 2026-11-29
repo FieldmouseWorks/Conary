@@ -209,10 +209,7 @@ fn configured_proof_case_is_preserved_without_blocking_job_admission() {
             .proofs
             .insert("VM".into(), Recipe::Run(vec!["exercise".into()]));
         if let Some(context) = context {
-            c.hub.put_statuses(
-                &c.scope().head,
-                json!([{"context":context,"state":"pending"}]),
-            );
+            c.hub.produce(&c.scope().head, context, None);
         }
         assert_eq!(c.view(8000).step, Step::Prepare);
         assert_eq!(
@@ -347,14 +344,12 @@ fn mixed_proof_kinds_use_case_insensitive_membership_and_configured_plan_names()
             ("Run".into(), Recipe::Run(vec!["check".into()])),
             ("VM".into(), Recipe::Job("exercise".into())),
         ]);
-        c.hub.put_statuses(
-            &c.scope().head,
-            json!([
-                {"context":"BUILD","state":if selected=="Build"{"pending"}else{"success"}},
-                {"context":"rUN","state":if selected=="Run"{"pending"}else{"success"}},
-                {"context":"vM","state":if selected=="VM"{"pending"}else{"success"}}
-            ]),
-        );
+        // Every proof but the selected one has its producer's pass.
+        for name in ["BUILD", "rUN", "vM"] {
+            if !name.eq_ignore_ascii_case(selected) {
+                c.hub.produce(&c.scope().head, name, Some("success"));
+            }
+        }
         let n = c.view(8000);
         assert_eq!(n.step, Step::Prepare);
         let recipes = BTreeMap::from([(selected.into(), c.settings.proofs[selected].clone())]);

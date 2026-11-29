@@ -48,10 +48,7 @@ fn partially_posted_failure_flushes_other_verdicts_before_handoff() {
     ]));
     r.note_needed = true;
     c.proof_data.records.push(r);
-    c.hub.put_statuses(
-        &c.scope().head,
-        serde_json::json!([{"context":"vm","state":"failure"}]),
-    );
+    c.hub.produce(&c.scope().head, "vm", Some("failure"));
     assert_eq!(c.view(8000).step, Step::PostProof);
     assert_eq!(
         c.view(8000).proof,
@@ -75,10 +72,7 @@ fn a_running_job_with_one_check_already_posted_is_the_same_proof() {
         ("b".into(), Recipe::Run(vec!["run b".into()])),
     ]);
     c.proof_data.records.push(record(&c, JobState::Running));
-    c.hub.put_statuses(
-        &c.scope().head,
-        serde_json::json!([{"context":"a","state":"success"}]),
-    );
+    c.hub.produce(&c.scope().head, "a", Some("success"));
     assert_eq!(c.view(800).step, Step::Wait { until: Some(11800) });
     c.settings
         .proofs
@@ -170,13 +164,10 @@ fn proof_context_case_changes_keep_configured_names_and_only_unposted_work() {
         ("Other".into(), Verdict::Clean),
     ]));
     c.proof_data.records.push(r);
+    let head = c.scope().head;
     for name in ["vm", "Vm", "VM"] {
-        c.hub.put_statuses(
-            &c.scope().head,
-            serde_json::json!([
-                {"context":name,"state":"success"}, {"context":"oTHER","state":"pending"}
-            ]),
-        );
+        c.hub.produce(&head, name, Some("success"));
+        c.hub.produce(&head, "oTHER", None);
         assert_eq!(
             c.view(800).proof,
             Some(ProofPlan::Post {
@@ -186,27 +177,13 @@ fn proof_context_case_changes_keep_configured_names_and_only_unposted_work() {
             })
         );
     }
-    c.hub.put_statuses(
-        &c.scope().head,
-        serde_json::json!([
-            {"context":"vM","state":"success"}, {"context":"OTHER","state":"success"}
-        ]),
-    );
+    c.hub.produce(&head, "vM", Some("success"));
+    c.hub.produce(&head, "OTHER", Some("success"));
     assert_eq!(c.view(800).step, Step::Merge);
-    c.hub.put_statuses(
-        &c.scope().head,
-        serde_json::json!([
-            {"context":"vM","state":"failure"}, {"context":"OTHER","state":"success"}
-        ]),
-    );
+    c.hub.produce(&head, "vM", Some("failure"));
     assert_eq!(c.view(8000).step, Step::HandFix(Kind::Red));
     c.proof_data.records.clear();
-    c.hub.put_statuses(
-        &c.scope().head,
-        serde_json::json!([
-            {"context":"vM","state":"pending"}, {"context":"OTHER","state":"success"}
-        ]),
-    );
+    c.hub.produce(&head, "vM", None);
     assert_eq!(
         c.view(8000).proof,
         Some(ProofPlan::Prepare(BTreeMap::from([(
@@ -333,17 +310,11 @@ fn proofs_run_builds_then_commands_and_a_model_run_check_waits_for_neither() {
     assert!(
         matches!(c.view(700).proof, Some(ProofPlan::Prepare(ref p)) if p.len()==1 && p.contains_key("vm"))
     );
-    c.hub.put_statuses(
-        &c.scope().head,
-        serde_json::json!([{"context":"vm","state":"success"}]),
-    );
+    c.hub.produce(&c.scope().head, "vm", Some("success"));
     assert!(
         matches!(c.view(800).proof, Some(ProofPlan::Prepare(ref p)) if p.len()==1 && p.contains_key("run"))
     );
-    c.hub.put_statuses(
-        &c.scope().head,
-        serde_json::json!([{"context":"vm","state":"success"},{"context":"run","state":"success"}]),
-    );
+    c.hub.produce(&c.scope().head, "run", Some("success"));
     let next = c.view(900);
     assert_eq!(next.step, Step::Wait { until: None });
     assert_eq!(next.proof, None);

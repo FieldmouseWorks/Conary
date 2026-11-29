@@ -412,3 +412,71 @@ fn every_spelling_of_a_proof_needs_the_services_statement() {
         }
     }
 }
+
+/// The purposes of the work this PR's record holds, in the order it
+/// started.
+fn started(c: &Case) -> Vec<String> {
+    c.record()
+        .jobs
+        .into_iter()
+        .map(|w| format!("{:?}", w.purpose))
+        .collect()
+}
+
+#[test]
+fn a_status_under_a_proofs_name_is_no_proof() {
+    // A status of the proof's name, whatever it says (an earlier lander's
+    // verdict, or anyone's with status write), neither passes, fails nor
+    // runs the proof: the producer prepares and runs it once, and the PR
+    // lands on the producer's attested run.
+    for state in ["success", "failure", "error", "pending"] {
+        let (mut c, _keys) = case(&trusted());
+        c.config.plugins.proof = Some(super::flow_pass_case::example());
+        negative(&c, "fail");
+        c.hub
+            .post_status(&head(3), json!({"context": PROOF, "state": state}));
+        let now = jobs::now();
+        let step = |at| c.pass(at, false)[0].next.as_ref().unwrap().step.clone();
+        assert_eq!(step(now), Step::Prepare, "{state}");
+        c.run_worker();
+        assert_eq!(step(now + 1), Step::Prove, "{state}");
+        c.run_worker();
+        // Proved, its producer's run not on the head yet: nothing starts
+        // again.
+        let waiting = step(now + 2);
+        assert!(
+            !matches!(waiting, Step::Prepare | Step::Prove),
+            "{state}: {waiting:?}"
+        );
+        let once = ["Prepare", "Proof"].map(String::from);
+        assert_eq!(started(&c), once, "{state}");
+        proved(&c, Some(recipe_digest(&recipe())));
+        let reports = c.pass(now + 3, false);
+        assert_eq!(reports[0].error, None, "{state}");
+        assert!(landed(&c), "{state}: {:?}", reports[0].next);
+        assert_eq!(started(&c), once, "{state}");
+    }
+}
+
+#[test]
+fn a_pass_refuses_a_proof_named_after_a_context_the_flow_keeps() {
+    // The train's status under a proof's name would go unread, its failure
+    // with it: no pass runs on such settings.
+    for name in ["conary/train", "Review-Settled"] {
+        let (mut c, _keys) = case(&trusted());
+        c.config.settings.proofs.insert(name.into(), recipe());
+        let pass = Pass {
+            config: &c.config,
+            policy: &c.policy,
+            root: c.dir.path(),
+            launcher: &c.deferred,
+            now: jobs::now(),
+            dry_run: true,
+            ledger: None,
+        };
+        let err = pass
+            .run(&c.hub, &REPO.parse().unwrap(), None, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("settings.proofs"), "{name}: {err}");
+    }
+}

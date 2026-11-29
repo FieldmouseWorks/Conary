@@ -106,6 +106,29 @@ pub enum ProofPlan {
     },
 }
 
+impl Settings {
+    /// A proof is read from the check runs of its name, and statuses of its
+    /// name are ignored ([`super::ci`]). The flow keeps some contexts for its
+    /// own word: `review-settled`, and every `conary/` name (the train's
+    /// status, the judge's and the dependency sweep's receipts). A proof
+    /// named after one, in any case, would hide that word, so no proof may
+    /// take one. The error names the option, never its value
+    /// ([`super::schema::Consistent`]).
+    pub(crate) fn validate_proof_names(&self) -> super::persist::Result<()> {
+        if self.proofs.keys().any(|name| {
+            let name = name.to_lowercase();
+            name == super::SETTLED || name.starts_with("conary/")
+        }) {
+            return Err(
+                "settings.proofs names a context the flow keeps for its own word: \
+                        review-settled, or a conary/ name"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// A failed or unready preparation is asked again after this long.
 const PREPARE_AGAIN: u64 = 900;
 /// The deadlines a check reaches on one tree, as its recipe stands, before

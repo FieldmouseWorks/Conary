@@ -7,7 +7,6 @@ use crate::flow::durations::{self, Durations, FLOOR, MARGIN, Run, Sized, Source}
 use crate::flow::jobs::{self, Completion, Purpose, Work};
 use crate::flow::*;
 use conary_core::plugin::{self, Verdict};
-use serde_json::json;
 
 /// Three hours, as FP12's scenario configures.
 const TIMEOUT: u64 = 10_800;
@@ -23,15 +22,10 @@ fn case() -> Case {
     c.config.settings.proofs.insert("machine".into(), recipe());
     c.config.plugins.proof = Some(example());
     c.clean_review();
-    pending(&c, &head(3));
     c
 }
 fn recipe() -> Recipe {
     Recipe::Run(vec!["check".into()])
-}
-fn pending(c: &Case, sha: &str) {
-    c.hub
-        .post_status(sha, json!({"context":"machine","state":"pending"}));
 }
 /// PR 3 moves to `sha`, green but for its pending `machine` check.
 fn push(c: &Case, sha: &str) {
@@ -39,7 +33,6 @@ fn push(c: &Case, sha: &str) {
     c.hub.refresh_flow(REPO, 3);
     c.good_ci(sha);
     c.clean_review();
-    pending(c, sha);
 }
 fn proofs(c: &Case) -> Vec<Work> {
     work(c, 3, |p| matches!(p, Purpose::Proof))
