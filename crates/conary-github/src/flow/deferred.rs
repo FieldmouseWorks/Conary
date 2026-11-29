@@ -285,9 +285,11 @@ pub(super) fn hydrate<G: Write>(
     now: u64,
 ) -> Result<Observation> {
     // Who may attest, read once: a trust that doesn't load is the pass's
-    // error, never a rejected proof that would spend an attempt.
+    // error, never a rejected proof that would spend an attempt. Only CI's
+    // attestation proves a deferred check, so the producer keys, read or
+    // not, have no say here.
     let trust = match evidence {
-        Some(e) if !f.settings.deferred.checks.is_empty() => Some(e.trust(&f.settings.producers)?),
+        Some(e) if !f.settings.deferred.checks.is_empty() => Some(e.ci_trust()?),
         _ => None,
     };
     let seen = observe(github, f, now, &|p| match &trust {

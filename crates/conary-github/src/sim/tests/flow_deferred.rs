@@ -814,3 +814,24 @@ fn a_finished_run_awaiting_evidence_books_the_start_timeout_whatever_step_is_cho
         Some(now + c.config.settings.deferred.start_timeout)
     );
 }
+
+#[test]
+fn producer_keys_that_dont_read_keep_no_deferred_check_from_being_read() {
+    // Only CI's attestation proves a deferred check: a PR that needs no
+    // producer's word is decided, and its deferred check started, as it is
+    // with keys that read.
+    let c = || {
+        let mut c = configured();
+        c.clean_review();
+        c.config.evidence.as_mut().unwrap().require.clear();
+        c
+    };
+    let mut unread = c();
+    let dir = tempfile::tempdir().unwrap();
+    unread.config.evidence.as_mut().unwrap().producers = Some(dir.path().join("none.json"));
+    unread.config.read_files().unwrap();
+    assert!(unread.config.settings.producers.keys().is_err());
+    let now = jobs::now();
+    assert_eq!(step(&unread, now), Step::StartDeferred(vec![HEAVY.into()]));
+    assert_eq!(step(&c(), now), Step::StartDeferred(vec![HEAVY.into()]));
+}

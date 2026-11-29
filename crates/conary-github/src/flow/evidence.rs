@@ -52,6 +52,17 @@ impl Evidence {
                 .clone(),
         })
     }
+    /// Whose attestations count for what only CI's attestation can prove,
+    /// a deferred check ([`super::deferred`]): the CI signer, and no
+    /// producer, as no service statement is counted there. So a producer
+    /// keys file that doesn't read keeps nothing of it from being read.
+    pub(crate) fn ci_trust(&self) -> Result<Trust> {
+        Ok(Trust {
+            signer: self.signer.parse::<Signer>()?,
+            fresh: self.fresh.clone(),
+            producers: Default::default(),
+        })
+    }
     pub(crate) fn negatives(
         &self,
         producers: &super::ProducerKeys,
