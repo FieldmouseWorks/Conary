@@ -232,3 +232,27 @@ fn the_longest_degraded_read_still_says_its_cause() {
         );
     }
 }
+
+/// A seated PR whose evidence lookup GitHub refuses, with its candidate's
+/// gate passed, never lands on evidence that wasn't verified: its wait at
+/// the proof stage is no grant, so its settled status is withdrawn before
+/// the train steps, and the train takes it out as unsettled rather than
+/// stall behind a refusal that may never end.
+#[test]
+fn a_refused_evidence_lookup_lands_nothing_and_holds_no_train() {
+    let c = train_repo();
+    let (_, commit) = seated_and_gating(&c);
+    gate(&c, &commit, "success");
+    // The decision's lookup is refused; the train's own reads aren't.
+    c.hub.refuse_with(Call::Artifacts, "Not Found");
+    c.hub.race(Call::Artifacts, |h| {
+        h.race(Call::Artifacts, |h| h.heal(Call::Artifacts))
+    });
+    let now = jobs::now();
+    let reports = c.pass(now + 2, false);
+    let three = reports.iter().find(|r| r.pr == 3).unwrap();
+    let next = three.next.as_ref().unwrap();
+    assert_eq!(next.stage, Stage::Proof, "{three:?}");
+    assert!(c.hub.merged(REPO, 3).is_none(), "{three:?}");
+    assert_eq!(ops(&c, "leave").len(), 1, "{three:?}");
+}
