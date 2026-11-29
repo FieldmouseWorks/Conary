@@ -48,7 +48,7 @@ fn a_limit_carries_the_wait_github_asked_for_cut_to_an_hour() {
             "403 secondary, by its message alone",
             error_with("403 Forbidden", "", secondary),
             true,
-            None,
+            Some(60),
         ),
         (
             "403 secondary, Retry-After a date",
@@ -58,7 +58,7 @@ fn a_limit_carries_the_wait_github_asked_for_cut_to_an_hour() {
                 body,
             ),
             true,
-            None,
+            Some(60),
         ),
         (
             "503 with Retry-After: unavailable, no limit",
@@ -147,4 +147,36 @@ fn an_api_serving_a_pass_asks_nothing_after_the_first_limit() {
     assert_eq!(api.pull("o/r", 7).unwrap().number, 7);
     assert_eq!(heads.iter().take(2).count(), 2);
     assert!(api.limited().is_none());
+}
+
+/// A GraphQL mutation GitHub answers with `RATE_LIMITED` meets the limit as
+/// a query does: the API stops there, with the wait GitHub's headers give,
+/// or a minute when they give none.
+#[test]
+fn a_mutation_that_meets_graphqls_limit_stops_the_api_too() {
+    let gql = r#"{"errors":[{"type":"RATE_LIMITED","message":"m"}]}"#;
+    let reset = crate::flow::jobs::now() + 120;
+    for (headers, wait) in [
+        (
+            format!("X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {reset}\r\n"),
+            119..=120,
+        ),
+        (String::new(), 60..=60),
+    ] {
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{gql}",
+            gql.len()
+        );
+        let (base, heads) = github(vec![answer.leak()]);
+        let api = Api::new(&base, Tokens::given("t")).stopping_at_limits();
+        let err = crate::flow::Write::resolve(&api, "o/r", 7, "T_1").unwrap_err();
+        heads.recv().unwrap();
+        assert!(err.limited() && err.unavailable, "{err}");
+        assert!(
+            err.retry_after().is_some_and(|s| wait.contains(&s)),
+            "{headers:?}: {:?}",
+            err.retry_after()
+        );
+        assert!(api.limited().is_some(), "the API went on past it");
+    }
 }

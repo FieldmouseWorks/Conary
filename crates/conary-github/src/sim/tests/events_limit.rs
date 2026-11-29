@@ -16,11 +16,30 @@ const OTHER: &str = "o/b";
 
 #[test]
 fn a_pass_that_meets_a_secondary_limit_holds_every_repository_on_its_token_until_retry_after() {
+    holds_every_repository_for(
+        vec![
+            ("Retry-After", "60".into()),
+            ("X-RateLimit-Remaining", "4000".into()),
+        ],
+        60,
+    );
+}
+
+/// A secondary limit GitHub names only in its message, with no wait,
+/// holds every repository for the minute its rate-limit guidance asks.
+#[test]
+fn a_secondary_limit_that_names_no_wait_holds_every_repository_a_minute() {
+    holds_every_repository_for(vec![], 60);
+}
+
+/// The first list of LIMITED's PRs meets a secondary limit, answered with
+/// `headers`, every list after it answering: the pass stops there, and no
+/// repository's pass starts for `wait` seconds.
+fn holds_every_repository_for(headers: Vec<(&'static str, String)>, wait: u64) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    // The first list of LIMITED's PRs meets a secondary limit, GitHub asking
-    // for 60 seconds; every list after it answers.
     let limited = Arc::new(AtomicBool::new(false));
+    let headers = Arc::new(headers);
     let (github, base) = {
         let limited = Arc::clone(&limited);
         GitHub::serve(move |method, path| {
@@ -28,10 +47,7 @@ fn a_pass_that_meets_a_secondary_limit_holds_every_repository_on_its_token_until
                 if !limited.swap(true, Ordering::SeqCst) {
                     return Answer::Reply {
                         status: "403 Forbidden",
-                        headers: vec![
-                            ("Retry-After", "60".into()),
-                            ("X-RateLimit-Remaining", "4000".into()),
-                        ],
+                        headers: headers.to_vec(),
                         body: json!({
                             "message": "You have exceeded a secondary rate limit. Please wait a few minutes before you try again."
                         }),
@@ -61,7 +77,7 @@ fn a_pass_that_meets_a_secondary_limit_holds_every_repository_on_its_token_until
         panic!("the limited pass didn't fail: {ran:?}");
     };
     assert_eq!(repo, LIMITED);
-    assert_eq!(recovery.at, t0 + 60, "{recovery:?}");
+    assert_eq!(recovery.at, t0 + wait.max(60), "{recovery:?}");
     let asked = github.asked();
     let limit = asked
         .iter()
@@ -73,13 +89,13 @@ fn a_pass_that_meets_a_secondary_limit_holds_every_repository_on_its_token_until
         "the pass asked GitHub again after it met the limit"
     );
 
-    // For the 60 seconds GitHub gave, no repository on that token starts a
+    // For the time GitHub gave, no repository on that token starts a
     // pass, and GitHub is asked nothing.
-    for t in t0 + 1..t0 + 60 {
+    for t in t0 + 1..t0 + wait {
         assert_eq!(
             queue.run_one(|| t, pass).unwrap(),
             Ran::Idle,
-            "a pass started {}s into the limit's 60",
+            "a pass started {}s into the limit's {wait}",
             t - t0
         );
     }
@@ -87,9 +103,10 @@ fn a_pass_that_meets_a_secondary_limit_holds_every_repository_on_its_token_until
 
     // Then both repositories' passes run, and the limited one's list is
     // read again.
-    assert_eq!(queue.run_one(|| t0 + 60, pass).unwrap(), Ran::Finished);
-    assert_eq!(queue.run_one(|| t0 + 60, pass).unwrap(), Ran::Finished);
-    assert_eq!(queue.run_one(|| t0 + 60, pass).unwrap(), Ran::Idle);
+    let after = t0 + wait;
+    assert_eq!(queue.run_one(|| after, pass).unwrap(), Ran::Finished);
+    assert_eq!(queue.run_one(|| after, pass).unwrap(), Ran::Finished);
+    assert_eq!(queue.run_one(|| after, pass).unwrap(), Ran::Idle);
     let resumed = github.asked();
     for repo in [LIMITED, OTHER] {
         assert!(
@@ -152,10 +169,10 @@ fn a_limit_met_opening_the_ledger_holds_every_repository() {
 
 /// A limited pass's recovery is the later of its backoff and GitHub's wait;
 /// the hold over every repository keeps the latest wait any pass met, even
-/// across a restart; and a limit with no wait holds only its own repository,
-/// by its backoff.
+/// across a restart; and a failure with no wait, no limit's, holds only its
+/// own repository, by its backoff.
 #[test]
-fn the_hold_keeps_the_latest_wait_and_a_limit_with_none_holds_nothing_more() {
+fn the_hold_keeps_the_latest_wait_and_a_failure_with_none_holds_nothing_more() {
     let dir = tempfile::tempdir().unwrap();
     let queue = Queue::open(dir.path()).unwrap();
     kick(&queue, "o/a");
@@ -183,7 +200,7 @@ fn the_hold_keeps_the_latest_wait_and_a_limit_with_none_holds_nothing_more() {
     assert_eq!(ran, ["o/a", "o/b", "o/c"]);
     assert_eq!(queue.limited(310), None);
 
-    // No wait given: its own backoff, and nothing else held.
+    // No wait: its own backoff, and nothing else held.
     kick(&queue, "o/a");
     let a = queue.take(400).unwrap().unwrap();
     assert_eq!(queue.fail(&a, 400, None).unwrap().at, 460);

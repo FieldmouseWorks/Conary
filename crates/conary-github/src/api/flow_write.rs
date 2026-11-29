@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 
 impl Api {
     /// A GraphQL mutation about PR `pr`, with the repository's token. Any
-    /// error GitHub returns is a refusal.
+    /// error GitHub returns is a refusal, but for its rate limit, which is
+    /// met as a query's is.
     fn mutation(&self, repo: &str, pr: u64, query: &str, variables: Value) -> Result<(), ApiError> {
         let path = format!("/repos/{repo}/pulls/{pr}");
         let url = self.graphql();
@@ -18,7 +19,14 @@ impl Api {
         if !response.status().is_success() {
             return Err(self.failed(&url, &mut response));
         }
+        let wait = waited(&response);
         let result: Value = parse(&url, &read(&url, &mut response)?)?;
+        if let Some(limit) = result["errors"]
+            .as_array()
+            .and_then(|errors| limit::graphql(errors, wait))
+        {
+            return Err(self.met(limit));
+        }
         if result.get("errors").is_some() {
             return Err(ApiError::new("GitHub refused a GraphQL mutation"));
         }

@@ -308,10 +308,7 @@ impl Hub {
                 ApiCause::SecondaryRateLimit(403),
                 format!("{:?}: http status: 403: secondary rate limit", asked.call),
             );
-            let limit = match wait {
-                Some(seconds) => limit.waiting(seconds),
-                None => limit,
-            };
+            let limit = crate::api::holding(limit, wait);
             self.faults.stop.meet(&limit);
             return Err(limit);
         }

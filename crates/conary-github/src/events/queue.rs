@@ -236,8 +236,9 @@ impl Queue {
     /// A pass that met GitHub's rate limit, GitHub asking to be left alone
     /// `limit` seconds ([`crate::api::ApiError::retry_after`]), holds every
     /// repository until then, a later hold already booked kept, and its own
-    /// recovery is the later of its backoff and that time. A limit with no
-    /// time given is a failure like any other: its backoff alone.
+    /// recovery is the later of its backoff and that time: every limit
+    /// carries a wait, a minute when GitHub names none. A failure with no
+    /// `limit` holds its own repository by its backoff alone.
     pub fn fail(&self, work: &Work, now: u64, limit: Option<u64>) -> Result<Recovery> {
         self.change(|s| {
             assert!(s.running.remove(&work.repo), "{} wasn't running", work.repo);

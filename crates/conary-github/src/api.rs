@@ -292,9 +292,9 @@ pub(crate) fn runner_lost(annotations: &[Annotation]) -> bool {
 }
 
 pub use error::{ApiCause, ApiError, unavailable};
+pub use limit::{MAX_WAIT, UNSAID_WAIT, limit};
 #[cfg(test)]
-pub(crate) use limit::Stop;
-pub use limit::{MAX_WAIT, limit};
+pub(crate) use limit::{Stop, holding};
 
 /// Which of a repo's PRs to list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -699,7 +699,7 @@ fn etag(response: &Response) -> Option<&str> {
 /// limit can come with neither header, and a 403's message lost to the
 /// network leaves it unknown, so unavailable too. Anything else refused, a
 /// permission or validation failure, stays refused. A limit carries the wait
-/// GitHub asked for, when it gave one ([`limit::asked`]).
+/// GitHub asked for, or a minute when it named none ([`limit::holding`]).
 fn status_error(url: &str, response: &mut Response) -> ApiError {
     let status = response.status().as_u16();
     let remaining_zero = header(response, "x-ratelimit-remaining") == Some("0");
@@ -761,9 +761,10 @@ fn status_error(url: &str, response: &mut Response) -> ApiError {
     } else {
         ApiError::new(what).with_cause(cause)
     };
-    let error = match wait {
-        Some(seconds) if error.limited() => error.waiting(seconds),
-        _ => error,
+    let error = if error.limited() {
+        limit::holding(error, wait)
+    } else {
+        error
     };
     match words {
         Some(words) => error.saying(words),

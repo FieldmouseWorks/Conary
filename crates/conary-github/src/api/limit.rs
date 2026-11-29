@@ -13,11 +13,34 @@ use super::{ApiCause, ApiError};
 /// wait again.
 pub const MAX_WAIT: u64 = 60 * 60;
 
+/// The wait for a rate limit GitHub names no wait for, in seconds: its
+/// rate-limit guidance asks for at least a minute then, and asking on into
+/// a limit can get an integration banned.
+pub const UNSAID_WAIT: u64 = 60;
+
+/// `limit`, a rate limit, holding for the wait GitHub `asked` for, or
+/// [`UNSAID_WAIT`] when it named none.
+pub(crate) fn holding(limit: ApiError, asked: Option<u64>) -> ApiError {
+    limit.waiting(asked.unwrap_or(UNSAID_WAIT))
+}
+
+/// GraphQL's limit, when its errors name it (`RATE_LIMITED`), holding for
+/// the wait `asked` for.
+pub(super) fn graphql(errors: &[serde_json::Value], asked: Option<u64>) -> Option<ApiError> {
+    errors.iter().any(|e| e["type"] == "RATE_LIMITED").then(|| {
+        holding(
+            ApiError::unavailable(ApiCause::GraphQlRateLimit, "GitHub GraphQL rate limit"),
+            asked,
+        )
+    })
+}
+
 /// The seconds GitHub asked to be left alone, from a refusal's headers, as
 /// its rate-limit guidance has it: `Retry-After` when given, or, the primary
 /// limit spent (`X-RateLimit-Remaining: 0`), until `X-RateLimit-Reset`, an
 /// epoch second, from `now`. `None` when it gave neither, or neither reads
-/// as a whole number of seconds (an HTTP date isn't one): a wait unknown.
+/// as a whole number of seconds (an HTTP date isn't one): no wait named,
+/// which [`holding`] makes [`UNSAID_WAIT`].
 pub(super) fn asked(
     retry_after: Option<&str>,
     remaining: Option<&str>,
