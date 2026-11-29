@@ -258,7 +258,7 @@ impl Pass<'_> {
         }
         let mut reports = Vec::new();
         let stepping = self.config.settings.train && only.is_none();
-        let mut granted = Vec::new();
+        let mut decided = super::train::Decided::default();
         for pull in pulls
             .into_iter()
             .filter(|p| only.is_none_or(|n| n == p.number))
@@ -567,6 +567,9 @@ impl Pass<'_> {
                 if let Some(data) = &data {
                     // Save observations before executing. Never act using the previous Memory.
                     data.save(pr, &record)?;
+                    if next.step == Step::LeaveTrain {
+                        decided.out.push(pr);
+                    }
                     let effect = super::execute::act(
                         self,
                         github,
@@ -666,7 +669,7 @@ impl Pass<'_> {
                 }
                 occupancy.observed(self.root, &facts, &next, self.now, self.dry_run)?;
                 if stepping && report.error.is_none() && grants(&next, &facts) {
-                    granted.push(super::train::Granted {
+                    decided.granted.push(super::train::Granted {
                         facts,
                         step: next.step,
                     });
@@ -698,7 +701,7 @@ impl Pass<'_> {
             && let Some(data) = &data
             && let Some(store) = store
         {
-            super::train::step(self, github, repo, data, &granted, store, &mut reports)?;
+            super::train::step(self, github, repo, data, &decided, store, &mut reports)?;
             halt(github)?;
         }
         reports.sort_by_key(|r| r.pr);
