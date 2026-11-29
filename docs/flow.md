@@ -898,11 +898,16 @@ train lock, before stepping and before each landing, guard what the train
 does with it. Any other decision, and a decision that doesn't come (its read
 failed, it errored, it's no longer open), withdraws it before the step, and a
 grant the step's own look withdrew is forgotten, so the next decision
-publishes it afresh. A pass that stops before then (one that meets GitHub's
-rate limit halts) leaves it standing until the next pass, at most the hour a
-limit holds the repository, as it stands between two passes: nothing lands on
-it meanwhile, since the train lands only in a full pass's step, which looks
-again under its lock, and a halted pass steps nothing. Validation re-reads review coverage and findings, sealed
+publishes it afresh. A withdrawal GitHub refuses is that decision's failed
+effect: the decision is still saved and taken. A pass that ends before then,
+halted at GitHub's rate limit or failed whole for any other reason, leaves the
+grant standing until a pass that succeeds, as it stands between two passes,
+however long the mailbox's backoff makes that. Nothing lands on it meanwhile:
+the train lands only in a full pass's step, which looks again under its lock,
+and a merge by GitHub's own rules also needs the train's status, which is a
+success only on a head the train has marked landing, just before its merge
+(`train::land`), and goes back to pending once that landing is retired.
+Validation re-reads review coverage and findings, sealed
 judgment and dependency generations (including conflicts and tombstones),
 local worker results, checks and policy inputs both after publication and
 before using the permission.

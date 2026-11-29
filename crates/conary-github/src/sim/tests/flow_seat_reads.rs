@@ -245,3 +245,77 @@ fn a_pass_stopped_before_a_renewed_decision_leaves_the_grant_as_between_passes()
     assert!(c.hub.merged(REPO, 3).is_some());
     assert_eq!(ops(&c, "leave"), Vec::<serde_json::Value>::new());
 }
+
+/// A seat whose grant was held over, decided out of its train (a hold), its
+/// revoke refused by GitHub: the decision is still saved and taken, so it
+/// leaves, and the PR behind it lands. Withdrawing what's held over before
+/// the decision was saved, a refusal there left it seated with an error,
+/// and the train wasn't stepped.
+#[test]
+fn a_held_over_seat_decided_out_leaves_though_its_revoke_is_refused() {
+    let c = train_repo();
+    renewed(&c);
+    let (first, _) = in_flight(&c).unwrap();
+    super::flow_pass_slots::another(&c, 5);
+    c.hub
+        .post_status(&head(5), json!({"context": "machine", "state": "success"}));
+    let now = jobs::now();
+    c.pass(now + 3, false);
+    assert_eq!(joined(&c), 2);
+    c.hub.label(REPO, 3, &["hold"]);
+    c.hub.refuse_with(
+        On::from(Call::FlowStatus).with(&head(3)),
+        "Resource not accessible by integration",
+    );
+    // Decided out, its decision saved and taken in the same pass.
+    c.pass(now + 4, false);
+    assert_eq!(ops(&c, "leave").len(), 1);
+    let saved = c.record().decision.unwrap();
+    assert_eq!(saved.step, Step::LeaveTrain, "{saved:?}");
+    c.pass(now + 5, false);
+    assert!(c.hub.merged(REPO, 3).is_none());
+    let (next, commit) = in_flight(&c).expect("PR 5's candidate");
+    assert_ne!(next, first);
+    gate(&c, &commit, "success");
+    c.pass(now + 6, false);
+    assert!(c.hub.merged(REPO, 5).is_some());
+}
+
+/// A seat whose train label someone took off isn't renewed: the full path
+/// puts the label back, and the pass after renews it again.
+#[test]
+fn a_seat_whose_train_label_was_taken_off_is_labelled_again() {
+    let c = train_repo();
+    renewed(&c);
+    let train = c
+        .config
+        .settings
+        .stage_labels
+        .label(Stage::Train)
+        .unwrap()
+        .to_owned();
+    assert!(labels(&c).contains(&train));
+    let off = train.clone();
+    c.hub.edit_pull(REPO, 3, move |p| {
+        p["labels"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|l| l["name"] != off.as_str());
+    });
+    assert!(!labels(&c).contains(&train));
+    c.pass(jobs::now() + 3, false);
+    assert!(labels(&c).contains(&train));
+    let before = written(&c, &head(3));
+    c.pass(jobs::now() + 4, false);
+    assert_eq!(written(&c, &head(3)), before);
+}
+
+/// PR 3's labels on GitHub.
+fn labels(c: &Case) -> Vec<String> {
+    c.hub.pull_json(REPO, 3)["labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["name"].as_str().unwrap().to_owned())
+        .collect()
+}
