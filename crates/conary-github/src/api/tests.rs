@@ -68,6 +68,26 @@ fn asks_whether_what_it_kept_is_current_and_reads_it_on_a_304() {
     assert!(heads.recv().unwrap().contains("if-none-match: \"v1\"\r\n"));
 }
 
+/// A kept body that doesn't parse is a miss, though GitHub says it's
+/// current: the read is asked again with no ETag, and what GitHub answers
+/// then is the answer, and kept.
+#[test]
+fn a_kept_body_that_doesnt_parse_is_asked_for_again_plainly() {
+    let dir = tempfile::tempdir().unwrap();
+    let etags = Etags::open(dir.path()).unwrap();
+    let url = |base: &str| format!("{base}/repos/o/r/pulls/7");
+    let (base, heads) = github(vec![NOT_MODIFIED, ok("\"v2\""), NOT_MODIFIED]);
+    etags.put(&url(&base), "\"v1\"", b"{not json").unwrap();
+    let api = Api::new(&base, Tokens::given("t")).with_etags(etags.clone());
+    assert_eq!(api.pull("o/r", 7).unwrap().head.sha, "h");
+    assert!(heads.recv().unwrap().contains("if-none-match: \"v1\"\r\n"));
+    assert!(!heads.recv().unwrap().contains("if-none-match"));
+    assert_eq!(etags.get(&url(&base)).unwrap().0, "\"v2\"");
+    // What was asked again is what's kept now, and read on a 304.
+    assert_eq!(api.pull("o/r", 7).unwrap().head.sha, "h");
+    assert!(heads.recv().unwrap().contains("if-none-match: \"v2\"\r\n"));
+}
+
 #[test]
 fn without_etags_it_asks_plainly() {
     let (base, heads) = github(vec![ok("\"v1\""), ok("\"v1\"")]);

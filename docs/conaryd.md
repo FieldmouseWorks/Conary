@@ -196,6 +196,23 @@ GitHub unavailable, like any other read that fails: what the flow does with
 one is [flow](flow.md#degraded-paths)'s, and its pass books its recovery as
 below.
 
+Each REST read is asked on condition. What GitHub answered is kept with its
+ETag in the flow's own store, `flow-etags` in `data` ([`etags.rs`](../crates/conary-github/src/etags.rs)).
+The worker opens it once, as it starts, for every pass, and `cn flow` opens
+the same store under `--data` for a real pass; a dry run keeps nothing. A
+later read sends the ETag back, and only when GitHub answers 304 that it's
+current is the kept body the answer. That answer costs none of the primary
+hourly limit: GitHub's secondary limits still count it, and the PR's GraphQL
+snapshot and every write are always asked in full. A 304 is GitHub's own
+round trip, so the reads just before a merge are as current as a full
+answer, and the merge itself names the head it checked. An entry missing,
+corrupt, or whose kept body doesn't parse is a miss, asked again plainly. The
+store holds what the token reads, private repositories' answers included, so
+it is mode 0700 (made so if it isn't), the flow's user's alone, apart from
+the ledger writer's store beside the ledger, and nothing of an answer is
+written outside it. Entries no read has used for two weeks are dropped at
+each pass.
+
 A whole-repository pass that fails before its reports (GitHub unavailable, a
 token command failing) books a durable recovery for that repository instead of
 stopping the worker: 60 seconds after the first failure, counted from when the

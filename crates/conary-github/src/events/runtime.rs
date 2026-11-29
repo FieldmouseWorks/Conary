@@ -1,7 +1,7 @@
 //! Machine-owned configuration and the shared pass entry, without shell commands.
 use super::{Queue, Work};
 use crate::{
-    Api, Tokens, anchor,
+    Api, Etags, Tokens, anchor,
     flow::{self, persist::Result},
 };
 use conary_core::{Policy, log, op::Repo, reader};
@@ -143,12 +143,14 @@ impl Live {
         Ok(self.read()?.repos.iter().map(ToString::to_string).collect())
     }
     /// One work item: a pass of its repository, under the configuration as
-    /// it reads now. A repository no longer listed retires its mailbox.
+    /// it reads now, its reads asked on condition from `etags`. A
+    /// repository no longer listed retires its mailbox.
     pub fn work(
         &self,
         ledger: &Path,
         work: &Work,
         queue: &std::sync::Arc<Queue>,
+        etags: &Etags,
     ) -> Result<Vec<flow::Report>> {
         let runtime = self.read()?;
         if !runtime
@@ -158,22 +160,25 @@ impl Live {
         {
             return Ok(vec![]);
         }
-        runtime.pass(ledger, work, queue)
+        runtime.pass(ledger, work, queue, etags)
     }
     /// The worker: each repository's pass runs as it comes due, beside the
     /// other repositories' and never beside another of its own. A failed
     /// pass books its repository's recovery and the rest go on. Only the
-    /// mailbox's own errors stop it. The log names the
-    /// repository and its retry, never an error's text, which no webhook
-    /// reaches but a token command's output might.
+    /// mailbox's own errors stop it. Every pass reads GitHub on condition
+    /// from the flow's one store of its answers, opened here, once, in the
+    /// data directory (which takes effect only at a restart). The log names
+    /// the repository and its retry, never an error's text, which no
+    /// webhook reaches but a token command's output might.
     pub fn run(
         &self,
         ledger: &Path,
         queue: &std::sync::Arc<Queue>,
     ) -> Result<std::convert::Infallible> {
         self.started().restart(queue)?;
+        let etags = Etags::flow(&self.started().data)?;
         queue.work(
-            |work| self.work(ledger, work, queue),
+            |work| self.work(ledger, work, queue, &etags),
             |repo, recovery| {
                 eprintln!(
                     "conaryd: a flow pass of {repo} failed ({} in a row); it runs again at {}, its kicks and bookings kept",
@@ -190,14 +195,19 @@ impl Live {
 }
 impl Runtime {
     /// This is the same Pass::run used by cn flow kick. Never accept a path,
-    /// executable or policy from a webhook payload.
+    /// executable or policy from a webhook payload. Its reads are asked on
+    /// condition from `etags`, the flow's store, swept first.
     pub fn pass(
         &self,
         ledger: &std::path::Path,
         work: &Work,
         queue: &std::sync::Arc<Queue>,
+        etags: &Etags,
     ) -> Result<Vec<flow::Report>> {
-        let api = Api::new(&self.api, Tokens::command(&self.token_command)?);
+        // Only a cache: one that can't be swept keeps what it holds.
+        _ = etags.sweep();
+        let api =
+            Api::new(&self.api, Tokens::command(&self.token_command)?).with_etags(etags.clone());
         self.pass_through(api, ledger, work, queue)
     }
     /// [`Self::pass`], asking GitHub through `api`, which stops at the

@@ -479,45 +479,6 @@ impl Api {
         Some(left.min(self.call_for))
     }
 
-    fn get_found_within<T: DeserializeOwned>(
-        &self,
-        path: &str,
-        left: Duration,
-    ) -> Result<Option<T>, ApiError> {
-        let url = format!("{}{path}", self.base);
-        let kept = self.etags.as_ref().and_then(|e| e.get(&url));
-        let mut request = self
-            .agent
-            .get(&url)
-            .header("Authorization", &self.authorization(path)?)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .config()
-            .timeout_global(self.cut(left))
-            .build();
-        if let Some((etag, _)) = &kept {
-            request = request.header("If-None-Match", etag);
-        }
-        let mut response = request.call().map_err(|e| unreachable(&url, e))?;
-        let body = match response.status().as_u16() {
-            304 => match kept {
-                Some((_, body)) => body,
-                None => return Err(ApiError::new(format!("{url}: 304 for nothing asked"))),
-            },
-            404 => return Ok(None),
-            200..=299 => {
-                let body = read(&url, &mut response)?;
-                if let (Some(etags), Some(etag)) = (&self.etags, etag(&response)) {
-                    // Only a cache: one that can't be written costs calls later.
-                    _ = etags.put(&url, etag, &body);
-                }
-                body
-            }
-            _ => return Err(self.failed(&url, &mut response)),
-        };
-        parse(&url, &body).map(Some)
-    }
-
     /// A write: `POST`, or `PATCH` when `patch`, with a JSON body.
     fn send<T: DeserializeOwned>(
         &self,
@@ -942,6 +903,7 @@ pub(super) fn percent_encode(s: &str) -> String {
 }
 
 mod actions;
+mod conditional;
 mod error;
 mod flow;
 #[cfg(test)]

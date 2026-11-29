@@ -435,6 +435,7 @@ mod flow_uncertain;
 
 mod events;
 mod events_concurrent;
+mod events_etags;
 mod events_limit;
 mod events_recovery;
 mod github_http;
