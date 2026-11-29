@@ -2,7 +2,7 @@ use conary_core::op::Repo;
 use conary_core::{Policy, log};
 use conary_github::events::Runtime;
 use conary_github::flow::{self, Config, Pass, Pause, Scope, jobs, pause, schema};
-use conary_github::{Api, Tokens, anchor};
+use conary_github::{Api, Etags, Tokens, anchor};
 use std::path::PathBuf;
 
 #[derive(clap::Subcommand)]
@@ -127,7 +127,13 @@ pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
         std::env::var("GH_TOKEN").ok().as_deref(),
         std::env::var("GITHUB_TOKEN").ok().as_deref(),
     )?;
-    let api = Api::new(&args.api, tokens);
+    // A real pass asks on condition from the flow's store under `--data`,
+    // conaryd's; a dry run writes nothing there.
+    let api = if dry_run {
+        Api::new(&args.api, tokens)
+    } else {
+        Api::new(&args.api, tokens).with_etags(Etags::flow(&args.data)?)
+    };
     let needs_ledger =
         config.settings.train || config.evidence.is_some() || args.anchor_repo.is_some();
     let mut anchored = if needs_ledger && !dry_run {
