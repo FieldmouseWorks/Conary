@@ -635,10 +635,13 @@ pub(super) fn checks(
     // A required check a PR landing itself has no run of that may attest it
     // is pending, as the landing gate would find no attested run of it: the
     // PR waits on CI, not on a refusal every pass. One landing through the
-    // train has them asked of its candidate instead.
+    // train has them asked of its candidate instead, and a deferred check is
+    // proven by its own dispatch's record, as the gate takes it, never by a
+    // run read here.
     if lands_itself {
         for name in &settings.required {
-            if !effective.values().any(|r| r.name == *name)
+            if !settings.deferred.checks.contains_key(name)
+                && !effective.values().any(|r| r.name == *name)
                 && !checks.iter().any(|c| c.name == *name)
             {
                 checks.push(Check {
