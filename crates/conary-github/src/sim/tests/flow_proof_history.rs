@@ -546,10 +546,26 @@ fn a_proof_waiting_past_its_cap_is_lost_at_the_cap() {
     assert!(matches!(cut.result, Some(Err(_))), "{cut:?}");
     assert!((cap..=cap + 2).contains(&cut.at), "{cut:?}");
     assert!(stuck.reached_deadline(&cut), "{cut:?}");
-    // Its stall clock runs again from the loss, as a proof's cut at its
-    // deadline does.
+    // It reads as a proof cut at its deadline does, its stall clock
+    // running again from the cut.
     assert_eq!(past.queued, None, "{past:?}");
-    assert!(past.overdue_at.is_some_and(|due| due > cap), "{past:?}");
+    let other = case();
+    seed(&other, &timed(RUN));
+    let mut at = jobs::now();
+    let hung = start(&other, &mut at, 1);
+    let cut_at = other.pass(hung.deadline + 60, false)[0]
+        .next
+        .clone()
+        .unwrap();
+    assert!(hung.path.with_extension("answer").exists(), "{cut_at:?}");
+    assert_eq!(past.stage, cut_at.stage, "{past:?} {cut_at:?}");
+    assert_eq!(past.description, cut_at.description, "{past:?} {cut_at:?}");
+    assert_eq!(past.queued, cut_at.queued, "{past:?} {cut_at:?}");
+    assert_eq!(
+        past.overdue_at.map(|due| due - (cap + 60)),
+        cut_at.overdue_at.map(|due| due - (hung.deadline + 60)),
+        "{past:?} {cut_at:?}"
+    );
 
     t = cap + 60;
     let retry = start(&c, &mut t, 2);
