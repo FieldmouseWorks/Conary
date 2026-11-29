@@ -41,9 +41,9 @@ fn uncertain_unattested_negative() -> Case {
     c.hub.put_checks(
         &head(3),
         json!([
-            {"id": 701, "name": "check", "status": "completed", "conclusion": "success",
+            {"id": 701, "name": "check", "status": "completed", "app": {"slug": "github-actions"}, "conclusion": "success",
              "check_suite": {"id": SUITE}},
-            {"id": 702, "name": "negative", "status": "completed", "conclusion": "failure",
+            {"id": 702, "name": "negative", "status": "completed", "app": {"slug": "github-actions"}, "conclusion": "failure",
              "check_suite": {"id": SUITE}},
         ]),
     );
@@ -185,13 +185,13 @@ fn second_uncertain_attempt_stops_retrying_and_escalates_without_looping() {
     c.hub.put_checks(
         &head(3),
         json!([
-            {"id": 701, "name": "check", "status": "completed", "conclusion": "success",
+            {"id": 701, "name": "check", "status": "completed", "app": {"slug": "github-actions"}, "conclusion": "success",
              "check_suite": {"id": SUITE}},
-            {"id": 702, "name": "negative", "status": "completed", "conclusion": "failure",
+            {"id": 702, "name": "negative", "status": "completed", "app": {"slug": "github-actions"}, "conclusion": "failure",
              "check_suite": {"id": SUITE}},
-            {"id": check2, "name": "check", "status": "completed", "conclusion": "success",
+            {"id": check2, "name": "check", "status": "completed", "app": {"slug": "github-actions"}, "conclusion": "success",
              "check_suite": {"id": SUITE}},
-            {"id": neg2, "name": "negative", "status": "completed", "conclusion": "failure",
+            {"id": neg2, "name": "negative", "status": "completed", "app": {"slug": "github-actions"}, "conclusion": "failure",
              "check_suite": {"id": SUITE}},
         ]),
     );
@@ -243,13 +243,13 @@ fn external_second_attempt_bounded_by_run_attempt_never_reruns_again() {
     c.hub.put_checks(
         &head(3),
         json!([
-            {"id": 701, "name": "check", "status": "completed", "conclusion": "success",
+            {"id": 701, "name": "check", "status": "completed", "app": {"slug": "github-actions"}, "conclusion": "success",
              "check_suite": {"id": SUITE}},
-            {"id": 702, "name": "negative", "status": "completed", "conclusion": "failure",
+            {"id": 702, "name": "negative", "status": "completed", "app": {"slug": "github-actions"}, "conclusion": "failure",
              "check_suite": {"id": SUITE}},
-            {"id": 703, "name": "check", "status": "completed", "conclusion": "success",
+            {"id": 703, "name": "check", "status": "completed", "app": {"slug": "github-actions"}, "conclusion": "success",
              "check_suite": {"id": SUITE}},
-            {"id": 704, "name": "negative", "status": "completed", "conclusion": "failure",
+            {"id": 704, "name": "negative", "status": "completed", "app": {"slug": "github-actions"}, "conclusion": "failure",
              "check_suite": {"id": SUITE}},
         ]),
     );
@@ -295,9 +295,9 @@ fn single_attempt_attested_repos_are_structurally_prevented_from_partial_rerun_f
     no_evidence.hub.put_checks(
         &head(3),
         json!([
-            {"id": 701, "name": "check", "status": "completed", "conclusion": "success",
+            {"id": 701, "name": "check", "status": "completed", "app": {"slug": "github-actions"}, "conclusion": "success",
              "check_suite": {"id": SUITE}},
-            {"id": 702, "name": "other", "status": "completed", "conclusion": "cancelled",
+            {"id": 702, "name": "other", "status": "completed", "app": {"slug": "github-actions"}, "conclusion": "cancelled",
              "check_suite": {"id": SUITE}},
         ]),
     );
@@ -409,9 +409,9 @@ fn attested_required_gate_error_triggers_one_full_rerun_while_gate_fail_fixes() 
     c.hub.put_checks(
         &head(3),
         json!([
-            {"id": 701, "name": "check", "status": "completed", "conclusion": "failure",
+            {"id": 701, "name": "check", "status": "completed", "app": {"slug": "github-actions"}, "conclusion": "failure",
              "check_suite": {"id": SUITE}},
-            {"id": 702, "name": "negative", "status": "completed", "conclusion": "success",
+            {"id": 702, "name": "negative", "status": "completed", "app": {"slug": "github-actions"}, "conclusion": "success",
              "check_suite": {"id": SUITE}},
         ]),
     );
@@ -436,9 +436,9 @@ fn attested_required_gate_error_triggers_one_full_rerun_while_gate_fail_fixes() 
     c_fail.hub.put_checks(
         &head(3),
         json!([
-            {"id": 701, "name": "check", "status": "completed", "conclusion": "failure",
+            {"id": 701, "name": "check", "status": "completed", "app": {"slug": "github-actions"}, "conclusion": "failure",
              "check_suite": {"id": SUITE}},
-            {"id": 702, "name": "negative", "status": "completed", "conclusion": "success",
+            {"id": 702, "name": "negative", "status": "completed", "app": {"slug": "github-actions"}, "conclusion": "success",
              "check_suite": {"id": SUITE}},
         ]),
     );

@@ -291,10 +291,11 @@ impl Hub {
                 })
                 .map(|c| {
                     id += 1;
+                    // GitHub's rerun is the same App's run, in its suite.
                     json!({
                         "id": id, "name": c["name"], "status": "queued",
                         "conclusion": null, "check_suite": {"id": suite},
-                        "html_url": c["html_url"],
+                        "html_url": c["html_url"], "app": c["app"],
                     })
                 })
                 .collect();

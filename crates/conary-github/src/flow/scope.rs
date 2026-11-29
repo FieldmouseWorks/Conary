@@ -52,7 +52,7 @@ fn validate<G: Write>(
         &f.repo,
         f.number,
         pass.policy,
-        pass.config.settings.clone(),
+        pass.config.settings(),
         &pass.config.trusted_authors,
     )
     .map_err(|e| -> super::persist::Error {

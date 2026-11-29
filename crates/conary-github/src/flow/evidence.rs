@@ -549,6 +549,7 @@ fn observations<G: Write>(github: &G, f: &Facts, head: &str) -> Result<super::ci
         f.classified.docs,
         &snapshot.suites,
         &f.settings,
+        !super::decide::by_train(f),
         &mut reads,
     )
     .map_err(|e| cant(read, e.degradation.why))?;

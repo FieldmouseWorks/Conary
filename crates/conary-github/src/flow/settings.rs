@@ -120,6 +120,13 @@ pub struct Settings {
     /// takes `review-settled` or a `conary/` name, which are the flow's own.
     #[schemars(extend("x-spender" = true))]
     pub proofs: BTreeMap<String, Recipe>,
+    /// The checks `evidence.require` names, as a read of a PR takes them
+    /// from it ([`super::Config::settings`]): a run of one is its word only
+    /// when it may attest it ([`crate::attest::may_attest`]), and a status
+    /// of one is none. Empty with no evidence configured.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub required: Vec<String>,
     /// The producer keys the machine trusts, read from `evidence.producers`
     /// each time the configuration loads ([`super::Config::load`]), as the
     /// seal key files are: never part of the file's own text. A proof's
@@ -248,6 +255,7 @@ impl Default for Settings {
             require_ci: true,
             proofs: BTreeMap::new(),
             producers: Default::default(),
+            required: Vec::new(),
             settle_delay: 300,
             handoff_after: 1800,
             session_handoff_after: 7200,

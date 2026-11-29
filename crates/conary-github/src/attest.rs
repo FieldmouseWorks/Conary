@@ -220,6 +220,22 @@ pub struct Attested {
 /// none, only GitHub's hosted runners count. A commit's CI result that
 /// skipped some checks counts for the ones it ran: its caller asks
 /// [`skipped`] which, and decides what covers the rest.
+/// Whether `run` may be a required check's word on `commit` of `repo`: a
+/// GitHub Actions job, which only CI's attestation proves, or a run whose
+/// service statement holds for it by a producer `producers` trust (none
+/// when the machine's keys don't read). Any other run of a required name,
+/// another App's unsigned one, is no word on it, as a status is none: it
+/// neither passes, fails nor runs the check.
+pub fn may_attest(
+    run: &CheckRun,
+    producers: Option<&service::Producers>,
+    repo: &Repo,
+    commit: &str,
+) -> bool {
+    run.by_actions()
+        || producers.is_some_and(|p| service::signed(run, p, repo, commit, None).is_some())
+}
+
 pub fn attested(
     forge: &dyn Forge,
     source: &dyn Source,

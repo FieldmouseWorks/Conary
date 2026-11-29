@@ -131,7 +131,7 @@ impl Occupancy {
                     repo,
                     *number,
                     pass.policy,
-                    pass.config.settings.clone(),
+                    pass.config.settings(),
                     &pass.config.trusted_authors,
                 );
                 let mut facts = match read {

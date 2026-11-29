@@ -546,7 +546,8 @@ fn unattested(c: &Case, name: &str) {
     c.hub.add_check(
         &head(3),
         json!({"id":id,"name":name,"status":"completed",
-        "conclusion":"success","started_at":"2026-11-01T00:00:00Z"}),
+        "conclusion":"success","started_at":"2026-11-01T00:00:00Z",
+        "app":{"slug":"github-actions"}}),
     );
 }
 

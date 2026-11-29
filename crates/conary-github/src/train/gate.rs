@@ -56,12 +56,44 @@ pub(super) fn gate(
     c: &Candidate,
 ) -> Result<Gate, TrainError> {
     let full = c.repo.to_string();
-    let runs = source.check_runs(&full, c.commit.as_str())?;
-    // Newest first from GitHub; recorded in the order they happened.
+    let required = |name: &str| settings.require.iter().any(|r| r == name);
+    // A required check's pass counts only with its producer's attestation,
+    // asked below. Its failure, or a run still going, is its word only from
+    // a run that may attest it: a GitHub Actions job, or one whose
+    // producer's signed statement holds for the candidate. Another App's
+    // unsigned run can't turn the candidate red or keep it pending.
+    let runs: Vec<_> = source
+        .check_runs(&full, c.commit.as_str())?
+        .into_iter()
+        .filter(|r| {
+            let passed = r.status == "completed"
+                && matches!(
+                    r.conclusion.as_deref(),
+                    Some("success" | "neutral" | "skipped")
+                );
+            !required(&r.name)
+                || passed
+                || crate::attest::may_attest(
+                    r,
+                    Some(&settings.trust.producers),
+                    &c.repo,
+                    c.commit.as_str(),
+                )
+        })
+        .collect();
+    // Newest first from GitHub; recorded in the order they happened. A
+    // status of a required check can attest nothing, so it says nothing of
+    // it, a failure included.
     let statuses: Vec<_> = source
         .statuses(&full, c.commit.as_str())?
         .into_iter()
-        .filter(|s| config.is_check(&s.context))
+        .filter(|s| {
+            config.is_check(&s.context)
+                && !settings
+                    .require
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(&s.context))
+        })
         .collect();
 
     // Each check's latest word. A run gives way only to a rerun of it: a

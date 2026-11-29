@@ -356,7 +356,8 @@ impl Case {
         self.hub.add_check(
             head,
             json!({"id":id,"name":name,"status":"completed",
-            "conclusion":"success","started_at":"2026-11-01T00:00:00Z"}),
+            "conclusion":"success","started_at":"2026-11-01T00:00:00Z",
+            "app":{"slug":"github-actions"}}),
         );
         self.attest_run(head, id, receipt);
         id
