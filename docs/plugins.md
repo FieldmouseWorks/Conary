@@ -353,6 +353,15 @@ JSON, wrong version, missing field, unexpected kind, invalid answer or
 self-grading is a **plugin failure**, returned as an error, never a verdict.
 The deadline covers process execution, not sandbox provisioning.
 
+For a work invocation where the caller tracks machine-slot queuing (as flow
+workers do), the runner sets `CONARY_PLUGIN_WAITING` (`WAITING_ENV`) to a
+marker file path; `describe` never receives it. A plugin that queues for a
+machine slot creates that file while waiting and removes it once it runs.
+While the file exists, the runner pauses the active deadline clock and
+accumulates the wait time without changing the wire contract; cancellation
+and stdout size checks still run on every poll, and the runner removes any
+leftover marker when the invocation ends.
+
 The runner does not create a sandbox, constrain stderr, isolate descendants
 or verify signatures. The deployment must provide the plugin's own sandbox
 and resource limits. In particular, don't run an engine without its sandbox.

@@ -542,6 +542,7 @@ fn repository_pause_cancels_workers_after_the_pr_leaves_open() {
         let answer = completed.path.with_extension("answer");
         let bytes = serde_json::to_vec(&crate::flow::jobs::Completion {
             at: now,
+            waited: 0,
             result: Some(Ok(conary_core::plugin::Response {
                 contract: conary_core::plugin::CONTRACT.into(),
                 by: conary_core::plugin::Identity {

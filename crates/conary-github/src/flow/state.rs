@@ -254,9 +254,14 @@ pub fn next(f: &Facts, memory: &Memory, now: u64) -> (Next, Memory) {
         let lost = description == super::decide::LOST;
         let uncertain_escalated = super::uncertain::escalated(f, &m, stage, &step);
         let failing = m.strikes.values().any(|n| *n >= 3) || stalled || lost || uncertain_escalated;
-        // A wait on CI counts from its runs' start, never their queue.
-        let clock = if stage == Stage::Ci && !failing {
-            super::ci::clock(&f.checks)
+        // A wait on CI counts from its runs' start, never their queue; a live
+        // proof or preparation waiting for a machine slot does the same.
+        let clock = if !failing {
+            match stage {
+                Stage::Ci => super::ci::clock(&f.checks),
+                Stage::Proof => super::proofs::clock(f),
+                _ => super::ci::Clock::Wait,
+            }
         } else {
             super::ci::Clock::Wait
         };

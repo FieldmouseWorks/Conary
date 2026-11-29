@@ -228,6 +228,7 @@ impl Case {
             }
             let completion = flow::jobs::Completion {
                 at: flow::jobs::now(),
+                waited: 0,
                 result: Some(Ok(conary_core::plugin::Response {
                     contract: conary_core::plugin::CONTRACT.into(),
                     by: conary_core::plugin::Identity {

@@ -477,3 +477,97 @@ fn a_saved_judge_invocation_with_an_unknown_reason_never_runs() {
     assert!(error.to_string().contains("unknown variant"), "{error}");
     assert!(!invocation.with_extension("answer").exists());
 }
+
+#[test]
+fn worker_excludes_machine_slot_wait_from_deadline_and_records_waited() {
+    use conary_core::plugin::{Answer, CONTRACT, WAITING_ENV};
+    use conary_github::flow::{Job, JobState, Recipe, Revision};
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("proof-wait-plugin");
+    let head = "2".repeat(40);
+    let tree = "1".repeat(40);
+    let describe = format!(
+        r#"{{"contract":"conary-plugin v1","by":{{"engine":"wait-proof","session":null}},"kind":"describe","versions":["{CONTRACT}"],"kinds":["proof"],"v2_kinds":[],"v4_kinds":[],"models":[],"capabilities":{{"sandbox":"none","network":false,"devices":[],"mcp":false}},"meters":[]}}"#
+    );
+    let proof = format!(
+        r#"{{"contract":"{CONTRACT}","by":{{"engine":"wait-proof","session":null}},"execution":{{"model":null,"effort":null,"context":{{"kind":"fresh"}}}},"kind":"proof","head":"{head}","results":[{{"check":"machine","verdict":"pass","why":"ok"}}]}}"#
+    );
+    // Waits 3.2s for a slot while the active deadline is 2s, then passes.
+    let script = format!(
+        "#!/bin/sh\nreq=$(cat)\ncase \"$req\" in\n  *'\"kind\":\"describe\"'*)\n    printf '%s\\n' '{describe}'\n    exit 0\n    ;;\nesac\ntouch \"${WAITING_ENV}\"\nsleep 3.2\nrm -f \"${WAITING_ENV}\"\nprintf '%s\\n' '{proof}'\n"
+    );
+    let wrote = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"printf %s "$1" > "$0" && chmod 755 "$0""#)
+        .arg(&plugin)
+        .arg(&script)
+        .status()
+        .unwrap();
+    assert!(wrote.success());
+
+    let started = jobs::now();
+    let deadline = started + 2;
+    let path = dir.path().join("3-1.job");
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&jobs::Invocation {
+            executable: plugin,
+            choice: None,
+            task: Task::Proof {
+                repo: "owner/repo".into(),
+                head: head.clone(),
+                tree: tree.clone(),
+                checks: vec!["machine".into()],
+            },
+            deadline,
+            response_bytes: 65_536,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    jobs::worker(&path).unwrap();
+
+    let work = jobs::Work {
+        purpose: jobs::Purpose::Proof,
+        job: Job {
+            id: "3-1".into(),
+            revision: Revision {
+                head,
+                base: "main".into(),
+                description: String::new(),
+            },
+            state: JobState::Running,
+            started,
+            repeated: false,
+        },
+        path: path.clone(),
+        deadline,
+        posted: false,
+        recipes: [("machine".to_string(), Recipe::Run(vec!["check".into()]))].into(),
+        tree: Some(tree),
+        slotless: false,
+        sized: None,
+        handed: vec![],
+        sent: Default::default(),
+    };
+    let completion = jobs::completion(&work, jobs::now()).unwrap();
+    assert!(
+        matches!(
+            &completion.result,
+            Some(Ok(r)) if matches!(r.answer, Answer::Proof { .. })
+        ),
+        "{completion:?}"
+    );
+    assert!(completion.waited >= 3, "{completion:?}");
+    assert!(
+        completion
+            .at
+            .saturating_sub(started)
+            .saturating_sub(completion.waited)
+            <= 1,
+        "{completion:?}"
+    );
+    assert!(!path.with_extension("waiting").exists());
+}

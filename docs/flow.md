@@ -901,7 +901,8 @@ toward no tree.
 
 A proof's deadline is sized from its own history (`flow::durations`). Each
 proof that answers with every check it ran passing is timed, from its start
-to its answer, with the checks and recipes it ran and whether it held a
+to its answer excluding time spent waiting for a machine slot, with the
+checks and recipes it ran and whether it held a
 proof slot. The times' one home is the flow's own records, the repository's
 `durations.json` beside its PRs' records; the ledger keeps none. Only a real
 pass writes it, under the repository's lock, keeping the newest ten runs of
@@ -912,7 +913,16 @@ be, at least fifteen minutes and at most `proof_timeout`. It's
 when one of its checks reached a deadline on the PR as its recipe stands:
 history said too little for it, and a second deadline on its tree is the
 stall above. A preparation's deadline is always `proof_timeout`. Each proof
-keeps the deadline it started with. Timed proofs that don't read are never
+keeps the deadline it started with. Waiting for a machine slot costs nothing:
+while a worker reports it is queued for a machine slot
+(`CONARY_PLUGIN_WAITING`, saved beside its job as `.wait` and recorded on
+its completion), its deadline clock pauses, no deadline wake is booked, and
+Next's `queued` shows since when (`overdue_at` is none); once it runs, its
+effective deadline shifts by the time it waited, and only active time enters
+`durations.json`. If a launched worker exits without answering while `.wait`
+still says it is waiting, its unlocked `.running` lock ends the wait so the
+lost worker still times out; an unreadable `.wait` file fails closed as a
+degraded answer. Timed proofs that don't read are never
 taken as no history: they're the degraded `durations` read, no proof
 starts, and the PR says why, until they read or are removed. Next's `deadline` says the deadline of the proof the
 decision starts, or of the head's running proof: its `seconds` and where

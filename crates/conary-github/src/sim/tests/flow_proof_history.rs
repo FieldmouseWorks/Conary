@@ -60,9 +60,15 @@ fn start(c: &Case, t: &mut u64, n: usize) -> Work {
 /// The proof plugin answers `work` `after` seconds from its start, its
 /// `machine` check with `verdict`.
 fn answer(c: &Case, work: &Work, verdict: Verdict, after: u64) {
+    answer_waited(c, work, verdict, after, 0);
+}
+/// The proof plugin answers `work` `after` seconds from its start, having
+/// spent `waited` of those seconds queued for a machine slot.
+fn answer_waited(c: &Case, work: &Work, verdict: Verdict, after: u64, waited: u64) {
     c.deferred.0.borrow_mut().retain(|p| *p != work.path);
     let completion = Completion {
         at: work.job.started + after,
+        waited,
         result: Some(Ok(plugin::Response {
             contract: plugin::CONTRACT.into(),
             by: plugin::Identity {
@@ -83,6 +89,14 @@ fn answer(c: &Case, work: &Work, verdict: Verdict, after: u64) {
     std::fs::write(
         work.path.with_extension("answer"),
         serde_json::to_vec(&completion).unwrap(),
+    )
+    .unwrap();
+}
+/// Writes `work`'s machine-slot wait file as the worker does on transitions.
+fn set_wait(work: &Work, wait: &jobs::Wait) {
+    std::fs::write(
+        work.path.with_extension("wait"),
+        serde_json::to_vec(wait).unwrap(),
     )
     .unwrap();
 }
@@ -287,4 +301,204 @@ fn durations_that_dont_read_start_no_proof() {
     assert_eq!(dry.description, next.description);
     // Nothing writes over them.
     assert_eq!(std::fs::read(file(&c)).unwrap(), b"{not json");
+}
+
+/// Issue #674: a proof whose worker reports waiting for a machine slot for
+/// longer than its sized deadline, then runs and passes within it, is not
+/// lost and is timed from when it ran. Also covers waiting after initial
+/// evaluation (the 2026-11-29 failure mode).
+#[test]
+fn a_proof_waiting_for_a_machine_slot_is_not_lost_and_is_timed_from_running() {
+    let c = case();
+    seed(&c, &timed(RUN));
+    let mut t = jobs::now();
+    let proof = start(&c, &mut t, 1);
+    let sized = MARGIN * RUN; // 1200s
+    assert_eq!(proof.deadline, proof.job.started + sized);
+
+    // Wait for a machine slot right from start, for 2000s (> 1200s deadline).
+    let slot_wait = 2_000;
+    set_wait(
+        &proof,
+        &jobs::Wait {
+            waited: 0,
+            waiting_since: Some(proof.job.started),
+        },
+    );
+    for at in [
+        proof.deadline,
+        proof.deadline + 500,
+        proof.job.started + slot_wait - 1,
+    ] {
+        for dry in [true, false] {
+            let next = c.pass(at, dry)[0].next.clone().unwrap();
+            assert_eq!(next.stage, Stage::Proof, "{next:?}");
+            assert_eq!(next.step, Step::Wait { until: None }, "{next:?}");
+            assert_eq!(next.wait_until, None, "{next:?}");
+            assert_eq!(next.overdue_at, None, "{next:?}");
+            assert_eq!(next.queued, Some(proof.job.started), "{next:?}");
+            assert!(
+                next.description.contains("waiting for a machine slot"),
+                "{next:?}"
+            );
+        }
+        assert!(!proof.path.with_extension("answer").exists());
+        assert!(!proof.path.with_extension("cancel").exists());
+    }
+
+    // Slot acquired after 2000s: clock resumes with effective deadline +2000s.
+    set_wait(
+        &proof,
+        &jobs::Wait {
+            waited: slot_wait,
+            waiting_since: None,
+        },
+    );
+    let running = c.pass(proof.job.started + slot_wait + 100, false)[0]
+        .next
+        .clone()
+        .unwrap();
+    assert_eq!(running.queued, None, "{running:?}");
+    assert_eq!(
+        running.wait_until,
+        Some(proof.deadline + slot_wait),
+        "{running:?}"
+    );
+    assert!(!proof.path.with_extension("answer").exists());
+
+    // Proof runs for 500s and passes within its 1200s sized deadline.
+    let ran_secs = 500;
+    answer_waited(&c, &proof, Verdict::Pass, slot_wait + ran_secs, slot_wait);
+    t = proof.job.started + slot_wait + ran_secs;
+    c.pass(t, false);
+    let saved: Durations = serde_json::from_slice(&std::fs::read(file(&c)).unwrap()).unwrap();
+    let recorded = saved.runs.iter().find(|r| r.job == proof.job.id).unwrap();
+    assert_eq!(recorded.seconds, ran_secs, "{saved:?}");
+
+    // Second scenario: eval 60s, then wait 2000s for a slot, then build 660s.
+    push(&c, &head(4));
+    let second = start(&c, &mut t, 2);
+    assert_eq!(second.deadline, second.job.started + sized);
+    let eval_secs = 60;
+    let build_secs = 660;
+    set_wait(
+        &second,
+        &jobs::Wait {
+            waited: 0,
+            waiting_since: Some(second.job.started + eval_secs),
+        },
+    );
+    let queued = c.pass(second.deadline + 1_000, false)[0]
+        .next
+        .clone()
+        .unwrap();
+    assert_eq!(queued.queued, Some(second.job.started + eval_secs));
+    assert_eq!(queued.overdue_at, None);
+    assert!(!second.path.with_extension("answer").exists());
+
+    set_wait(
+        &second,
+        &jobs::Wait {
+            waited: slot_wait,
+            waiting_since: None,
+        },
+    );
+    answer_waited(
+        &c,
+        &second,
+        Verdict::Pass,
+        eval_secs + slot_wait + build_secs,
+        slot_wait,
+    );
+    t = second.job.started + eval_secs + slot_wait + build_secs;
+    c.pass(t, false);
+    let saved: Durations = serde_json::from_slice(&std::fs::read(file(&c)).unwrap()).unwrap();
+    let recorded = saved.runs.iter().find(|r| r.job == second.job.id).unwrap();
+    assert_eq!(recorded.seconds, eval_secs + build_secs, "{saved:?}");
+}
+
+/// Waiting for a machine slot pauses the deadline, not disables it: a proof
+/// that hangs once it gets the slot is still cut at its effective deadline
+/// and retried with `proof_timeout`.
+#[test]
+fn a_hung_proof_after_a_machine_slot_wait_is_cut_at_its_effective_deadline() {
+    let c = case();
+    seed(&c, &timed(RUN));
+    let mut t = jobs::now();
+    let hung = start(&c, &mut t, 1);
+    let slot_wait = 2_000;
+    set_wait(
+        &hung,
+        &jobs::Wait {
+            waited: slot_wait,
+            waiting_since: None,
+        },
+    );
+    let effective = hung.deadline + slot_wait;
+    c.pass(effective - 1, false);
+    assert!(!hung.path.with_extension("answer").exists());
+
+    c.pass(effective, false);
+    let cut: Completion =
+        serde_json::from_slice(&std::fs::read(hung.path.with_extension("answer")).unwrap())
+            .unwrap();
+    assert!(matches!(cut.result, Some(Err(_))), "{cut:?}");
+    assert_eq!(cut.at, effective);
+    assert_eq!(cut.waited, slot_wait);
+    assert!(hung.reached_deadline(&cut));
+
+    t = effective + 1;
+    let retry = start(&c, &mut t, 2);
+    assert_eq!(
+        retry.sized,
+        Some(Sized {
+            seconds: TIMEOUT,
+            from: Source::Reached
+        })
+    );
+}
+
+/// If a launched worker process exits while its `.wait` file still claims it
+/// is waiting for a machine slot, the unlocked `.running` file ends the wait
+/// so the lost worker still times out instead of hanging forever.
+#[test]
+fn a_lost_worker_that_exited_while_waiting_still_times_out() {
+    let c = case();
+    seed(&c, &timed(RUN));
+    let mut t = jobs::now();
+    let lost = start(&c, &mut t, 1);
+    set_wait(
+        &lost,
+        &jobs::Wait {
+            waited: 0,
+            waiting_since: Some(lost.job.started),
+        },
+    );
+    // An existing unlocked `.running` file means the launched worker exited.
+    std::fs::write(lost.path.with_extension("running"), b"").unwrap();
+    c.pass(lost.deadline, false);
+    let cut: Completion =
+        serde_json::from_slice(&std::fs::read(lost.path.with_extension("answer")).unwrap())
+            .unwrap();
+    assert!(matches!(cut.result, Some(Err(_))), "{cut:?}");
+    assert_eq!(cut.at, lost.deadline);
+}
+
+/// A corrupt `.wait` file fails closed through the degraded answer path.
+#[test]
+fn an_unreadable_wait_file_is_degraded() {
+    let c = case();
+    seed(&c, &timed(RUN));
+    let mut t = jobs::now();
+    let proof = start(&c, &mut t, 1);
+    std::fs::write(proof.path.with_extension("wait"), b"{not json").unwrap();
+    let next = c.pass(proof.deadline, false)[0].next.clone().unwrap();
+    assert!(
+        next.degraded.iter().any(|d| matches!(
+            &d.what,
+            Degraded::Answer { job, .. } if job == &proof.job.id
+        )),
+        "{next:?}"
+    );
+    assert!(!proof.path.with_extension("answer").exists());
 }

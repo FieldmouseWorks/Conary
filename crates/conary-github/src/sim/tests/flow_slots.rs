@@ -120,6 +120,7 @@ fn a_new_proof_kind_does_not_inherit_an_ended_builds_lost_answer() {
             verdicts: None,
             note_needed: false,
             sized: crate::flow::durations::Sized::configured(10_800),
+            wait: Default::default(),
         });
         assert_eq!(c.pass(800).step, Step::Prove);
         assert!(!c.memory.strikes.contains_key(&Failure::Lost));
@@ -150,6 +151,7 @@ fn pending_verdicts_are_bound_to_their_kind_command_and_attribute() {
             ])),
             note_needed: false,
             sized: crate::flow::durations::Sized::configured(10_800),
+            wait: Default::default(),
         });
         match replacement {
             Some(recipe) => {

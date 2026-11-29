@@ -2,4 +2,4 @@
 //! `conary-plugin` crate.
 mod runner;
 pub use conary_plugin::*;
-pub use runner::{Limits, Plugin};
+pub use runner::{Limits, Plugin, WaitWatch};

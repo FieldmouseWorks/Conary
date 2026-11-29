@@ -1,0 +1,172 @@
+//! A plugin reporting a machine-slot wait via `CONARY_PLUGIN_WAITING` pauses
+//! its deadline clock while waiting, while still honoring cancellation and its
+//! active deadline once running.
+use conary_core::plugin::{
+    Answer, CONTRACT, Context, Limits, Plugin, Task, WAITING_ENV, WaitWatch,
+};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn write_plugin(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    let head = "2".repeat(40);
+    let describe = format!(
+        r#"{{"contract":"conary-plugin v1","by":{{"engine":"wait-test","session":null}},"kind":"describe","versions":["{CONTRACT}"],"kinds":["proof"],"v2_kinds":[],"v4_kinds":[],"models":[],"capabilities":{{"sandbox":"none","network":false,"devices":[],"mcp":false}},"meters":[]}}"#
+    );
+    let proof = format!(
+        r#"{{"contract":"{CONTRACT}","by":{{"engine":"wait-test","session":null}},"execution":{{"model":null,"effort":null,"context":{{"kind":"fresh"}}}},"kind":"proof","head":"{head}","results":[{{"check":"machine","verdict":"pass","why":"ok"}}]}}"#
+    );
+    let script = format!(
+        "#!/bin/sh\nreq=$(cat)\ncase \"$req\" in\n  *'\"kind\":\"describe\"'*)\n    if [ -n \"${{{WAITING_ENV}:-}}\" ]; then exit 9; fi\n    printf '%s\\n' '{describe}'\n    exit 0\n    ;;\nesac\n{body}\nprintf '%s\\n' '{proof}'\n"
+    );
+    // Written by a child so no writable fd is open for a parallel spawn (ETXTBSY).
+    let wrote = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"printf %s "$1" > "$0" && chmod 755 "$0""#)
+        .arg(&path)
+        .arg(&script)
+        .status()
+        .unwrap();
+    assert!(wrote.success());
+    path
+}
+
+fn proof_task() -> Task {
+    Task::Proof {
+        repo: "owner/repo".into(),
+        head: "2".repeat(40),
+        tree: "1".repeat(40),
+        checks: vec!["machine".into()],
+    }
+}
+
+#[test]
+fn a_waiting_plugin_outlives_its_deadline_and_reports_waited_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_path = write_plugin(
+        dir.path(),
+        "wait-pass",
+        &format!(
+            r#": "${{{WAITING_ENV}:?missing}}"
+touch "${WAITING_ENV}"
+sleep 0.6
+rm -f "${WAITING_ENV}"
+sleep 0.05"#
+        ),
+    );
+    let plugin = Plugin::describe(
+        &plugin_path,
+        Limits {
+            deadline: Duration::from_secs(5),
+            response_bytes: 65_536,
+        },
+    )
+    .unwrap()
+    .with_deadline(Duration::from_millis(300));
+    let marker = dir.path().join("job.waiting");
+    let mut events = Vec::new();
+    let mut on_change = |waiting: bool, waited: Duration| events.push((waiting, waited));
+    let mut watch = WaitWatch {
+        marker: &marker,
+        on_change: &mut on_change,
+    };
+    let response = plugin
+        .call_watched(proof_task(), None, Context::Fresh, None, Some(&mut watch))
+        .expect("waiting longer than the active deadline must not time out");
+    assert!(matches!(response.answer, Answer::Proof { .. }));
+    assert!(!marker.exists(), "wait marker must be removed on exit");
+    assert!(
+        events.iter().any(|(w, _)| *w),
+        "expected waiting transition: {events:?}"
+    );
+    let (final_waiting, final_waited) = events.last().copied().unwrap();
+    assert!(!final_waiting, "{events:?}");
+    assert!(
+        final_waited >= Duration::from_millis(450),
+        "expected >=450ms waited, got {final_waited:?}"
+    );
+}
+
+#[test]
+fn a_plugin_past_its_active_deadline_after_waiting_still_times_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_path = write_plugin(
+        dir.path(),
+        "wait-hang",
+        &format!(
+            r#"touch "${WAITING_ENV}"
+sleep 0.4
+rm -f "${WAITING_ENV}"
+sleep 1.0"#
+        ),
+    );
+    let plugin = Plugin::describe(
+        &plugin_path,
+        Limits {
+            deadline: Duration::from_secs(5),
+            response_bytes: 65_536,
+        },
+    )
+    .unwrap()
+    .with_deadline(Duration::from_millis(250));
+    let marker = dir.path().join("job.waiting");
+    let mut final_state = None;
+    let mut on_change = |waiting: bool, waited: Duration| final_state = Some((waiting, waited));
+    let mut watch = WaitWatch {
+        marker: &marker,
+        on_change: &mut on_change,
+    };
+    let err = plugin
+        .call_watched(proof_task(), None, Context::Fresh, None, Some(&mut watch))
+        .unwrap_err();
+    assert!(err.0.contains("exceeded deadline"), "{err}");
+    assert!(!marker.exists());
+    let (waiting, waited) = final_state.expect("wait transitions observed");
+    assert!(!waiting);
+    assert!(waited >= Duration::from_millis(300), "{waited:?}");
+}
+
+#[test]
+fn cancelling_a_waiting_plugin_ends_it_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = dir.path().join("job.cancel");
+    let plugin_path = write_plugin(
+        dir.path(),
+        "wait-cancel",
+        &format!(
+            r#"touch "${WAITING_ENV}"
+touch '{}'
+sleep 5"#,
+            cancel.display()
+        ),
+    );
+    let plugin = Plugin::describe(
+        &plugin_path,
+        Limits {
+            deadline: Duration::from_secs(5),
+            response_bytes: 65_536,
+        },
+    )
+    .unwrap()
+    .with_deadline(Duration::from_secs(10));
+    let marker = dir.path().join("job.waiting");
+    let mut on_change = |_: bool, _: Duration| {};
+    let mut watch = WaitWatch {
+        marker: &marker,
+        on_change: &mut on_change,
+    };
+    let started = Instant::now();
+    let err = plugin
+        .call_watched(
+            proof_task(),
+            None,
+            Context::Fresh,
+            Some(&cancel),
+            Some(&mut watch),
+        )
+        .unwrap_err();
+    assert!(err.0.contains("cancelled"), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(!marker.exists());
+}

@@ -81,19 +81,41 @@ pub struct Attempt {
     pub acknowledged: bool,
 }
 impl Work {
+    /// This work's deadline once time spent waiting for a machine slot is
+    /// excluded.
+    pub fn effective_deadline(&self, completion: &Completion) -> u64 {
+        self.deadline.saturating_add(completion.waited)
+    }
+
     /// Whether this work's invocation reached its deadline: it ended
     /// without an answer by then, whether the worker said so, the plugin
     /// ran out its time, or the worker was lost and the pass said so for it
     /// ([`completion`]). Read from the completion alone, so a dry run
     /// that writes nothing tells it the same.
     pub fn reached_deadline(&self, completion: &Completion) -> bool {
-        matches!(completion.result, Some(Err(_))) && completion.at >= self.deadline
+        matches!(completion.result, Some(Err(_)))
+            && completion.at >= self.effective_deadline(completion)
     }
 }
 impl Sent {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+}
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+/// Time a worker spent waiting for a machine slot, saved beside its job
+/// (`<job>.wait`) while any wait occurs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wait {
+    /// Seconds spent waiting for a machine slot in completed waits.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub waited: u64,
+    /// When the current wait for a machine slot began, if waiting now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_since: Option<u64>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Invocation {
@@ -107,6 +129,9 @@ pub struct Invocation {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Completion {
     pub at: u64,
+    /// Seconds the worker spent waiting for a machine slot before answering.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub waited: u64,
     pub result: Option<std::result::Result<plugin::Response, String>>,
 }
 pub fn now() -> u64 {
@@ -116,6 +141,18 @@ pub fn now() -> u64 {
         .as_secs()
 }
 
+fn waited_secs(total: Duration, at: u64, deadline: u64, ok: bool) -> u64 {
+    let secs = total.as_secs();
+    if !ok || total.is_zero() {
+        return secs;
+    }
+    // A passing run stayed inside its active deadline, so any overrun past
+    // `deadline + secs` is at most one second of fractional wait rounding
+    // across Unix-second boundaries.
+    let ceil = secs.saturating_add(u64::from(total.subsec_nanos() > 0));
+    secs.max(at.saturating_sub(deadline)).min(ceil)
+}
+
 /// Workers lock their own invocation: duplicate launches never run it twice.
 pub fn worker(path: &Path) -> Result<()> {
     let _lock = persist::LocalLock::take(&path.with_extension("lock"))?;
@@ -123,6 +160,9 @@ pub fn worker(path: &Path) -> Result<()> {
         return Ok(());
     }
     let invocation: Invocation = serde_json::from_slice(&std::fs::read(path)?)?;
+    let wait_file = path.with_extension("wait");
+    let marker = path.with_extension("waiting");
+    let mut total_waited = Duration::ZERO;
     let result = (|| {
         let remaining = invocation.deadline.saturating_sub(now());
         if remaining == 0 {
@@ -144,19 +184,36 @@ pub fn worker(path: &Path) -> Result<()> {
         }
         // Describe and call share an absolute deadline.
         let plugin = plugin.with_deadline(Duration::from_secs(remaining));
+        let mut on_change = |waiting: bool, waited: Duration| {
+            total_waited = waited;
+            let state = Wait {
+                waited: waited.as_secs(),
+                waiting_since: waiting.then(now),
+            };
+            let _ = persist::save(&wait_file, &state);
+        };
+        let mut watch = plugin::WaitWatch {
+            marker: &marker,
+            on_change: &mut on_change,
+        };
         plugin
-            .call_with(
+            .call_watched(
                 invocation.task,
                 invocation.choice,
                 plugin::Context::Fresh,
                 Some(&path.with_extension("cancel")),
+                Some(&mut watch),
             )
             .map_err(|e| e.to_string())
     })();
+    let at = now();
+    let waited = waited_secs(total_waited, at, invocation.deadline, result.is_ok());
+    let _ = std::fs::remove_file(&marker);
     persist::save_once(
         &path.with_extension("answer"),
         &Completion {
-            at: now(),
+            at,
+            waited,
             result: Some(result),
         },
     )
@@ -263,10 +320,52 @@ impl std::error::Error for Unreadable {
         Some(&*self.0)
     }
 }
+/// Whether a launched worker process is still alive: `false` only when its
+/// `.running` lock file exists and is unlocked, meaning the worker exited.
+fn worker_alive(path: &Path) -> bool {
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.with_extension("running"))
+    else {
+        return true;
+    };
+    match file.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(_) => true,
+    }
+}
+fn read_wait(path: &Path, alive: bool) -> std::result::Result<Wait, Unreadable> {
+    let mut wait: Wait = persist::load(&path.with_extension("wait")).map_err(Unreadable)?;
+    if !alive {
+        wait.waiting_since = None;
+    }
+    Ok(wait)
+}
+/// The worker's current machine-slot wait state, ignoring an open wait if a
+/// launched worker process has already exited.
+pub(crate) fn wait(work: &Work) -> std::result::Result<Wait, Unreadable> {
+    read_wait(&work.path, worker_alive(&work.path))
+}
+/// This work's deadline for waking a flow pass, or `None` while the worker is
+/// waiting for a machine slot.
+pub(crate) fn wake_deadline(work: &Work) -> Option<u64> {
+    let wait = wait(work).unwrap_or_default();
+    wait.waiting_since
+        .is_none()
+        .then(|| work.deadline.saturating_add(wait.waited))
+}
 /// The worker's answer, read only with its stop marker: what became of it
 /// is both.
 fn collect(work: &Work, now: u64, mutate: bool) -> Result<Completion> {
     stopped(work)?;
+    // Check liveness before reading `.answer` so a worker that writes its
+    // answer and exits right after can never look dead without one.
+    let alive = worker_alive(&work.path);
     let answer: Completion =
         persist::load(&work.path.with_extension("answer")).map_err(Unreadable)?;
     // The runner refuses an answer to another kind of work, so one here is
@@ -277,9 +376,29 @@ fn collect(work: &Work, now: u64, mutate: bool) -> Result<Completion> {
         let unparsed = super::degraded::Unparsed("it answers another kind of work");
         return Err(Unreadable(Box::new(unparsed)).into());
     }
-    if (answer.result.is_none() && now >= work.deadline) || answer.at > work.deadline {
+    if answer.result.is_some() {
+        let deadline = work.effective_deadline(&answer);
+        if answer.at > deadline {
+            let timed_out = Completion {
+                at: deadline,
+                waited: answer.waited,
+                result: Some(Err("plugin exceeded deadline or worker was lost".into())),
+            };
+            if mutate {
+                mark(work, DEADLINE)?;
+                persist::save_once(&work.path.with_extension("answer"), &timed_out)?;
+            }
+            return Ok(timed_out);
+        }
+        return Ok(answer);
+    }
+    let wait = read_wait(&work.path, alive)?;
+    let deadline = work.deadline.saturating_add(wait.waited);
+    let clock = wait.waiting_since.map_or(now, |since| since.min(now));
+    if clock >= deadline {
         let timed_out = Completion {
-            at: work.deadline,
+            at: deadline,
+            waited: wait.waited,
             result: Some(Err("plugin exceeded deadline or worker was lost".into())),
         };
         if mutate {
