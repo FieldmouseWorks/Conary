@@ -100,6 +100,7 @@ impl Pass<'_> {
     ) -> Result<Vec<Report>> {
         self.config.settings.validate_stage_labels()?;
         self.config.settings.validate_red_fix_branch()?;
+        self.config.settings.validate_proof_names()?;
         self.config.settings.review_adapter.validate()?;
         self.config.settings.deferred.validate(
             &self.config.settings,
