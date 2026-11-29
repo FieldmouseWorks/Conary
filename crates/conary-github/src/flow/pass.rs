@@ -62,11 +62,25 @@ fn kinds(schema: &mut schemars::Schema) {
 }
 impl Config {
     /// The one loader of a flow configuration file, for every reader of it:
-    /// its seal keys given as files are read here, at each load.
+    /// what it names as files is read here, at each load ([`Self::read_files`]).
     pub fn load(path: &Path) -> Result<Self> {
         let mut config: Self = super::schema::load(&std::fs::read(path)?)?.0;
-        config.settings.read_key_files()?;
+        config.read_files()?;
         Ok(config)
+    }
+    /// Reads what the configuration names as files into what they hold:
+    /// its seal keys, and its producer keys into [`Settings::producers`],
+    /// so every reader in a pass trusts the same producers. A seal key file
+    /// that doesn't read refuses the configuration, as every PR's verdicts
+    /// are read with it. A producer keys file that doesn't read is kept as
+    /// why ([`super::ProducerKeys::Unread`]): it stops only what needs it.
+    pub(crate) fn read_files(&mut self) -> Result<()> {
+        self.settings.read_key_files()?;
+        self.settings.producers = match self.evidence.as_ref().and_then(|e| e.producers.as_ref()) {
+            Some(path) => super::ProducerKeys::read(path),
+            None => Default::default(),
+        };
+        Ok(())
     }
 }
 #[derive(Debug, Serialize)]
@@ -102,6 +116,11 @@ impl Pass<'_> {
         self.config.settings.validate_red_fix_branch()?;
         self.config.settings.validate_proof_names()?;
         self.config.settings.review_adapter.validate()?;
+        // Said once a pass, so the journal shows it: each PR that needs the
+        // keys waits on it, named ([`super::evidence::unread_keys`]).
+        if let Err(why) = self.config.settings.producers.keys() {
+            eprintln!("flow: {repo}: producer keys don't read: {why}");
+        }
         self.config.settings.deferred.validate(
             &self.config.settings,
             self.config.evidence.as_ref().map(|e| e.negative.as_str()),
@@ -367,6 +386,10 @@ impl Pass<'_> {
                 }
                 halt(github)?;
                 let hydrated = super::observe::hydrate(&mut facts, &record, self.now, self.dry_run);
+                facts.unreadable.extend(super::evidence::unread_keys(
+                    &facts,
+                    self.config.evidence.as_ref(),
+                ));
                 // What half-worked reading its answers, when occupancy read
                 // them and when this decision did: recorded even when the
                 // read failed otherwise.

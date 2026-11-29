@@ -285,9 +285,14 @@ in `evidence.require`, every spelling of each configured proof among the
 head's checks, and the negative. Each needs a [CI attestation](ci-attestation.md) from that
 signer on its default branch, or a [service attestation](service-attestation.md)
 from a producer key trusted for that check. A proof's state on the head is
-its check runs alone: a commit status of a proof's name, whatever it says
-and whoever posted it, neither passes, fails nor runs it: with no run of
-its own, the proof reads pending and is prepared and run. So no proof may
+what its producer signs alone: a run of its name whose
+[service statement](service-attestation.md) holds for the head, the check
+and the proof's definition is the pass or failure it signs. Any other run
+of that name (unsigned, in progress, cancelled, by another App) and any
+commit status of it, whatever it says and whoever posted it, neither
+passes, fails nor runs it: with no signed run, the proof reads pending and
+is prepared and run. With no producer trusted, no proof reads green, and
+nothing that needs one lands. So no proof may
 take a context the flow keeps for its own word, `review-settled` or a
 `conary/` name: a configuration that names one is refused. A docs-only PR
 needs no proofs,

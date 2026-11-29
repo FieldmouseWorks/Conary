@@ -204,46 +204,18 @@ pub(super) fn check(
     subject: Subject,
     run: &CheckRun,
 ) -> Result<Attested, String> {
-    if text.len() as u64 > MOST {
-        return Err(format!("its service statement is past {MOST} bytes"));
-    }
-    let (statement, key, signature) = split(text)?;
-    let s = verified(statement, key, signature, producers)?;
-    if s.check != run.name {
-        return Err(format!(
-            "its statement is about check {:?}, not {:?}",
-            s.check, run.name
-        ));
-    }
-    if !s.repository.eq_ignore_ascii_case(&repo.to_string()) {
-        return Err(format!("its statement is {}'s", s.repository));
-    }
-    if !is_digest(&s.log.sha256) {
-        return Err("its statement names no log's SHA-256".into());
-    }
+    let (statement, key, signature, s) = read(text, producers, repo, run)?;
     let result = match subject {
         Subject::Commit {
             commit,
             tree,
             definition,
         } => {
-            if s.revision.base.is_some() || s.revision.head != commit {
-                return Err(format!(
-                    "its statement is about {}, not {commit}",
-                    about(&s.revision)
-                ));
-            }
+            of_commit(&s, commit, definition)?;
             if s.tree.as_deref() != Some(tree) {
                 return Err(format!(
                     "it ran on tree {}, not {tree}",
                     s.tree.as_deref().unwrap_or("none")
-                ));
-            }
-            if s.definition.as_deref() != definition {
-                return Err(format!(
-                    "it ran the check as defined by {}, and the machine defines it by {}",
-                    s.definition.as_deref().unwrap_or("nothing"),
-                    definition.unwrap_or("nothing")
                 ));
             }
             pass_result(&s.result, run)?
@@ -293,6 +265,80 @@ pub(super) fn check(
         log: Some(s.log.sha256),
         error: None,
     })
+}
+
+/// What a check run says of `commit` of `repo`, as the CI reader reads a
+/// proof's state: the result its service statement signs, `pass` or
+/// `fail`, by a producer `producers` trust for its check, which is the
+/// run's, for exactly `commit` and `definition`, with a conclusion that
+/// says the same. None for a run whose output carries no statement, or one
+/// that doesn't hold: it says nothing of the proof. A producer signs its
+/// failures as its passes (`docs/service-attestation.md`). The tree, and
+/// admission's rule that only a pass counts, are [`check`]'s, for the
+/// landing gate.
+pub fn signed(
+    run: &CheckRun,
+    producers: &Producers,
+    repo: &Repo,
+    commit: &str,
+    definition: Option<&str>,
+) -> Option<Outcome> {
+    let (_, _, _, s) = read(carried(run)?, producers, repo, run).ok()?;
+    of_commit(&s, commit, definition).ok()?;
+    match (s.result.as_str(), run.conclusion.as_deref()) {
+        ("pass", Some("success")) => Some(Outcome::Pass),
+        ("fail", Some("failure")) => Some(Outcome::Fail),
+        _ => None,
+    }
+}
+
+/// A check run's statement, verified as far as every use asks: signed
+/// with a key `producers` trust, by the producer it names, for the check
+/// it attests, which is `run`'s; about `repo`; naming its log's hash. Its
+/// bytes, key, signature and what it says.
+fn read<'t>(
+    text: &'t str,
+    producers: &Producers,
+    repo: &Repo,
+    run: &CheckRun,
+) -> Result<(&'t str, &'t str, &'t str, Statement), String> {
+    if text.len() as u64 > MOST {
+        return Err(format!("its service statement is past {MOST} bytes"));
+    }
+    let (statement, key, signature) = split(text)?;
+    let s = verified(statement, key, signature, producers)?;
+    if s.check != run.name {
+        return Err(format!(
+            "its statement is about check {:?}, not {:?}",
+            s.check, run.name
+        ));
+    }
+    if !s.repository.eq_ignore_ascii_case(&repo.to_string()) {
+        return Err(format!("its statement is {}'s", s.repository));
+    }
+    if !is_digest(&s.log.sha256) {
+        return Err("its statement names no log's SHA-256".into());
+    }
+    Ok((statement, key, signature, s))
+}
+
+/// Whether statement `s` is a commit result for `commit`, of the check as
+/// `definition` defines it.
+fn of_commit(s: &Statement, commit: &str, definition: Option<&str>) -> Result<(), String> {
+    if s.revision.base.is_some() || s.revision.head != commit {
+        return Err(format!(
+            "its statement is about {}, not {commit}",
+            about(&s.revision)
+        ));
+    }
+    if s.definition.as_deref() != definition {
+        return Err(format!(
+            "it ran the check as defined by {}, and the machine defines it by {}",
+            s.definition.as_deref().unwrap_or("nothing"),
+            definition.unwrap_or("nothing")
+        ));
+    }
+    Ok(())
 }
 
 /// Whether a kept service attestation still counts: its signature verifies

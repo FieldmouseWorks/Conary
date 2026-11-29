@@ -5,7 +5,6 @@
 //! refuses permission when it changed since.
 use super::persist::Result;
 use super::*;
-use crate::attest::service::Producers;
 use crate::attest::{Signer, Subject, Trust, attested, skipped};
 use conary_core::op::Outcome;
 use serde::{Deserialize, Serialize};
@@ -31,26 +30,44 @@ pub struct Evidence {
     #[schemars(extend("x-spender" = false))]
     pub negative: String,
     /// The machine's producer keys file (`docs/service-attestation.md`):
-    /// the services whose signed results count. None trusts no service.
+    /// the services whose signed results count, read each time the
+    /// configuration loads. None trusts no service; one named that doesn't
+    /// read is refused with the configuration.
     #[serde(default)]
     #[schemars(extend("x-spender" = false))]
     pub producers: Option<std::path::PathBuf>,
 }
 impl Evidence {
-    /// Whose attestations count, read from the machine's configuration.
-    /// A producer keys file that's named and doesn't read fails closed.
-    pub(crate) fn trust(&self) -> Result<Trust> {
+    /// Whose attestations count: the CI signer this names, and `producers`,
+    /// the keys its `producers` file held when the configuration loaded
+    /// ([`Settings::producers`]), so the landing gate and the CI reader
+    /// trust the same ones. Keys that didn't read fail closed.
+    pub(crate) fn trust(&self, producers: &super::ProducerKeys) -> Result<Trust> {
         Ok(Trust {
             signer: self.signer.parse::<Signer>()?,
             fresh: self.fresh.clone(),
-            producers: match &self.producers {
-                Some(path) => Producers::load(path)?,
-                None => Producers::default(),
-            },
+            producers: producers
+                .keys()
+                .map_err(|why| format!("producer keys don't read: {why}"))?
+                .clone(),
         })
     }
-    pub(crate) fn negatives(&self) -> Result<crate::train::Negatives> {
-        self.negatives_under(self.trust()?)
+    /// Whose attestations count for what only CI's attestation can prove,
+    /// a deferred check ([`super::deferred`]): the CI signer, and no
+    /// producer, as no service statement is counted there. So a producer
+    /// keys file that doesn't read keeps nothing of it from being read.
+    pub(crate) fn ci_trust(&self) -> Result<Trust> {
+        Ok(Trust {
+            signer: self.signer.parse::<Signer>()?,
+            fresh: self.fresh.clone(),
+            producers: Default::default(),
+        })
+    }
+    pub(crate) fn negatives(
+        &self,
+        producers: &super::ProducerKeys,
+    ) -> Result<crate::train::Negatives> {
+        self.negatives_under(self.trust(producers)?)
     }
     fn negatives_under(&self, trust: Trust) -> Result<crate::train::Negatives> {
         if self.negative.trim().is_empty() {
@@ -61,6 +78,27 @@ impl Evidence {
             trust,
         })
     }
+}
+/// What a PR whose decision needs a producer's word waits on when the
+/// machine's producer keys don't read: its proofs' state (`settings.proofs`)
+/// or its required evidence (`evidence.require`) can't be told, so it's
+/// none of them, never a pending proof to start. Named for the first check
+/// that needs them, with why the keys don't read. A PR that needs none, or
+/// keys that read, waits on nothing here.
+pub(super) fn unread_keys(f: &Facts, evidence: Option<&Evidence>) -> Option<super::Degradation> {
+    let why = f.settings.producers.keys().err()?;
+    let check = f
+        .settings
+        .proofs
+        .keys()
+        .chain(evidence.into_iter().flat_map(|e| &e.require))
+        .next()?;
+    Some(super::Degradation::new(
+        super::Degraded::Lookup {
+            check: check.clone(),
+        },
+        format!("producer keys don't read: {why}"),
+    ))
 }
 pub fn judgment_receipt(
     revision: &Revision,
@@ -219,7 +257,7 @@ pub(crate) fn authorize<G: Write>(
     {
         return Err("proof check name collides with producer receipt or negative evidence".into());
     }
-    let trust = evidence.trust()?;
+    let trust = evidence.trust(&f.settings.producers)?;
     // Every check on the head must be green (`observations` holds that), but
     // producer attestation is asked only of what the machine names as
     // evidence: its required checks (unless the train asks them of its

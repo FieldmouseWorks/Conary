@@ -511,23 +511,109 @@ fn proofs_are_case_insensitive_and_not_run_again_after_success() {
     // prs.py / handle.py: proof names use GitHub's case-insensitive names.
     let s = Scenario::new();
     let gate = Run::whole(1, "main", "success");
-    let f = s.read(
-        &[gate.clone(), produced("AGENTS", Some("success"))],
-        &["agents"],
-    );
+    let read = |run: Run| s.read_settings(&[gate.clone(), run], trusting(&["agents"]));
+    let f = read(produced("AGENTS", Some("success")));
     assert_eq!(f.proof, Proof::Passed);
     assert_eq!(next(&f, &s.memory, 4000).0.step, Step::Merge);
-    let f = s.read(&[gate.clone(), produced("agents", None)], &["agents"]);
+    let f = read(produced("agents", None));
     assert_eq!(f.proof, Proof::Needed);
     assert!(super::flow_ci_case::at_proof(&next(&f, &s.memory, 4000).0));
-    let f = s.read(&[gate, produced("Agents", Some("failure"))], &["agents"]);
+    // The producer signs a failure as it signs a pass: red, and handed on.
+    let f = read(produced("Agents", Some("failure")));
     assert_eq!(f.proof, Proof::Failed);
     assert_eq!(next(&f, &s.memory, 4000).0.step, Step::HandFix(Kind::Red));
 }
 
+#[test]
+fn a_run_of_a_proofs_name_is_its_state_only_when_its_producer_signed_it() {
+    // Signed by a trusted producer for this head, repository and check,
+    // as the machine defines the proof: the proof's state. Anything else of
+    // its name says nothing, whatever it concluded, and the proof is run.
+    let s = Scenario::new();
+    let gate = Run::whole(1, "main", "success");
+    let read = |run: Run| s.read_settings(&[gate.clone(), run], trusting(&["agents"]));
+    let other = "4".repeat(40);
+    let unsigned = |conclusion: &str| {
+        let mut run = produced("agents", Some(conclusion));
+        run.checks[0]["output"] = json!({"text": null});
+        run
+    };
+    for (why, run) in [
+        ("an unsigned failure", unsigned("failure")),
+        ("an unsigned success", unsigned("success")),
+        (
+            "signed for another head",
+            signed_run("agents", Some("success"), |st| {
+                st.revision.head = other.clone()
+            }),
+        ),
+        (
+            "signed for another repository",
+            signed_run("agents", Some("failure"), |st| {
+                st.repository = "o/other".into()
+            }),
+        ),
+        (
+            "signed for another check",
+            signed_run("agents", Some("success"), |st| st.check = "other".into()),
+        ),
+        (
+            "signed for another definition",
+            signed_run("agents", Some("failure"), |st| st.definition = None),
+        ),
+        ("still running", produced("agents", None)),
+    ] {
+        let f = read(run);
+        assert_eq!(f.proof, Proof::Needed, "{why}");
+        assert!(
+            super::flow_ci_case::at_proof(&next(&f, &s.memory, 4000).0),
+            "{why}"
+        );
+    }
+    // Nobody trusted: even the producer's signed pass says nothing.
+    let f = s.read_settings(&[gate, produced("agents", Some("success"))], trusting(&[]));
+    assert_eq!(f.proof, Proof::Needed);
+}
+
+/// The scenarios' settings with the proof `agents`, as [`Scenario::read`]
+/// configures it, and the test producer trusted for each of `checks` in
+/// every spelling these tests post: none, when `checks` is empty.
+fn trusting(checks: &[&str]) -> Settings {
+    let spellings: Vec<String> = checks
+        .iter()
+        .flat_map(|c| [c.to_string(), c.to_uppercase(), "Agents".into()])
+        .collect();
+    let spellings: Vec<&str> = spellings.iter().map(String::as_str).collect();
+    Settings {
+        proofs: [("agents".into(), recipe())].into(),
+        producers: if spellings.is_empty() {
+            Default::default()
+        } else {
+            ProducerKeys::Read(crate::attest::testing::producers(&spellings))
+        },
+        ..crate::sim::settings()
+    }
+}
+
+/// The recipe [`Scenario::read`] gives each proof.
+fn recipe() -> Recipe {
+    Recipe::Job("run proof".into())
+}
+
 /// A proof's producer, a service's App, answering in a suite of its own:
-/// `name` completed with `conclusion`, or still running without one.
+/// `name` completed with `conclusion` and its signed statement of it, or
+/// still running without one.
 fn produced(name: &str, conclusion: Option<&str>) -> Run {
+    signed_run(name, conclusion, |_| {})
+}
+
+/// [`produced`], its statement changed by `change` before it's signed.
+fn signed_run(
+    name: &str,
+    conclusion: Option<&str>,
+    change: impl FnOnce(&mut crate::attest::service::Statement),
+) -> Run {
+    use crate::attest::{service, testing};
     let mut run = Run::new(2, &[]).no_workflow();
     run.metadata.app = "producer".into();
     let status = if conclusion.is_some() {
@@ -535,9 +621,17 @@ fn produced(name: &str, conclusion: Option<&str>) -> Run {
     } else {
         "in_progress"
     };
+    let text = conclusion.map(|c| {
+        let mut st =
+            testing::service_statement(REMI, &head(3), &"7".repeat(40), name, &"0".repeat(64));
+        st.definition = Some(recipe_digest(&recipe()));
+        st.result = if c == "success" { "pass" } else { "fail" }.into();
+        change(&mut st);
+        service::sign(&st, &testing::producer_key())
+    });
     run.checks
         .push(json!({"id": 201, "name": name, "status": status,
-        "conclusion": conclusion, "check_suite": {"id": 2}}));
+        "conclusion": conclusion, "check_suite": {"id": 2}, "output": {"text": text}}));
     run
 }
 

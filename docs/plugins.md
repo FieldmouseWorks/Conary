@@ -81,7 +81,12 @@ response has `contract`, `by`, `kind`, and the listed answer fields.
 A field marked v4 is sent only in a v4 request (see Versions). `pr` names the
 PR the work is for: the fix pushes to its branch, and the judge seals its
 verdict to it. A proof's `head` is the commit whose tree is `tree`: the
-commit a proof producer signs and posts its check run on.
+commit a proof producer signs and posts its check run on. It signs the
+result it posts, a failure as a pass, in the run's output
+([service-attestation.md](service-attestation.md)): the flow reads a
+proof's state only from a run whose statement holds, so an unsigned run of
+a proof's name, a failed one included, is no result of the proof, and the
+flow runs it.
 
 `author` has the same shape as `by`: engine and optional session, supplied by
 Conary from the head's authorship. `against` is a string describing the

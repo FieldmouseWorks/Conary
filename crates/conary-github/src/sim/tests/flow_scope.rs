@@ -195,7 +195,7 @@ fn failed_proofs_get_their_own_fix_after_the_findings_job_ends() {
                 .edit_pull(REMI, 3, |p| p["head"]["ref"] = json!("dependabot/pkg-2"));
             c.hub.refresh_flow(REMI, 3);
         }
-        c.hub.produce(&c.scope().head, "proof", Some("failure"));
+        c.produce("proof", Some("failure"));
         c.jobs.insert(
             Kind::Findings,
             Job {

@@ -185,7 +185,7 @@ fn a_first_targeted_kick_prepares_without_waiting_on_unvisited_prs() {
 
 #[test]
 fn targeted_kicks_do_not_reserve_slots_for_a_stale_queued_decision() {
-    let c = two(1);
+    let mut c = two(1);
     let now = crate::flow::jobs::now();
     prepared(&c, now, true);
     let data = Data::open(c.dir.path(), &REPO.parse().unwrap()).unwrap();
@@ -194,7 +194,7 @@ fn targeted_kicks_do_not_reserve_slots_for_a_stale_queued_decision() {
     assert_eq!(record.decision.as_ref().unwrap().step, Step::Prove);
     data.save(3, &record).unwrap();
     drop(data);
-    c.hub.produce(&head(3), "machine", Some("success"));
+    c.produce(&head(3), "machine", Some("success"));
     let report = kick(&c, 5, true, now + 2);
     assert_eq!(step(&report, 0).1, Step::Prove);
 }

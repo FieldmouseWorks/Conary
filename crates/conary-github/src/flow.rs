@@ -35,6 +35,7 @@ mod review;
 #[cfg(test)]
 pub(crate) use review::QUIET;
 pub(crate) mod reviews;
+mod settings;
 mod train;
 mod types;
 pub use train::{Candidate, Seat, TrainState};
@@ -43,6 +44,7 @@ pub use ci::{Suite, Workflow};
 pub use markers::SealKey;
 pub use read::{BaseObservation, Read, Snapshot, read};
 pub use reviews::{CustomReviewAdapter, ReviewAdapter, Since, fingerprint};
+pub use settings::*;
 pub use state::next;
 pub use types::*;
 

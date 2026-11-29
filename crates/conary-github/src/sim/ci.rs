@@ -343,11 +343,29 @@ impl Hub {
             .push(v);
     }
 
-    /// A proof's producer answering on `sha`, as a service posts its check
-    /// run: `name` completed with `conclusion`, or still running without
-    /// one, in no suite and attested by nothing. It replaces the producer's
-    /// earlier answer there under any spelling of `name`.
-    pub(crate) fn produce(&self, sha: &str, name: &str, conclusion: Option<&str>) {
+    /// A proof's producer answering on `sha` of `repo`, as a service posts
+    /// its check run: `name` completed with `conclusion` and its signed
+    /// statement of that result (`docs/service-attestation.md`), `pass` for
+    /// a success, `fail` for a failure, of the check as `definition`
+    /// defines it; or, with no conclusion, still running and saying nothing
+    /// yet. Signed by [`testing::PRODUCER`], which a test's machine trusts
+    /// as it chooses. It replaces the producer's earlier answer there under
+    /// any spelling of `name`.
+    pub(crate) fn produce(
+        &self,
+        repo: &str,
+        sha: &str,
+        name: &str,
+        definition: Option<String>,
+        conclusion: Option<&str>,
+    ) {
+        let text = conclusion.map(|c| {
+            let tree = self.tree_at(sha);
+            let mut s = testing::service_statement(repo, sha, &tree, name, &"0".repeat(64));
+            s.definition = definition;
+            s.result = if c == "success" { "pass" } else { "fail" }.into();
+            crate::attest::service::sign(&s, &testing::producer_key())
+        });
         if let Some(checks) = self.world.borrow_mut().checks.get_mut(sha) {
             checks.retain(|c| {
                 c.get("check_suite").is_some()
@@ -364,7 +382,8 @@ impl Hub {
         };
         self.add_check(
             sha,
-            json!({"id": id, "name": name, "status": status, "conclusion": conclusion}),
+            json!({"id": id, "name": name, "status": status, "conclusion": conclusion,
+                   "output": {"text": text}}),
         );
     }
 

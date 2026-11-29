@@ -209,7 +209,7 @@ fn configured_proof_case_is_preserved_without_blocking_job_admission() {
             .proofs
             .insert("VM".into(), Recipe::Run(vec!["exercise".into()]));
         if let Some(context) = context {
-            c.hub.produce(&c.scope().head, context, None);
+            c.produce(context, None);
         }
         assert_eq!(c.view(8000).step, Step::Prepare);
         assert_eq!(
@@ -347,7 +347,7 @@ fn mixed_proof_kinds_use_case_insensitive_membership_and_configured_plan_names()
         // Every proof but the selected one has its producer's pass.
         for name in ["BUILD", "rUN", "vM"] {
             if !name.eq_ignore_ascii_case(selected) {
-                c.hub.produce(&c.scope().head, name, Some("success"));
+                c.produce(name, Some("success"));
             }
         }
         let n = c.view(8000);
