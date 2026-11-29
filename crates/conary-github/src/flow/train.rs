@@ -26,6 +26,14 @@ pub struct Candidate {
     pub landing: bool,
     pub peers: Vec<u64>,
 }
+/// What a pass of a train repository decided, for the step at its end to
+/// look at again ([`step`]): the permissions it granted, and the PRs whose
+/// decision saved this pass takes them out of the train (Conary#684).
+#[derive(Default)]
+pub(super) struct Decided {
+    pub granted: Vec<Granted>,
+    pub out: Vec<u64>,
+}
 /// A permission the pass granted a PR of a train repository, for the step
 /// at the pass's end to look at again ([`step`]).
 pub(super) struct Granted {
@@ -176,8 +184,7 @@ pub(super) fn step<G: Write>(
     github: &G,
     repo: &Repo,
     data: &Data,
-    granted: &[Granted],
-    out: &[u64],
+    decided: &Decided,
     store: &mut Store,
     reports: &mut [Report],
 ) -> Result<()> {
@@ -185,19 +192,17 @@ pub(super) fn step<G: Write>(
     // read under the repository's train lock, which the step holds throughout
     // without holding the ledger-wide writer lock across GitHub reads.
     crate::train::holding_repo(store, repo, |store| {
-        held(pass, github, repo, data, granted, out, store, reports)
+        held(pass, github, repo, data, decided, store, reports)
     })?
 }
 
 /// [`step`], under the repository's train lock.
-#[allow(clippy::too_many_arguments)]
 fn held<G: Write>(
     pass: &Pass<'_>,
     github: &G,
     repo: &Repo,
     data: &Data,
-    granted: &[Granted],
-    out: &[u64],
+    Decided { granted, out }: &Decided,
     store: &mut Store,
     reports: &mut [Report],
 ) -> Result<()> {
