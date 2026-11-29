@@ -532,17 +532,16 @@ pub(super) fn checks(
             run: place,
         });
     }
-    let spelling: BTreeMap<_, _> = if docs {
-        BTreeMap::new()
-    } else {
-        proofs.iter().map(|p| (p.to_lowercase(), p)).collect()
-    };
     let mut seen = BTreeSet::new();
     for status in reads.ask(Reading::Checks, source.statuses(repo, head))? {
-        if settings.deferred.checks.contains_key(&status.context) {
+        let name = status.context.to_lowercase();
+        // A proof is its producer's attested check run, read above; a status
+        // of its name, whatever it says and whoever posted it, is no proof
+        // passing, failing or running. A deferred check is read through its
+        // owned workflow runs alone.
+        if settings.deferred.checks.contains_key(&status.context) || proofs.contains(&name) {
             continue;
         }
-        let name = status.context.to_lowercase();
         let train = name == crate::train::CONTEXT.to_ascii_lowercase();
         // Authenticate reserved train results before choosing the newest one.
         // A forged newer result must not hide the steward's blocking word.
@@ -556,7 +555,7 @@ pub(super) fn checks(
         {
             continue;
         }
-        has_ci |= name != "review-settled" && !train && !proofs.contains(&name);
+        has_ci |= name != "review-settled" && !train;
         if !seen.insert(name.clone()) || name == "review-settled" {
             continue;
         }
@@ -568,25 +567,23 @@ pub(super) fn checks(
             "pending" | "expected" => Ci::Pending,
             _ => Ci::Red,
         };
-        // A machine proof the flow says is pending waits for CI to finish.
-        let place = if proofs.contains(&name) {
-            Place::Behind
-        } else {
-            Place::Unplaced
-        };
         checks.push(Check {
-            name: spelling.get(&name).map_or(status.context, |p| (*p).clone()),
+            name: status.context,
             state,
-            run: place,
+            run: Place::Unplaced,
         });
     }
-    for (lower, name) in spelling {
-        if !checks.iter().any(|c| c.name.to_lowercase() == lower) {
-            checks.push(Check {
-                name: name.clone(),
-                state: Ci::Pending,
-                run: Place::Behind,
-            });
+    // A proof no run of its own has answered is pending, behind CI, unless
+    // the docs lane waives it.
+    if !docs {
+        for name in proofs {
+            if !checks.iter().any(|c| c.name.to_lowercase() == *name) {
+                checks.push(Check {
+                    name: name.clone(),
+                    state: Ci::Pending,
+                    run: Place::Behind,
+                });
+            }
         }
     }
     // Every cancelled run's suite was there to tell what became of it.

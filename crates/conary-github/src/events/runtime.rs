@@ -143,14 +143,14 @@ impl Live {
         Ok(self.read()?.repos.iter().map(ToString::to_string).collect())
     }
     /// One work item: a pass of its repository, under the configuration as
-    /// it reads now, its reads asked on condition from `etags`. A
-    /// repository no longer listed retires its mailbox.
+    /// it reads now, its reads asked on condition from `etags` when there's
+    /// a store. A repository no longer listed retires its mailbox.
     pub fn work(
         &self,
         ledger: &Path,
         work: &Work,
         queue: &std::sync::Arc<Queue>,
-        etags: &Etags,
+        etags: Option<&Etags>,
     ) -> Result<Vec<flow::Report>> {
         let runtime = self.read()?;
         if !runtime
@@ -176,9 +176,11 @@ impl Live {
         queue: &std::sync::Arc<Queue>,
     ) -> Result<std::convert::Infallible> {
         self.started().restart(queue)?;
-        let etags = Etags::flow(&self.started().data)?;
+        // A store that can't be made, or made its reader's alone, isn't
+        // used: every pass asks in full, and the worker runs all the same.
+        let etags = crate::etags::kept(Etags::flow(&self.started().data), "conaryd");
         queue.work(
-            |work| self.work(ledger, work, queue, &etags),
+            |work| self.work(ledger, work, queue, etags.as_ref()),
             |repo, recovery| {
                 eprintln!(
                     "conaryd: a flow pass of {repo} failed ({} in a row); it runs again at {}, its kicks and bookings kept",
@@ -196,18 +198,21 @@ impl Live {
 impl Runtime {
     /// This is the same Pass::run used by cn flow kick. Never accept a path,
     /// executable or policy from a webhook payload. Its reads are asked on
-    /// condition from `etags`, the flow's store, swept first.
+    /// condition from `etags`, the flow's store, swept first, when there is
+    /// one, and in full when there isn't.
     pub fn pass(
         &self,
         ledger: &std::path::Path,
         work: &Work,
         queue: &std::sync::Arc<Queue>,
-        etags: &Etags,
+        etags: Option<&Etags>,
     ) -> Result<Vec<flow::Report>> {
-        // Only a cache: one that can't be swept keeps what it holds.
-        _ = etags.sweep();
+        if let Some(etags) = etags {
+            // Only a cache: one that can't be swept keeps what it holds.
+            _ = etags.sweep();
+        }
         let api =
-            Api::new(&self.api, Tokens::command(&self.token_command)?).with_etags(etags.clone());
+            Api::new(&self.api, Tokens::command(&self.token_command)?).with_store(etags.cloned());
         self.pass_through(api, ledger, work, queue)
     }
     /// [`Self::pass`], asking GitHub through `api`, which stops at the

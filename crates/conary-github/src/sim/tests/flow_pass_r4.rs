@@ -228,6 +228,13 @@ fn final_authorization_rejects_checks_that_stop_succeeding() {
                             h.race(Call::CheckRuns, move |h| {
                                 if state == "missing" {
                                     h.remove_check(&head(3), name);
+                                } else if machine {
+                                    // A proof's word is its producer's run.
+                                    h.produce(
+                                        &head(3),
+                                        name,
+                                        (state == "failure").then_some(state),
+                                    );
                                 } else {
                                     h.post_status(&head(3), json!({"context":name,"state":state}));
                                 }
@@ -414,6 +421,9 @@ fn fresh_authorization_observations_cannot_drop_blocking_or_missing_checks() {
             c.hub.race(Call::CheckRuns, move |h| {
                 if state == "missing" {
                     h.remove_check(&head(3), name);
+                } else if machine {
+                    // A proof's word is its producer's run.
+                    h.produce(&head(3), name, (state == "failure").then_some(state));
                 } else {
                     h.post_status(&head(3), json!({"context":name,"state":state}));
                 }

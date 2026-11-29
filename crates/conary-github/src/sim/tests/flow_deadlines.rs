@@ -6,7 +6,6 @@ use super::flow_pass_slots::work;
 use super::head;
 use crate::flow::jobs::{Purpose, Work};
 use crate::flow::*;
-use serde_json::json;
 
 /// The proof timeout these cases run with.
 const TIMEOUT: u64 = 600;
@@ -23,12 +22,7 @@ fn case() -> Case {
         .insert("machine".into(), Recipe::Run(vec!["check".into()]));
     c.config.plugins.proof = Some(example());
     c.clean_review();
-    pending(&c, &head(3));
     c
-}
-fn pending(c: &Case, sha: &str) {
-    c.hub
-        .post_status(sha, json!({"context":"machine","state":"pending"}));
 }
 /// PR 3's proof-plugin workers of `purpose`, in the order they started.
 fn launched(c: &Case, purpose: fn(&Purpose) -> bool) -> Vec<Work> {
@@ -193,7 +187,6 @@ fn only_a_new_tree_or_recipe_starts_the_count_again() {
                 c.hub.refresh_flow(REPO, 3);
                 c.good_ci(&head(4));
                 c.clean_review();
-                pending(&c, &head(4));
             }
         }
         let next = c.pass(t, false)[0].next.clone().unwrap();
