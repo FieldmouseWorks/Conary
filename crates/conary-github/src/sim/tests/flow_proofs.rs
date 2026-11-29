@@ -31,6 +31,7 @@ fn record(c: &Case, state: JobState) -> ProofRecord {
         note_needed: false,
         sized: crate::flow::durations::Sized::configured(10_800),
         wait: Default::default(),
+        runs_out: 700 + 10_800,
     }
 }
 #[test]

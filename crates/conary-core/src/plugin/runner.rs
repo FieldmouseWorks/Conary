@@ -10,11 +10,21 @@ pub struct Limits {
     pub response_bytes: usize,
 }
 
+/// Why the runner ended a plugin that ran out its active deadline.
+pub const EXCEEDED_DEADLINE: &str = "plugin exceeded deadline";
+/// Why the runner ended a plugin whose wait for a machine slot reached its
+/// [`WaitWatch::cap`].
+pub const EXCEEDED_WAIT: &str = "plugin's wait for a machine slot reached its cap";
+
 /// Where a plugin reports that it is waiting for a machine slot, and how the
 /// caller observes wait transitions and accumulated wait duration.
 pub struct WaitWatch<'a> {
     /// Passed to the plugin in [`WAITING_ENV`]. Existing means waiting.
     pub marker: &'a Path,
+    /// The most waiting in all that is free: a plugin still waiting when
+    /// its wait reaches this is ended ([`EXCEEDED_WAIT`]), so a marker that
+    /// is never removed can't outlive the deadline it pauses.
+    pub cap: Duration,
     /// Called with `(waiting, total_waited)` when waiting starts or ends, and
     /// once with `(false, total_waited)` when execution finishes if any wait
     /// was observed. Returning `Err` aborts the plugin immediately.
@@ -501,13 +511,16 @@ fn execute(
                 return bad("plugin cancelled");
             }
             if active >= limits.deadline {
-                return bad("plugin exceeded deadline");
+                return bad(EXCEEDED_DEADLINE);
             }
             if let Some(w) = wait.as_deref_mut() {
                 let now_waiting = w.marker.exists();
                 if now_waiting != waiting {
                     waiting = now_waiting;
                     (w.on_change)(waiting, waited)?;
+                }
+                if waiting && waited >= w.cap {
+                    return bad(EXCEEDED_WAIT);
                 }
             }
             if output.metadata()?.len() > limits.response_bytes as u64 {
