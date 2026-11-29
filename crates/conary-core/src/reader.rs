@@ -95,8 +95,13 @@ fn until(ops: &[Op], at: i64) -> &[Op] {
 /// The ledger at `dir` read whole, as [`read`] reads it, and what was read
 /// of the log, to follow it forward from.
 fn whole(dir: &Path, key: &VerifyingKey) -> Result<(log::Follow, Ledger), ReadError> {
+    // Load the anchor before the log: a writer appends before it replaces the
+    // anchor, so an anchor loaded first is already in any log read after.
+    let anchor = log::load_anchor(dir)?;
     let (follow, ops) = log::Follow::start(dir, key)?;
-    if let Some(anchor) = log::load_anchor(dir)? {
+    #[cfg(test)]
+    tests::after_log_read();
+    if let Some(anchor) = anchor {
         anchor.check(&ops)?;
     }
     Ok((follow, replay(&ops)?))
@@ -158,10 +163,15 @@ impl Reader {
     /// starts again from the beginning. An error is a check of the forward
     /// read that failed, which a whole read then decides.
     fn forward(&mut self) -> Result<bool, ReadError> {
+        // Load the anchor before the log, as `whole` does: a concurrent append
+        // and anchor update must not look unanchored and force a whole read.
+        let anchor = log::load_anchor(&self.dir)?;
         let log::Next::Read(step) = self.follow.next(&self.dir, &self.key)? else {
             return Ok(false);
         };
-        if let Some(anchor) = log::load_anchor(&self.dir)? {
+        #[cfg(test)]
+        tests::after_log_read();
+        if let Some(anchor) = anchor {
             self.follow.holds(&step, anchor)?;
         }
         if !step.ops.is_empty() {
@@ -461,5 +471,102 @@ mod tests {
         assert!(whole.is_err());
         assert_eq!(refreshed, whole);
         assert_eq!(reader.refresh().map(drop).map_err(|e| e.to_string()), whole);
+    }
+
+    thread_local! {
+        static AFTER_LOG_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn after_log_read() {
+        let hook = AFTER_LOG_READ.with(|cell| cell.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    struct HookGuard;
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            AFTER_LOG_READ.with(|cell| {
+                cell.borrow_mut().take();
+            });
+        }
+    }
+
+    fn on_after_log_read(f: impl FnOnce() + 'static) -> HookGuard {
+        AFTER_LOG_READ.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(f));
+        });
+        HookGuard
+    }
+
+    /// A writer appending an op and advancing the anchor while a whole read
+    /// (`read` or `Reader::open`) is reading the log must not make the anchor
+    /// check fail with `Unanchored`.
+    #[test]
+    fn a_concurrent_append_and_anchor_update_does_not_break_a_whole_read() {
+        let (dir, mut store, public) = ledger_of(3);
+        let head = store.head().unwrap();
+        log::save_anchor(store.writer().unwrap().lock(), Some(head), "c1").unwrap();
+        let store = std::rc::Rc::new(std::cell::RefCell::new(store));
+
+        // `read` sees the pre-append log while the anchor advances to op 4.
+        let s = std::rc::Rc::clone(&store);
+        let _guard = on_after_log_read(move || {
+            let mut s = s.borrow_mut();
+            observe(&mut s, 100);
+            let head = s.head().unwrap();
+            log::save_anchor(s.writer().unwrap().lock(), Some(head), "c2").unwrap();
+        });
+        let ledger = read(dir.path(), &public).unwrap();
+        assert_eq!(ledger.changes().count(), 3);
+
+        // `Reader::open` under the same interleaving succeeds and the next
+        // `refresh` picks up the op written concurrently.
+        let s = std::rc::Rc::clone(&store);
+        let _guard = on_after_log_read(move || {
+            let mut s = s.borrow_mut();
+            observe(&mut s, 101);
+            let head = s.head().unwrap();
+            log::save_anchor(s.writer().unwrap().lock(), Some(head), "c3").unwrap();
+        });
+        let mut reader = Reader::open(dir.path(), public).unwrap();
+        assert_eq!(reader.ledger().changes().count(), 4);
+        assert_eq!(reader.refresh().unwrap().changes().count(), 5);
+    }
+
+    /// A writer appending an op and advancing the anchor while `refresh` is
+    /// reading forward must not look unanchored and force a whole read.
+    #[test]
+    fn a_concurrent_append_and_anchor_update_does_not_break_a_forward_refresh() {
+        let (dir, mut store, public) = ledger_of(5);
+        let head = store.head().unwrap();
+        log::save_anchor(store.writer().unwrap().lock(), Some(head), "c1").unwrap();
+        let mut reader = Reader::open(dir.path(), public).unwrap();
+
+        observe(&mut store, 100);
+        let store = std::rc::Rc::new(std::cell::RefCell::new(store));
+        let s = std::rc::Rc::clone(&store);
+        let _guard = on_after_log_read(move || {
+            let mut s = s.borrow_mut();
+            observe(&mut s, 101);
+            let head = s.head().unwrap();
+            log::save_anchor(s.writer().unwrap().lock(), Some(head), "c2").unwrap();
+        });
+        let before = log::lines_read();
+        let ledger = reader.refresh().unwrap();
+        assert_eq!(ledger.changes().count(), 6);
+        assert_eq!(
+            log::lines_read() - before,
+            1,
+            "concurrent anchor update forced a whole read"
+        );
+        // The stamp was taken before op 7 was written, so the next refresh
+        // reads only op 7 forward.
+        let before = log::lines_read();
+        assert_eq!(reader.refresh().unwrap().changes().count(), 7);
+        assert_eq!(log::lines_read() - before, 1);
     }
 }
