@@ -159,6 +159,14 @@ pub(super) fn kept(f: &Facts) -> Option<&super::Degradation> {
 /// stands. A PR seated without one had its settled status withdrawn by its
 /// decision, which the step reads before it lands it.
 ///
+/// A PR whose decision saved this pass is to leave the train (`out`) is
+/// taken out by the step itself, whatever its effect could write of that:
+/// before anything is built or gated, or, one a green candidate has left to
+/// land, in its turn instead of its landing, once a merge GitHub already
+/// took of it is settled (`crate::train::Look`). So the revoke GitHub
+/// refused it, which its retry still owes, neither merges it nor keeps the
+/// train from stepping for the others (Conary#684).
+///
 /// What a step changes under a PR (it landed, went red, was released,
 /// refused or taken out) books that PR's next pass at once, since the train's own statuses
 /// start none. A step that fails is said on the reports of the PRs in the
@@ -169,6 +177,7 @@ pub(super) fn step<G: Write>(
     repo: &Repo,
     data: &Data,
     granted: &[Granted],
+    out: &[u64],
     store: &mut Store,
     reports: &mut [Report],
 ) -> Result<()> {
@@ -176,17 +185,19 @@ pub(super) fn step<G: Write>(
     // read under the repository's train lock, which the step holds throughout
     // without holding the ledger-wide writer lock across GitHub reads.
     crate::train::holding_repo(store, repo, |store| {
-        held(pass, github, repo, data, granted, store, reports)
+        held(pass, github, repo, data, granted, out, store, reports)
     })?
 }
 
 /// [`step`], under the repository's train lock.
+#[allow(clippy::too_many_arguments)]
 fn held<G: Write>(
     pass: &Pass<'_>,
     github: &G,
     repo: &Repo,
     data: &Data,
     granted: &[Granted],
+    out: &[u64],
     store: &mut Store,
     reports: &mut [Report],
 ) -> Result<()> {
@@ -215,8 +226,10 @@ fn held<G: Write>(
     // keeps its seat on what couldn't be read, may not be settled any more;
     // wait for a clean read rather than landing it or taking it out. One
     // no longer open has no decision to fail. A seated PR in a step's retry
-    // is about to leave, and doesn't hold the others' landings for it.
-    let unseen = |pr: &u64| reports.iter().any(|r| r.pr == *pr && r.error.is_some());
+    // is about to leave, and doesn't hold the others' landings for it; nor
+    // does one decided out, which the step takes out itself.
+    let unseen =
+        |pr: &u64| !out.contains(pr) && reports.iter().any(|r| r.pr == *pr && r.error.is_some());
     let paused = || pause::read(pass.root, repo).map(|paused| paused.is_some());
     // A paused repository has no step to look again for.
     if seated.iter().any(unseen) || paused()? {
@@ -293,23 +306,26 @@ fn held<G: Write>(
                 &config,
                 repo,
                 &settings,
-                &mut |store, pr| {
-                    // Re-check permission after the last ledger write ahead of
-                    // this merge so no lock wait comes between the look and
-                    // the merge.
-                    if let Some(g) = granted.iter().find(|g| g.facts.number == pr)
-                        && !check_granted(store, reports, g, true)
-                    {
-                        return Ok(false);
-                    }
-                    match paused() {
-                        Ok(true) => Ok(false),
-                        Ok(false) => Ok(true),
-                        Err(e) => {
-                            stop_err = Some(e);
-                            Ok(false)
+                &mut crate::train::Look {
+                    out,
+                    before_land: &mut |store, pr| {
+                        // Re-check permission after the last ledger write ahead of
+                        // this merge so no lock wait comes between the look and
+                        // the merge.
+                        if let Some(g) = granted.iter().find(|g| g.facts.number == pr)
+                            && !check_granted(store, reports, g, true)
+                        {
+                            return Ok(false);
                         }
-                    }
+                        match paused() {
+                            Ok(true) => Ok(false),
+                            Ok(false) => Ok(true),
+                            Err(e) => {
+                                stop_err = Some(e);
+                                Ok(false)
+                            }
+                        }
+                    },
                 },
             )?)
         });

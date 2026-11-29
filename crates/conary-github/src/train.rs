@@ -36,7 +36,8 @@ use gate::{Gate, gate};
 pub(crate) use held::lock_path;
 pub use held::{drop_candidate, join, leave, step};
 pub(crate) use held::{holding_repo, step_before_land};
-use land::{land_next, open_landing, stopped_landing};
+pub(crate) use land::Look;
+use land::{decided_out, land_next, open_landing, stopped_landing};
 pub use message::{Message, messages};
 pub use negative::{Negatives, verify as verify_negative};
 pub use release::Unread;
@@ -644,7 +645,7 @@ fn held_step(
     config: &Config,
     repo: &Repo,
     settings: &Settings,
-    before_land: &mut dyn FnMut(&mut Store, u64) -> Result<bool, TrainError>,
+    look: &mut Look<'_>,
 ) -> Result<Stepped, TrainError> {
     store.refresh()?;
     let (released, unread) = release::release(store, forge, source, config, settings, repo)?;
@@ -669,8 +670,12 @@ fn held_step(
         if let Some(now) = stopped_landing(store, forge, source, config, repo, &trunk)? {
             break now;
         }
-        // Before anything is built or gated, every change raised since it
-        // joined is out, and every change below its class is alone.
+        // Before anything is built or gated, every change decided out or
+        // raised since it joined is out, and every change below its class is
+        // alone.
+        stepped
+            .unready
+            .extend(decided_out(store, forge, source, repo, look.out)?);
         let (unready, reseated) = reseat(store, forge, source, repo)?;
         stepped.unready.extend(unready);
         stepped.reseated.extend(reseated);
@@ -728,16 +733,9 @@ fn held_step(
                 }
             }
             State::Green => {
-                if let Some(now) = land_next(
-                    store,
-                    forge,
-                    source,
-                    config,
-                    &trunk,
-                    &c,
-                    &mut stepped,
-                    before_land,
-                )? {
+                if let Some(now) =
+                    land_next(store, forge, source, config, &trunk, &c, &mut stepped, look)?
+                {
                     break now;
                 }
             }

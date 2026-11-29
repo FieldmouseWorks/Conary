@@ -255,6 +255,10 @@ impl Pass<'_> {
         let mut reports = Vec::new();
         let stepping = self.config.settings.train && only.is_none();
         let mut granted = Vec::new();
+        // The PRs whose decision saved this pass takes them out of the
+        // train: the step takes each out itself, whatever its effect could
+        // write of that (Conary#684).
+        let mut out = Vec::new();
         for pull in pulls
             .into_iter()
             .filter(|p| only.is_none_or(|n| n == p.number))
@@ -551,6 +555,9 @@ impl Pass<'_> {
                 if let Some(data) = &data {
                     // Save observations before executing. Never act using the previous Memory.
                     data.save(pr, &record)?;
+                    if next.step == Step::LeaveTrain {
+                        out.push(pr);
+                    }
                     let effect = super::execute::act(
                         self,
                         github,
@@ -680,7 +687,16 @@ impl Pass<'_> {
             && let Some(data) = &data
             && let Some(store) = store
         {
-            super::train::step(self, github, repo, data, &granted, store, &mut reports)?;
+            super::train::step(
+                self,
+                github,
+                repo,
+                data,
+                &granted,
+                &out,
+                store,
+                &mut reports,
+            )?;
         }
         reports.sort_by_key(|r| r.pr);
         Ok(reports)
