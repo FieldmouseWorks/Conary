@@ -210,6 +210,12 @@ impl Hub {
             .push((on.into(), retry_after));
     }
 
+    /// Every call's kind, in the order asked: a call failed unasked, after
+    /// a limit, isn't one.
+    pub(crate) fn calls(&self) -> Vec<Call> {
+        self.log.borrow().iter().map(|(c, _)| *c).collect()
+    }
+
     /// A new pass asks through an API of its own: the limit the last one
     /// met is forgotten, and what's limiting still limits.
     pub(crate) fn new_pass(&self) {

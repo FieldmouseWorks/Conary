@@ -775,11 +775,6 @@ impl Hub {
             .collect()
     }
 
-    /// Every call's kind, in the order asked.
-    pub(crate) fn calls(&self) -> Vec<Call> {
-        self.log.borrow().iter().map(|(c, _)| *c).collect()
-    }
-
     /// How many calls of this kind were made.
     pub(crate) fn count(&self, call: Call) -> usize {
         self.asked(call).len()
