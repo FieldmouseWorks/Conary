@@ -65,6 +65,9 @@ pub trait Read: Source + crate::branches::Branches {
         workflow: &str,
         since: u64,
     ) -> Result<Vec<crate::api::WorkflowRun>, ApiError>;
+    /// The rate limit a call met, once one has: every call after it fails
+    /// with it unasked, and the pass stops where it is.
+    fn limited(&self) -> Option<ApiError>;
 }
 
 /// Why a read GitHub answered with something that doesn't parse degraded.

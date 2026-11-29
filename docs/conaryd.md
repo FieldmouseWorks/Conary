@@ -245,3 +245,23 @@ scan or polling timer. Already elapsed deadlines are not rebooked by an
 unchanged report. The mailbox, status receipts, failure backoffs, repository recoveries and delivery cache are mutable JSON files in
 `data`, beside `flow/` memory, with atomic rename and file/directory sync;
 they are separate from the append-only ledger.
+
+### GitHub's rate limit
+
+A pass that meets GitHub's rate limit stops there ([flow](flow.md#degraded-paths))
+and fails with the wait GitHub asked for: its `Retry-After` seconds, or, its
+primary limit spent, until its `X-RateLimit-Reset`, at most an hour
+(`MAX_WAIT` in [`api/limit.rs`](../crates/conary-github/src/api/limit.rs)):
+the primary window is an hour, and a longer value isn't trusted to hold every
+repository, a cut one costing one call an hour into the limit. Every
+repository's passes share one token command, and every pass asks the anchor's
+repository, so the mailbox holds every repository, not only the one that met
+it: no pass starts before that time, kicks, bookings and recoveries waiting
+for it, and the hold survives restart. A later limit keeps the later time.
+The limited repository's recovery is the later of its backoff and that time.
+Passes already running when it's met go on, each stopping at the limit
+itself. A limit GitHub names no wait for (no `Retry-After`, no spent primary
+limit: a secondary limit named only in its message, say) holds for a minute,
+`UNSAID_WAIT`, as GitHub's rate-limit guidance asks. A GraphQL query's or
+mutation's `RATE_LIMITED` is met the same way. The log names the limit's typed
+cause and wait, and the time the hold lets go.

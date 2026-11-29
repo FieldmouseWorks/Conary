@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 
-use super::{Api, ApiError, failed, parse, read, unreachable};
+use super::{Api, ApiError, parse, read, unreachable};
 
 impl Api {
     /// A read, asked on condition when its answer is kept: on GitHub's 304
@@ -70,7 +70,7 @@ impl Api {
                 }
                 Ok(Answer::New(body))
             }
-            _ => Err(failed(url, &mut response)),
+            _ => Err(self.failed(url, &mut response)),
         }
     }
 }

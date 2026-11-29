@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 
 impl Api {
     /// A GraphQL mutation about PR `pr`, with the repository's token. Any
-    /// error GitHub returns is a refusal.
+    /// error GitHub returns is a refusal, but for its rate limit, which is
+    /// met as a query's is.
     fn mutation(&self, repo: &str, pr: u64, query: &str, variables: Value) -> Result<(), ApiError> {
         let path = format!("/repos/{repo}/pulls/{pr}");
         let url = self.graphql();
@@ -16,9 +17,16 @@ impl Api {
             .send_json(json!({"query":query,"variables":variables}))
             .map_err(|e| unreachable(&url, e))?;
         if !response.status().is_success() {
-            return Err(failed(&url, &mut response));
+            return Err(self.failed(&url, &mut response));
         }
+        let wait = waited(&response);
         let result: Value = parse(&url, &read(&url, &mut response)?)?;
+        if let Some(limit) = result["errors"]
+            .as_array()
+            .and_then(|errors| limit::graphql(errors, wait))
+        {
+            return Err(self.met(limit));
+        }
         if result.get("errors").is_some() {
             return Err(ApiError::new("GitHub refused a GraphQL mutation"));
         }
@@ -39,7 +47,7 @@ impl Api {
             .send_json(body)
             .map_err(|e| unreachable(&url, e))?;
         if !response.status().is_success() {
-            return Err(failed(&url, &mut response));
+            return Err(self.failed(&url, &mut response));
         }
         Ok(())
     }
@@ -56,7 +64,7 @@ impl Api {
             .send_json(body)
             .map_err(|e| unreachable(&url, e))?;
         if !response.status().is_success() {
-            return Err(failed(&url, &mut response));
+            return Err(self.failed(&url, &mut response));
         }
         Ok(())
     }
@@ -114,7 +122,7 @@ impl Write for Api {
                     .call()
                     .map_err(|e| unreachable(&url, e))?;
                 if !response.status().is_success() && response.status().as_u16() != 404 {
-                    return Err(failed(&url, &mut response));
+                    return Err(self.failed(&url, &mut response));
                 }
             }
         }

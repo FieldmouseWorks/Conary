@@ -149,24 +149,37 @@ impl Case {
         case
     }
     pub(super) fn pass(&self, now: u64, dry: bool) -> Vec<flow::Report> {
-        let mut store = self.store.borrow_mut();
-        let mut pass = Pass {
+        if !dry {
+            return self.try_pass(now).unwrap();
+        }
+        let store = self.store.borrow();
+        let pass = Pass {
             config: &self.config,
             policy: &self.policy,
             root: self.dir.path(),
             launcher: &self.deferred,
             now,
-            dry_run: dry,
+            dry_run: true,
+            ledger: Some(store.ledger()),
+        };
+        pass.run(&self.hub, &REPO.parse().unwrap(), None, None)
+            .unwrap()
+    }
+    /// A real pass, as it ended: through an API of its own, which has met
+    /// no limit yet.
+    pub(super) fn try_pass(&self, now: u64) -> flow::persist::Result<Vec<flow::Report>> {
+        self.hub.new_pass();
+        let mut store = self.store.borrow_mut();
+        let pass = Pass {
+            config: &self.config,
+            policy: &self.policy,
+            root: self.dir.path(),
+            launcher: &self.deferred,
+            now,
+            dry_run: false,
             ledger: None,
         };
-        if dry {
-            pass.ledger = Some(store.ledger());
-            pass.run(&self.hub, &REPO.parse().unwrap(), None, None)
-                .unwrap()
-        } else {
-            pass.run(&self.hub, &REPO.parse().unwrap(), None, Some(&mut store))
-                .unwrap()
-        }
+        pass.run(&self.hub, &REPO.parse().unwrap(), None, Some(&mut store))
     }
     pub(super) fn run_worker(&self) {
         for path in self.deferred.0.borrow_mut().drain(..) {

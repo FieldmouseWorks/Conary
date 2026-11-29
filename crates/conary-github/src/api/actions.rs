@@ -3,7 +3,7 @@
 
 use serde::Deserialize;
 
-use super::{Api, ApiError, PER_PAGE, Page, failed, paged, parse, read, unreachable};
+use super::{Api, ApiError, PER_PAGE, Page, paged, parse, read, status_error, unreachable};
 use crate::attest::{Actions, Artifact, Job, KEYS, Key};
 
 #[derive(Deserialize)]
@@ -53,7 +53,7 @@ impl Actions for Api {
             .call()
             .map_err(|e| unreachable(&url, e))?;
         if !response.status().is_success() {
-            return Err(failed(&url, &mut response));
+            return Err(self.failed(&url, &mut response));
         }
         read(&url, &mut response)
     }
@@ -66,7 +66,8 @@ impl Actions for Api {
             .call()
             .map_err(|e| unreachable(KEYS, e))?;
         if !response.status().is_success() {
-            return Err(failed(KEYS, &mut response));
+            // Public, asked with no token: its refusal is no token's limit.
+            return Err(status_error(KEYS, &mut response));
         }
         Ok(parse::<Keys>(KEYS, &read(KEYS, &mut response)?)?.keys)
     }
