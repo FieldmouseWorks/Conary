@@ -615,6 +615,21 @@ paths it records:
     response body, a URL or a token. Each entry of `degraded` says `since`
     when the ledger has held it, and `conaryd` logs each PR's degraded
     paths on stderr.
+- **GitHub's rate limit** (a 403 or 429 its headers or message call one,
+  or GraphQL's `RATE_LIMITED`) is no degraded read: it stops the pass where
+  it's met. The pass's API fails every call after it unasked, so the pass
+  asks GitHub nothing more, and the pass checks for it before anything is
+  decided on a read, before permission is decided on a lookup, after each
+  PR's effect and around the train's step. A pass stopped there decides
+  nothing on what it didn't read, records nothing of a decision's read the
+  limit met, and grants, joins, lands and steps nothing because it
+  stopped; what it did before the limit stands. A limit an effect meets is
+  that effect failing, as when GitHub refuses it for anything else: a
+  re-read before its permission is used withdraws it, and a write that
+  isn't a seated PR's wait is tried again. It fails as a whole, its reports dropped, with
+  the wait GitHub gave ([conaryd](conaryd.md#githubs-rate-limit)), and
+  publishes no anchor: the next pass's publish moves it, this pass's ops
+  and all.
 
 A pass records each path once while it lasts, against the PR's revision as
 the ledger has it, and appends `restored` when the same path works again: a
@@ -952,13 +967,20 @@ be, at least fifteen minutes and at most `proof_timeout`. It's
 when one of its checks reached a deadline on the PR as its recipe stands:
 history said too little for it, and a second deadline on its tree is the
 stall above. A preparation's deadline is always `proof_timeout`. Each proof
-keeps the deadline it started with. Waiting for a machine slot costs nothing:
-while a worker reports it is queued for a machine slot
+keeps the deadline it started with. Waiting for a machine slot costs nothing,
+up to a cap: while a worker reports it is queued for a machine slot
 (`CONARY_PLUGIN_WAITING`, saved beside its job as `.wait` and recorded on
-its completion), its deadline clock pauses, no deadline wake is booked, and
-Next's `queued` shows since when (`overdue_at` is none); once it runs, its
-effective deadline shifts by the time it waited, and only active time enters
-`durations.json`. If a launched worker exits without answering while `.wait`
+its completion), its deadline clock pauses and Next's `queued` shows since
+when (`overdue_at` is none); once it runs, its effective deadline shifts by
+the time it waited, and only active time enters `durations.json`. The wait
+is free only up to `proof_timeout` in all, the one its job started with
+(`wait_cap` on the job and its invocation), for every job a worker runs:
+one still waiting when its wait reaches the cap is lost then, which is the
+deadline it reached, as a proof past its deadline's is. So the pass books
+its wake for the cap while it waits, its proof slot frees and its stall
+clock runs again from there. The flow reads the cap two seconds late, as
+`.wait` keeps whole seconds, so it never cuts short a wait the worker still
+allows. If a launched worker exits without answering while `.wait`
 still says it is waiting, its unlocked `.running` lock ends the wait so the
 lost worker still times out; an unreadable `.wait` file fails closed as a
 degraded answer. Timed proofs that don't read are never

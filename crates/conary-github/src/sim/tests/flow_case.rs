@@ -212,6 +212,7 @@ impl Case {
                 ended: Some(0),
                 answer: Some(answer.clone()),
                 wait: Default::default(),
+                runs_out: f.settings.proof_timeout,
             });
         }
         if let Some(p) = &self.proof {
@@ -261,6 +262,7 @@ impl Case {
             ended,
             answer,
             wait: Default::default(),
+            runs_out: 600 + self.settings.proof_timeout,
         });
     }
     /// A finished preparation that says proving may start, and whether it

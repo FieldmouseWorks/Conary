@@ -237,6 +237,7 @@ mod tests {
                 choice: None,
                 deadline: 0,
                 response_bytes: 1,
+                wait_cap: None,
             })
             .unwrap(),
         )
@@ -258,6 +259,7 @@ mod tests {
                 tree: None,
                 slotless: false,
                 sized: None,
+                wait_cap: None,
                 handed: Vec::new(),
                 sent: Default::default(),
             }],

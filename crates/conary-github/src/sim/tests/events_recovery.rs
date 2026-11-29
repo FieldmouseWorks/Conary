@@ -142,7 +142,7 @@ fn retries_back_off_to_a_bound_and_a_finished_pass_resets_them() {
             );
         }
         let work = queue.take(now).unwrap().expect("its recovery is due");
-        let recovery = queue.fail(&work, now).unwrap();
+        let recovery = queue.fail(&work, now, None).unwrap();
         assert_eq!(recovery.at, now + delay, "attempt {}", attempts + 1);
         assert_eq!(recovery.attempts as usize, attempts + 1);
         now = recovery.at;
@@ -153,7 +153,7 @@ fn retries_back_off_to_a_bound_and_a_finished_pass_resets_them() {
     assert!(queue.take(now + 100_000).unwrap().is_none(), "no scan");
     kick(&queue, "o/r");
     let work = queue.take(now).unwrap().unwrap();
-    assert_eq!(queue.fail(&work, now).unwrap().at, now + 60);
+    assert_eq!(queue.fail(&work, now, None).unwrap().at, now + 60);
 }
 
 #[test]
@@ -193,10 +193,10 @@ fn a_failed_repos_bookings_are_held_not_spent_until_its_recovery() {
     queue.finish(&work, &[booked(100)], 1).unwrap();
     kick(&queue, "o/r");
     let work = queue.take(50).unwrap().unwrap();
-    assert_eq!(queue.fail(&work, 50).unwrap().at, 110);
+    assert_eq!(queue.fail(&work, 50, None).unwrap().at, 110);
     assert!(queue.take(100).unwrap().is_none(), "its booking is held");
     let work = queue.take(110).unwrap().expect("recovery");
-    assert_eq!(queue.fail(&work, 110).unwrap().at, 230);
+    assert_eq!(queue.fail(&work, 110, None).unwrap().at, 230);
     assert!(queue.take(229).unwrap().is_none());
     let work = queue.take(230).unwrap().expect("recovery");
     queue.finish(&work, &[booked(300)], 230).unwrap();
@@ -217,7 +217,7 @@ fn recovery_kicks_and_bookings_survive_restart() {
     kick(&queue, "o/r");
     let work = queue.take(10).unwrap().unwrap();
     kick(&queue, "o/r");
-    queue.fail(&work, 10).unwrap();
+    queue.fail(&work, 10, None).unwrap();
     drop(queue);
     let queue = Queue::open(dir.path()).unwrap();
     assert_eq!(
@@ -237,7 +237,7 @@ fn recovery_kicks_and_bookings_survive_restart() {
     let queue = Queue::open(dir.path()).unwrap();
     let work2 = queue.take(80).unwrap().expect("in-flight retry recovered");
     assert_eq!(work, work2);
-    assert_eq!(queue.fail(&work2, 80).unwrap().attempts, 2);
+    assert_eq!(queue.fail(&work2, 80, None).unwrap().attempts, 2);
     let work = queue.take(200).unwrap().unwrap();
     queue.finish(&work, &[booked(500)], 200).unwrap();
     assert!(queue.take(499).unwrap().is_none());
@@ -252,7 +252,7 @@ fn other_repos_advance_while_one_recovers() {
     kick(&queue, "o/r");
     let failed = queue.take(10).unwrap().unwrap();
     assert_eq!(failed.repo, "a/x");
-    queue.fail(&failed, 10).unwrap();
+    queue.fail(&failed, 10, None).unwrap();
     kick(&queue, "a/x");
     let work = queue.take(11).unwrap().expect("the other repo goes on");
     assert_eq!(work.repo, "o/r");
@@ -273,7 +273,7 @@ fn the_sleeper_ignores_a_held_repos_kicks_and_wakes_for_its_recovery() {
     let work = queue.take(now - 58).unwrap().unwrap();
     kick(&queue, "o/r");
     // Retries two seconds from now, with a kick queued and a booking due.
-    assert_eq!(queue.fail(&work, now - 58).unwrap().at, now + 2);
+    assert_eq!(queue.fail(&work, now - 58, None).unwrap().at, now + 2);
     let started = Instant::now();
     queue.wait();
     assert!(

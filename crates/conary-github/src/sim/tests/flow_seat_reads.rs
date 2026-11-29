@@ -25,7 +25,7 @@ fn one_pass(c: &super::flow_pass_case::Case, at: u64) -> (usize, Vec<(Call, usiz
         Call::FlowStage,
         Call::FlowOwner,
     ];
-    let before = c.hub.calls();
+    let before = c.hub.calls().len();
     let each: Vec<usize> = kinds.iter().map(|k| c.hub.count(*k)).collect();
     c.pass(at, false);
     let by: Vec<(Call, usize)> = kinds
@@ -33,7 +33,7 @@ fn one_pass(c: &super::flow_pass_case::Case, at: u64) -> (usize, Vec<(Call, usiz
         .zip(each)
         .map(|(k, n)| (*k, c.hub.count(*k) - n))
         .collect();
-    (c.hub.calls() - before, by)
+    (c.hub.calls().len() - before, by)
 }
 
 #[test]
@@ -218,6 +218,29 @@ fn a_grant_the_steps_look_withdrew_is_published_again() {
         "{three:?}"
     );
     assert!(c.hub.merged(REPO, 3).is_none());
+    c.pass(jobs::now() + 4, false);
+    assert!(c.hub.merged(REPO, 3).is_some());
+    assert_eq!(ops(&c, "leave"), Vec::<serde_json::Value>::new());
+}
+
+/// A pass that stops after its start and before a renewed seat's decision,
+/// here at the open PRs' read meeting GitHub's limit, leaves the seat's
+/// grant standing as it stands between two passes, and steps nothing: the
+/// train lands only in a step that looks again under its lock. The next
+/// pass decides on it, and the candidate lands. At f1480ba the grant was
+/// withdrawn at the pass's start, before the limit.
+#[test]
+fn a_pass_stopped_before_a_renewed_decision_leaves_the_grant_as_between_passes() {
+    let c = train_repo();
+    let commit = renewed(&c);
+    gate(&c, &commit, "success");
+    c.hub.limit(Call::Pulls, Some(60));
+    assert!(c.try_pass(jobs::now() + 3).is_err());
+    // Read as the next pass would, past the limit this one met.
+    c.hub.new_pass();
+    assert_eq!(settled(&c, &head(3)).unwrap().0, "success");
+    assert!(c.hub.merged(REPO, 3).is_none());
+    c.hub.heal(Call::Pulls);
     c.pass(jobs::now() + 4, false);
     assert!(c.hub.merged(REPO, 3).is_some());
     assert_eq!(ops(&c, "leave"), Vec::<serde_json::Value>::new());

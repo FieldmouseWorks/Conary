@@ -51,6 +51,12 @@ pub struct Work {
     /// deadline was `proof_timeout`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sized: Option<super::durations::Sized>,
+    /// The most seconds of waiting for a machine slot its deadline moves
+    /// out by: `proof_timeout` when it started. A worker still waiting
+    /// when its wait reaches this is lost then ([`Self::runs_out`]). None
+    /// for work saved before the cap, which was offered no wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_cap: Option<u64>,
     /// A fix's problems, by index: the review thread each was, which its
     /// answer is a reply on, or None for a problem that isn't a thread.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -82,9 +88,41 @@ pub struct Attempt {
 }
 impl Work {
     /// This work's deadline once time spent waiting for a machine slot is
-    /// excluded.
+    /// excluded: its deadline moved out by the wait, or, when its wait ran
+    /// to its cap, the moment it was lost.
     pub fn effective_deadline(&self, completion: &Completion) -> u64 {
-        self.deadline.saturating_add(completion.waited)
+        if self.wait_ran_out(completion) {
+            completion.at
+        } else {
+            self.deadline.saturating_add(completion.waited)
+        }
+    }
+
+    /// Whether it ended without an answer because its wait for a machine
+    /// slot reached its cap: past the cap it is overdue like any work past
+    /// its deadline.
+    fn wait_ran_out(&self, completion: &Completion) -> bool {
+        matches!(completion.result, Some(Err(_)))
+            && self.wait_cap.is_some_and(|cap| completion.waited >= cap)
+    }
+
+    /// When this work runs out if its worker never answers, from its wait
+    /// so far, and the seconds of wait it then counts. Running, its deadline
+    /// moved out by what it waited. Waiting, its active clock is paused, so
+    /// it runs out only when its wait reaches its cap: read
+    /// [`WAIT_ROUNDING`] late, so the flow never cuts short a wait the
+    /// worker's runner still allows. Work offered no wait is never paused.
+    pub(crate) fn runs_out(&self, wait: &Wait) -> (u64, u64) {
+        let running = self.deadline.saturating_add(wait.waited);
+        match (wait.waiting_since, self.wait_cap) {
+            (Some(since), Some(cap)) if since < running => (
+                since
+                    .saturating_add(cap.saturating_sub(wait.waited))
+                    .saturating_add(WAIT_ROUNDING),
+                cap.max(wait.waited),
+            ),
+            _ => (running, wait.waited),
+        }
     }
 
     /// Whether this work's invocation reached its deadline: it ended
@@ -117,6 +155,10 @@ pub struct Wait {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_since: Option<u64>,
 }
+/// How long the flow's whole-second reading of a wait can run past the
+/// runner's: `.wait` rounds what was waited up, and when its wait began
+/// down, each by under a second.
+const WAIT_ROUNDING: u64 = 2;
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Invocation {
     pub executable: PathBuf,
@@ -125,6 +167,10 @@ pub struct Invocation {
     pub choice: Option<plugin::Choice>,
     pub deadline: u64,
     pub response_bytes: usize,
+    /// [`Work::wait_cap`]: the plugin is offered the marker of a wait for a
+    /// machine slot ([`plugin::WAITING_ENV`]) only with a cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_cap: Option<u64>,
 }
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Completion {
@@ -141,8 +187,6 @@ pub fn now() -> u64 {
         .as_secs()
 }
 
-const EXCEEDED_DEADLINE: &str = "plugin exceeded deadline";
-
 fn ceil_secs(d: Duration) -> u64 {
     d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0))
 }
@@ -152,17 +196,28 @@ enum Outcome {
     Ok,
     Failed,
     TimedOut,
+    /// Its wait for a machine slot reached its cap.
+    WaitRanOut,
 }
 
 /// Returns `(at, waited)` for a worker's [`Completion`] so a valid answer stays
 /// within `deadline + waited`, a non-timeout error before the active deadline
 /// preserves fractional wait (`ceil_secs`) and never collides with
-/// `deadline + waited` to record a false deadline hit, and an actual timeout
-/// keeps `at >= deadline + waited`.
-fn completion_timing(total: Duration, at: u64, deadline: u64, outcome: Outcome) -> (u64, u64) {
+/// `deadline + waited` to record a false deadline hit, nor rounds up onto
+/// `cap` to read as a wait that ran out ([`Work::effective_deadline`]), an
+/// actual timeout keeps `at >= deadline + waited`, and a wait that ran out
+/// counts its whole cap.
+fn completion_timing(
+    total: Duration,
+    at: u64,
+    deadline: u64,
+    cap: u64,
+    outcome: Outcome,
+) -> (u64, u64) {
     let secs = total.as_secs();
     let ceil = ceil_secs(total);
     match outcome {
+        Outcome::WaitRanOut => (at, secs.max(cap)),
         Outcome::Ok => {
             let waited = if total.is_zero() {
                 0
@@ -172,7 +227,7 @@ fn completion_timing(total: Duration, at: u64, deadline: u64, outcome: Outcome) 
             (at, waited)
         }
         Outcome::Failed => {
-            let waited = ceil;
+            let waited = ceil.min(cap.saturating_sub(1));
             let before_deadline = deadline.saturating_add(waited).saturating_sub(1);
             (at.min(before_deadline), waited)
         }
@@ -200,7 +255,7 @@ pub fn worker(path: &Path) -> Result<()> {
     let result = (|| {
         let remaining = invocation.deadline.saturating_sub(now());
         if remaining == 0 {
-            return Err(EXCEEDED_DEADLINE.into());
+            return Err(plugin::EXCEEDED_DEADLINE.into());
         }
         let limits = Limits {
             deadline: Duration::from_secs(remaining),
@@ -214,10 +269,22 @@ pub fn worker(path: &Path) -> Result<()> {
         .map_err(|e| e.to_string())?;
         let remaining = invocation.deadline.saturating_sub(now());
         if remaining == 0 {
-            return Err(EXCEEDED_DEADLINE.into());
+            return Err(plugin::EXCEEDED_DEADLINE.into());
         }
         // Describe and call share an absolute deadline.
         let plugin = plugin.with_deadline(Duration::from_secs(remaining));
+        let cancel = path.with_extension("cancel");
+        // Work offered no wait gets no marker: its deadline never pauses.
+        let Some(cap) = invocation.wait_cap else {
+            return plugin
+                .call_with(
+                    invocation.task,
+                    invocation.choice,
+                    plugin::Context::Fresh,
+                    Some(&cancel),
+                )
+                .map_err(|e| e.to_string());
+        };
         let mut on_change =
             |waiting: bool, waited: Duration| -> std::result::Result<(), plugin::Failure> {
                 total_waited = waited;
@@ -232,6 +299,7 @@ pub fn worker(path: &Path) -> Result<()> {
             };
         let mut watch = plugin::WaitWatch {
             marker: &marker,
+            cap: Duration::from_secs(cap),
             on_change: &mut on_change,
         };
         plugin
@@ -239,22 +307,29 @@ pub fn worker(path: &Path) -> Result<()> {
                 invocation.task,
                 invocation.choice,
                 plugin::Context::Fresh,
-                Some(&path.with_extension("cancel")),
+                Some(&cancel),
                 Some(&mut watch),
             )
             .map_err(|e| e.to_string())
     })();
     let outcome = match &result {
         Ok(_) => Outcome::Ok,
+        Err(why) if why == plugin::EXCEEDED_WAIT => Outcome::WaitRanOut,
         Err(why)
-            if why == EXCEEDED_DEADLINE
+            if why == plugin::EXCEEDED_DEADLINE
                 || std::fs::read(path.with_extension("cancel")).is_ok_and(|m| m == DEADLINE) =>
         {
             Outcome::TimedOut
         }
         Err(_) => Outcome::Failed,
     };
-    let (at, waited) = completion_timing(total_waited, now(), invocation.deadline, outcome);
+    let (at, waited) = completion_timing(
+        total_waited,
+        now(),
+        invocation.deadline,
+        invocation.wait_cap.unwrap_or(0),
+        outcome,
+    );
     let _ = std::fs::remove_file(&marker);
     persist::save_once(
         &path.with_extension("answer"),
@@ -398,13 +473,11 @@ fn read_wait(path: &Path, alive: bool) -> std::result::Result<Wait, Unreadable> 
 pub(crate) fn wait(work: &Work) -> std::result::Result<Wait, Unreadable> {
     read_wait(&work.path, worker_alive(&work.path))
 }
-/// This work's deadline for waking a flow pass, or `None` while the worker is
-/// waiting for a machine slot.
-pub(crate) fn wake_deadline(work: &Work) -> Option<u64> {
-    let wait = wait(work).unwrap_or_default();
-    wait.waiting_since
-        .is_none()
-        .then(|| work.deadline.saturating_add(wait.waited))
+/// When a flow pass wakes to read this work if its worker never says it
+/// ended: when it runs out ([`Work::runs_out`]), its wait's cap while it
+/// waits for a machine slot.
+pub(crate) fn wake_deadline(work: &Work) -> u64 {
+    work.runs_out(&wait(work).unwrap_or_default()).0
 }
 /// The worker's answer, read only with its stop marker: what became of it
 /// is both.
@@ -439,13 +512,11 @@ fn collect(work: &Work, now: u64, mutate: bool) -> Result<Completion> {
         }
         return Ok(answer);
     }
-    let wait = read_wait(&work.path, alive)?;
-    let deadline = work.deadline.saturating_add(wait.waited);
-    let clock = wait.waiting_since.map_or(now, |since| since.min(now));
-    if clock >= deadline {
+    let (deadline, waited) = work.runs_out(&read_wait(&work.path, alive)?);
+    if now >= deadline {
         let timed_out = Completion {
             at: deadline,
-            waited: wait.waited,
+            waited,
             result: Some(Err("plugin exceeded deadline or worker was lost".into())),
         };
         if mutate {
@@ -507,36 +578,150 @@ mod tests {
 
         // Passing near a deadline after a 1.9s wait uses at most ceil (2s).
         assert_eq!(
-            completion_timing(Duration::from_millis(1_900), 102, 100, Outcome::Ok),
+            completion_timing(Duration::from_millis(1_900), 102, 100, 10_800, Outcome::Ok),
             (102, 2)
         );
         assert_eq!(
-            completion_timing(Duration::from_millis(1_900), 101, 100, Outcome::Ok),
+            completion_timing(Duration::from_millis(1_900), 101, 100, 10_800, Outcome::Ok),
             (101, 1)
         );
         // A non-timeout error before the active deadline preserves ceil (2s)
         // and stays strictly below `deadline + waited`, never counting as a
         // deadline hit.
         assert_eq!(
-            completion_timing(Duration::from_millis(1_900), 101, 100, Outcome::Failed),
+            completion_timing(
+                Duration::from_millis(1_900),
+                101,
+                100,
+                10_800,
+                Outcome::Failed
+            ),
             (101, 2)
         );
         assert_eq!(
-            completion_timing(Duration::from_millis(1_900), 102, 100, Outcome::Failed),
+            completion_timing(
+                Duration::from_millis(1_900),
+                102,
+                100,
+                10_800,
+                Outcome::Failed
+            ),
             (101, 2)
         );
         // An actual timeout keeps `at >= deadline + waited`.
         assert_eq!(
-            completion_timing(Duration::from_millis(1_900), 101, 100, Outcome::TimedOut),
+            completion_timing(
+                Duration::from_millis(1_900),
+                101,
+                100,
+                10_800,
+                Outcome::TimedOut
+            ),
             (101, 1)
         );
         assert_eq!(
-            completion_timing(Duration::from_millis(1_900), 102, 100, Outcome::TimedOut),
+            completion_timing(
+                Duration::from_millis(1_900),
+                102,
+                100,
+                10_800,
+                Outcome::TimedOut
+            ),
             (102, 2)
         );
         assert_eq!(
-            completion_timing(Duration::ZERO, 101, 100, Outcome::Ok),
+            completion_timing(Duration::ZERO, 101, 100, 10_800, Outcome::Ok),
             (101, 0)
         );
+        // A non-timeout error whose wait rounds up onto the cap never reads
+        // as a wait that ran out.
+        assert_eq!(
+            completion_timing(Duration::from_millis(9_500), 101, 100, 10, Outcome::Failed),
+            (101, 9)
+        );
+        // A wait that ran out counts its whole cap.
+        assert_eq!(
+            completion_timing(Duration::from_secs(10), 60, 100, 10, Outcome::WaitRanOut),
+            (60, 10)
+        );
+    }
+
+    fn work(deadline: u64, wait_cap: Option<u64>) -> Work {
+        Work {
+            purpose: Purpose::Proof,
+            job: Job {
+                id: "3-1".into(),
+                revision: Revision {
+                    head: "h".into(),
+                    base: "b".into(),
+                    description: String::new(),
+                },
+                state: JobState::Running,
+                started: 0,
+                repeated: false,
+            },
+            path: "3-1.job".into(),
+            deadline,
+            posted: false,
+            recipes: Default::default(),
+            tree: None,
+            slotless: false,
+            sized: None,
+            wait_cap,
+            handed: Vec::new(),
+            sent: Default::default(),
+        }
+    }
+
+    /// Issue #679: waiting pauses the deadline only until the wait reaches
+    /// its cap, read late by the flow's rounding; running, the deadline is
+    /// moved out by what was waited; work offered no wait never pauses.
+    #[test]
+    fn work_runs_out_at_its_deadline_or_its_wait_cap() {
+        let capped = work(1_200, Some(10_800));
+        let waiting = |waited, since| Wait {
+            waited,
+            waiting_since: Some(since),
+        };
+        assert_eq!(
+            capped.runs_out(&waiting(0, 0)),
+            (10_800 + WAIT_ROUNDING, 10_800)
+        );
+        assert_eq!(
+            capped.runs_out(&waiting(2_000, 3_000)),
+            (3_000 + 8_800 + WAIT_ROUNDING, 10_800)
+        );
+        let ran = Wait {
+            waited: 2_000,
+            waiting_since: None,
+        };
+        assert_eq!(capped.runs_out(&ran), (3_200, 2_000));
+        // A wait begun past the deadline never pauses it.
+        assert_eq!(capped.runs_out(&waiting(0, 1_200)), (1_200, 0));
+        assert_eq!(work(1_200, None).runs_out(&waiting(0, 0)), (1_200, 0));
+
+        // Lost at the cap, it reached its deadline then; an ordinary
+        // failure with less wait didn't.
+        let lost = Completion {
+            at: 10_802,
+            waited: 10_800,
+            result: Some(Err("lost".into())),
+        };
+        assert_eq!(capped.effective_deadline(&lost), 10_802);
+        assert!(capped.reached_deadline(&lost));
+        let failed = Completion {
+            at: 3_000,
+            waited: 2_000,
+            result: Some(Err("failed".into())),
+        };
+        assert_eq!(capped.effective_deadline(&failed), 3_200);
+        assert!(!capped.reached_deadline(&failed));
+        // Work saved before the cap never reads a failure as one.
+        let old = Completion {
+            at: 600,
+            waited: 0,
+            result: Some(Err("failed".into())),
+        };
+        assert!(!work(1_200, None).reached_deadline(&old));
     }
 }

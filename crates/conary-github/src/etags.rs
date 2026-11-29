@@ -1,17 +1,21 @@
-//! GitHub's answers to the writer's reads, kept beside the ledger with the
-//! ETag each came with. A read sends the ETag back, and GitHub answers 304,
-//! at no cost to the rate limit, when nothing changed: so a sync that finds
-//! nothing new costs almost none of the quota every automation on the box
-//! shares. It's only a cache: an entry that can't be read is asked for
-//! again, and losing it all costs calls.
+//! GitHub's answers to a reader's reads, kept with the ETag each came with:
+//! the ledger writer's beside the ledger, and the flow's in its own data
+//! directory, each store apart. A read sends the ETag back, and GitHub
+//! answers 304, at no cost to the primary rate limit, when nothing changed:
+//! so a sync or a pass that finds nothing new costs almost none of the quota
+//! every automation on the box shares. A kept body is used only on that
+//! 304. It's only a cache: an entry that can't be read, or whose ETag or
+//! body is corrupt, is a miss and asked for again, and losing it all costs
+//! calls.
 //!
 //! The answers are of whatever the token can read, private repositories
-//! included, so the directory is the writer's alone, though the ledger
-//! beside it is everyone's to read.
+//! included, so the directory is its reader's alone (mode 0700, made so if
+//! it isn't), though the ledger beside the writer's is everyone's to read.
+//! Nothing of an answer is written outside it.
 
-use std::fs::{self, DirBuilder, File, FileTimes};
+use std::fs::{self, DirBuilder, File, FileTimes, Permissions};
 use std::io::{self, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -19,22 +23,51 @@ use sha1::{Digest, Sha1};
 
 const DIR: &str = "etags";
 
+/// The flow's store, in its data directory: apart from the ledger writer's
+/// even when both directories are one.
+const FLOW_DIR: &str = "flow-etags";
+
 /// An entry no read has used for this long goes: a head's checks and
 /// statuses, once its PR has closed, are never asked about again.
 const KEEP: Duration = Duration::from_secs(14 * 24 * 3600);
 
+/// A store's directory. Clones are the same store: everything is in its
+/// files, each put whole by a rename, so readers and writers at once, in
+/// one process or many, share it.
+#[derive(Clone)]
 pub struct Etags {
     dir: PathBuf,
 }
 
 impl Etags {
-    /// The cache in the ledger's directory `ledger`, made if it's missing,
-    /// with entries unused for two weeks dropped.
+    /// The ledger writer's cache in the ledger's directory `ledger`.
     pub fn open(ledger: &Path) -> io::Result<Self> {
-        let dir = ledger.join(DIR);
+        Self::at(ledger.join(DIR))
+    }
+
+    /// The flow's cache in its data directory `data`, conaryd's and
+    /// `cn flow`'s alike.
+    pub fn flow(data: &Path) -> io::Result<Self> {
+        Self::at(data.join(FLOW_DIR))
+    }
+
+    /// The cache in `dir`, made if it's missing, its reader's alone, with
+    /// entries unused for two weeks dropped.
+    fn at(dir: PathBuf) -> io::Result<Self> {
         DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        // Made by something else, or before: it's this reader's alone now.
+        fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
+        let etags = Self { dir };
+        etags.sweep()?;
+        Ok(etags)
+    }
+
+    /// Drops the entries no read has used for two weeks. A store kept open
+    /// for long, as conaryd's is, is swept again at each pass.
+    pub fn sweep(&self) -> io::Result<()> {
+        let dir = &self.dir;
         let now = SystemTime::now();
-        for entry in fs::read_dir(&dir)? {
+        for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let stale = entry
                 .metadata()
@@ -44,7 +77,7 @@ impl Etags {
                 _ = fs::remove_file(entry.path());
             }
         }
-        Ok(Self { dir })
+        Ok(())
     }
 
     fn path(&self, url: &str) -> PathBuf {
@@ -56,12 +89,15 @@ impl Etags {
     }
 
     /// The ETag and body kept for `url`, if any. Reading it counts as using
-    /// it, so it stays as long as it's read.
+    /// it, so it stays as long as it's read. An entry whose ETag couldn't be
+    /// sent back is none.
     pub fn get(&self, url: &str) -> Option<(String, Vec<u8>)> {
         let path = self.path(url);
         let text = fs::read(&path).ok()?;
         let at = text.iter().position(|&b| b == b'\n')?;
-        let etag = String::from_utf8(text[..at].to_vec()).ok()?;
+        let etag = String::from_utf8(text[..at].to_vec())
+            .ok()
+            .filter(|e| sendable(e))?;
         let body = text[at + 1..].to_vec();
         if let Ok(f) = File::options().write(true).open(&path) {
             _ = f.set_times(FileTimes::new().set_modified(SystemTime::now()));
@@ -75,7 +111,7 @@ impl Etags {
     /// writer holding it) never write into each other's, and the last
     /// rename wins whole.
     pub fn put(&self, url: &str, etag: &str, body: &[u8]) -> io::Result<()> {
-        if etag.contains('\n') {
+        if !sendable(etag) {
             return Ok(());
         }
         let path = self.path(url);
@@ -90,6 +126,12 @@ impl Etags {
         f.sync_all()?;
         tmp.persist(&path).map(drop).map_err(|e| e.error)
     }
+}
+
+/// Whether `etag` can go back as `If-None-Match`: one line of visible
+/// characters, as GitHub gives them.
+fn sendable(etag: &str) -> bool {
+    !etag.is_empty() && etag.bytes().all(|b| (0x20..0x7f).contains(&b))
 }
 
 #[cfg(test)]
@@ -144,6 +186,63 @@ mod tests {
         assert_eq!(body, n.repeat(500).into_bytes());
         // Nothing left behind but the one entry.
         assert_eq!(fs::read_dir(dir.path().join(DIR)).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_corrupt_entry_is_a_miss_and_an_etag_that_cant_go_back_isnt_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let etags = Etags::open(dir.path()).unwrap();
+        for (url, text) in [
+            ("https://x/no-line", b"\"1\"".as_slice()),
+            ("https://x/empty", b"\n[1]".as_slice()),
+            ("https://x/control", b"\"1\x07\"\n[1]".as_slice()),
+            ("https://x/not-utf8", b"\"\xff\"\n[1]".as_slice()),
+        ] {
+            fs::write(etags.path(url), text).unwrap();
+            assert_eq!(etags.get(url), None, "{url}");
+        }
+        for etag in ["", "\"a\rb\"", "\"a\tb\"", "\"\u{e9}\""] {
+            etags.put("https://x/put", etag, b"[1]").unwrap();
+            assert_eq!(etags.get("https://x/put"), None, "{etag:?}");
+        }
+    }
+
+    #[test]
+    fn the_flows_store_is_apart_from_the_writers_even_in_one_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = Etags::open(dir.path()).unwrap();
+        let flow = Etags::flow(dir.path()).unwrap();
+        writer.put("https://x/a", "\"w\"", b"w").unwrap();
+        assert_eq!(flow.get("https://x/a"), None);
+        assert_ne!(writer.dir, flow.dir);
+        assert!(flow.dir.starts_with(dir.path()));
+    }
+
+    #[test]
+    fn a_store_made_open_to_others_is_its_readers_alone_once_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join(FLOW_DIR);
+        fs::create_dir(&store).unwrap();
+        fs::set_permissions(&store, Permissions::from_mode(0o755)).unwrap();
+        Etags::flow(dir.path()).unwrap();
+        let mode = fs::metadata(&store).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn a_store_kept_open_drops_what_no_read_has_used_when_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let etags = Etags::flow(dir.path()).unwrap();
+        etags.put("https://x/old", "\"1\"", b"1").unwrap();
+        let old = SystemTime::now() - KEEP - Duration::from_secs(60);
+        File::options()
+            .write(true)
+            .open(etags.path("https://x/old"))
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(old))
+            .unwrap();
+        etags.sweep().unwrap();
+        assert_eq!(etags.get("https://x/old"), None);
     }
 
     #[test]

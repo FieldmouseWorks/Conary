@@ -31,20 +31,46 @@ struct State {
     // A repo whose whole pass failed, until a pass of it finishes.
     #[serde(default)]
     recovery: BTreeMap<String, Recovery>,
+    // Until when GitHub's rate limit, met by a pass, holds every repository:
+    // all of them ask GitHub with one token command's tokens, and every
+    // pass also asks the anchor's repository.
+    #[serde(default)]
+    limited: Option<u64>,
+}
+/// Which repos may not start a pass now.
+enum Held {
+    /// GitHub's rate limit holds every one of them.
+    All,
+    /// Those whose failed pass holds them until their recovery time.
+    These(BTreeSet<String>),
+}
+impl Held {
+    fn contains(&self, repo: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::These(repos) => repos.contains(repo),
+        }
+    }
 }
 impl State {
-    /// Repos whose failed pass holds them, kicks and bookings alike, until
-    /// their recovery time.
-    fn held(&self, now: u64) -> BTreeSet<String> {
-        self.recovery
-            .iter()
-            .filter(|(_, r)| r.at > now)
-            .map(|(repo, _)| repo.clone())
-            .collect()
+    /// Repos held, kicks and bookings alike: every one while GitHub's rate
+    /// limit holds them, or those whose failed pass holds them until their
+    /// recovery time.
+    fn held(&self, now: u64) -> Held {
+        if self.limited.is_some_and(|until| until > now) {
+            return Held::All;
+        }
+        Held::These(
+            self.recovery
+                .iter()
+                .filter(|(_, r)| r.at > now)
+                .map(|(repo, _)| repo.clone())
+                .collect(),
+        )
     }
     /// Whether a pending repo may start now: not held, and no pass of it
     /// running.
-    fn may_start(&self, repo: &str, held: &BTreeSet<String>) -> bool {
+    fn may_start(&self, repo: &str, held: &Held) -> bool {
         !held.contains(repo) && !self.running.contains(repo)
     }
 }
@@ -206,17 +232,37 @@ impl Queue {
     /// Books a recovery for a repo whose whole pass failed, before any
     /// report, its backoff counted from `now`: the time the pass failed. Its PR bookings stay as the last finished pass left them, and
     /// kicks queued meanwhile stay queued; both wait for the recovery.
-    pub fn fail(&self, work: &Work, now: u64) -> Result<Recovery> {
+    ///
+    /// A pass that met GitHub's rate limit, GitHub asking to be left alone
+    /// `limit` seconds ([`crate::api::ApiError::retry_after`]), holds every
+    /// repository until then, a later hold already booked kept, and its own
+    /// recovery is the later of its backoff and that time: every limit
+    /// carries a wait, a minute when GitHub names none. A failure with no
+    /// `limit` holds its own repository by its backoff alone.
+    pub fn fail(&self, work: &Work, now: u64, limit: Option<u64>) -> Result<Recovery> {
         self.change(|s| {
             assert!(s.running.remove(&work.repo), "{} wasn't running", work.repo);
+            let until = limit.map(|seconds| now.saturating_add(seconds));
+            if let Some(until) = until {
+                s.limited = Some(s.limited.map_or(until, |held| held.max(until)));
+            }
             let recovery = s.recovery.entry(work.repo.clone()).or_insert(Recovery {
                 at: now,
                 attempts: 0,
             });
-            recovery.at = backoff(now, recovery.attempts);
+            recovery.at = backoff(now, recovery.attempts).max(until.unwrap_or(0));
             recovery.attempts = recovery.attempts.saturating_add(1);
             *recovery
         })
+    }
+    /// Until when GitHub's rate limit holds every repository, if it does
+    /// at `now`.
+    pub fn limited(&self, now: u64) -> Option<u64> {
+        self.state
+            .lock()
+            .unwrap()
+            .limited
+            .filter(|until| *until > now)
     }
     /// A repo's booked recovery, if its last pass failed.
     pub fn recovery(&self, repo: &str) -> Option<Recovery> {
@@ -252,8 +298,9 @@ impl Queue {
                 self.finish(&work, &reports, started)?;
                 Ok(Ran::Finished)
             }
-            Err(_) => {
-                let recovery = self.fail(&work, clock())?;
+            Err(e) => {
+                let limit = crate::api::limit(&*e).and_then(crate::api::ApiError::retry_after);
+                let recovery = self.fail(&work, clock(), limit)?;
                 Ok(Ran::Failed {
                     repo: work.repo,
                     recovery,
@@ -323,7 +370,9 @@ impl Queue {
         {
             return;
         }
-        // A held repo's own bookings wake nothing before its recovery does.
+        // A held repo's own bookings wake nothing before its recovery does,
+        // and nothing wakes before GitHub's rate limit lets go of them all.
+        let limited = state.limited.filter(|until| *until > now);
         let soonest = state
             .waits
             .iter()
@@ -336,7 +385,9 @@ impl Queue {
                     .filter(|(repo, _)| !state.running.contains(*repo))
                     .map(|(_, r)| r.at),
             )
-            .min();
+            .chain(limited)
+            .min()
+            .map(|at| limited.map_or(at, |until| at.max(until)));
         match soonest {
             Some(at) => {
                 drop(

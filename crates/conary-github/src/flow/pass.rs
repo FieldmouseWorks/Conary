@@ -193,6 +193,7 @@ impl Pass<'_> {
                     // permission: revocation and cleanup still run above.
                     cancelled.and(reconciled).and(recorded).and(cleaned)
                 })();
+                halt(github)?;
                 if let Err(error) = result {
                     if super::degraded::passes(&*error) {
                         passing.insert(pr);
@@ -220,6 +221,7 @@ impl Pass<'_> {
                         self.now,
                     )
                 });
+                halt(github)?;
                 if let Err(error) = result {
                     recovery.push((pr, format!("stopping its deferred runs: {error}")));
                 }
@@ -250,6 +252,7 @@ impl Pass<'_> {
             store.as_deref().map(Store::ledger).or(self.ledger),
             &durations,
         );
+        halt(github)?;
         // What half-worked for a PR this pass doesn't visit is recorded
         // now; a visited PR's once its revision is.
         if !self.dry_run
@@ -315,6 +318,9 @@ impl Pass<'_> {
                     self.config.settings.clone(),
                     &self.config.trusted_authors,
                 );
+                // A read that met the limit is no fact: nothing is decided
+                // on it, not even that it degraded.
+                halt(github)?;
                 // Cancellation is independent of whichever intention wins
                 // below, and precedes hydration's deadline bookkeeping. A
                 // held PR is read in full, so a hold whose read fails still
@@ -344,6 +350,9 @@ impl Pass<'_> {
                     }
                 };
                 super::approval::labeller(github, &mut facts, &record.memory);
+                // Each step that asks GitHub is checked before what's
+                // written after it.
+                halt(github)?;
                 facts.stuck_role = self.config.plugins.job.is_some();
                 report.revision = Some(facts.revision.clone());
                 let before = (record.failed, record.failed_why.clone());
@@ -364,6 +373,7 @@ impl Pass<'_> {
                 {
                     super::ledger::classify(self, github, &mut facts, &mut record, store)?;
                 }
+                halt(github)?;
                 let hydrated = super::observe::hydrate(&mut facts, &record, self.now, self.dry_run);
                 // What half-worked reading its answers, when occupancy read
                 // them and when this decision did: recorded even when the
@@ -385,6 +395,7 @@ impl Pass<'_> {
                     self.now,
                 )?;
                 super::uncertain::hydrate(github, &mut facts, self.config.evidence.as_ref());
+                halt(github)?;
                 if !self.dry_run
                     && seen.apply(&mut record)
                     && let Some(data) = &data
@@ -442,6 +453,8 @@ impl Pass<'_> {
                 facts.failed = record.failed.take();
                 facts.failed_why = record.failed_why.take();
                 facts.succeeded = std::mem::take(&mut record.succeeded);
+                // Every read the decision is made on was answered.
+                halt(github)?;
                 let approved = facts.owner_approved;
                 facts.judge_reason =
                     super::approval::judge_reason(&record, &facts.revision, self.now);
@@ -505,6 +518,8 @@ impl Pass<'_> {
                     next.stage = Stage::Proof;
                     next.description = why.to_string().chars().take(140).collect();
                 }
+                // Nor is permission decided on a lookup the limit cut short.
+                halt(github)?;
                 let again = |what: &super::Degraded| {
                     looked.contains(what) || facts.reads.answered.contains(what)
                 };
@@ -660,7 +675,7 @@ impl Pass<'_> {
                             .jobs
                             .iter()
                             .filter(|w| !w.posted)
-                            .filter_map(super::jobs::wake_deadline)
+                            .map(super::jobs::wake_deadline)
                             .filter(|&deadline| deadline > self.now),
                     )
                     .chain(super::deferred::deadline(
@@ -683,6 +698,8 @@ impl Pass<'_> {
                 }
                 Ok(())
             })();
+            // What the PR's effect met stops the pass before the next PR.
+            halt(github)?;
             if let Err(error) = result {
                 report.error = Some(error.to_string());
             }
@@ -710,6 +727,7 @@ impl Pass<'_> {
                     }
                 }
             }
+            halt(github)?;
         }
         for (pr, error) in recovery {
             if !reports.iter().any(|r| r.pr == pr) {
@@ -730,6 +748,7 @@ impl Pass<'_> {
             && let Some(store) = store
         {
             super::train::step(self, github, repo, data, &granted, store, &mut reports)?;
+            halt(github)?;
         }
         reports.sort_by_key(|r| r.pr);
         Ok(reports)
@@ -824,6 +843,9 @@ impl Pass<'_> {
             _ => facts.settings.job_timeout,
         };
         let deadline = self.now.saturating_add(timeout);
+        // Waiting for a machine slot is free up to `proof_timeout` in all,
+        // fixed now as its deadline is.
+        let wait_cap = Some(facts.settings.proof_timeout);
         let tree = match &task {
             conary_core::plugin::Task::Prepare { tree, .. }
             | conary_core::plugin::Task::Proof { tree, .. } => Some(tree.clone()),
@@ -841,6 +863,7 @@ impl Pass<'_> {
                 choice,
                 deadline,
                 response_bytes: 1_048_576,
+                wait_cap,
             },
         )?;
         // Only a proof its preparation said needs no slot holds none.
@@ -849,6 +872,7 @@ impl Pass<'_> {
             purpose,
             slotless,
             sized,
+            wait_cap,
             job: Job {
                 id,
                 revision: facts.revision.clone(),
@@ -913,6 +937,18 @@ fn renews(record: &Record, f: &Facts, next: &Next) -> bool {
                 && matches!(d.step, Step::Wait { .. })
                 && d.description == next.description
         })
+}
+
+/// Stops a pass that met GitHub's rate limit, failing it with that limit:
+/// every call after it fails unasked, so nothing after it is read, and
+/// nothing is decided, granted or stepped on what the limit kept back. What
+/// the pass did before it stands; its reports are dropped, and the mailbox
+/// books its repository's retry from the limit.
+fn halt<G: super::Read + ?Sized>(github: &G) -> Result<()> {
+    match github.limited() {
+        Some(limit) => Err(limit.into()),
+        None => Ok(()),
+    }
 }
 
 pub(crate) fn grants(next: &Next, f: &Facts) -> bool {

@@ -2,165 +2,45 @@
 //! repository: conaryd's worker over a GitHub that answers HTTP, both
 //! repositories' passes writing to one ledger anchored in a third.
 use super::events_recovery::booked;
+use super::github_http::{ANCHOR, Answer, GitHub};
 use crate::events::{FlowConfig, Kick, Queue, Recovery, Runtime, Work};
 use crate::{Api, Tokens, anchor};
 use conary_core::log;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const ANCHOR: &str = "o/ledger";
 /// The repository whose API hangs, first in the mailbox's order.
 const HANGING: &str = "o/a";
 const ANSWERING: &str = "o/b";
 /// Each call's cut-off here: the hanging read's deadline.
-const CALL_FOR: Duration = Duration::from_secs(5);
+pub(super) const CALL_FOR: Duration = Duration::from_secs(5);
 
-/// GitHub, over HTTP: the anchor's refs and commits kept as written, every
-/// call about [`HANGING`] held unanswered, and [`ANSWERING`] an empty
-/// repository.
-#[derive(Default)]
-struct GitHub {
-    refs: Mutex<BTreeMap<String, String>>,
-    commits: Mutex<Vec<(String, Vec<String>)>>,
-    /// Calls about [`HANGING`] held open now, the client still waiting.
-    hanging: Mutex<usize>,
-    asked: Mutex<Vec<String>>,
-}
-
-impl GitHub {
-    fn serve() -> (Arc<Self>, String) {
-        let github = Arc::new(Self::default());
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let serving = Arc::clone(&github);
-        thread::spawn(move || {
-            for conn in listener.incoming() {
-                let github = Arc::clone(&serving);
-                thread::spawn(move || github.answer(conn.unwrap()));
-            }
-        });
-        (github, base)
-    }
-
-    fn hanging(&self) -> usize {
-        *self.hanging.lock().unwrap()
-    }
-
-    fn answer(&self, mut conn: TcpStream) {
-        let mut reader = BufReader::new(conn.try_clone().unwrap());
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let mut length = 0;
-        loop {
-            let mut header = String::new();
-            reader.read_line(&mut header).unwrap();
-            if header == "\r\n" {
-                break;
-            }
-            if let Some(n) = header.to_lowercase().strip_prefix("content-length:") {
-                length = n.trim().parse().unwrap();
-            }
-        }
-        let mut body = vec![0; length];
-        reader.read_exact(&mut body).unwrap();
-        let mut words = line.split(' ');
-        let (method, path) = (words.next().unwrap(), words.next().unwrap());
-        self.asked.lock().unwrap().push(format!("{method} {path}"));
+/// GitHub, over HTTP: every call about [`HANGING`] held unanswered, and
+/// [`ANSWERING`] an empty repository.
+fn serve() -> (Arc<GitHub>, String) {
+    GitHub::serve(|method, path| {
         if path.starts_with(&format!("/repos/{HANGING}/")) {
-            // Held until the client gives up on it: its read's deadline.
-            *self.hanging.lock().unwrap() += 1;
-            let _ = reader.read(&mut [0; 1]);
-            *self.hanging.lock().unwrap() -= 1;
-            return;
+            Answer::Hang
+        } else if method == "GET" && path.starts_with(&format!("/repos/{ANSWERING}/pulls")) {
+            Answer::ok(json!([]))
+        } else {
+            Answer::GitHub
         }
-        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
-        let (status, answer) = self.route(method, path, &body);
-        let answer = answer.to_string();
-        let _ = write!(
-            conn,
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
-            answer.len()
-        );
-    }
-
-    fn route(&self, method: &str, path: &str, body: &Value) -> (&'static str, Value) {
-        let (path, _query) = path.split_once('?').unwrap_or((path, ""));
-        if let Some(git) = path.strip_prefix(&format!("/repos/{ANCHOR}/git/")) {
-            return self.git(method, git, body);
-        }
-        let Some(rest) = path.strip_prefix(&format!("/repos/{ANSWERING}")) else {
-            return ("404 Not Found", json!({}));
-        };
-        match (method, rest) {
-            ("GET", "/pulls") => ("200 OK", json!([])),
-            _ => ("404 Not Found", json!({})),
-        }
-    }
-
-    /// The anchor repository's refs and commits.
-    fn git(&self, method: &str, git: &str, body: &Value) -> (&'static str, Value) {
-        let mut refs = self.refs.lock().unwrap();
-        let mut commits = self.commits.lock().unwrap();
-        let commit = |sha: &str, commits: &[(String, Vec<String>)]| {
-            let (message, parents) = &commits[sha.parse::<usize>().unwrap()];
-            json!({
-                "sha": sha,
-                "message": message,
-                "parents": parents.iter().map(|p| json!({"sha": p})).collect::<Vec<_>>(),
-            })
-        };
-        match (method, git.split_once('/').unwrap_or((git, ""))) {
-            ("GET", ("ref", name)) => match refs.get(&format!("refs/{name}")) {
-                Some(sha) => ("200 OK", json!({"object": {"sha": sha}})),
-                None => ("404 Not Found", json!({})),
-            },
-            ("GET", ("commits", sha)) => ("200 OK", commit(sha, &commits)),
-            ("POST", ("trees", "")) => ("201 Created", json!({"sha": "tree"})),
-            ("POST", ("commits", "")) => {
-                let parents = body["parents"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|p| p.as_str().unwrap().to_owned())
-                    .collect();
-                let message = body["message"].as_str().unwrap().to_owned();
-                commits.push((message, parents));
-                (
-                    "201 Created",
-                    commit(&(commits.len() - 1).to_string(), &commits),
-                )
-            }
-            ("POST", ("refs", "")) => {
-                let name = body["ref"].as_str().unwrap().to_owned();
-                refs.insert(name, body["sha"].as_str().unwrap().to_owned());
-                ("201 Created", json!({}))
-            }
-            ("PATCH", ("refs", name)) => {
-                refs.insert(
-                    format!("refs/{name}"),
-                    body["sha"].as_str().unwrap().to_owned(),
-                );
-                ("200 OK", json!({}))
-            }
-            _ => ("404 Not Found", json!({})),
-        }
-    }
+    })
 }
 
-fn api(base: &str) -> Api {
+pub(super) fn api(base: &str) -> Api {
     Api::through(base, Tokens::given("t"), None, CALL_FOR)
 }
 
 /// conaryd's configuration for both repositories, the ledger anchored in
 /// [`ANCHOR`]: each repository's pass opens the ledger for writing.
-fn runtime(root: &Path, base: &str) -> Runtime {
+pub(super) fn runtime(root: &Path, base: &str) -> Runtime {
     std::fs::write(root.join("flow.json"), "{}").unwrap();
     std::fs::write(root.join("policy.json"), "{}").unwrap();
     Runtime {
@@ -177,7 +57,7 @@ fn runtime(root: &Path, base: &str) -> Runtime {
     }
 }
 
-fn kick(queue: &Queue, repo: &str) {
+pub(super) fn kick(queue: &Queue, repo: &str) {
     queue
         .kick(Kick {
             repo: repo.into(),
@@ -196,7 +76,7 @@ enum Heard {
 fn a_repository_whose_api_hangs_delays_only_its_own_pass() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (github, base) = GitHub::serve();
+    let (github, base) = serve();
     let ledger = root.join("ledger");
     anchor::init(&ledger, &log::key_path(&ledger), &api(&base), ANCHOR).unwrap();
     let runtime = runtime(root, &base);
@@ -236,7 +116,7 @@ fn a_repository_whose_api_hangs_delays_only_its_own_pass() {
         "the second repository's pass waited behind the first's hanging read"
     );
     assert_eq!(github.hanging(), 1, "the first's read is still held");
-    let asked = github.asked.lock().unwrap().clone();
+    let asked = github.asked();
     assert!(
         asked
             .iter()
@@ -380,7 +260,7 @@ fn the_sleeper_waits_for_a_running_pass_rather_than_spin_on_its_repository() {
     queue.finish(&work, &[booked(now + 1)], now - 100).unwrap();
     kick(&queue, "o/r");
     let work = queue.take(now - 100).unwrap().unwrap();
-    assert_eq!(queue.fail(&work, now - 100).unwrap().at, now - 40);
+    assert_eq!(queue.fail(&work, now - 100, None).unwrap().at, now - 40);
     // Its recovery runs, its booking coming due and a kick and a status
     // event arriving meanwhile, for two seconds and more.
     let work = queue.take(now).unwrap().expect("its recovery is due");
@@ -420,7 +300,7 @@ fn a_running_pass_is_not_run_again_for_what_it_started_with() {
     let queue = Queue::open(dir.path()).unwrap();
     kick(&queue, "o/r");
     let work = queue.take(1).unwrap().unwrap();
-    assert_eq!(queue.fail(&work, 1).unwrap().at, 61);
+    assert_eq!(queue.fail(&work, 1, None).unwrap().at, 61);
     let work = queue.take(61).unwrap().expect("its recovery");
     // Another repository's pass is taken while its recovery runs.
     kick(&queue, "a/x");

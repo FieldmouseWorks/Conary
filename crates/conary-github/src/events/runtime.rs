@@ -1,7 +1,7 @@
 //! Machine-owned configuration and the shared pass entry, without shell commands.
 use super::{Queue, Work};
 use crate::{
-    Api, Tokens, anchor,
+    Api, Etags, Tokens, anchor,
     flow::{self, persist::Result},
 };
 use conary_core::{Policy, log, op::Repo, reader};
@@ -143,12 +143,14 @@ impl Live {
         Ok(self.read()?.repos.iter().map(ToString::to_string).collect())
     }
     /// One work item: a pass of its repository, under the configuration as
-    /// it reads now. A repository no longer listed retires its mailbox.
+    /// it reads now, its reads asked on condition from `etags`. A
+    /// repository no longer listed retires its mailbox.
     pub fn work(
         &self,
         ledger: &Path,
         work: &Work,
         queue: &std::sync::Arc<Queue>,
+        etags: &Etags,
     ) -> Result<Vec<flow::Report>> {
         let runtime = self.read()?;
         if !runtime
@@ -158,47 +160,91 @@ impl Live {
         {
             return Ok(vec![]);
         }
-        runtime.pass(ledger, work, queue)
+        runtime.pass(ledger, work, queue, etags)
     }
     /// The worker: each repository's pass runs as it comes due, beside the
     /// other repositories' and never beside another of its own. A failed
     /// pass books its repository's recovery and the rest go on. Only the
-    /// mailbox's own errors stop it. The log names the
-    /// repository and its retry, never an error's text, which no webhook
-    /// reaches but a token command's output might.
+    /// mailbox's own errors stop it. Every pass reads GitHub on condition
+    /// from the flow's one store of its answers, opened here, once, in the
+    /// data directory (which takes effect only at a restart). The log names
+    /// the repository and its retry, never an error's text, which no
+    /// webhook reaches but a token command's output might.
     pub fn run(
         &self,
         ledger: &Path,
         queue: &std::sync::Arc<Queue>,
     ) -> Result<std::convert::Infallible> {
         self.started().restart(queue)?;
+        let etags = Etags::flow(&self.started().data)?;
         queue.work(
-            |work| self.work(ledger, work, queue),
+            |work| self.work(ledger, work, queue, &etags),
             |repo, recovery| {
                 eprintln!(
                     "conaryd: a flow pass of {repo} failed ({} in a row); it runs again at {}, its kicks and bookings kept",
                     recovery.attempts, recovery.at
                 );
+                if let Some(until) = queue.limited(flow::jobs::now()) {
+                    eprintln!(
+                        "conaryd: GitHub's rate limit holds every repository's passes until {until}"
+                    );
+                }
             },
         )
     }
 }
 impl Runtime {
     /// This is the same Pass::run used by cn flow kick. Never accept a path,
-    /// executable or policy from a webhook payload.
+    /// executable or policy from a webhook payload. Its reads are asked on
+    /// condition from `etags`, the flow's store, swept first.
     pub fn pass(
         &self,
         ledger: &std::path::Path,
         work: &Work,
         queue: &std::sync::Arc<Queue>,
+        etags: &Etags,
     ) -> Result<Vec<flow::Report>> {
-        let api = Api::new(&self.api, Tokens::command(&self.token_command)?);
+        // Only a cache: one that can't be swept keeps what it holds.
+        _ = etags.sweep();
+        let api =
+            Api::new(&self.api, Tokens::command(&self.token_command)?).with_etags(etags.clone());
         self.pass_through(api, ledger, work, queue)
     }
-    /// [`Self::pass`], asking GitHub through `api`.
+    /// [`Self::pass`], asking GitHub through `api`, which stops at the
+    /// first rate limit it meets. A pass that met one fails with it,
+    /// whatever else failed after, so the mailbox holds every repository
+    /// until the time GitHub gave.
     pub(crate) fn pass_through(
         &self,
         api: Api,
+        ledger: &std::path::Path,
+        work: &Work,
+        queue: &std::sync::Arc<Queue>,
+    ) -> Result<Vec<flow::Report>> {
+        let api = api
+            .with_event_queue(std::sync::Arc::clone(queue))
+            .stopping_at_limits();
+        let reports = self.pass_with(&api, ledger, work, queue);
+        match api.limited() {
+            Some(limit) => {
+                // Its typed cause and wait, never what GitHub said.
+                let cause = limit.cause().map(ToString::to_string).unwrap_or_default();
+                let asked = limit
+                    .retry_after()
+                    .map(|s| format!(", GitHub asking to be left alone {s}s"))
+                    .unwrap_or_default();
+                eprintln!(
+                    "conaryd: a flow pass of {} met GitHub's rate limit ({cause}{asked}) and stopped there",
+                    work.repo
+                );
+                Err(limit.into())
+            }
+            None => reports,
+        }
+    }
+    fn pass_with(
+        &self,
+        api: &Api,
         ledger: &std::path::Path,
         work: &Work,
         queue: &std::sync::Arc<Queue>,
@@ -210,14 +256,13 @@ impl Runtime {
             .ok_or("unlisted repository")?;
         let config = flow::Config::load(self.flow_config.of(repo)?)?;
         let policy = Policy::load(&self.policy)?;
-        let api = api.with_event_queue(std::sync::Arc::clone(queue));
         let needs_ledger =
             config.settings.train || config.evidence.is_some() || self.anchor_repo.is_some();
         let mut anchored = if needs_ledger {
             Some(anchor::open(
                 ledger,
                 log::load_signing_key(&log::key_path(ledger))?,
-                &api,
+                api,
                 self.anchor_repo
                     .as_deref()
                     .ok_or("flow evidence and train operations require anchor_repo")?,
@@ -243,7 +288,7 @@ impl Runtime {
             dry_run: false,
             ledger: observed.as_ref(),
         };
-        let reports = pass.run(&api, repo, None, anchored.as_mut().map(|a| &mut a.store));
+        let reports = pass.run(api, repo, None, anchored.as_mut().map(|a| &mut a.store));
         if let Ok(reports) = &reports {
             for report in reports {
                 if let Some(next) = &report.next {
@@ -253,8 +298,12 @@ impl Runtime {
                 }
             }
         }
-        if let Some(anchored) = &mut anchored {
-            anchored.publish(&api)?;
+        // Once limited, the anchor waits for the next pass's publish, which
+        // moves it to the log's head, this pass's ops and all.
+        if let Some(anchored) = &mut anchored
+            && api.limited().is_none()
+        {
+            anchored.publish(api)?;
         }
         reports
     }

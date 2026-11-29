@@ -202,6 +202,7 @@ fn a_live_option_changed_between_passes_is_acted_on() {
     events(dir.path(), |_| {});
     let live = Arc::new(Live::open(&dir.path().join("events.json")).unwrap());
     let queue = Arc::new(Queue::open(&live.started().data).unwrap());
+    let etags = conary_github::Etags::flow(&live.started().data).unwrap();
     let listed = Arc::clone(&live);
     let mut receiver = Receiver::open(
         b"s".to_vec(),
@@ -229,19 +230,29 @@ fn a_live_option_changed_between_passes_is_acted_on() {
         json!({"settings": {"train": true}}).to_string(),
     )
     .unwrap();
-    let trained = live.work(&ledger, &work, &queue).unwrap_err().to_string();
+    let trained = live
+        .work(&ledger, &work, &queue, &etags)
+        .unwrap_err()
+        .to_string();
     assert!(trained.contains("require anchor_repo"), "{trained}");
     std::fs::write(
         dir.path().join("flow.json"),
         json!({"settings": {"train": false}}).to_string(),
     )
     .unwrap();
-    let untrained = live.work(&ledger, &work, &queue).unwrap_err().to_string();
+    let untrained = live
+        .work(&ledger, &work, &queue, &etags)
+        .unwrap_err()
+        .to_string();
     assert!(!untrained.contains("anchor_repo"), "{untrained}");
 
     // Taken off the list, its mailbox retires without a pass.
     events(dir.path(), |c| c["repos"] = json!(["o/s"]));
-    assert!(live.work(&ledger, &work, &queue).unwrap().is_empty());
+    assert!(
+        live.work(&ledger, &work, &queue, &etags)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// Each option of conaryd's events configuration changes what a running
