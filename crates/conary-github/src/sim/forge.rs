@@ -17,8 +17,9 @@ use crate::undo::Reverts;
 use super::faults::{Asked, Call};
 use super::{FRESH, Hub, RepoKey, STEWARD, World, fixtures, parse};
 
+/// GitHub's 404, with its cause as [`crate::Api`] gives it.
 pub(super) fn not_found(what: impl std::fmt::Display) -> ApiError {
-    ApiError::new(format!("{what}: Not Found"))
+    ApiError::new(format!("{what}: Not Found")).with_cause(crate::api::ApiCause::HttpStatus(404))
 }
 
 fn repo_of<'a>(w: &'a World, repo: &str) -> Result<&'a super::Repo, ApiError> {

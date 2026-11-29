@@ -21,6 +21,9 @@ use crate::api::{ApiError, CheckRun, Source};
 use crate::attest::{self, Signer, Subject, Trust, attested, gated};
 use crate::train::Forge;
 
+mod covers;
+pub use covers::{Asked, covers, covers_as_configured};
+
 /// The contract both sides name, in the request and in the answer.
 pub const CONTRACT: &str = "burrow-gate-reuse/v1";
 /// A request's token's audience: this, then the request's SHA-256.
@@ -63,6 +66,22 @@ pub enum Answer {
     Unknown {
         why: String,
     },
+}
+
+impl Answer {
+    /// Its fields as JSON: `evidence`, and the hit's `run` or the other's
+    /// `why`.
+    pub fn json(&self) -> Map<String, Value> {
+        let (evidence, key, value) = match self {
+            Answer::Hit { run } => ("hit", "run", run),
+            Answer::Miss { why } => ("miss", "why", why),
+            Answer::Unknown { why } => ("unknown", "why", why),
+        };
+        let mut fields = Map::new();
+        fields.insert("evidence".into(), json!(evidence));
+        fields.insert(key.into(), json!(value));
+        fields
+    }
 }
 
 /// The HTTP answer to a request: its status and its JSON body.
@@ -165,6 +184,24 @@ struct Wire {
     gate: Value,
 }
 
+/// A commit a pass is looked for on, and the tree it's asked about.
+struct Target<'a> {
+    repo: &'a Repo,
+    /// The repository as it was asked for: the name its check runs and jobs
+    /// are read under.
+    repository: &'a str,
+    commit: &'a str,
+    tree: &'a str,
+}
+
+/// What a pass on the target's tree must be besides attested: the HTTP
+/// request's gate (rules 5 and 6 of `docs/gate-reuse.md`), or a pass that
+/// covers named checks ([`covers`]).
+enum Wanted<'a> {
+    Gate(&'a Gate),
+    Covers(&'a BTreeSet<String>),
+}
+
 /// A request that reads.
 #[derive(Debug)]
 struct Request {
@@ -178,6 +215,15 @@ struct Request {
 }
 
 impl Request {
+    fn target(&self) -> Target<'_> {
+        Target {
+            repo: &self.repo,
+            repository: &self.repository,
+            commit: &self.commit,
+            tree: &self.tree,
+        }
+    }
+
     fn read(body: &[u8]) -> Result<Self, String> {
         if body.len() > MAX_BODY {
             return Err(format!("a request over {MAX_BODY} bytes"));
@@ -238,16 +284,13 @@ pub fn answer(
         Ok(Err(why)) => return Reply::refused(401, why),
         Err(e) => return Reply::refused(503, format!("GitHub's keys can't be read: {e}")),
     }
-    let answer = lookup(forge, source, ledger, config, &request);
-    let mut body = json!({"contract": CONTRACT, "query": request.query});
-    let (evidence, extra) = match answer {
-        Answer::Hit { run } => ("hit", ("run", run)),
-        Answer::Miss { why } => ("miss", ("why", why)),
-        Answer::Unknown { why } => ("unknown", ("why", why)),
-    };
-    body["evidence"] = json!(evidence);
-    body[extra.0] = json!(extra.1);
-    Reply { status: 200, body }
+    let mut body = lookup(forge, source, ledger, config, &request).json();
+    body.insert("contract".into(), json!(CONTRACT));
+    body.insert("query".into(), json!(request.query));
+    Reply {
+        status: 200,
+        body: Value::Object(body),
+    }
 }
 
 /// Whether `token` is the requesting job's own, for this request: GitHub
@@ -328,20 +371,15 @@ fn lookup(
             why: "the gate's verdict isn't its tree's alone (its source isn't \"tree\")".into(),
         };
     }
-    let repo = &request.repository;
-    let w = &request.gate.workflow;
+    let target = request.target();
     // What the push holds, and the gate's own files, as GitHub has them:
     // equal trees are the whole match, so both are read, never taken.
-    match forge.tree(repo, &request.commit) {
-        Ok(t) if t == request.tree => {}
-        Ok(t) => {
-            return unknown(format!(
-                "{} holds tree {t}, not {}",
-                request.commit, request.tree
-            ));
-        }
+    match held(forge, &target) {
+        Ok(None) => {}
+        Ok(Some(why)) => return unknown(why),
         Err(e) => return unknown(format!("the push's tree can't be read: {e}")),
     }
+    let w = &request.gate.workflow;
     match forge.tree(&w.repository, &w.commit) {
         Ok(t) if t == w.tree => {}
         Ok(t) => {
@@ -352,11 +390,43 @@ fn lookup(
         }
         Err(e) => return unknown(format!("the gate's workflow tree can't be read: {e}")),
     }
+    search(
+        forge,
+        source,
+        ledger,
+        config,
+        &target,
+        &Wanted::Gate(&request.gate),
+    )
+}
+
+/// Why `target`'s commit doesn't hold its tree, as GitHub has it, or
+/// `None` when it does.
+fn held(forge: &dyn Forge, target: &Target) -> Result<Option<String>, ApiError> {
+    let t = forge.tree(target.repository, target.commit)?;
+    Ok(
+        (t != target.tree)
+            .then(|| format!("{} holds tree {t}, not {}", target.commit, target.tree)),
+    )
+}
+
+/// The first passed check run, on a commit that could hold a pass on
+/// `target`'s tree, whose attestation holds and is what `wanted` asks: a
+/// hit naming its run; else why none is, or that it couldn't tell.
+fn search(
+    forge: &dyn Forge,
+    source: &dyn Source,
+    ledger: Result<&Ledger, String>,
+    config: &Config,
+    target: &Target,
+    wanted: &Wanted,
+) -> Answer {
+    let unknown = |why: String| Answer::Unknown { why };
     let ledger = match ledger {
         Ok(l) => l,
         Err(why) => return unknown(format!("the ledger can't be read: {why}")),
     };
-    let commits = match commits(source, ledger, request) {
+    let commits = match commits(source, ledger, target) {
         Ok(c) => c,
         Err(e) => return unknown(format!("GitHub didn't answer: {e}")),
     };
@@ -364,7 +434,7 @@ fn lookup(
     let mut unavailable = None;
     let mut read = 0;
     for commit in &commits {
-        let runs = match source.check_runs(repo, commit) {
+        let runs = match source.check_runs(target.repository, commit) {
             Ok(runs) => runs,
             Err(e) => {
                 unavailable = Some(e.to_string());
@@ -383,7 +453,7 @@ fn lookup(
                 ));
             }
             read += 1;
-            match pass(forge, source, config, request, commit, &run) {
+            match pass(forge, source, config, target, commit, &run, wanted) {
                 Ok(Ok(run)) => return Answer::Hit { run },
                 Ok(Err(e)) => why.push(format!("{} on {commit}: {e}", run.name)),
                 Err(e) => unavailable = Some(e.to_string()),
@@ -405,55 +475,54 @@ fn lookup(
     }
 }
 
-/// The commits whose check runs could hold a pass on the request's tree:
-/// the head of each PR GitHub says made the push (its gate ran on its merge
+/// The commits whose check runs could hold a pass on the target's tree:
+/// the head of each PR GitHub says made its commit (its gate ran on its merge
 /// with trunk), each candidate of the repository's train that the ledger
-/// says made that tree (its gate ran on it), and the push itself (an
-/// earlier attempt of its own run). Newest candidates first; no commit
+/// says made that tree (its gate ran on it), and the commit itself (an
+/// earlier attempt of its own run). The ledger only says where to look:
+/// whatever it names, a hit still rests on GitHub's signature. Newest candidates first; no commit
 /// twice.
-fn commits(
-    source: &dyn Source,
-    ledger: &Ledger,
-    request: &Request,
-) -> Result<Vec<String>, ApiError> {
+fn commits(source: &dyn Source, ledger: &Ledger, target: &Target) -> Result<Vec<String>, ApiError> {
     let mut commits: Vec<String> = Vec::new();
-    for pr in source.commit_pulls(&request.repository, &request.commit)? {
-        commits.push(source.pull(&request.repository, pr)?.head.sha);
+    for pr in source.commit_pulls(target.repository, target.commit)? {
+        commits.push(source.pull(target.repository, pr)?.head.sha);
     }
-    if let Some(train) = ledger.train(&request.repo) {
+    if let Some(train) = ledger.train(target.repo) {
         commits.extend(
             train
                 .candidates()
                 .iter()
                 .rev()
                 .filter_map(|id| ledger.candidate(*id))
-                .filter(|c| c.tree.as_str() == request.tree)
+                .filter(|c| c.tree.as_str() == target.tree)
                 .map(|c| c.commit.as_str().to_owned()),
         );
     }
-    commits.push(request.commit.clone());
+    commits.push(target.commit.to_owned());
     let mut seen = BTreeSet::new();
     commits.retain(|c| seen.insert(c.clone()));
     Ok(commits)
 }
 
-/// Whether `run`, a passed check run on `commit`, is the request's gate
-/// passing on its tree: the run's own CI attestation, checked as the train
-/// checks one, naming the same gate. Its run, if it is; why not, if not.
-/// Only GitHub not answering is an error.
+/// Whether `run`, a passed check run on `commit`, is a pass on the target's
+/// tree that `wanted` asks for: the run's own CI attestation, checked as the
+/// train checks one, naming a gate that is the request's or that covers the
+/// named checks. Its run, if it is; why not, if not. Only GitHub not
+/// answering is an error.
 fn pass(
     forge: &dyn Forge,
     source: &dyn Source,
     config: &Config,
-    request: &Request,
+    target: &Target,
     commit: &str,
     run: &CheckRun,
+    wanted: &Wanted,
 ) -> Result<Result<String, String>, ApiError> {
     let subject = Subject::Gate {
         commit,
-        tree: &request.tree,
+        tree: target.tree,
     };
-    let attested = match attested(forge, source, &request.repo, subject, run, &config.trust)? {
+    let attested = match attested(forge, source, target.repo, subject, run, &config.trust)? {
         Ok(a) => a,
         Err(why) => return Ok(Err(why)),
     };
@@ -461,10 +530,10 @@ fn pass(
         Ok(g) => g,
         Err(why) => return Ok(Err(why)),
     };
-    let Some(gate) = gated.gate else {
+    let Some(gate) = &gated.gate else {
         return Ok(Err("its attestation names no gate".into()));
     };
-    let gate = match Gate::read(&gate) {
+    let gate = match Gate::read(gate) {
         Ok(g) => g,
         Err(why) => return Ok(Err(format!("its attestation's gate: {why}"))),
     };
@@ -475,10 +544,18 @@ fn pass(
             w.repository, w.file, w.commit, config.trust.signer, gated.workflow_sha
         )));
     }
-    if gate.key != request.gate.key {
-        return Ok(Err(
-            "it ran another gate: its workflow's files or its inputs differ".into(),
-        ));
+    match wanted {
+        Wanted::Gate(asked) if gate.key != asked.key => {
+            return Ok(Err(
+                "it ran another gate: its workflow's files or its inputs differ".into(),
+            ));
+        }
+        Wanted::Covers(_) if !gate.by_tree => {
+            return Ok(Err(
+                "its gate's verdict isn't its tree's alone (its source isn't \"tree\")".into(),
+            ));
+        }
+        _ => {}
     }
     if forge.tree(&w.repository, &w.commit)? != w.tree {
         return Ok(Err(format!(
@@ -486,23 +563,28 @@ fn pass(
             w.commit, w.tree
         )));
     }
-    let unskipped: Vec<&String> = gated
-        .skipped
-        .iter()
-        .filter(|s| !request.gate.skips.contains(*s))
-        .collect();
-    if !unskipped.is_empty() {
-        return Ok(Err(format!(
-            "it skipped {unskipped:?}, which this gate builds"
-        )));
+    let uncovered = match wanted {
+        Wanted::Gate(asked) => {
+            let unskipped: Vec<&String> = gated
+                .skipped
+                .iter()
+                .filter(|s| !asked.skips.contains(*s))
+                .collect();
+            (!unskipped.is_empty())
+                .then(|| format!("it skipped {unskipped:?}, which this gate builds"))
+        }
+        Wanted::Covers(named) => covers::uncovered(named, &gated, &gate),
+    };
+    if let Some(why) = uncovered {
+        return Ok(Err(why));
     }
-    let Some(job) = forge.job(&request.repository, run.id)? else {
+    let Some(job) = forge.job(target.repository, run.id)? else {
         return Ok(Err("it isn't a GitHub Actions job".into()));
     };
     Ok(Ok(format!(
         "{}/{}/actions/runs/{}/job/{}",
         config.server.trim_end_matches('/'),
-        request.repository,
+        target.repository,
         job.run_id,
         run.id
     )))
@@ -614,6 +696,13 @@ impl Settings {
             server: self.server.clone(),
         }
     }
+
+    /// GitHub as the lookup reads it: at `api`, with `token_command`'s
+    /// tokens, and nothing kept between runs.
+    pub fn api(&self) -> Result<Api, String> {
+        let tokens = crate::Tokens::command(&self.token_command).map_err(|e| e.to_string())?;
+        Ok(Api::new(&self.api, tokens))
+    }
 }
 
 /// The lookup as conaryd runs it: its configuration file read again at
@@ -685,8 +774,7 @@ impl Lookup {
         {
             return Ok((config, Arc::clone(api)));
         }
-        let tokens = crate::Tokens::command(&settings.token_command).map_err(|e| e.to_string())?;
-        let api = Arc::new(Api::new(&settings.api, tokens));
+        let api = Arc::new(settings.api()?);
         *kept = Some((settings.api, settings.token_command, Arc::clone(&api)));
         Ok((config, api))
     }

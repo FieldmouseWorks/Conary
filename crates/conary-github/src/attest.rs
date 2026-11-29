@@ -440,6 +440,13 @@ struct Predicate {
     /// [`crate::reuse`] matches a request's against it.
     #[serde(default)]
     gate: Option<Value>,
+    /// Every check the gate evaluated, whether built, found cached or
+    /// skipped, as burrow's gate writes them (burrow#1691): kept as written,
+    /// so only [`crate::reuse`]'s `covers`, the one reader that needs it, can
+    /// find it malformed, and every other reader counts the predicate as it
+    /// did before the field.
+    #[serde(default)]
+    checks: Option<Value>,
 }
 
 /// A predicate's log, by its hash.
@@ -648,11 +655,14 @@ fn revised(
 
 /// What a gate's attested pass says of the gate itself: its identity, the
 /// predicate's `gate` (`None` when its workflow named none), the checks it
-/// skipped, and the signer workflow's commit its token names.
+/// skipped, the checks it evaluated as the predicate writes them (`None`
+/// when it doesn't say), and the signer workflow's commit its token names.
+/// `checks` is no part of the gate's identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gated {
     pub gate: Option<Value>,
     pub skipped: Vec<String>,
+    pub checks: Option<Value>,
     pub workflow_sha: String,
 }
 
@@ -680,6 +690,7 @@ pub fn gated(attest: &Attest) -> Result<Gated, String> {
     Ok(Gated {
         gate: predicate.gate,
         skipped: predicate.skipped,
+        checks: predicate.checks,
         workflow_sha,
     })
 }
