@@ -25,7 +25,10 @@ fn names_only(next: &Value, what: &Value) -> bool {
     next["degraded"].as_array().is_some_and(|d| {
         d.len() == 1 && {
             let mut named = d[0].clone();
-            named.as_object_mut().unwrap().remove("why");
+            let fields = named.as_object_mut().unwrap();
+            fields.remove("why");
+            // Since when the ledger has held it, where one does.
+            fields.remove("since");
             named == *what
         }
     })

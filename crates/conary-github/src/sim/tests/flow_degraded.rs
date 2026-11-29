@@ -183,10 +183,14 @@ fn an_unreadable_answer_is_recorded_once_counts_failed_and_is_named() {
     for pass in 2..4 {
         let three = decided(&c.pass(now + pass, false), 3);
         assert_eq!(three["step"], json!({"Wait": {"until": null}}), "{three}");
+        // Named since the ledger recorded it.
+        let since = three["degraded"][0]["since"].as_u64();
+        assert!(since.is_some_and(|at| at <= jobs::now()), "{three}");
         assert_eq!(
             three["degraded"],
             json!([{"path": "answer", "job": work.job.id, "kind": "proof",
-                "why": "it isn't what it should hold: Syntax error at line 1, column 1"}]),
+                "why": "it isn't what it should hold: Syntax error at line 1, column 1",
+                "since": since}]),
             "{three}"
         );
         assert_eq!(ops(&c, "degraded").len(), 1);

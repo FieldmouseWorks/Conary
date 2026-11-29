@@ -42,6 +42,7 @@ impl Occupancy {
                                     kind: work.purpose.kind(),
                                 },
                                 why: degraded::why(&*e),
+                                since: None,
                             });
                         }
                     }
@@ -52,6 +53,7 @@ impl Occupancy {
                     seen.push(Degradation {
                         what: Degraded::Record,
                         why: degraded::why(&*e),
+                        since: None,
                     });
                 }
             }

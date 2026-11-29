@@ -292,8 +292,10 @@ impl Api {
         let envelope: Envelope<D> = parse(&url, &body)?;
         if let Some(errors) = envelope.errors.filter(|e| !e.is_empty()) {
             return Err(if errors.iter().any(|e| e["type"] == "RATE_LIMITED") {
-                let limit = ApiError::unavailable("GitHub GraphQL rate limit")
-                    .with_cause(super::ApiCause::GraphQlRateLimit);
+                let limit = ApiError::unavailable(
+                    super::ApiCause::GraphQlRateLimit,
+                    "GitHub GraphQL rate limit",
+                );
                 self.met(match wait {
                     Some(seconds) => limit.waiting(seconds),
                     None => limit,

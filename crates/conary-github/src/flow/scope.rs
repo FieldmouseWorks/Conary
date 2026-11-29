@@ -56,7 +56,7 @@ fn validate<G: Write>(
         &pass.config.trusted_authors,
     )
     .map_err(|e| -> super::persist::Error {
-        let mut new = vec![e.degradation.clone()];
+        let mut new = vec![(*e.degradation).clone()];
         new.extend(e.met().into_iter().skip(1).filter(|d| !known(d)));
         Box::new(super::degraded::Withdrawn(new))
     })?;
@@ -73,7 +73,9 @@ fn validate<G: Write>(
     let mut memory = record.memory.clone();
     super::ledger::raised(&mut fresh, &mut memory, ledger);
     if fresh.changes_requested && !f.changes_requested {
-        return Err("Review changes were requested before permission was used".into());
+        return Err(Box::new(super::degraded::Changed(
+            "Review changes were requested before permission was used",
+        )));
     }
     // An answer the decision read that doesn't read now, or a read of
     // GitHub that answered it and fails or stops short now. Cleanup leaves
@@ -132,7 +134,9 @@ fn validate<G: Write>(
         || fresh.dependency != f.dependency
         || fresh.merging != f.merging
     {
-        return Err("PR decision scope changed before permission or execution".into());
+        return Err(Box::new(super::degraded::Changed(
+            "PR decision scope changed before permission or execution",
+        )));
     }
     Ok(())
 }

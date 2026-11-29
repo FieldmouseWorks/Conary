@@ -25,7 +25,7 @@ fn repo() -> conary_core::op::Repo {
 }
 
 /// The candidate in flight, and the commit its gate runs on.
-fn in_flight(c: &Case) -> Option<(conary_core::CandidateId, String)> {
+pub(super) fn in_flight(c: &Case) -> Option<(conary_core::CandidateId, String)> {
     let store = c.store.borrow();
     let ledger = store.ledger();
     let id = ledger.train(&repo())?.in_flight()?;
@@ -433,12 +433,9 @@ fn a_failed_read_leaves_a_pr_in_its_gating_candidate_and_it_still_lands() {
             |c| c.hub.heal(Call::CompareCommits),
             2,
         ),
-        (
-            "incomplete snapshot",
-            |c, _| c.hub.edit_flow(REPO, 3, |s| s.complete = false),
-            |c| c.hub.edit_flow(REPO, 3, |s| s.complete = true),
-            2,
-        ),
+        // A snapshot cut short for its size may be cut the same way every
+        // time, so it takes the PR out rather than stall the train
+        // (Conary#678): `flow_train_seats` holds it.
         (
             "unsuited check run",
             |c, _| {

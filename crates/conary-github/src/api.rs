@@ -593,15 +593,17 @@ pub(crate) fn paged<T>(
     for n in 1.. {
         let left = within.saturating_sub(start.elapsed());
         if left.is_zero() {
-            return Err(ApiError::unavailable(format!(
-                "{what}: not read in full within {}s, {} pages in",
-                within.as_secs(),
-                n - 1
-            ))
-            .with_cause(ApiCause::PagedTimeout {
-                within_secs: u32::try_from(within.as_secs()).unwrap_or(u32::MAX),
-                pages: u32::try_from(n - 1).unwrap_or(u32::MAX),
-            }));
+            return Err(ApiError::unavailable(
+                ApiCause::PagedTimeout {
+                    within_secs: u32::try_from(within.as_secs()).unwrap_or(u32::MAX),
+                    pages: u32::try_from(n - 1).unwrap_or(u32::MAX),
+                },
+                format!(
+                    "{what}: not read in full within {}s, {} pages in",
+                    within.as_secs(),
+                    n - 1
+                ),
+            ));
         }
         let got = page(n, left)?;
         all.extend(got.items);
@@ -645,12 +647,11 @@ pub(crate) fn unreachable(url: &str, e: ureq::Error) -> ApiError {
         _ => (false, ApiCause::Transport),
     };
     let what = format!("{url}: {e}");
-    let error = if passing {
-        ApiError::unavailable(what)
+    if passing {
+        ApiError::unavailable(cause, what)
     } else {
-        ApiError::new(what)
-    };
-    error.with_cause(cause)
+        ApiError::new(what).with_cause(cause)
+    }
 }
 
 /// The status a proxy refused a tunnel with, `None` when it gave none.
@@ -721,10 +722,12 @@ fn status_error(url: &str, response: &mut Response) -> ApiError {
         Ok(None) => {}
         Err(e) => what = format!("{what}, its message unread: {e}"),
     }
-    let body_rate_limit = matches!(
-        &said,
-        Ok(Some(s)) if s.message.to_lowercase().contains("rate limit")
-    );
+    // GitHub's message names which limit: "You have exceeded a secondary
+    // rate limit", or "API rate limit exceeded" for the primary one.
+    let message = match &said {
+        Ok(Some(s)) => s.message.to_lowercase(),
+        _ => String::new(),
+    };
     let cause = if status == 429 {
         if remaining_zero {
             ApiCause::PrimaryRateLimit(status)
@@ -734,8 +737,10 @@ fn status_error(url: &str, response: &mut Response) -> ApiError {
     } else if status == 403 {
         if remaining_zero {
             ApiCause::PrimaryRateLimit(status)
-        } else if retry_after || body_rate_limit {
+        } else if retry_after || message.contains("secondary rate limit") {
             ApiCause::SecondaryRateLimit(status)
+        } else if message.contains("rate limit") {
+            ApiCause::PrimaryRateLimit(status)
         } else if matches!(&said, Err(e) if e.unavailable) {
             ApiCause::Http403UnreadableBody
         } else {
@@ -752,11 +757,10 @@ fn status_error(url: &str, response: &mut Response) -> ApiError {
                 | ApiCause::Http403UnreadableBody
         );
     let error = if unavailable {
-        ApiError::unavailable(what)
+        ApiError::unavailable(cause, what)
     } else {
-        ApiError::new(what)
-    }
-    .with_cause(cause);
+        ApiError::new(what).with_cause(cause)
+    };
     let error = match wait {
         Some(seconds) if error.limited() => error.waiting(seconds),
         _ => error,

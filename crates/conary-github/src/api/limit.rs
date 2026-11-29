@@ -82,10 +82,10 @@ impl Stop {
             Some(seconds) => format!(", GitHub asking to be left alone {seconds}s"),
             None => String::new(),
         };
-        let error = ApiError::unavailable(format!(
-            "not asked: this pass met GitHub's rate limit ({cause}{asked})"
-        ))
-        .with_cause(cause.clone());
+        let error = ApiError::unavailable(
+            cause.clone(),
+            format!("not asked: this pass met GitHub's rate limit ({cause}{asked})"),
+        );
         Some(match retry_after {
             Some(seconds) => error.waiting(*seconds),
             None => error,

@@ -21,7 +21,7 @@ pub(super) fn ours(f: &Facts, login: Option<&str>) -> bool {
 }
 
 fn lagging(what: &str) -> Box<dyn std::error::Error + Send + Sync> {
-    ApiError::unavailable(what).into()
+    ApiError::unavailable(crate::api::ApiCause::Lagging, what).into()
 }
 
 /// How long a write that may have gone up is waited for before it's taken

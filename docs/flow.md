@@ -585,18 +585,36 @@ paths it records:
     permission is used withdraws the permission, as any other changed
     input does, and is recorded: the decision saved waits on it at no
     stage, naming it, without putting the PR into retry backoff.
-  - A degraded read, lookup, answer or mark that keeps a PR seated in a
-    merge train from a landing grant — or a prior step's retry backoff —
-    never moves it out of the train or breaks its candidate: it keeps its
-    seat without granting permission, and the train waits to step until it
-    reads cleanly again. Reads a train landing doesn't need (such as
-    `merge_tree`, whose emptiness check the candidate makes itself) still
-    let a seated PR land.
-  - Each degraded GitHub read records the error's typed cause (`HTTP 502`,
-    `HTTP 403 primary rate limit`, `HTTP 403 secondary rate limit`,
-    `GraphQL RATE_LIMITED`, `timeout`, `connection I/O`, `token command
-    exited 75`, and so on) without keeping GitHub's response body, URL or
-    token, and `conaryd` logs each PR's degraded paths on stderr.
+  - What couldn't be read just now never moves a PR seated in a merge
+    train out of it or breaks its candidate: a read or lookup that failed
+    for a cause that passes (GitHub unavailable, but for a paged read not
+    read in full in its time; a run's suite the snapshot doesn't show yet),
+    or an answer or mark that didn't read. It keeps its seat, granted
+    nothing, waiting at no stage and naming what it waits on, and the train
+    isn't stepped until it reads cleanly again. A seated PR's own wait whose
+    effect failed for such a cause, or because what its decision read
+    changed since, books no retry: its next pass decides on what it reads
+    then, as soon as the queue's backoff on its error allows. A hold, a
+    draft, a pause, a close or a moved head still takes it out at once
+    (Conary#677, Conary#678).
+  - A read GitHub refused, or one cut short by its size (a snapshot or a
+    comparison that stops short, a paged read not read in full in its
+    time), may fail the same way every time, so it holds no seat: the PR
+    leaves, saying why, and the train goes on without it. So does a step
+    that failed for anything else, once its retry is decided, without
+    holding the others' landings through its backoff; and a status GitHub
+    won't take doesn't keep a leaving PR in the train. Reads a train
+    landing doesn't need (such as `merge_tree`, whose emptiness check the
+    candidate makes itself) still let a seated PR land.
+  - Each degraded GitHub read records the error's typed cause, which every
+    error of GitHub being unavailable carries: `GitHub unavailable: HTTP
+    502`, `HTTP 403 primary rate limit` (its header or its message),
+    `HTTP 403 secondary rate limit`, `GraphQL RATE_LIMITED`, `timeout`,
+    `I/O ConnectionReset`, `token command exited 75`, `not shown yet`, and
+    so on, short enough to fit the status it's shown in; never GitHub's
+    response body, a URL or a token. Each entry of `degraded` says `since`
+    when the ledger has held it, and `conaryd` logs each PR's degraded
+    paths on stderr.
 - **GitHub's rate limit** (a 403 or 429 its headers or message call one,
   or GraphQL's `RATE_LIMITED`) is no degraded read: it stops the pass where
   it's met. The pass's API fails every call after it unasked, so the pass
