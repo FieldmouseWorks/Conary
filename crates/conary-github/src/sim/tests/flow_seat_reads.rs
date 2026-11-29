@@ -1,0 +1,224 @@
+//! A PR waiting in its train, granted, is read once a pass (Conary#680):
+//! its grant stands as long as the decision on a fresh read grants it again
+//! the same, so nothing is withdrawn and published again, and the train's
+//! own looks again before it steps and before each landing guard what it
+//! lands on.
+use super::flow_degraded::ops;
+use super::flow_pass_case::{Case, REPO};
+use super::flow_pass_train::{gate, in_flight, joined, seated_and_gating, train_repo};
+use super::head;
+use crate::flow::*;
+use crate::sim::{Call, On};
+use serde_json::json;
+
+/// What one pass of the repository asks GitHub, once the PR's seat is
+/// granted and its wait's text has settled.
+fn one_pass(c: &super::flow_pass_case::Case, at: u64) -> (usize, Vec<(Call, usize)>) {
+    let kinds = [
+        Call::Pull,
+        Call::FlowSnapshot,
+        Call::CheckRuns,
+        Call::Statuses,
+        Call::Reviews,
+        Call::Comments,
+        Call::FlowStatus,
+        Call::FlowStage,
+        Call::FlowOwner,
+    ];
+    let before = c.hub.calls();
+    let each: Vec<usize> = kinds.iter().map(|k| c.hub.count(*k)).collect();
+    c.pass(at, false);
+    let by: Vec<(Call, usize)> = kinds
+        .iter()
+        .zip(each)
+        .map(|(k, n)| (*k, c.hub.count(*k) - n))
+        .collect();
+    (c.hub.calls() - before, by)
+}
+
+#[test]
+fn a_seated_pr_waiting_in_its_train_is_read_once_a_pass() {
+    let c = train_repo();
+    seated_and_gating(&c);
+    let now = jobs::now();
+    // The wait's text settles once its candidate is gating.
+    c.pass(now + 1, false);
+    let (calls, by) = one_pass(&c, now + 2);
+    let writes: usize = by
+        .iter()
+        .filter(|(k, _)| matches!(k, Call::FlowStatus | Call::FlowStage | Call::FlowOwner))
+        .map(|(_, n)| n)
+        .sum();
+    // At f1480ba three `review-settled` statuses a pass: the grant withdrawn
+    // at the pass's start, revoked, and published again.
+    let statuses = by.iter().find(|(k, _)| *k == Call::FlowStatus).unwrap().1;
+    assert_eq!(statuses, 0, "{by:?}");
+    assert_eq!(writes, 0, "{by:?}");
+    // At f1480ba: 209 calls, 4 of them writes (the grant withdrawn at the
+    // pass's start, revoked and published again, and the stage label).
+    assert!(calls <= 105, "{calls} calls: {by:?}");
+}
+
+/// The newest settled status on `head`: its state and text.
+fn settled(c: &Case, head: &str) -> Option<(String, String)> {
+    crate::api::Source::statuses(&c.hub, REPO, head)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.context == SETTLED)
+        .map(|s| (s.state, s.description.unwrap_or_default()))
+}
+
+/// How many settled statuses were written on `head`.
+fn written(c: &Case, head: &str) -> usize {
+    c.hub
+        .asked(Call::FlowStatus)
+        .iter()
+        .filter(|a| a.iter().any(|x| x == head))
+        .count()
+}
+
+/// PR 3 seated and gating, its grant's text settled, and given again
+/// unchanged on the pass after.
+fn renewed(c: &Case) -> String {
+    let (_, commit) = seated_and_gating(c);
+    let now = jobs::now();
+    c.pass(now + 1, false);
+    let before = written(c, &head(3));
+    c.pass(now + 2, false);
+    assert_eq!(written(c, &head(3)), before, "renewed");
+    let (state, _) = settled(c, &head(3)).unwrap();
+    assert_eq!(state, "success");
+    commit
+}
+
+/// A new head takes the full path: the old head's grant is withdrawn, and
+/// nothing stands on it.
+#[test]
+fn a_new_head_withdraws_the_grant_it_held() {
+    let c = train_repo();
+    renewed(&c);
+    c.hub.push(REPO, 3, &head(4));
+    c.hub.refresh_flow(REPO, 3);
+    c.pass(jobs::now() + 3, false);
+    let (state, _) = settled(&c, &head(3)).unwrap();
+    assert_ne!(state, "success");
+    assert!(c.hub.merged(REPO, 3).is_none());
+}
+
+/// Another decision than the seat's wait takes the full path: a hold
+/// takes the PR out, its grant withdrawn.
+#[test]
+fn another_decision_withdraws_the_grant_and_acts() {
+    let c = train_repo();
+    renewed(&c);
+    c.hub.label(REPO, 3, &["hold"]);
+    let before = written(&c, &head(3));
+    c.pass(jobs::now() + 3, false);
+    assert!(written(&c, &head(3)) > before);
+    let (state, _) = settled(&c, &head(3)).unwrap();
+    assert_ne!(state, "success");
+    assert_eq!(ops(&c, "leave").len(), 1);
+}
+
+/// The same wait with another text takes the full path, and publishes the
+/// text it says; the pass after gives it again unchanged.
+#[test]
+fn a_wait_whose_text_changed_is_published_again() {
+    let c = train_repo();
+    let (_, commit) = seated_and_gating(&c);
+    super::flow_pass_slots::another(&c, 5);
+    c.hub
+        .post_status(&head(5), json!({"context": "machine", "state": "success"}));
+    let now = jobs::now();
+    c.pass(now + 1, false);
+    c.pass(now + 2, false);
+    assert_eq!(joined(&c), 2);
+    let behind = settled(&c, &head(5)).unwrap();
+    assert_eq!(behind.0, "success");
+    // PR 3 lands: PR 5's wait, now in a candidate of its own, says so.
+    gate(&c, &commit, "success");
+    c.pass(now + 3, false);
+    assert!(c.hub.merged(REPO, 3).is_some());
+    let before = written(&c, &head(5));
+    let reports = c.pass(now + 4, false);
+    let five = reports.iter().find(|r| r.pr == 5).unwrap();
+    let said = &five.next.as_ref().unwrap().description;
+    assert!(written(&c, &head(5)) > before, "{five:?}");
+    let now_said = settled(&c, &head(5)).unwrap();
+    assert_ne!(now_said.1, behind.1);
+    assert_eq!(now_said, ("success".into(), said.clone()));
+    let before = written(&c, &head(5));
+    c.pass(now + 5, false);
+    assert_eq!(written(&c, &head(5)), before);
+}
+
+/// A renewed seat's grant stands only while its decision reads it again: a
+/// read that fails withdraws it before the train steps.
+#[test]
+fn a_renewed_grant_is_withdrawn_when_its_read_fails() {
+    let c = train_repo();
+    let commit = renewed(&c);
+    gate(&c, &commit, "success");
+    c.hub.fail(Call::FlowSnapshot.pr(3));
+    c.pass(jobs::now() + 3, false);
+    let (state, _) = settled(&c, &head(3)).unwrap();
+    assert_ne!(state, "success");
+    assert!(c.hub.merged(REPO, 3).is_none());
+}
+
+/// A hold put on a renewed seat after its decision and before the train
+/// steps lands nothing: the step's look again under its lock reads it.
+#[test]
+fn a_hold_between_a_renewed_decision_and_the_step_lands_nothing() {
+    let c = train_repo();
+    let commit = renewed(&c);
+    gate(&c, &commit, "success");
+    // Another PR, decided after the seated one: the hold comes as it's
+    // labelled, once PR 3's decision went through.
+    super::flow_pass_slots::another(&c, 5);
+    c.hub.race(On::from(Call::FlowStage).pr(5), |h| {
+        h.label(REPO, 3, &["hold"]);
+    });
+    let reports = c.pass(jobs::now() + 3, false);
+    let three = reports.iter().find(|r| r.pr == 3).unwrap();
+    assert!(c.hub.merged(REPO, 3).is_none(), "{three:?}");
+    assert!(in_flight(&c).is_some());
+    // Read on the next pass, the hold takes it out.
+    c.pass(jobs::now() + 4, false);
+    assert!(c.hub.merged(REPO, 3).is_none());
+    assert_eq!(ops(&c, "leave").len(), 1);
+}
+
+/// A renewed seat whose look again before the train's step can't read the
+/// PR has its grant withdrawn by that look; the next decision publishes it
+/// afresh instead of taking it as standing, and the candidate lands. Found
+/// by the single-call sweep: kept as standing, the train found the PR
+/// unsettled and took it out, its green candidate broken.
+#[test]
+fn a_grant_the_steps_look_withdrew_is_published_again() {
+    let c = train_repo();
+    let commit = renewed(&c);
+    gate(&c, &commit, "success");
+    // Decided after PR 3, PR 5's stage label comes first; PR 3's next
+    // snapshot read is the step's look again, and it fails.
+    super::flow_pass_slots::another(&c, 5);
+    c.hub.race(On::from(Call::FlowStage).pr(5), |h| {
+        h.fail(Call::FlowSnapshot.pr(3));
+        h.race(Call::FlowSnapshot.pr(3), |h| {
+            h.race(Call::FlowSnapshot.pr(3), |h| h.heal(Call::FlowSnapshot))
+        });
+    });
+    let reports = c.pass(jobs::now() + 3, false);
+    let three = reports.iter().find(|r| r.pr == 3).unwrap();
+    assert!(
+        three
+            .error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("looking again before the train's step")),
+        "{three:?}"
+    );
+    assert!(c.hub.merged(REPO, 3).is_none());
+    c.pass(jobs::now() + 4, false);
+    assert!(c.hub.merged(REPO, 3).is_some());
+    assert_eq!(ops(&c, "leave"), Vec::<serde_json::Value>::new());
+}

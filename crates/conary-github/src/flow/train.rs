@@ -254,6 +254,18 @@ fn held<G: Write>(
             {
                 said = format!("{said}; recording it failed: {e}");
             }
+            // The look withdrew the grant on GitHub (`execute::permission`),
+            // so it no longer stands for the next decision to give again
+            // unchanged (Conary#680): that one publishes it afresh.
+            let head = &facts.revision.head;
+            if let Err(e) = data.load(pr).and_then(|mut record| {
+                if record.live.remove(head) {
+                    data.save(pr, &record)?;
+                }
+                Ok(())
+            }) {
+                said = format!("{said}; forgetting its grant failed: {e}");
+            }
             if let Some(report) = reports.iter_mut().find(|r| r.pr == pr) {
                 report.error = Some(said);
             }

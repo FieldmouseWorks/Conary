@@ -116,6 +116,10 @@ impl Pass<'_> {
         let mut passing = std::collections::BTreeSet::new();
         // Records owning deferred dispatches, for those whose PR is closed.
         let mut owning = Vec::new();
+        // Seated PRs whose grant waits for their decision this pass, which
+        // may give it again unchanged ([`renews`]); withdrawn before the
+        // train steps if it doesn't.
+        let mut held_over = std::collections::BTreeSet::new();
         if let Some(data) = &data {
             for pr in data.records()? {
                 let result: Result<()> = (|| {
@@ -170,7 +174,12 @@ impl Pass<'_> {
                                 true
                             }
                         };
-                    if selected || closed {
+                    // A seated PR's grant waits for its decision, which reads
+                    // it afresh (Conary#680); any other's is withdrawn now.
+                    if selected && cancelled.is_ok() && reconciled.is_ok() && seat_granted(&record)
+                    {
+                        held_over.insert(pr);
+                    } else if selected || closed {
                         super::ledger::withdraw_live(pr, data, &mut record)?;
                     }
                     let recorded = match (unread, store.as_deref_mut()) {
@@ -546,20 +555,37 @@ impl Pass<'_> {
                     report.owner_approval =
                         Some(super::approval::owner_approval(repo, pr, &facts.revision));
                 }
+                // The seat's grant given again unchanged stands: nothing is
+                // withdrawn or published, so nothing acts, and the train's
+                // step looks again before it steps and before each landing
+                // (Conary#680). Any other decision withdraws what's held over
+                // first, as the pass's start did.
+                let renewed = held_over.remove(&pr)
+                    && (report.error.is_none() && renews(&record, &facts, &next) || {
+                        if let Some(data) = &data {
+                            super::ledger::withdraw_live(pr, data, &mut record)?;
+                            super::ledger::cleanup(github, repo, pr, data, &mut record)?;
+                        }
+                        false
+                    });
                 report.next = Some(next.clone());
                 record.decision = Some(next.clone());
                 if let Some(data) = &data {
                     // Save observations before executing. Never act using the previous Memory.
                     data.save(pr, &record)?;
-                    let effect = super::execute::act(
-                        self,
-                        github,
-                        &facts,
-                        &next,
-                        &mut record,
-                        data,
-                        store.as_deref_mut(),
-                    );
+                    let effect = if renewed {
+                        Ok(Vec::new())
+                    } else {
+                        super::execute::act(
+                            self,
+                            github,
+                            &facts,
+                            &next,
+                            &mut record,
+                            data,
+                            store.as_deref_mut(),
+                        )
+                    };
                     match effect {
                         Ok(succeeded) => {
                             record.succeeded.extend(succeeded);
@@ -661,6 +687,29 @@ impl Pass<'_> {
                 report.error = Some(error.to_string());
             }
             reports.push(report);
+        }
+        // A grant held over for a PR whose decision didn't come (its read
+        // failed, it errored, it's no longer open) is withdrawn before the
+        // train steps: no grant outlives a pass that didn't read it again.
+        if let Some(data) = &data {
+            for pr in held_over {
+                let withdrawn = data.load(pr).and_then(|mut record| {
+                    super::ledger::withdraw_live(pr, data, &mut record)?;
+                    super::ledger::cleanup(github, repo, pr, data, &mut record)
+                });
+                if let Err(e) = withdrawn {
+                    let said = format!("withdrawing its grant: {e}");
+                    match reports.iter_mut().find(|r| r.pr == pr) {
+                        Some(report) => {
+                            report.error = Some(match report.error.take() {
+                                Some(was) => format!("{was}; {said}"),
+                                None => said,
+                            })
+                        }
+                        None => recovery.push((pr, said)),
+                    }
+                }
+            }
         }
         for (pr, error) in recovery {
             if !reports.iter().any(|r| r.pr == pr) {
@@ -838,6 +887,32 @@ pub(super) fn plugin_kind(step: &Step) -> Option<&'static str> {
         Step::Stuck(..) => Some("job"),
         _ => None,
     }
+}
+
+/// Whether `record`'s live grant is a seat's in its train: its last decision
+/// was the wait a seated PR is granted ([`grants`]).
+fn seat_granted(record: &Record) -> bool {
+    !record.live.is_empty()
+        && record
+            .decision
+            .as_ref()
+            .is_some_and(|d| d.stage == Stage::Train && matches!(d.step, Step::Wait { .. }))
+}
+
+/// Whether `next`, decided on this pass's read of `f`, gives the seat's
+/// grant `record` holds again unchanged: the same head, the same wait in
+/// its train, granted, and the same status text. Only then is there nothing
+/// to withdraw or publish.
+fn renews(record: &Record, f: &Facts, next: &Next) -> bool {
+    record.live.contains(&f.revision.head)
+        && grants(next, f)
+        && next.stage == Stage::Train
+        && matches!(next.step, Step::Wait { .. })
+        && record.decision.as_ref().is_some_and(|d| {
+            d.stage == Stage::Train
+                && matches!(d.step, Step::Wait { .. })
+                && d.description == next.description
+        })
 }
 
 pub(crate) fn grants(next: &Next, f: &Facts) -> bool {

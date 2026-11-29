@@ -775,6 +775,11 @@ impl Hub {
             .collect()
     }
 
+    /// How many calls of any kind were made.
+    pub(crate) fn calls(&self) -> usize {
+        self.log.borrow().len()
+    }
+
     /// How many calls of this kind were made.
     pub(crate) fn count(&self, call: Call) -> usize {
         self.asked(call).len()

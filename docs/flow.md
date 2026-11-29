@@ -874,7 +874,16 @@ cleanup fails, the persisted record is retried before any further PR action,
 even for a closed PR. Valid live permissions are stored separately: a targeted
 kick preserves an excluded open PR's valid grant while retrying uncertain
 cleanup for every PR. A selected PR withdraws its live grant even if its next
-read fails. Validation re-reads review coverage and findings, sealed
+read fails, before the train steps. A seated PR's grant waits for its decision
+instead of being withdrawn at the pass's start (Conary#680): when the
+decision, on this pass's read, gives it again unchanged (the same head, the
+same wait in its train, the same status text), it stands, and nothing is
+withdrawn, published or read again for it; the step's own looks under the
+train lock, before stepping and before each landing, guard what the train
+does with it. Any other decision, and a decision that doesn't come (its read
+failed, it errored, it's no longer open), withdraws it before the step. A pass
+that stops before then leaves it standing until the next one, as it stands
+between two passes. Validation re-reads review coverage and findings, sealed
 judgment and dependency generations (including conflicts and tombstones),
 local worker results, checks and policy inputs both after publication and
 before using the permission.
