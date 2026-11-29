@@ -15,8 +15,6 @@ pub(super) fn two(slots: u32) -> Case {
         .insert("machine".into(), Recipe::Run(vec!["check".into()]));
     c.config.plugins.proof = Some(example());
     c.clean_review();
-    c.hub
-        .post_status(&head(3), json!({"context":"machine","state":"pending"}));
     another(&c, 5);
     c
 }
@@ -196,8 +194,7 @@ fn targeted_kicks_do_not_reserve_slots_for_a_stale_queued_decision() {
     assert_eq!(record.decision.as_ref().unwrap().step, Step::Prove);
     data.save(3, &record).unwrap();
     drop(data);
-    c.hub
-        .post_status(&head(3), json!({"context":"machine","state":"success"}));
+    c.hub.produce(&head(3), "machine", Some("success"));
     let report = kick(&c, 5, true, now + 2);
     assert_eq!(step(&report, 0).1, Step::Prove);
 }

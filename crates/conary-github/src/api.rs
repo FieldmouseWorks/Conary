@@ -413,6 +413,15 @@ impl Api {
         self
     }
 
+    /// [`Self::with_etags`], or every read asked in full with no store
+    /// ([`crate::etags::kept`]).
+    pub fn with_store(self, etags: Option<Etags>) -> Self {
+        match etags {
+            Some(etags) => self.with_etags(etags),
+            None => self,
+        }
+    }
+
     /// For an API serving one pass: once a call meets GitHub's rate limit,
     /// every call after it fails with that limit unasked, so the pass asks
     /// nothing more of a GitHub that asked to be left alone, and stops.

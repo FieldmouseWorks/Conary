@@ -231,7 +231,7 @@ fn a_live_option_changed_between_passes_is_acted_on() {
     )
     .unwrap();
     let trained = live
-        .work(&ledger, &work, &queue, &etags)
+        .work(&ledger, &work, &queue, Some(&etags))
         .unwrap_err()
         .to_string();
     assert!(trained.contains("require anchor_repo"), "{trained}");
@@ -241,7 +241,7 @@ fn a_live_option_changed_between_passes_is_acted_on() {
     )
     .unwrap();
     let untrained = live
-        .work(&ledger, &work, &queue, &etags)
+        .work(&ledger, &work, &queue, Some(&etags))
         .unwrap_err()
         .to_string();
     assert!(!untrained.contains("anchor_repo"), "{untrained}");
@@ -249,7 +249,7 @@ fn a_live_option_changed_between_passes_is_acted_on() {
     // Taken off the list, its mailbox retires without a pass.
     events(dir.path(), |c| c["repos"] = json!(["o/s"]));
     assert!(
-        live.work(&ledger, &work, &queue, &etags)
+        live.work(&ledger, &work, &queue, Some(&etags))
             .unwrap()
             .is_empty()
     );

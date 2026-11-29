@@ -442,7 +442,8 @@ pub struct Settings {
     /// Whether a PR needs green CI to land outside the train.
     #[schemars(extend("x-spender" = false))]
     pub require_ci: bool,
-    /// The machine's proofs, by check name: what each one runs.
+    /// The machine's proofs, by check name: what each one runs. No proof
+    /// takes `review-settled` or a `conary/` name, which are the flow's own.
     #[schemars(extend("x-spender" = true))]
     pub proofs: BTreeMap<String, Recipe>,
     /// Seconds a PR must sit unchanged before its review is posted.

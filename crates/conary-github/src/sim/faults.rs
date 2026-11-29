@@ -1,6 +1,6 @@
 //! GitHub misbehaving on cue: what a test can make any call do.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use crate::api::{ApiCause, ApiError, PER_PAGE, Page, READ_FOR, Stop, paged};
 use crate::train::Mark;
@@ -183,6 +183,8 @@ pub(super) struct Faults {
     races: RefCell<Vec<(On, Race)>>,
     /// What's run just before every call.
     watch: RefCell<Option<Watch>>,
+    /// How many calls go before the one that fails, of whatever kind, once.
+    nth: Cell<Option<usize>>,
 }
 
 impl Hub {
@@ -226,6 +228,13 @@ impl Hub {
     /// [`Hub::heal`]ed.
     pub(crate) fn lose(&self, on: impl Into<On>) {
         self.faults.losing.borrow_mut().push(on.into());
+    }
+
+    /// The call `n` calls from now (the next one at 0), whatever it is,
+    /// fails as GitHub's own error, doing nothing, and only it: one sweep
+    /// fails each call of a pass in turn.
+    pub(crate) fn fail_call(&self, n: usize) {
+        self.faults.nth.set(Some(n));
     }
 
     /// Calls of this kind fail and lose nothing any more.
@@ -295,6 +304,17 @@ impl Hub {
         };
         if let Some(race) = race {
             race(self);
+        }
+        match self.faults.nth.get() {
+            Some(0) => {
+                self.faults.nth.set(None);
+                return Err(ApiError::unavailable(
+                    ApiCause::HttpStatus(500),
+                    format!("{:?}: Server Error", asked.call),
+                ));
+            }
+            Some(n) => self.faults.nth.set(Some(n - 1)),
+            None => {}
         }
         let limit = self
             .faults

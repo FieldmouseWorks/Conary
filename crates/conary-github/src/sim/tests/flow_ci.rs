@@ -508,24 +508,80 @@ fn startup_failure_is_red_even_without_a_job() {
 
 #[test]
 fn proofs_are_case_insensitive_and_not_run_again_after_success() {
-    // prs.py / handle.py: proof contexts use GitHub's case-insensitive names.
+    // prs.py / handle.py: proof names use GitHub's case-insensitive names.
     let s = Scenario::new();
-    let runs = [Run::whole(1, "main", "success")];
-    s.hub
-        .post_status(&head(3), json!({"context":"AGENTS","state":"success"}));
-    let f = s.read(&runs, &["agents"]);
+    let gate = Run::whole(1, "main", "success");
+    let f = s.read(
+        &[gate.clone(), produced("AGENTS", Some("success"))],
+        &["agents"],
+    );
     assert_eq!(f.proof, Proof::Passed);
     assert_eq!(next(&f, &s.memory, 4000).0.step, Step::Merge);
-    s.hub
-        .post_status(&head(3), json!({"context":"agents","state":"pending"}));
-    let f = s.read(&runs, &["agents"]);
+    let f = s.read(&[gate.clone(), produced("agents", None)], &["agents"]);
     assert_eq!(f.proof, Proof::Needed);
     assert!(super::flow_ci_case::at_proof(&next(&f, &s.memory, 4000).0));
-    s.hub
-        .post_status(&head(3), json!({"context":"Agents","state":"failure"}));
-    let f = s.read(&runs, &["agents"]);
+    let f = s.read(&[gate, produced("Agents", Some("failure"))], &["agents"]);
     assert_eq!(f.proof, Proof::Failed);
     assert_eq!(next(&f, &s.memory, 4000).0.step, Step::HandFix(Kind::Red));
+}
+
+/// A proof's producer, a service's App, answering in a suite of its own:
+/// `name` completed with `conclusion`, or still running without one.
+fn produced(name: &str, conclusion: Option<&str>) -> Run {
+    let mut run = Run::new(2, &[]).no_workflow();
+    run.metadata.app = "producer".into();
+    let status = if conclusion.is_some() {
+        "completed"
+    } else {
+        "in_progress"
+    };
+    run.checks
+        .push(json!({"id": 201, "name": name, "status": status,
+        "conclusion": conclusion, "check_suite": {"id": 2}}));
+    run
+}
+
+#[test]
+fn a_status_under_a_proofs_name_says_nothing_and_any_other_status_still_counts() {
+    // A proof is its producer's attested run: a status of its name, in any
+    // spelling or state, neither passes, fails nor runs it. A status of a
+    // name that's no proof is ordinary CI, as it was.
+    for state in ["success", "failure", "error", "pending"] {
+        let s = Scenario::new();
+        let runs = [Run::whole(1, "main", "success")];
+        s.hub
+            .post_status(&head(3), json!({"context":"AGENTS","state":state}));
+        let f = s.read(&runs, &["agents"]);
+        assert_eq!(f.proof, Proof::Needed, "{state}");
+        let proof: Vec<_> = f
+            .checks
+            .iter()
+            .filter(|c| c.name.eq_ignore_ascii_case("agents"))
+            .collect();
+        let behind = Check {
+            name: "agents".into(),
+            state: Ci::Pending,
+            run: Place::Behind,
+        };
+        assert_eq!(proof, [&behind], "{state}");
+        assert!(
+            super::flow_ci_case::at_proof(&next(&f, &s.memory, 4000).0),
+            "{state}"
+        );
+        s.hub
+            .post_status(&head(3), json!({"context":"house/rules","state":state}));
+        let f = s.read(&runs, &["agents"]);
+        let ordinary = Check {
+            name: "house/rules".into(),
+            state: match state {
+                "success" => Ci::Green,
+                "pending" => Ci::Pending,
+                _ => Ci::Red,
+            },
+            run: Place::Unplaced,
+        };
+        assert!(f.checks.contains(&ordinary), "{state}: {:?}", f.checks);
+    }
 }
 
 #[test]

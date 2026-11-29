@@ -19,6 +19,48 @@ pub(super) const RAISED: &str = "out of the train: labelled to raise its class s
 /// joined.
 pub(super) const BELOW: &str = "back in the train alone, classed R2 since it joined";
 
+/// What a step's owner says of the PRs it lands: the ones it decided out of
+/// the train ([`decided_out`]), and its look again right before each PR is
+/// marked landing and merged (after the last ledger write ahead of the
+/// merge), whose `false` stops the step without marking or merging it.
+pub(crate) struct Look<'a> {
+    pub(crate) out: &'a [u64],
+    pub(crate) before_land: &'a mut dyn FnMut(&mut Store, u64) -> Result<bool, TrainError>,
+}
+
+/// Takes out of the train each PR its owner decided `out`, as it would have
+/// itself had GitHub taken all it wrote of that, before anything is built
+/// or gated: no gate runs for a PR that won't land. One a green candidate in
+/// flight has left to land stays for [`land_next`], so the landings ahead of
+/// it aren't undone, and one in an open landing stays as [`super::leave`]
+/// keeps it. The PRs it took out.
+pub(super) fn decided_out(
+    store: &mut Store,
+    forge: &dyn Forge,
+    source: &dyn Source,
+    repo: &Repo,
+    out: &[u64],
+) -> Result<Vec<u64>, TrainError> {
+    let mut left = Vec::new();
+    for &pr in out {
+        let ledger = store.ledger();
+        let landing = ledger
+            .train(repo)
+            .and_then(|t| t.in_flight())
+            .and_then(|id| ledger.candidate(id))
+            .filter(|c| c.state == State::Green)
+            .is_some_and(|c| {
+                c.changes[c.landed.len()..]
+                    .iter()
+                    .any(|m| ledger.change(m.change).is_some_and(|c| c.pr == pr))
+            });
+        if !landing && held_leave(store, forge, source, repo, pr, Left::Unready)? == Leaving::Left {
+            left.push(pr);
+        }
+    }
+    Ok(left)
+}
+
 /// Lands a green candidate's next change, through its PR's merge at the head
 /// the candidate holds. The PR is read first, so a merge made since the last
 /// step is recorded rather than tried again, and so is one GitHub took but
@@ -43,7 +85,7 @@ pub(super) fn land_next(
     trunk: &str,
     c: &Candidate,
     stepped: &mut Stepped,
-    before_land: &mut dyn FnMut(&mut Store, u64) -> Result<bool, TrainError>,
+    look: &mut Look<'_>,
 ) -> Result<Option<Now>, TrainError> {
     let repo = &c.repo;
     retired(store, forge, source, c)?;
@@ -74,6 +116,14 @@ pub(super) fn land_next(
     if merge_unshown(source, &full, pr, head.as_str(), c, &at)? {
         return Ok(Some(landing(store, c)));
     }
+    // Its owner decided it out, whatever GitHub took of what it wrote for
+    // that: it leaves here, once a merge GitHub took is settled above and
+    // before anything below drops, reseats or reads for it, as one the
+    // steward no longer says is settled does.
+    if look.out.contains(&pr) {
+        unsettled(store, forge, &full, &head, next.change, pr, stepped)?;
+        return Ok(None);
+    }
     let drop = if c.green_unattested() {
         Some("was green on passes nobody attested")
     } else if c.alone && at != c.base.as_str() {
@@ -91,14 +141,7 @@ pub(super) fn land_next(
     // whatever the branch's rules, as its merge would be no landing of the
     // steward's but an outside op (DESIGN 4.5).
     if !got.settled {
-        forge.mark(&full, head.as_str(), Mark::Waiting, UNSETTLED, None)?;
-        store.reading()?;
-        store.record(Body::Leave {
-            change: next.change,
-            why: Left::Unready,
-            trunk: None,
-        })?;
-        stepped.unready.push(pr);
+        unsettled(store, forge, &full, &head, next.change, pr, stepped)?;
         return Ok(None);
     }
     // Classed R2 since it joined: its landing here would be on a tree no
@@ -135,7 +178,7 @@ pub(super) fn land_next(
             if reseat_if_below(store, forge, repo, &full, next.change, pr, &head, stepped)? {
                 return Ok(None);
             }
-            if !before_land(store, pr)? {
+            if !(look.before_land)(store, pr)? {
                 return Ok(Some(landing(store, c)));
             }
             if reseat_if_below(store, forge, repo, &full, next.change, pr, &head, stepped)? {
@@ -202,6 +245,28 @@ pub(super) fn land_next(
     })?;
     stepped.refused.push(Refused { pr, why });
     Ok(None)
+}
+
+/// Takes a PR the train was landing out, unsettled: its head's train status
+/// says so first, then the ledger.
+fn unsettled(
+    store: &mut Store,
+    forge: &dyn Forge,
+    full: &str,
+    head: &CommitId,
+    change: ChangeId,
+    pr: u64,
+    stepped: &mut Stepped,
+) -> Result<(), TrainError> {
+    forge.mark(full, head.as_str(), Mark::Waiting, UNSETTLED, None)?;
+    store.reading()?;
+    store.record(Body::Leave {
+        change,
+        why: Left::Unready,
+        trunk: None,
+    })?;
+    stepped.unready.push(pr);
+    Ok(())
 }
 
 /// If `change` is now below its class in `store.ledger()` (classed R2 since it

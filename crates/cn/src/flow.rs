@@ -130,12 +130,12 @@ pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
     // One pass, which stops at the first rate limit it meets. A real one
     // asks on condition from the flow's store under `--data`, conaryd's; a
     // dry run writes nothing there.
-    let api = if dry_run {
-        Api::new(&args.api, tokens)
-    } else {
-        Api::new(&args.api, tokens).with_etags(Etags::flow(&args.data)?)
-    }
-    .stopping_at_limits();
+    // A store that can't be made, or made its reader's alone, isn't used:
+    // every read is asked in full, and the pass goes on.
+    let store = (!dry_run).then(|| conary_github::etags::kept(Etags::flow(&args.data), "cn flow"));
+    let api = Api::new(&args.api, tokens)
+        .with_store(store.flatten())
+        .stopping_at_limits();
     let needs_ledger =
         config.settings.train || config.evidence.is_some() || args.anchor_repo.is_some();
     let mut anchored = if needs_ledger && !dry_run {
