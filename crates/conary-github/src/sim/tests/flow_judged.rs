@@ -103,7 +103,7 @@ fn a_newly_required_reason_asks_for_a_new_judgment() {
 
 #[test]
 fn an_issuance_that_does_not_say_what_it_judged_on_is_insufficient() {
-    for word in ["pass", "land", "owner"] {
+    for word in ["pass", "owner"] {
         let mut c = capped();
         c.judge_v2(word);
         assert_eq!(

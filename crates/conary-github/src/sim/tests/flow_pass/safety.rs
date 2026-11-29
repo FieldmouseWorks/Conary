@@ -150,10 +150,10 @@ fn pass_proof_slots_include_workers_started_in_this_pass_and_targeted_kicks() {
 #[test]
 fn pass_local_judgment_preserves_newer_and_conflicting_authenticated_issuances() {
     for (generation, words) in [
-        (2, vec!["failed"]),
+        (2, vec!["fail"]),
         (2, vec!["owner"]),
         (2, vec!["unknown"]),
-        (1, vec!["land", "failed"]),
+        (1, vec!["pass", "fail"]),
     ] {
         let mut c = Case::new();
         c.config.plugins.judge = Some(example());
@@ -188,8 +188,13 @@ fn pass_local_judgment_preserves_newer_and_conflicting_authenticated_issuances()
         c.pass(now + 1, false);
         assert_eq!(c.hub.count(Call::Land), 0, "{words:?}");
         assert_eq!(c.record().memory.judge_issuance[&revision].0, generation);
-        if words.len() > 1 || words[0] == "unknown" {
-            assert_eq!(c.record().memory.judge_issuance[&revision].1, None);
+        let kept = c.record().memory.judge_issuance[&revision].1.clone();
+        match words[..] {
+            // The newer authenticated verdict supersedes the local pass.
+            ["fail"] => assert_eq!(kept, Some(JudgeResult::Legacy(Judgment::Fail))),
+            ["owner"] => assert_eq!(kept, Some(JudgeResult::Legacy(Judgment::Owner))),
+            // An unknown word, or two at one generation, is a tombstone.
+            _ => assert_eq!(kept, None, "{words:?}"),
         }
     }
 }

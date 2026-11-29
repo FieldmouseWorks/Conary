@@ -189,7 +189,7 @@ fn memory_raises_are_appended_and_imported_by_a_fresh_flow_record() {
 }
 #[test]
 fn blocking_producer_results_racing_publication_retract_permission() {
-    for blocking in ["findings", "failed", "owner", "tombstone", "conflict"] {
+    for blocking in ["findings", "fail", "owner", "tombstone", "conflict"] {
         let c = Case::new();
         c.clean_review();
         c.judgment(1, Judgment::Pass, true);
@@ -201,13 +201,13 @@ fn blocking_producer_results_racing_publication_retract_permission() {
                 let revision = Revision::from(&hub.pull(REPO, 3).unwrap());
                 let word = match blocking {
                     "tombstone" => "unknown",
-                    "conflict" => "land",
+                    "conflict" => "pass",
                     other => other,
                 };
                 let body = key.decision(REPO, 3, "autoland-judgment", word, &revision, 2);
                 hub.flow_comment(REPO, 3, "producer", &body);
                 if blocking == "conflict" {
-                    let body = key.decision(REPO, 3, "autoland-judgment", "failed", &revision, 2);
+                    let body = key.decision(REPO, 3, "autoland-judgment", "fail", &revision, 2);
                     hub.flow_comment(REPO, 3, "producer", &body);
                 }
             }
