@@ -1,6 +1,6 @@
 //! GitHub's read-only test merges and commit provenance. Preview commits are
 //! derived from the model, without moving a branch or recording a merge.
-use super::{Hub, World, fixtures, names, parse, tree_of};
+use super::{Hub, RepoKey, World, fixtures, names, parse, tree_of};
 use crate::api::{ApiError, Commit};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -269,7 +269,7 @@ impl Hub {
         self.world
             .borrow_mut()
             .pushes
-            .entry((repo.into(), branch.into()))
+            .entry((RepoKey::new(repo), branch.into()))
             .or_default()
             .insert(
                 head.into(),

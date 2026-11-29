@@ -858,12 +858,15 @@ static THREAD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"https://claude\.ai/code/project/\w+\?thread=\w+").unwrap());
 
 /// What the work came from: the first issue the body closes or refers to,
-/// as `owner/name#N`, or else the project thread it links.
+/// as `owner/name#N`, or else the project thread it links. A bare `#N` is
+/// the PR's own repository's, in its one spelling ([`Repo::canonical`]), so
+/// callers that know the repository in two cases record one intent; one the
+/// body names is kept as its author wrote it.
 fn task(repo: &Repo, body: &str) -> Option<String> {
     if let Some(m) = TASK.captures(body) {
         let on = m
             .get(1)
-            .map_or_else(|| repo.to_string(), |r| r.as_str().to_owned());
+            .map_or_else(|| repo.canonical(), |r| r.as_str().to_owned());
         return Some(format!("{on}#{}", &m[2]));
     }
     THREAD.find(body).map(|m| m.as_str().to_owned())

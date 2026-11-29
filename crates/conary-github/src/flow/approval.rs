@@ -13,7 +13,7 @@ pub fn owner_approval(repo: &conary_core::op::Repo, pr: u64, revision: &Revision
     format!(
         "<!-- conary-owner:v1 {} -->",
         serde_json::json!({
-            "repo":repo.to_string().to_lowercase(),"pr":pr,"revision":revision
+            "repo":repo.canonical(),"pr":pr,"revision":revision
         })
     )
 }
@@ -152,7 +152,7 @@ pub(super) fn ask(f: &Facts, m: &mut Memory, step: &Step, now: u64) -> Option<Re
     };
     let key = Subject {
         door: *door,
-        repo: f.repo.to_string().to_lowercase(),
+        repo: f.repo.canonical(),
         pr: f.number,
         scope: f.revision.description.clone(),
     };

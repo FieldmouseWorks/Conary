@@ -4,13 +4,13 @@
 use crate::api::ApiError;
 use crate::notes::{Kept, Notes, blob_id};
 
-use super::Hub;
 use super::faults::{Asked, Call};
+use super::{Hub, RepoKey};
 
 impl Notes for Hub {
     fn get(&self, repo: &str, name: &str) -> Result<Option<Kept>, ApiError> {
         self.read(Asked::new(Call::Notes, repo), &[repo, name], |w| {
-            Ok(w.notes.get(&(repo.to_owned(), name.to_owned())).cloned())
+            Ok(w.notes.get(&(RepoKey::new(repo), name.to_owned())).cloned())
         })
     }
 
@@ -22,7 +22,7 @@ impl Notes for Hub {
         files: &[(String, String)],
     ) -> Result<(), ApiError> {
         self.write(Asked::new(Call::SetNotes, repo), &[repo, name], || {
-            let key = (repo.to_owned(), name.to_owned());
+            let key = (RepoKey::new(repo), name.to_owned());
             let now = self
                 .world
                 .borrow()

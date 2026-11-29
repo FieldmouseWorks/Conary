@@ -12,6 +12,7 @@ use crate::op::{Actor, Attest, Authority, Body, CheckKind, Op, Outcome, Repo};
 use crate::policy::Class;
 
 mod degraded;
+mod intent;
 mod train;
 mod undo;
 
@@ -376,6 +377,21 @@ impl Ledger {
         self.check(body)?;
         match body {
             Body::Undo { reason: None, .. } => Err(Invalid::UndoReason),
+            Body::Intent {
+                change,
+                summary,
+                body,
+                task,
+            } => {
+                let current = self.existing(*change)?.intent.as_ref();
+                if current.is_some_and(|i| {
+                    (&i.summary, &i.body) == (summary, body) && intent::same_task(&i.task, task)
+                }) {
+                    Err(Invalid::Duplicate)
+                } else {
+                    Ok(())
+                }
+            }
             Body::Join {
                 change,
                 revision,

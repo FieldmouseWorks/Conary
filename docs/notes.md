@@ -49,7 +49,10 @@ Each note is one JSON document. `conary` names the format:
 }
 ```
 
-`evidence` is the landed revision's, as the ledger records it: recorded, not
+`task` is the intent's, as the ledger stores it: its repository part is
+lowercase when the PR's body named no repository (`Closes #N`), and as the
+author typed it when it did (`Closes Owner/Name#N`). `evidence` is the
+landed revision's, as the ledger records it: recorded, not
 counted ([section 4.3](DESIGN.md#43-evidence)). `class` is the landed
 revision's (`"R0"`, `"R1"` or `"R2"`, [section 4.4](DESIGN.md#44-class)),
 and the field is left out when the policy was never asked for it.

@@ -15,7 +15,7 @@ use crate::train::{CONTEXT, Forge, Mark, PrMerge, WorkflowRun};
 use crate::undo::Reverts;
 
 use super::faults::{Asked, Call};
-use super::{FRESH, Hub, STEWARD, World, fixtures, parse};
+use super::{FRESH, Hub, RepoKey, STEWARD, World, fixtures, parse};
 
 pub(super) fn not_found(what: impl std::fmt::Display) -> ApiError {
     ApiError::new(format!("{what}: Not Found"))
@@ -487,7 +487,7 @@ impl Forge for Hub {
                     .world
                     .borrow()
                     .refused
-                    .get(&(repo.to_owned(), pr))
+                    .get(&(RepoKey::new(repo), pr))
                     .cloned();
                 if let Some(why) = refused {
                     return Ok(PrMerge::Refused(why));
@@ -520,7 +520,7 @@ impl crate::flow::Read for Hub {
     ) -> Result<std::collections::BTreeMap<String, crate::api::User>, ApiError> {
         self.read(Asked::new(Call::Pushes, repo), &[repo, branch], |w| {
             Ok(w.pushes
-                .get(&(repo.into(), branch.into()))
+                .get(&(RepoKey::new(repo), branch.into()))
                 .cloned()
                 .unwrap_or_default())
         })
@@ -540,7 +540,7 @@ impl crate::flow::Read for Hub {
                     return Err(ApiError::new("workflow runs: GitHub listed 1000 of 1500"));
                 }
                 Ok(w.workflow_runs
-                    .get(repo)
+                    .get(&RepoKey::new(repo))
                     .into_iter()
                     .flatten()
                     .filter(|r| r["workflow"] == workflow)
@@ -561,7 +561,7 @@ impl crate::flow::Read for Hub {
             &[repo, &run.to_string()],
             |w| {
                 Ok(w.workflow_runs
-                    .get(repo)
+                    .get(&RepoKey::new(repo))
                     .into_iter()
                     .flatten()
                     .find(|r| r["id"] == run)

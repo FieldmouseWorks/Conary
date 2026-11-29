@@ -136,7 +136,7 @@ impl Drop for LocalLock {
 /// A repository's flow directory under `root`: its records, its lock and its
 /// workers' invocations and answers.
 pub fn dir(root: &Path, repo: &conary_core::op::Repo) -> PathBuf {
-    root.join("flow").join(repo.to_string().to_lowercase())
+    root.join("flow").join(repo.canonical())
 }
 pub struct Data {
     dir: PathBuf,
@@ -190,7 +190,7 @@ impl Data {
         record(
             &root
                 .join("flow")
-                .join(repo.to_string().to_lowercase())
+                .join(repo.canonical())
                 .join(format!("{pr}.json")),
         )
     }

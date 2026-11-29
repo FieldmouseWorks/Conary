@@ -152,7 +152,7 @@ fn an_open_pr_is_recorded_with_its_intent_revision_and_evidence() {
         intent.summary,
         "autoland: merge only the head that was checked"
     );
-    assert_eq!(intent.task.as_deref(), Some("FieldmouseWorks/burrow#61"));
+    assert_eq!(intent.task.as_deref(), Some("fieldmouseworks/burrow#61"));
 
     assert_eq!(c.revisions.len(), 1);
     assert_eq!(
@@ -320,7 +320,7 @@ fn tasks_are_read_from_the_body() {
     let r = repo();
     assert_eq!(
         task(&r, "Closes #7").as_deref(),
-        Some("FieldmouseWorks/burrow#7")
+        Some("fieldmouseworks/burrow#7")
     );
     assert_eq!(
         task(&r, "fixes FieldmouseWorks/remi#37 and refs #2").as_deref(),
@@ -328,7 +328,7 @@ fn tasks_are_read_from_the_body() {
     );
     let thread = "https://claude.ai/code/project/chan_01Ad?thread=cmsg_01Ad";
     let body = format!("_Requested by **Peter** · [project thread]({thread})_\n\nRefs #3");
-    assert_eq!(task(&r, &body).as_deref(), Some("FieldmouseWorks/burrow#3"));
+    assert_eq!(task(&r, &body).as_deref(), Some("fieldmouseworks/burrow#3"));
     let body = format!("_Requested by **Peter** · [project thread]({thread})_");
     assert_eq!(task(&r, &body).as_deref(), Some(thread));
     assert_eq!(task(&r, "issue #7, see #8"), None);
@@ -757,6 +757,7 @@ fn sync_reads_a_closed_pr_again_when_its_base_changed_and_asks_github_once() {
 }
 
 mod pass;
+mod spelling;
 mod sync;
 mod undo;
 

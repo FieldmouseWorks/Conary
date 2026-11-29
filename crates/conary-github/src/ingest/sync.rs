@@ -110,7 +110,7 @@ pub fn gather(
     let mut bases = MergeBases::read(dir).map_err(IngestError::Cache)?;
     let mut open = HashMap::new();
     for pr in source.pulls(&full, Pulls::Open)? {
-        let Ok(held) = held(source, &mut bases, &full, &pr) else {
+        let Ok(held) = held(source, &mut bases, repo, &pr) else {
             break;
         };
         open.insert(pr.number, held);
@@ -126,14 +126,15 @@ pub fn gather(
 fn held(
     source: &dyn Source,
     bases: &mut MergeBases,
-    repo: &str,
+    repo: &Repo,
     pr: &PullRequest,
 ) -> Result<Held, IngestError> {
+    let full = repo.to_string();
     let head = commit(&pr.head.sha)?;
     let base = commit(&bases.get(source, repo, &pr.base.sha, head.as_str())?)?;
-    let results = Results::of(source, repo, pr)?;
+    let results = Results::of(source, &full, pr)?;
     let asked = SystemTime::now();
-    let events = source.timeline(repo, pr.number)?;
+    let events = source.timeline(&full, pr.number)?;
     let timeline = pr
         .updated_at
         .clone()
@@ -197,7 +198,7 @@ pub fn sync(
     bases.keep(asked).map_err(IngestError::Cache)?;
     let mut got = Synced::default();
     for pr in source.pulls(&full, Pulls::Open)? {
-        let base = commit(&bases.get(source, &full, &pr.base.sha, &pr.head.sha)?)?;
+        let base = commit(&bases.get(source, &repo, &pr.base.sha, &pr.head.sha)?)?;
         let revision = RevisionId::new(&base, &commit(&pr.head.sha)?);
         let read = match open.remove(&pr.number) {
             Some(h) if h.revision == revision => match h.timeline {
@@ -215,7 +216,7 @@ pub fn sync(
         )?;
     }
     for pr in source.pulls(&full, Pulls::RecentlyClosed)?.iter().rev() {
-        let base = commit(&bases.get(source, &full, &pr.base.sha, &pr.head.sha)?)?;
+        let base = commit(&bases.get(source, &repo, &pr.base.sha, &pr.head.sha)?)?;
         let revision = RevisionId::new(&base, &commit(&pr.head.sha)?);
         let ledger = store.ledger();
         let settled = ledger

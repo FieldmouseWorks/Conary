@@ -180,7 +180,7 @@ pub fn ask(
     let mut bases = MergeBases::read(dir).map_err(IngestError::Cache)?;
     let base = ingest::commit(
         &bases
-            .get(source, &full, &pr.base.sha, &pr.head.sha)
+            .get(source, repo, &pr.base.sha, &pr.head.sha)
             .map_err(IngestError::from)?,
     )?;
     let revision = RevisionId::new(&base, &ingest::commit(&pr.head.sha)?);
