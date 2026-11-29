@@ -8,7 +8,9 @@ use crate::policy::Class;
 
 /// A GitHub repository, as `owner/name`. GitHub ignores case in both, so two
 /// spellings of one repository are equal: an op keeps the spelling it was
-/// recorded with.
+/// recorded with. It prints ([`Display`](std::fmt::Display)) as it was
+/// given, for people; anything stored or compared as text takes its one
+/// spelling, [`Repo::canonical`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Repo {
     pub owner: String,
@@ -19,6 +21,14 @@ impl Repo {
     /// Its pull request `pr` on GitHub.
     pub fn pull_url(&self, pr: u64) -> String {
         format!("https://github.com/{self}/pull/{pr}")
+    }
+
+    /// Its one spelling, `owner/name` in lowercase, for text that is stored
+    /// or compared: a task reference, a cache's key, a path. Two spellings
+    /// of one repository written as they were given would read as two.
+    pub fn canonical(&self) -> String {
+        let (owner, name) = self.key();
+        format!("{owner}/{name}")
     }
 
     fn key(&self) -> (String, String) {

@@ -11,6 +11,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use conary_core::log::Lock;
+use conary_core::op::Repo;
 
 use crate::api::{ApiError, Source};
 
@@ -27,7 +28,9 @@ pub struct MergeBases {
     torn: bool,
 }
 
-/// A repo and two commits in it.
+/// A repo, in its one spelling ([`Repo::canonical`]), and two commits in
+/// it. GitHub ignores case in a repository's name, so two spellings of one
+/// are one key, and a line written in another spelling reads back as it.
 type Key = (String, String, String);
 
 fn is_commit(s: &str) -> bool {
@@ -38,11 +41,11 @@ fn record(line: &str) -> Option<(Key, String)> {
     let [repo, a, b, base] = line.split(' ').collect::<Vec<_>>()[..] else {
         return None;
     };
-    let named = repo
-        .split_once('/')
-        .is_some_and(|(o, n)| !o.is_empty() && !n.is_empty());
-    (named && [a, b, base].into_iter().all(is_commit))
-        .then(|| ((repo.into(), a.into(), b.into()), base.into()))
+    let repo = repo.parse::<Repo>().ok()?;
+    [a, b, base]
+        .into_iter()
+        .all(is_commit)
+        .then(|| ((repo.canonical(), a.into(), b.into()), base.into()))
 }
 
 #[derive(Debug)]
@@ -83,16 +86,18 @@ impl MergeBases {
     pub fn get(
         &mut self,
         source: &dyn Source,
-        repo: &str,
+        repo: &Repo,
         a: &str,
         b: &str,
     ) -> Result<String, BasesError> {
-        let key = (repo.to_owned(), a.to_owned(), b.to_owned());
+        let key = (repo.canonical(), a.to_owned(), b.to_owned());
         if let Some(base) = self.known.get(&key) {
             return Ok(base.clone());
         }
-        let base = source.merge_base(repo, a, b).map_err(BasesError::Api)?;
-        self.put(&format!("{repo} {a} {b} {base}"))
+        let base = source
+            .merge_base(&repo.to_string(), a, b)
+            .map_err(BasesError::Api)?;
+        self.put(&format!("{} {a} {b} {base}", key.0))
             .map_err(BasesError::Io)?;
         Ok(base)
     }
@@ -140,6 +145,44 @@ mod tests {
 
     const REPO: &str = "FieldmouseWorks/burrow";
 
+    fn repo() -> Repo {
+        REPO.parse().unwrap()
+    }
+
+    #[test]
+    fn a_repository_named_in_two_cases_is_one_key_and_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = Lock::take(dir.path()).unwrap();
+        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let gh = Hub::new(REPO, &c);
+        gh.change(&a, &c, "a");
+        gh.change(&b, &c, "b");
+        let lower: Repo = REPO.to_lowercase().parse().unwrap();
+        let mut bases = MergeBases::load(&lock).unwrap();
+        assert_eq!(bases.get(&gh, &repo(), &a, &b).unwrap(), c);
+        assert_eq!(bases.get(&gh, &lower, &a, &b).unwrap(), c);
+        assert_eq!(gh.count(Call::MergeBase), 1);
+        let lines = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
+        assert_eq!(lines, format!("fieldmouseworks/burrow {a} {b} {c}\n"));
+
+        // A line kept in another spelling, before keys had one, is the
+        // same key: asked in any spelling, it costs no call and adds no
+        // line.
+        let (d, e) = ("d".repeat(40), "e".repeat(40));
+        gh.change(&d, &c, "d");
+        gh.change(&e, &c, "e");
+        std::fs::write(
+            dir.path().join(FILE),
+            format!("{lines}{REPO} {d} {e} {c}\n"),
+        )
+        .unwrap();
+        let mut bases = MergeBases::load(&lock).unwrap();
+        assert_eq!(bases.get(&gh, &lower, &d, &e).unwrap(), c);
+        assert_eq!(gh.count(Call::MergeBase), 1);
+        let after = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
+        assert_eq!(after.lines().count(), 2);
+    }
+
     #[test]
     fn a_torn_record_costs_a_call_and_never_a_wrong_answer() {
         let dir = tempfile::tempdir().unwrap();
@@ -154,8 +197,8 @@ mod tests {
         gh.change(&a2, &c1, "a2");
         gh.change(&b, &c1, "b");
         let mut bases = MergeBases::load(&lock).unwrap();
-        assert_eq!(bases.get(&gh, REPO, &a, &b).unwrap(), "c".repeat(40));
-        assert_eq!(bases.get(&gh, REPO, &a, &b).unwrap(), "c".repeat(40));
+        assert_eq!(bases.get(&gh, &repo(), &a, &b).unwrap(), "c".repeat(40));
+        assert_eq!(bases.get(&gh, &repo(), &a, &b).unwrap(), "c".repeat(40));
         assert_eq!(gh.count(Call::MergeBase), 1);
 
         // An append cut short partway through its last commit id.
@@ -164,15 +207,18 @@ mod tests {
         text.push_str(&format!("{REPO} {a2} {b} {}", "c".repeat(20)));
         std::fs::write(&path, &text).unwrap();
         let mut bases = MergeBases::load(&lock).unwrap();
-        assert_eq!(bases.get(&gh, REPO, &a, &b).unwrap(), "c".repeat(40));
+        assert_eq!(bases.get(&gh, &repo(), &a, &b).unwrap(), "c".repeat(40));
         assert_eq!(gh.count(Call::MergeBase), 1);
-        assert_eq!(bases.get(&gh, REPO, &a2, &b).unwrap(), "c".repeat(39) + "1");
+        assert_eq!(
+            bases.get(&gh, &repo(), &a2, &b).unwrap(),
+            "c".repeat(39) + "1"
+        );
         assert_eq!(gh.count(Call::MergeBase), 2);
 
         // The new record went on a line of its own, so both read back.
         let mut bases = MergeBases::load(&lock).unwrap();
-        bases.get(&gh, REPO, &a, &b).unwrap();
-        bases.get(&gh, REPO, &a2, &b).unwrap();
+        bases.get(&gh, &repo(), &a, &b).unwrap();
+        bases.get(&gh, &repo(), &a2, &b).unwrap();
         assert_eq!(gh.count(Call::MergeBase), 2);
     }
 
@@ -184,15 +230,15 @@ mod tests {
         gh.change(&a, &c, "a");
         gh.change(&b, &c, "b");
         let mut read = MergeBases::read(dir.path()).unwrap();
-        assert_eq!(read.get(&gh, REPO, &a, &b).unwrap(), c);
-        assert_eq!(read.get(&gh, REPO, &a, &b).unwrap(), c);
+        assert_eq!(read.get(&gh, &repo(), &a, &b).unwrap(), c);
+        assert_eq!(read.get(&gh, &repo(), &a, &b).unwrap(), c);
         assert_eq!(gh.count(Call::MergeBase), 1);
         assert!(!dir.path().join(FILE).exists());
 
         let lock = Lock::take(dir.path()).unwrap();
         MergeBases::load(&lock).unwrap().keep(read).unwrap();
         let mut bases = MergeBases::load(&lock).unwrap();
-        assert_eq!(bases.get(&gh, REPO, &a, &b).unwrap(), c);
+        assert_eq!(bases.get(&gh, &repo(), &a, &b).unwrap(), c);
         assert_eq!(gh.count(Call::MergeBase), 1);
     }
 }
