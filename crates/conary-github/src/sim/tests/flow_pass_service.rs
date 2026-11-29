@@ -457,3 +457,26 @@ fn a_status_under_a_proofs_name_is_no_proof() {
         assert_eq!(started(&c), once, "{state}");
     }
 }
+
+#[test]
+fn a_pass_refuses_a_proof_named_after_a_context_the_flow_keeps() {
+    // The train's status under a proof's name would go unread, its failure
+    // with it: no pass runs on such settings.
+    for name in ["conary/train", "Review-Settled"] {
+        let (mut c, _keys) = case(&trusted());
+        c.config.settings.proofs.insert(name.into(), recipe());
+        let pass = Pass {
+            config: &c.config,
+            policy: &c.policy,
+            root: c.dir.path(),
+            launcher: &c.deferred,
+            now: jobs::now(),
+            dry_run: true,
+            ledger: None,
+        };
+        let err = pass
+            .run(&c.hub, &REPO.parse().unwrap(), None, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("settings.proofs"), "{name}: {err}");
+    }
+}

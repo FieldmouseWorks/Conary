@@ -287,7 +287,9 @@ signer on its default branch, or a [service attestation](service-attestation.md)
 from a producer key trusted for that check. A proof's state on the head is
 its check runs alone: a commit status of a proof's name, whatever it says
 and whoever posted it, neither passes, fails nor runs it: with no run of
-its own, the proof reads pending and is prepared and run. A docs-only PR
+its own, the proof reads pending and is prepared and run. So no proof may
+take a context the flow keeps for its own word, `review-settled` or a
+`conary/` name: a configuration that names one is refused. A docs-only PR
 needs no proofs,
 and is docs-only only when its docs lane is green and the machine's class
 policy names every path it touches documentation: anyone's job can carry the

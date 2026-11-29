@@ -280,6 +280,7 @@ impl Consistent for super::Config {
     fn consistent(&self) -> Result<()> {
         self.settings.validate_stage_labels()?;
         self.settings.validate_red_fix_branch()?;
+        self.settings.validate_proof_names()?;
         self.settings.review_adapter.validate()
     }
 }
