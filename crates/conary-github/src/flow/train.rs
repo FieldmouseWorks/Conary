@@ -283,7 +283,7 @@ fn held<G: Write>(
             let settings = crate::train::Settings {
                 size: pass.config.settings.train_size.get(),
                 require: evidence.require.clone(),
-                trust: evidence.trust()?,
+                trust: evidence.trust(&pass.config.settings.producers)?,
             };
             let config = super::ledger::config(&pass.config.settings);
             Ok(crate::train::step_before_land(

@@ -120,6 +120,14 @@ pub struct Settings {
     /// takes `review-settled` or a `conary/` name, which are the flow's own.
     #[schemars(extend("x-spender" = true))]
     pub proofs: BTreeMap<String, Recipe>,
+    /// The producer keys the machine trusts, read from `evidence.producers`
+    /// each time the configuration loads ([`super::Config::load`]), as the
+    /// seal key files are: never part of the file's own text. A proof's
+    /// state is only what these producers sign ([`super::ci`]), and the
+    /// landing gate counts only what they attest. None, none is trusted.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub producers: crate::attest::service::Producers,
     /// Seconds a PR must sit unchanged before its review is posted.
     #[schemars(extend("x-spender" = false))]
     pub settle_delay: u64,
@@ -239,6 +247,7 @@ impl Default for Settings {
             people: BTreeSet::new(),
             require_ci: true,
             proofs: BTreeMap::new(),
+            producers: Default::default(),
             settle_delay: 300,
             handoff_after: 1800,
             session_handoff_after: 7200,

@@ -59,7 +59,7 @@ pub(crate) fn hydrate<G: Write>(github: &G, facts: &mut Facts, evidence: Option<
     let Some(evidence) = evidence else {
         return;
     };
-    let Ok(trust) = evidence.trust() else {
+    let Ok(trust) = evidence.trust(&facts.settings.producers) else {
         return;
     };
     let repo = facts.repo.to_string();

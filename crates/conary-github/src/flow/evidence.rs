@@ -31,26 +31,27 @@ pub struct Evidence {
     #[schemars(extend("x-spender" = false))]
     pub negative: String,
     /// The machine's producer keys file (`docs/service-attestation.md`):
-    /// the services whose signed results count. None trusts no service.
+    /// the services whose signed results count, read each time the
+    /// configuration loads. None trusts no service; one named that doesn't
+    /// read is refused with the configuration.
     #[serde(default)]
     #[schemars(extend("x-spender" = false))]
     pub producers: Option<std::path::PathBuf>,
 }
 impl Evidence {
-    /// Whose attestations count, read from the machine's configuration.
-    /// A producer keys file that's named and doesn't read fails closed.
-    pub(crate) fn trust(&self) -> Result<Trust> {
+    /// Whose attestations count: the CI signer this names, and `producers`,
+    /// the keys its `producers` file held when the configuration loaded
+    /// ([`Settings::producers`]), so the landing gate and the CI reader
+    /// trust the same ones.
+    pub(crate) fn trust(&self, producers: &Producers) -> Result<Trust> {
         Ok(Trust {
             signer: self.signer.parse::<Signer>()?,
             fresh: self.fresh.clone(),
-            producers: match &self.producers {
-                Some(path) => Producers::load(path)?,
-                None => Producers::default(),
-            },
+            producers: producers.clone(),
         })
     }
-    pub(crate) fn negatives(&self) -> Result<crate::train::Negatives> {
-        self.negatives_under(self.trust()?)
+    pub(crate) fn negatives(&self, producers: &Producers) -> Result<crate::train::Negatives> {
+        self.negatives_under(self.trust(producers)?)
     }
     fn negatives_under(&self, trust: Trust) -> Result<crate::train::Negatives> {
         if self.negative.trim().is_empty() {
@@ -219,7 +220,7 @@ pub(crate) fn authorize<G: Write>(
     {
         return Err("proof check name collides with producer receipt or negative evidence".into());
     }
-    let trust = evidence.trust()?;
+    let trust = evidence.trust(&f.settings.producers)?;
     // Every check on the head must be green (`observations` holds that), but
     // producer attestation is asked only of what the machine names as
     // evidence: its required checks (unless the train asks them of its

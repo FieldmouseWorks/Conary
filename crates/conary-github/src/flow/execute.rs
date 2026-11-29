@@ -439,7 +439,7 @@ pub(crate) fn act<G: Write>(
                                     .evidence
                                     .as_ref()
                                     .ok_or("producer verifier missing")?
-                                    .negatives()?,
+                                    .negatives(&pass.config.settings.producers)?,
                             ),
                         )?)
                     })

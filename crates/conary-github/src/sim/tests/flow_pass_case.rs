@@ -81,6 +81,9 @@ pub(super) struct Case {
     pub(super) config: flow::Config,
     pub(super) policy: conary_core::Policy,
     pub(super) deferred: Deferred,
+    /// The checks the machine trusts the test producer for, as
+    /// [`Case::produce`] posts them.
+    trusted: std::collections::BTreeSet<String>,
 }
 impl Case {
     pub(super) fn new() -> Self {
@@ -144,9 +147,24 @@ impl Case {
             config,
             policy: conary_core::Policy::parse(b"{}").unwrap(),
             deferred: Deferred(RefCell::new(vec![])),
+            trusted: Default::default(),
         };
         case.good_ci(&head(3));
         case
+    }
+    /// The proof `name`'s producer answering on `sha` ([`Hub::produce`]),
+    /// for the check as the machine defines it now, and trusted by the
+    /// machine for that check.
+    pub(super) fn produce(&mut self, sha: &str, name: &str, conclusion: Option<&str>) {
+        self.trust(name);
+        let definition = self.config.settings.recipe(name).map(recipe_digest);
+        self.hub.produce(REPO, sha, name, definition, conclusion);
+    }
+    /// The machine trusts the test producer for check `name` too.
+    pub(super) fn trust(&mut self, name: &str) {
+        self.trusted.insert(name.into());
+        let trusted: Vec<_> = self.trusted.iter().map(String::as_str).collect();
+        self.config.settings.producers = testing::producers(&trusted);
     }
     pub(super) fn pass(&self, now: u64, dry: bool) -> Vec<flow::Report> {
         if !dry {

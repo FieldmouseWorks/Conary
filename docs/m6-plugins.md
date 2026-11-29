@@ -183,15 +183,17 @@ The receipts and check names are the existing ones
 | Review | Nothing itself. The reviewer is Codex's GitHub connector, which posts its own review ([flow.md](flow.md#review)). Its word is a gate, not evidence ([DESIGN.md](DESIGN.md#43-evidence)) | None | No key |
 | Fix | Its commits, pushed to the PR's branch | None. A fix is authorship, not evidence. The next review grades it. Its session becomes known from the validated plugin answer ([flow.md](flow.md#explicit-landing-passes)), so a later judge can't be that session | No key |
 | Judge | The sealed `autoland-judgment:v3` comment (`SealKey::judgment_by`), as an account in `settings.verdict_authors` | `conary/judgment` on the head. The log is `judgment_receipt_by(revision, generation, verdict, provenance, basis)` | `conary/judgment` |
-| Proof | A check run per proof, named as the proof is named in `settings.proofs` | That check run, with `definition` set to `recipe_digest(recipe)`. The log is the sha256 of the program's output | The exact names of the configured proofs |
+| Proof | A check run per proof, named as the proof is named in `settings.proofs` | That check run, its pass or its failure signed, with `definition` set to `recipe_digest(recipe)`. The log is the sha256 of the program's output | The exact names of the configured proofs |
 
 Check runs go out through the steward's existing GitHub App, from burrow's
 existing token door. That App isn't the trust root: the signed statement
 is.
 
 An authoring session using another App could post a later, unsigned run
-under the same name. Conary reads only the latest run for a receipt, so
-that run would make the decision wait. It could never make one count.
+under the same name. For a proof it says nothing: the flow reads a proof's
+state only from a run whose statement holds. Conary reads only the latest
+run for a receipt, so there that run would make the decision wait. It
+could never make one count.
 
 ## Provisioning
 

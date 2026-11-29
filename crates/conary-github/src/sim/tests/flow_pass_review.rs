@@ -135,16 +135,17 @@ fn unsigned_machine_success_cannot_replace_a_running_proof() {
         .settings
         .proofs
         .insert("machine".into(), Recipe::Run(vec!["check".into()]));
-    c.hub.produce(&head(3), "machine", Some("success"));
-    let report = c.pass(crate::flow::jobs::now(), false);
-    assert!(
-        report[0]
-            .next
-            .as_ref()
-            .unwrap()
-            .description
-            .contains("machine")
+    c.config.plugins.proof = Some(example());
+    // A success under the proof's name that no trusted producer signed.
+    let id = c.hub.run_id();
+    c.hub.add_check(
+        &head(3),
+        json!({"id": id, "name": "machine", "status": "completed", "conclusion": "success"}),
     );
+    let report = c.pass(crate::flow::jobs::now(), false);
+    // It isn't the proof's word: the proof reads pending, and is prepared,
+    // never refused at the landing gate.
+    assert_eq!(report[0].next.as_ref().unwrap().step, Step::Prepare);
     pending(&c);
 }
 #[test]

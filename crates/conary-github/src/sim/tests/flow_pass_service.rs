@@ -22,8 +22,17 @@ fn recipe() -> Recipe {
 
 /// The case, its machine running [`recipe`] as the proof [`PROOF`] and
 /// the reviewer clean on its head, with the machine trusting [`PRODUCER`]
-/// as `trusted` says, in a producer keys file of its own.
+/// as `trusted` says, in a producer keys file of its own, read as the
+/// configuration's load reads it.
 fn case(trusted: &[u8]) -> (Case, tempfile::TempDir) {
+    let (c, dir) = unread(trusted);
+    let mut c = c;
+    c.config.read_files().unwrap();
+    (c, dir)
+}
+
+/// [`case`], its producer keys file named and not yet read.
+fn unread(trusted: &[u8]) -> (Case, tempfile::TempDir) {
     let mut c = Case::new();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("producers.json");
@@ -96,6 +105,20 @@ fn negative(c: &Case, result: &str) {
 
 fn landed(c: &Case) -> bool {
     c.hub.pull(REPO, 3).unwrap().is_merged()
+}
+
+/// A pass on `c` whose proof's run says nothing of it: the proof reads
+/// pending, so the decision is the proof's own work (preparing it, or
+/// waiting on a model-run check), never the landing gate, and nothing lands.
+fn unproved(c: &mut Case, why: &str) {
+    c.config.plugins.proof = Some(super::flow_pass_case::example());
+    let reports = c.pass(jobs::now(), false);
+    let next = reports[0].next.as_ref().unwrap();
+    assert!(
+        next.step == Step::Prepare || next.description.contains("model-run check"),
+        "{why}: {next:?}"
+    );
+    pending(c, why);
 }
 
 fn pending(c: &Case, why: &str) {
@@ -173,9 +196,15 @@ fn altered_unknown_or_author_controlled_service_evidence_cannot_grant_permission
         ),
     ];
     for ((why, says), key, change, tamper) in cases {
-        let (c, _keys) = case(&trusted());
+        let (mut c, _keys) = case(&trusted());
         proof(&c, &key, change, tamper);
         negative(&c, "fail");
+        // A statement for this head that the reader can hold is the
+        // proof's word, and only the landing gate asks its tree.
+        if why != "another tree" {
+            unproved(&mut c, why);
+            continue;
+        }
         let reports = c.pass(jobs::now(), false);
         let next = reports[0].next.as_ref().unwrap();
         assert_eq!(next.step, Step::Wait { until: None }, "{why}");
@@ -259,20 +288,24 @@ fn service_evidence_counts_only_under_the_machines_own_producer_keys() {
         c.pass(jobs::now(), false);
         pending(&c, why);
     }
-    // No producer keys, or a file that doesn't read: no service counts.
+    // No producer keys, or a file that names none: no service counts.
     let (mut c, _keys) = case(&trusted());
     c.config.evidence.as_mut().unwrap().producers = None;
+    c.config.read_files().unwrap();
     proof(&c, &producer_key(), |_| {}, |t| t);
     negative(&c, "fail");
     c.pass(jobs::now(), false);
     pending(&c, "none configured");
-    for broken in [&b"not json"[..], b"[]"] {
-        let (c, _keys) = case(broken);
-        proof(&c, &producer_key(), |_| {}, |t| t);
-        negative(&c, "fail");
-        c.pass(jobs::now(), false);
-        pending(&c, &String::from_utf8_lossy(broken));
-    }
+    let (c, _keys) = case(b"[]");
+    proof(&c, &producer_key(), |_| {}, |t| t);
+    negative(&c, "fail");
+    c.pass(jobs::now(), false);
+    pending(&c, "an empty file");
+    // A file that's named and doesn't read refuses the configuration, as a
+    // seal key file that doesn't read does.
+    let (mut c, _keys) = unread(b"not json");
+    let refused = c.config.read_files().unwrap_err().to_string();
+    assert!(refused.starts_with("evidence.producers: "), "{refused}");
 }
 
 #[test]
@@ -328,20 +361,9 @@ fn a_services_proof_counts_only_for_the_recipe_the_machine_selects() {
         let why = format!("{now:?} after {before:?}");
         // The same check's name, another definition: what the service ran
         // isn't what the machine selects now.
-        let (c, _keys) = proving(&now);
+        let (mut c, _keys) = proving(&now);
         proved(&c, Some(recipe_digest(&before)));
-        let reports = c.pass(jobs::now(), false);
-        let next = reports[0].next.as_ref().unwrap();
-        assert_eq!(next.step, Step::Wait { until: None }, "{why}");
-        assert!(
-            next.description.starts_with(&format!(
-                "proof: it ran the check as defined by {}, and the machine defines it by",
-                recipe_digest(&before),
-            )),
-            "{why}: {}",
-            next.description
-        );
-        pending(&c, &why);
+        unproved(&mut c, &why);
         // Signed for no definition at all, it says nothing of this one.
         let (c, _keys) = proving(&now);
         proved(&c, None);
@@ -359,27 +381,19 @@ fn a_services_proof_counts_only_for_the_recipe_the_machine_selects() {
 #[test]
 fn a_ci_attestation_cannot_prove_a_check_the_machine_defines() {
     let recipe = Recipe::Build("checks.tests".into());
-    let (c, _keys) = proving(&recipe);
-    // CI's statement names no recipe, so it can't say it ran this one.
+    let (mut c, _keys) = proving(&recipe);
+    // CI's statement names no recipe, so it can't say it ran this one:
+    // it's no producer's word on the proof.
     c.sign_check(&head(3), PROOF, None);
-    let reports = c.pass(jobs::now(), false);
-    let next = reports[0].next.as_ref().unwrap();
-    assert_eq!(next.step, Step::Wait { until: None });
-    assert!(
-        next.description.starts_with(&format!(
-            "proof: the machine defines this check by {}",
-            recipe_digest(&recipe)
-        )),
-        "{}",
-        next.description
-    );
-    pending(&c, "a CI pass of a defined proof");
+    unproved(&mut c, "a CI pass of a defined proof");
 }
 
 #[test]
-fn every_spelling_of_a_proof_needs_the_services_statement() {
-    // GitHub's check names ignore case, so `Proof` and `proof` are both the
-    // proof's passes: the service's statement of one doesn't cover the other.
+fn an_unsigned_spelling_beside_the_producers_signed_pass_changes_nothing() {
+    // GitHub's check names ignore case, so `Proof` and `proof` both name
+    // the proof. Each signed spelling is the producer's word and counts;
+    // an unsigned run of another spelling, posted after the signed pass by
+    // anyone, says nothing of the proof and doesn't hold its landing.
     let recipe = Recipe::Build("checks.tests".into());
     let definition = Some(recipe_digest(&recipe));
     for both in [false, true] {
@@ -397,19 +411,8 @@ fn every_spelling_of_a_proof_needs_the_services_statement() {
             post(&c, &head(3), PROOF, "success", "");
         }
         let reports = c.pass(jobs::now(), false);
-        if both {
-            assert_eq!(reports[0].error, None);
-            assert!(landed(&c), "{:?}", reports[0].next);
-        } else {
-            let next = reports[0].next.as_ref().unwrap();
-            assert_eq!(next.step, Step::Wait { until: None });
-            assert!(
-                next.description.starts_with("proof: "),
-                "{}",
-                next.description
-            );
-            pending(&c, "an unattested spelling beside an attested one");
-        }
+        assert_eq!(reports[0].error, None, "both signed: {both}");
+        assert!(landed(&c), "both signed: {both}: {:?}", reports[0].next);
     }
 }
 
@@ -478,5 +481,44 @@ fn a_pass_refuses_a_proof_named_after_a_context_the_flow_keeps() {
             .run(&c.hub, &REPO.parse().unwrap(), None, None)
             .unwrap_err();
         assert!(err.to_string().contains("settings.proofs"), "{name}: {err}");
+    }
+}
+
+#[test]
+fn another_apps_run_of_a_proofs_name_is_no_proof_and_the_producers_runs_start_it_once() {
+    // A run of the proof's name with no producer's statement, whatever it
+    // concluded, neither passes nor fails the proof: the producer prepares
+    // and runs it, once, and the PR lands on its signed pass with the
+    // stand-in still on the head.
+    for concluded in ["failure", "success"] {
+        let (mut c, _keys) = case(&trusted());
+        c.config.plugins.proof = Some(super::flow_pass_case::example());
+        negative(&c, "fail");
+        post(&c, &head(3), PROOF, concluded, "");
+        let now = jobs::now();
+        let step = |at| c.pass(at, false)[0].next.as_ref().unwrap().step.clone();
+        assert_eq!(step(now), Step::Prepare, "{concluded}");
+        c.run_worker();
+        assert_eq!(step(now + 1), Step::Prove, "{concluded}");
+        // The producer's own run, as it starts: in progress, signing
+        // nothing yet, so it says nothing of the proof either.
+        let id = c.hub.run_id();
+        c.hub.add_check(
+            &head(3),
+            json!({"id": id, "name": PROOF, "status": "in_progress", "conclusion": null}),
+        );
+        c.run_worker();
+        let waiting = step(now + 2);
+        assert!(
+            !matches!(waiting, Step::Prepare | Step::Prove),
+            "{concluded}: {waiting:?}"
+        );
+        let once = ["Prepare", "Proof"].map(String::from);
+        assert_eq!(started(&c), once, "{concluded}");
+        proved(&c, Some(recipe_digest(&recipe())));
+        let reports = c.pass(now + 3, false);
+        assert_eq!(reports[0].error, None, "{concluded}");
+        assert!(landed(&c), "{concluded}: {:?}", reports[0].next);
+        assert_eq!(started(&c), once, "{concluded}");
     }
 }

@@ -50,6 +50,7 @@ fn defaults_name_no_machine_and_start_no_paid_work() {
         renovate_run: _,
         renovate_sweep,
         deferred,
+        producers,
     } = Settings::default();
     // Spenders: off or zero.
     assert!(!train);
@@ -70,6 +71,8 @@ fn defaults_name_no_machine_and_start_no_paid_work() {
     assert!(verdict_authors.is_empty());
     assert!(judge_key.is_none() && major_key.is_none());
     assert!(judge_key_file.is_none() && major_key_file.is_none());
+    // No producer is trusted, so no proof's run reads as its result.
+    assert_eq!(producers, Default::default());
     assert!(bot_emails.is_empty());
     assert_eq!((renovate_email, renovate_login), (None, None));
     assert_eq!(review_adapter, ReviewAdapter::Conary);

@@ -30,6 +30,9 @@ pub(super) struct Case {
     pub judge_reason: Option<String>,
     /// Whether a `job` plugin serves the stuck role, as the pass says.
     pub stuck_role: bool,
+    /// The checks the machine trusts the test producer for, as
+    /// [`Case::produce`] posts them.
+    pub trusted: std::collections::BTreeSet<String>,
 }
 impl Case {
     pub fn new() -> Self {
@@ -52,7 +55,19 @@ impl Case {
             judge_requests: BTreeMap::new(),
             judge_reason: None,
             stuck_role: false,
+            trusted: Default::default(),
         }
+    }
+    /// The proof `name`'s producer answering on the head ([`Hub::produce`]),
+    /// for the check as the machine defines it now, and trusted by the
+    /// machine for that check.
+    pub fn produce(&mut self, name: &str, conclusion: Option<&str>) {
+        self.trusted.insert(name.into());
+        let trusted: Vec<_> = self.trusted.iter().map(String::as_str).collect();
+        self.settings.producers = crate::attest::testing::producers(&trusted);
+        let definition = self.settings.recipe(name).map(recipe_digest);
+        let head = self.scope().head;
+        self.hub.produce(REMI, &head, name, definition, conclusion);
     }
     pub fn roles(&mut self, names: &[&str]) {
         self.settings.reviewers = names.iter().map(|n| (*n).into()).collect();

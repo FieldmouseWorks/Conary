@@ -213,13 +213,18 @@ fn final_authorization_rejects_checks_that_stop_succeeding() {
             let mut c = Case::new();
             c.clean_review();
             let name = if machine { "machine" } else { "extra" };
-            c.sign_check(&head(3), name, None);
+            // A proof passes by its producer's signed word; another check
+            // by CI's attestation.
             if machine {
                 c.config
                     .settings
                     .proofs
                     .insert(name.into(), Recipe::Run(vec!["check".into()]));
+                c.produce(&head(3), name, Some("success"));
+            } else {
+                c.sign_check(&head(3), name, None);
             }
+            let definition = c.config.settings.recipe(name).map(recipe_digest);
             // Arrive inside authorize, after permission's preceding scope read.
             c.hub
                 .race(On::from(Call::FlowStatus).mark(Mark::Landing), move |h| {
@@ -231,8 +236,10 @@ fn final_authorization_rejects_checks_that_stop_succeeding() {
                                 } else if machine {
                                     // A proof's word is its producer's run.
                                     h.produce(
+                                        REPO,
                                         &head(3),
                                         name,
+                                        definition,
                                         (state == "failure").then_some(state),
                                     );
                                 } else {
@@ -402,13 +409,18 @@ fn fresh_authorization_observations_cannot_drop_blocking_or_missing_checks() {
             let mut c = Case::new();
             c.clean_review();
             let name = if machine { "machine" } else { "extra" };
-            c.sign_check(&head(3), name, None);
+            // A proof passes by its producer's signed word; another check
+            // by CI's attestation.
             if machine {
                 c.config
                     .settings
                     .proofs
                     .insert(name.into(), Recipe::Run(vec!["check".into()]));
+                c.produce(&head(3), name, Some("success"));
+            } else {
+                c.sign_check(&head(3), name, None);
             }
+            let definition = c.config.settings.recipe(name).map(recipe_digest);
             let facts = read(
                 &c.hub,
                 &REPO.parse().unwrap(),
@@ -423,7 +435,13 @@ fn fresh_authorization_observations_cannot_drop_blocking_or_missing_checks() {
                     h.remove_check(&head(3), name);
                 } else if machine {
                     // A proof's word is its producer's run.
-                    h.produce(&head(3), name, (state == "failure").then_some(state));
+                    h.produce(
+                        REPO,
+                        &head(3),
+                        name,
+                        definition,
+                        (state == "failure").then_some(state),
+                    );
                 } else {
                     h.post_status(&head(3), json!({"context":name,"state":state}));
                 }
@@ -551,7 +569,8 @@ fn only_required_checks_and_proofs_need_a_producers_attestation() {
     let why = authorized(&c).unwrap_err();
     assert!(why.starts_with("check / commits: "), "{why}");
 
-    // So does a configured proof.
+    // A configured proof's unsigned run is no word on it at all: the proof
+    // reads pending, which isn't green, so permission is held back.
     let mut c = Case::new();
     c.clean_review();
     unattested(&c, "machine");
@@ -559,8 +578,10 @@ fn only_required_checks_and_proofs_need_a_producers_attestation() {
         .settings
         .proofs
         .insert("machine".into(), Recipe::Run(vec!["check".into()]));
-    let why = authorized(&c).unwrap_err();
-    assert!(why.starts_with("machine: "), "{why}");
+    assert_eq!(
+        authorized(&c),
+        Err("Blocking or changed CI observations before permission".into())
+    );
 
     // And none of it waives green: a red check the machine doesn't require
     // still keeps permission back.

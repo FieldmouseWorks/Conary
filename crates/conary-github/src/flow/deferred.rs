@@ -287,7 +287,7 @@ pub(super) fn hydrate<G: Write>(
     // Who may attest, read once: a trust that doesn't load is the pass's
     // error, never a rejected proof that would spend an attempt.
     let trust = match evidence {
-        Some(e) if !f.settings.deferred.checks.is_empty() => Some(e.trust()?),
+        Some(e) if !f.settings.deferred.checks.is_empty() => Some(e.trust(&f.settings.producers)?),
         _ => None,
     };
     let seen = observe(github, f, now, &|p| match &trust {

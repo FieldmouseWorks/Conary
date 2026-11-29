@@ -79,7 +79,14 @@ longer runs under that name proves nothing. A CI attestation names no
 recipe, so a check the machine defines counts only from a service. Repository names compare without case; commits and trees
 compare exactly. For a commit result, `base` is null, `head` is the tested
 commit, `tree` is that commit's exact tree and `result` must be `pass`, with
-a successful, completed check run. The log hash is a lowercase hexadecimal
+a successful, completed check run: that is what the landing gate admits.
+The flow's CI reader reads a [proof's](flow.md#producer-evidence) state
+from the same statement, all of it but the tree: `pass` with a successful
+run is the proof passing, and `fail` with a failed run is it failing. So a
+producer publishes a proof's failure as it does a pass, with its signed
+`fail` statement. An unsigned failed run of a proof's name, or one whose
+statement doesn't hold, is no failure of the proof: the proof reads
+pending, and is run. The log hash is a lowercase hexadecimal
 SHA-256 digest. For a decision, it must equal the hash of the exact
 [producer receipt](flow.md#producer-evidence) selected by flow. Ordinary
 proof logs are bound by their signed digest; Conary does not download them.
