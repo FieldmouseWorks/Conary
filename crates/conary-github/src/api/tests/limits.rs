@@ -25,8 +25,6 @@ fn the_wait_is_retry_after_or_the_spent_primary_limits_reset() {
 fn a_limit_carries_the_wait_github_asked_for_cut_to_an_hour() {
     let secondary = r#"{"message":"You have exceeded a secondary rate limit."}"#;
     let body = r#"{"message":"nope"}"#;
-    let reset = crate::flow::jobs::now() + 120;
-    let primary = format!("X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {reset}\r\n").leak();
     let cases: Vec<(&str, ApiError, bool, Option<u64>)> = vec![
         (
             "403 secondary, Retry-After",
@@ -80,7 +78,11 @@ fn a_limit_carries_the_wait_github_asked_for_cut_to_an_hour() {
         assert_eq!(err.retry_after(), wait, "{name}: {err}");
     }
     // The primary limit spent: until its reset, a second's clock aside.
-    let err = error_with("403 Forbidden", primary, body);
+    let primary = || {
+        let reset = crate::flow::jobs::now() + 120;
+        &*format!("X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {reset}\r\n").leak()
+    };
+    let err = error_with("403 Forbidden", primary(), body);
     assert!(err.limited(), "{err}");
     assert!(
         err.retry_after().is_some_and(|s| (119..=120).contains(&s)),
@@ -91,7 +93,8 @@ fn a_limit_carries_the_wait_github_asked_for_cut_to_an_hour() {
     // GraphQL's, from the same headers.
     let gql = r#"{"errors":[{"type":"RATE_LIMITED","message":"m"}]}"#;
     let answer = format!(
-        "HTTP/1.1 200 OK\r\n{primary}Content-Length: {}\r\nConnection: close\r\n\r\n{gql}",
+        "HTTP/1.1 200 OK\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{gql}",
+        primary(),
         gql.len()
     );
     let (base, _) = github(vec![answer.leak()]);
