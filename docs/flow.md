@@ -720,7 +720,12 @@ GitHub already took of it is settled (shown merged, or found on trunk with
 its head marked landing), and never through the look or merge that lands
 the rest (Conary#684). With every status on its head refused, the train's
 own too, it can't be taken out, and the train waits on it, landing
-nothing of it.
+nothing of it. The single-call sweep over a PR decided out of an open
+landing (`sim/tests/flow_train_leaving_sweep.rs`) fails each call of that
+pass in turn; one shard of it runs with every test run, and whoever changes
+`train/land.rs`, the step in `train.rs` or `flow/train.rs` runs all of it
+before opening their PR:
+`cargo test -p conary-github --lib -- --include-ignored flow_train_leaving_sweep`.
 A step that changed what a PR is (landed, red, released, refused, out) books that PR's next pass at once, since the
 train's own statuses start none; a step that failed says so on each PR in
 the train, which books it again. conaryd's passes are always of the whole

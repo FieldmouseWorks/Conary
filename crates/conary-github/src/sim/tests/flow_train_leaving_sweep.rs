@@ -5,9 +5,12 @@
 //! PR behind it, and that PR lands.
 //!
 //! The leaving pass makes some 270 calls, each case a train built from
-//! scratch, so the sweep takes minutes: it isn't run with the rest, but by
-//! name when the train's landing or leaving changes:
-//! `cargo test -p conary-github --lib -- --ignored flow_train_leaving_sweep`.
+//! scratch, so the whole sweep takes minutes. Its first shard, every eighth
+//! call from the first, runs with every test run; the other seven run by
+//! name. Whoever changes `train/land.rs`, the step in `train.rs` or
+//! `flow/train.rs` runs the whole sweep before opening their PR:
+//!
+//! `cargo test -p conary-github --lib -- --include-ignored flow_train_leaving_sweep`
 use super::flow_pass_case::REPO;
 use super::flow_pass_train::{state, train_repo};
 use super::flow_train_leaving::{
@@ -94,42 +97,41 @@ fn sweep(k: usize) {
 const SHARDS: usize = 8;
 
 #[test]
-#[ignore = "the single-call sweep takes minutes: run it by name (module doc)"]
 fn single_call_sweep_0() {
     sweep(0);
 }
 #[test]
-#[ignore = "the single-call sweep takes minutes: run it by name (module doc)"]
+#[ignore = "the whole single-call sweep takes minutes: run it by name (module doc)"]
 fn single_call_sweep_1() {
     sweep(1);
 }
 #[test]
-#[ignore = "the single-call sweep takes minutes: run it by name (module doc)"]
+#[ignore = "the whole single-call sweep takes minutes: run it by name (module doc)"]
 fn single_call_sweep_2() {
     sweep(2);
 }
 #[test]
-#[ignore = "the single-call sweep takes minutes: run it by name (module doc)"]
+#[ignore = "the whole single-call sweep takes minutes: run it by name (module doc)"]
 fn single_call_sweep_3() {
     sweep(3);
 }
 #[test]
-#[ignore = "the single-call sweep takes minutes: run it by name (module doc)"]
+#[ignore = "the whole single-call sweep takes minutes: run it by name (module doc)"]
 fn single_call_sweep_4() {
     sweep(4);
 }
 #[test]
-#[ignore = "the single-call sweep takes minutes: run it by name (module doc)"]
+#[ignore = "the whole single-call sweep takes minutes: run it by name (module doc)"]
 fn single_call_sweep_5() {
     sweep(5);
 }
 #[test]
-#[ignore = "the single-call sweep takes minutes: run it by name (module doc)"]
+#[ignore = "the whole single-call sweep takes minutes: run it by name (module doc)"]
 fn single_call_sweep_6() {
     sweep(6);
 }
 #[test]
-#[ignore = "the single-call sweep takes minutes: run it by name (module doc)"]
+#[ignore = "the whole single-call sweep takes minutes: run it by name (module doc)"]
 fn single_call_sweep_7() {
     sweep(7);
 }
