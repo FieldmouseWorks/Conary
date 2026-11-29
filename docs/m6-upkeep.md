@@ -509,6 +509,19 @@ gate breaks on a burrow without `repos.py`.
   tests, unless an earlier Conary PR that touches the register has done so.
 - Update [m6.md](m6.md) and this page.
 
+**Where D stands.** D went ahead of [the gate](#the-gate), by the owner's
+decision of 2026-11-28
+([burrow#1602](https://github.com/FieldmouseWorks/burrow/issues/1602),
+rule 4): the steward's Python goes as soon as nothing needs it to land. D1
+([burrow#1665](https://github.com/FieldmouseWorks/burrow/pull/1665)) merged
+on 2026-11-29 UTC. D3 then deleted Conary's legacy judgment readers: an
+older lander's v1 marker left on a PR is no judgment and no judge request,
+and its sealed v2 `land` or `failed` is no judgment either, so the flow asks
+its own judge again. No open pull request carries either. U5
+([burrow#1302](https://github.com/FieldmouseWorks/burrow/issues/1302)) is
+still open, so D3 left `publish-only-news` `designed`: no test holds it
+yet, and it moves to `built` with U5's tests.
+
 **Check:** `steward.py` is absent, which is #321's check. Also, `rg` finds no
 `autoland-steward`, `steward.py` or `modules/autoland/.*\.py` in burrow,
 remi or Conary.
@@ -523,8 +536,8 @@ issue's body and makes the call itself:
 | burrow#964, burrow#953 | Their substance is FP4's priority levels |
 | burrow#820 | Its substance is R0, #317 |
 
-burrow#1046 has already closed with U5. PRs burrow#1049 and burrow#899 are
-already closed.
+burrow#1046 closes with U5, which is still open. PRs burrow#1049 and
+burrow#899 are already closed.
 
 **What waits on D:**
 

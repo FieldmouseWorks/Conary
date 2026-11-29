@@ -142,14 +142,17 @@ fn judge_verdicts_are_read_from_sealed_comments() {
         ("pass", Step::Merge),
         ("owner", Step::ListOwner(Door::Judge)),
         ("fail", Step::HandFix(Kind::JudgeFailure)),
-        // Old steward words, read once until Conary#256 slice 5 deletes them.
-        // A v2 issuance doesn't say what it was judged on, so its land is
-        // no pass: the flow asks again. Its failure still stands.
+        // The older lander's words are no judgment, neither a pass nor a
+        // block: its sealed v2 issuance on the head still says a judge was
+        // asked, so the flow asks its own judge again.
         (
             "land",
             Step::Judge(vec![Trigger::AuthorEngine, Trigger::Asked]),
         ),
-        ("failed", Step::HandFix(Kind::JudgeFailure)),
+        (
+            "failed",
+            Step::Judge(vec![Trigger::AuthorEngine, Trigger::Asked]),
+        ),
         // An unknown word is no judgment: the flow asks the judge again.
         (
             "approve",

@@ -89,7 +89,7 @@ fn description_fix_has_a_distinct_intention_and_rejudges_without_push() {
 fn failed_code_and_description_hold_even_with_pending_ci() {
     // misdescribed.py: either verdict holds whatever CI is still doing.
     for (verdict, kind) in [
-        ("failed", Kind::JudgeFailure),
+        ("fail", Kind::JudgeFailure),
         ("misdescribed", Kind::Description),
     ] {
         let mut c = Case::new();

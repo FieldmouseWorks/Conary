@@ -708,11 +708,15 @@ fn r2_approval_requires_a_covering_pass_and_scope_catches_late_judge_asked() {
         "pass covering Trigger::Asked should waive owner approval: {after_asked:?}"
     );
 
-    // Scope recheck withdraws permission if an authenticated legacy
-    // judge-request marker arrives after the pass read and before permission
-    // is published.
-    let tag = key.seal(REPO, 3, "autoland-judgment", "failed", &head(3), "main");
-    let marker = format!("<!-- autoland-judgment: failed {} {tag} -->", head(3));
+    // Scope recheck withdraws permission if an authenticated judge issuance
+    // for this head and base arrives after the pass read and before
+    // permission is published: a judge was asked. It judged another
+    // description, so it's no judgment of this revision.
+    let asked = Revision {
+        description: "another description".into(),
+        ..f.revision.clone()
+    };
+    let marker = key.decision(REPO, 3, "autoland-judgment", "fail", &asked, 1);
     c.hub
         .race(On::from(Call::FlowStatus).mark(Mark::Landing), move |h| {
             h.flow_comment(REPO, 3, "owner", &marker);
