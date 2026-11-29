@@ -434,6 +434,7 @@ mod flow_uncertain;
 
 mod events;
 mod events_concurrent;
+mod events_etags;
 mod events_recovery;
 
 mod events_revision;
