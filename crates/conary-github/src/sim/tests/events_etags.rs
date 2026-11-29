@@ -151,7 +151,7 @@ fn a_second_passs_read_of_an_unchanged_pr_sends_if_none_match_and_uses_the_kept_
     let pr =
         |asked: &Asked| asked.method == "GET" && asked.path == format!("/repos/{REPO}/pulls/7");
 
-    let first = runtime.pass(&ledger, &work, &queue, &etags).unwrap();
+    let first = runtime.pass(&ledger, &work, &queue, Some(&etags)).unwrap();
     assert!(first.iter().any(|r| r.pr == 7), "{first:?}");
     let asked = github.asked();
     let read = asked.iter().find(|a| pr(a)).expect("the PR was read");
@@ -160,7 +160,7 @@ fn a_second_passs_read_of_an_unchanged_pr_sends_if_none_match_and_uses_the_kept_
     // The second pass sends back the ETag the PR came with, GitHub answers
     // that it's current, and the pass reads on from the body it kept: the
     // PR's snapshot is asked for after it.
-    let second = runtime.pass(&ledger, &work, &queue, &etags).unwrap();
+    let second = runtime.pass(&ledger, &work, &queue, Some(&etags)).unwrap();
     assert!(second.iter().any(|r| r.pr == 7), "{second:?}");
     let asked = &github.asked()[asked.len()..];
     let reads: Vec<_> = asked.iter().filter(|a| pr(a)).collect();
@@ -189,4 +189,61 @@ fn a_second_passs_read_of_an_unchanged_pr_sends_if_none_match_and_uses_the_kept_
     );
     assert!(std::fs::read_dir(&store).unwrap().count() >= 2);
     assert!(!ledger.join("etags").exists());
+}
+
+/// Where the flow's store can't be made, conaryd's worker starts all the
+/// same, with no store: each pass asks every read in full. At 5dd781e the
+/// worker didn't start.
+#[test]
+fn the_worker_runs_with_no_store_when_the_store_cant_be_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let ledger = root.join("ledger");
+    let hub = crate::sim::Hub::new("o/ledger", super::TRUNK);
+    anchor::init(&ledger, &log::key_path(&ledger), &hub, "o/ledger").unwrap();
+    let (github, base) = GitHub::serve();
+    let runtime = runtime(root, &base);
+    std::fs::create_dir_all(&runtime.data).unwrap();
+    std::fs::write(runtime.data.join("flow-etags"), "not a directory").unwrap();
+    let path = root.join("events.json");
+    std::fs::write(&path, serde_json::to_vec(&runtime).unwrap()).unwrap();
+    let live = crate::events::Live::open(&path).unwrap();
+    let queue = Arc::new(Queue::open(&runtime.data).unwrap());
+    {
+        let queue = Arc::clone(&queue);
+        // Runs until the test ends: the worker never stops on its own.
+        thread::spawn(move || live.run(&ledger, &queue));
+    }
+    let pr =
+        |asked: &Asked| asked.method == "GET" && asked.path == format!("/repos/{REPO}/pulls/7");
+    let reads = |at_least: usize| {
+        let started = std::time::Instant::now();
+        loop {
+            let reads: Vec<Asked> = github.asked().into_iter().filter(pr).collect();
+            if reads.len() >= at_least {
+                return reads;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(30),
+                "the worker read the PR {} times, not {at_least}",
+                reads.len()
+            );
+            thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    // Its start kicks the repository once; a second kick, a second pass.
+    let first = reads(1).len();
+    queue
+        .kick(crate::events::Kick {
+            repo: REPO.into(),
+            pr: None,
+        })
+        .unwrap();
+    let all = reads(first + 1);
+    assert!(
+        all.iter()
+            .all(|a| a.if_none_match.is_none() && a.status == 200),
+        "{all:?}"
+    );
+    assert!(runtime.data.join("flow-etags").is_file());
 }

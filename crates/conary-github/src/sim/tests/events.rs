@@ -526,7 +526,7 @@ fn each_repository_passes_under_its_own_flow_configuration() {
     // needs: one with evidence or the train on the anchor_repo none is
     // given, one with neither on reading the ledger, never anchored.
     let pass = |repo: &str| {
-        live.work(&ledger, &Work { repo: repo.into() }, &queue, &etags)
+        live.work(&ledger, &Work { repo: repo.into() }, &queue, Some(&etags))
             .unwrap_err()
             .to_string()
     };

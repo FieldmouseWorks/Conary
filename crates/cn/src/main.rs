@@ -660,8 +660,10 @@ fn write_train(cli: &Cli, github: &GithubArgs) -> Result<(Anchored, Api, Config)
 /// GitHub as the ledger's writer reads it, and what ingest trusts: neither
 /// takes the ledger's lock.
 fn writer(cli: &Cli, github: &GithubArgs) -> Result<(Api, Config)> {
-    let api =
-        Api::new(&github.remote.api, tokens(&github.remote)?).with_etags(Etags::open(&cli.ledger)?);
+    // A store that can't be made, or made its reader's alone, isn't used:
+    // every read is asked in full, and the command goes on.
+    let api = Api::new(&github.remote.api, tokens(&github.remote)?)
+        .with_store(conary_github::etags::kept(Etags::open(&cli.ledger), "cn"));
     let review_adapter = match github.review_adapter.as_deref() {
         Some(spec) => conary_github::flow::ReviewAdapter::parse(spec)?,
         None => conary_github::flow::ReviewAdapter::default(),
