@@ -365,6 +365,171 @@ fn a_pr_its_train_found_empty_on_trunk_closes_while_githubs_test_merge_is_stale(
     assert_eq!(c.hub.count(Call::Land), 0);
 }
 
+/// The `n`th call of `call` (1-indexed) fails, and only it.
+fn fail_nth(h: &crate::sim::Hub, call: Call, n: usize) {
+    assert!(n >= 1);
+    if n == 1 {
+        h.fail(call);
+        h.race(call, move |h| h.race(call, move |h| h.heal(call)));
+    } else if n == 2 {
+        h.race(call, move |h| {
+            h.race(call, move |h| {
+                h.fail(call);
+                h.race(call, move |h| h.heal(call));
+            });
+        });
+    } else {
+        h.race(call, move |h| fail_nth(h, call, n - 1));
+    }
+}
+
+/// A PR in a gating candidate whose next read fails or stops short stays in
+/// the train and in its candidate (never `LeaveTrain` and never `Broken`),
+/// and the candidate still lands once GitHub answers and its gate passes
+/// (FieldmouseWorks/Conary#675).
+#[test]
+fn a_failed_read_leaves_a_pr_in_its_gating_candidate_and_it_still_lands() {
+    type Arm = fn(&Case, &str);
+    type Heal = fn(&Case);
+    let scenarios: &[(&str, Arm, Heal, u64)] = &[
+        // Required read fails inside `read()` (`Pass::stopped`).
+        (
+            "read FlowSnapshot",
+            |c, _| c.hub.fail(Call::FlowSnapshot),
+            |c| c.hub.heal(Call::FlowSnapshot),
+            2,
+        ),
+        (
+            "read Statuses",
+            |c, _| c.hub.fail(Call::Statuses),
+            |c| c.hub.heal(Call::Statuses),
+            2,
+        ),
+        (
+            "read CheckRuns",
+            |c, _| c.hub.fail(Call::CheckRuns),
+            |c| c.hub.heal(Call::CheckRuns),
+            2,
+        ),
+        // Read succeeds in `read()` then fails during `scope::current` (`Withdrawn`).
+        // Call counts per pass: #1 occupancy, #2 decision `read()`, #3 `evidence::authorize`, #4 `scope::current`.
+        (
+            "scope FlowSnapshot",
+            |c, _| fail_nth(&c.hub, Call::FlowSnapshot, 4),
+            |c| c.hub.heal(Call::FlowSnapshot),
+            2,
+        ),
+        (
+            "scope Statuses",
+            |c, _| fail_nth(&c.hub, Call::Statuses, 5),
+            |c| c.hub.heal(Call::Statuses),
+            2,
+        ),
+        // Go-on-past / truncated reads in `read()`.
+        (
+            "commits compare",
+            |c, _| c.hub.fail(Call::CompareCommits),
+            |c| c.hub.heal(Call::CompareCommits),
+            2,
+        ),
+        (
+            "incomplete snapshot",
+            |c, _| c.hub.edit_flow(REPO, 3, |s| s.complete = false),
+            |c| c.hub.edit_flow(REPO, 3, |s| s.complete = true),
+            2,
+        ),
+        (
+            "unsuited check run",
+            |c, _| {
+                c.hub.stale(Call::FlowSnapshot);
+                c.hub.check_run(&head(3), "late", "success", None);
+            },
+            |c| c.hub.fresh(Call::FlowSnapshot),
+            2,
+        ),
+        // Evidence lookup fails (`CantTell`) on the pass where the candidate's gate passes.
+        (
+            "evidence CantTell while gate passes",
+            |c, commit| {
+                gate(c, commit, "success");
+                fail_nth(&c.hub, Call::FlowSnapshot, 3);
+            },
+            |c| c.hub.heal(Call::FlowSnapshot),
+            2,
+        ),
+        // Transient `FlowStage` failure triggers `Step::Retry` on the next pass.
+        (
+            "FlowStage retry",
+            |c, _| c.hub.fail(Call::FlowStage),
+            |c| c.hub.heal(Call::FlowStage),
+            120,
+        ),
+    ];
+
+    let mut failed = Vec::new();
+    for &(name, arm, heal, settle_at) in scenarios {
+        let outcome = std::panic::catch_unwind(|| {
+            let c = train_repo();
+            let (id, commit) = seated_and_gating(&c);
+            let now = jobs::now();
+            arm(&c, &commit);
+            let r1 = c.pass(now + 1, false);
+            assert!(
+                r1[0].error.is_some()
+                    || r1[0].next.as_ref().is_some_and(|n| !n.degraded.is_empty()),
+                "{name}: fault did not fire on pass 1: {r1:?}"
+            );
+            if name.starts_with("scope ") {
+                assert!(
+                    r1[0]
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("before permission was used")),
+                    "{name}: expected Withdrawn on pass 1: {r1:?}"
+                );
+            }
+            assert_eq!(joined(&c), 1, "{name}: left train on pass 1: {r1:?}");
+            assert_eq!(
+                state(&c, id),
+                State::Gating,
+                "{name}: candidate state on pass 1"
+            );
+            heal(&c);
+            // A pass right after healing must not leave the train or break the candidate.
+            let r2 = c.pass(now + 2, false);
+            if c.hub.merged(REPO, 3).is_none() {
+                assert_eq!(joined(&c), 1, "{name}: left train on pass 2: {r2:?}");
+                assert!(
+                    matches!(state(&c, id), State::Gating | State::Green),
+                    "{name}: candidate broke on pass 2: {:?}",
+                    state(&c, id)
+                );
+                gate(&c, &commit, "success");
+                c.pass(now + settle_at, false);
+            }
+            assert!(
+                matches!(state(&c, id), State::Finished { .. }),
+                "{name}: candidate did not finish: {:?}",
+                state(&c, id)
+            );
+            assert!(c.hub.merged(REPO, 3).is_some(), "{name}: PR did not land");
+        });
+        if let Err(err) = outcome {
+            let msg = err
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| err.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_else(|| "panic".into());
+            failed.push(format!("{name}: {msg}"));
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "scenarios failed:\n{}",
+        failed.join("\n")
+    );
+}
+
 #[test]
 fn an_empty_merge_on_a_trunk_since_moved_closes_nothing() {
     // Trunk moved past the commit the train found it empty on, unseen by

@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::api::ApiError;
+use crate::api::{ApiCause, ApiError};
 
 /// How long a token the command printed is used before it's asked again. A
 /// token it prints must stay good at least this long.
@@ -89,16 +89,25 @@ fn run(argv: &[String], repo: &str) -> Result<String, ApiError> {
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
         .output()
-        .map_err(|e| ApiError::new(format!("{asked}: {e}")))?;
+        .map_err(|e| ApiError::new(format!("{asked}: {e}")).with_cause(ApiCause::TokenFailed))?;
     match out.status.code() {
         Some(0) => {}
-        Some(UNAVAILABLE) => return Err(ApiError::unavailable(format!("{asked}: exit 75"))),
-        _ => return Err(ApiError::new(format!("{asked}: {}", out.status))),
+        Some(UNAVAILABLE) => {
+            return Err(ApiError::unavailable(format!("{asked}: exit 75"))
+                .with_cause(ApiCause::TokenUnavailable));
+        }
+        _ => {
+            return Err(
+                ApiError::new(format!("{asked}: {}", out.status)).with_cause(ApiCause::TokenFailed)
+            );
+        }
     }
     let token = String::from_utf8(out.stdout).unwrap_or_default();
     let token = token.trim();
     if token.is_empty() || token.contains(char::is_whitespace) {
-        return Err(ApiError::new(format!("{asked}: printed no token")));
+        return Err(
+            ApiError::new(format!("{asked}: printed no token")).with_cause(ApiCause::TokenFailed)
+        );
     }
     Ok(token.to_owned())
 }

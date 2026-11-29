@@ -546,7 +546,20 @@ pub(super) fn permission<G: Write>(
             },
         )?;
         super::scope::current(pass, github, f, record, ledger)?;
-        if super::approval::required(f) && !super::approval::approved(pass, github, f)? {
+        if super::approval::required(f)
+            && !super::approval::approved(pass, github, f).map_err(|e| {
+                if e.is::<crate::ApiError>() {
+                    Box::new(super::degraded::Withdrawn(vec![super::Degradation {
+                        what: super::Degraded::Read {
+                            read: super::Reading::Reviews,
+                        },
+                        why: super::degraded::why(&*e),
+                    }])) as super::persist::Error
+                } else {
+                    e
+                }
+            })?
+        {
             return Err("An authorized person's scoped approval was withdrawn".into());
         }
         // Read last: the scope, evidence and approval reads above can all

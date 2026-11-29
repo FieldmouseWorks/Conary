@@ -244,6 +244,15 @@ impl Runtime {
             ledger: observed.as_ref(),
         };
         let reports = pass.run(&api, repo, None, anchored.as_mut().map(|a| &mut a.store));
+        if let Ok(reports) = &reports {
+            for report in reports {
+                if let Some(next) = &report.next {
+                    for d in &next.degraded {
+                        eprintln!("conaryd: {repo}#{}: degraded: {d}", report.pr);
+                    }
+                }
+            }
+        }
         if let Some(anchored) = &mut anchored {
             anchored.publish(&api)?;
         }

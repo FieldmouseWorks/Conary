@@ -291,60 +291,7 @@ pub(crate) fn runner_lost(annotations: &[Annotation]) -> bool {
     failures.peek().is_some() && failures.all(|a| runner_gone(&a.message))
 }
 
-#[derive(Debug)]
-pub struct ApiError {
-    what: String,
-    /// GitHub couldn't be asked just now: its rate limit, its own errors, or
-    /// the network. Asking again later is the whole fix.
-    pub unavailable: bool,
-    /// What GitHub itself said of an error status, its words as it gave
-    /// them: its message and any errors it listed.
-    said: Option<String>,
-}
-
-impl ApiError {
-    pub fn new(what: impl Into<String>) -> Self {
-        Self {
-            what: what.into(),
-            unavailable: false,
-            said: None,
-        }
-    }
-
-    pub fn unavailable(what: impl Into<String>) -> Self {
-        Self {
-            what: what.into(),
-            unavailable: true,
-            said: None,
-        }
-    }
-
-    /// The same error, with what GitHub said of it.
-    pub fn saying(mut self, said: impl Into<String>) -> Self {
-        self.said = Some(said.into());
-        self
-    }
-
-    /// What GitHub said of the error, as it gave it, when it said anything.
-    pub fn said(&self) -> Option<&str> {
-        self.said.as_deref()
-    }
-}
-
-impl std::fmt::Display for ApiError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "GitHub: {}", self.what)
-    }
-}
-
-impl std::error::Error for ApiError {}
-
-/// Whether `e`, or anything it wraps, is GitHub being unavailable: asked
-/// again later, it may answer.
-pub fn unavailable(e: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(e), |e| e.source())
-        .any(|e| e.downcast_ref::<ApiError>().is_some_and(|a| a.unavailable))
-}
+pub use error::{ApiCause, ApiError, unavailable};
 
 /// Which of a repo's PRs to list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -473,8 +420,10 @@ impl Api {
     /// A page of a paged read, its call cut off at what's `left` of the
     /// read.
     fn get_within<T: DeserializeOwned>(&self, path: &str, left: Duration) -> Result<T, ApiError> {
-        self.get_found_within(path, left)?
-            .ok_or_else(|| ApiError::new(format!("{}{path}: not found", self.base)))
+        self.get_found_within(path, left)?.ok_or_else(|| {
+            ApiError::new(format!("{}{path}: not found", self.base))
+                .with_cause(ApiCause::HttpStatus(404))
+        })
     }
 
     /// `None` for a 404.
@@ -605,7 +554,11 @@ pub(crate) fn paged<T>(
                 "{what}: not read in full within {}s, {} pages in",
                 within.as_secs(),
                 n - 1
-            )));
+            ))
+            .with_cause(ApiCause::PagedTimeout {
+                within_secs: u32::try_from(within.as_secs()).unwrap_or(u32::MAX),
+                pages: u32::try_from(n - 1).unwrap_or(u32::MAX),
+            }));
         }
         let got = page(n, left)?;
         all.extend(got.items);
@@ -636,21 +589,25 @@ type Response = ureq::http::Response<ureq::Body>;
 /// past the size limit stays as wrong the next time. The error names the URL,
 /// never the token.
 pub(crate) fn unreachable(url: &str, e: ureq::Error) -> ApiError {
-    let passing = match &e {
-        ureq::Error::Io(_)
-        | ureq::Error::Timeout(_)
-        | ureq::Error::HostNotFound
-        | ureq::Error::ConnectionFailed
-        | ureq::Error::BodyStalled => true,
-        ureq::Error::ConnectProxyFailed(reason) => proxy_status(reason).is_none_or(passing_status),
-        _ => false,
+    let (passing, cause) = match &e {
+        ureq::Error::Io(io) => (true, ApiCause::Io(io.kind())),
+        ureq::Error::Timeout(_) => (true, ApiCause::Timeout),
+        ureq::Error::HostNotFound => (true, ApiCause::HostNotFound),
+        ureq::Error::ConnectionFailed => (true, ApiCause::ConnectionFailed),
+        ureq::Error::BodyStalled => (true, ApiCause::BodyStalled),
+        ureq::Error::ConnectProxyFailed(reason) => {
+            let status = proxy_status(reason);
+            (status.is_none_or(passing_status), ApiCause::Proxy(status))
+        }
+        _ => (false, ApiCause::Transport),
     };
     let what = format!("{url}: {e}");
-    if passing {
+    let error = if passing {
         ApiError::unavailable(what)
     } else {
         ApiError::new(what)
-    }
+    };
+    error.with_cause(cause)
 }
 
 /// The status a proxy refused a tunnel with, `None` when it gave none.
@@ -678,7 +635,9 @@ pub(crate) fn read(url: &str, response: &mut Response) -> Result<Vec<u8>, ApiErr
 }
 
 fn parse<T: DeserializeOwned>(url: &str, body: &[u8]) -> Result<T, ApiError> {
-    serde_json::from_slice(body).map_err(|e| ApiError::new(format!("{url}: {e}")))
+    serde_json::from_slice(body).map_err(|e| {
+        ApiError::new(format!("{url}: {e}")).with_cause(ApiCause::InvalidJson(e.classify()))
+    })
 }
 
 fn header<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
@@ -698,8 +657,8 @@ fn etag(response: &Response) -> Option<&str> {
 /// permission or validation failure, stays refused.
 fn failed(url: &str, response: &mut Response) -> ApiError {
     let status = response.status().as_u16();
-    let limited = header(response, "x-ratelimit-remaining") == Some("0")
-        || header(response, "retry-after").is_some();
+    let remaining_zero = header(response, "x-ratelimit-remaining") == Some("0");
+    let retry_after = header(response, "retry-after").is_some();
     let said = said(url, response);
     let mut what = format!("{url}: http status: {status}");
     let mut words = None;
@@ -717,20 +676,42 @@ fn failed(url: &str, response: &mut Response) -> ApiError {
         Ok(None) => {}
         Err(e) => what = format!("{what}, its message unread: {e}"),
     }
+    let body_rate_limit = matches!(
+        &said,
+        Ok(Some(s)) if s.message.to_lowercase().contains("rate limit")
+    );
+    let cause = if status == 429 {
+        if remaining_zero {
+            ApiCause::PrimaryRateLimit(status)
+        } else {
+            ApiCause::SecondaryRateLimit(status)
+        }
+    } else if status == 403 {
+        if remaining_zero {
+            ApiCause::PrimaryRateLimit(status)
+        } else if retry_after || body_rate_limit {
+            ApiCause::SecondaryRateLimit(status)
+        } else if matches!(&said, Err(e) if e.unavailable) {
+            ApiCause::Http403UnreadableBody
+        } else {
+            ApiCause::HttpStatus(status)
+        }
+    } else {
+        ApiCause::HttpStatus(status)
+    };
     let unavailable = passing_status(status)
-        || status == 403
-            && (limited
-                || match &said {
-                    Ok(s) => s
-                        .as_ref()
-                        .is_some_and(|s| s.message.to_lowercase().contains("rate limit")),
-                    Err(e) => e.unavailable,
-                });
+        || matches!(
+            cause,
+            ApiCause::PrimaryRateLimit(_)
+                | ApiCause::SecondaryRateLimit(_)
+                | ApiCause::Http403UnreadableBody
+        );
     let error = if unavailable {
         ApiError::unavailable(what)
     } else {
         ApiError::new(what)
-    };
+    }
+    .with_cause(cause);
     match words {
         Some(words) => error.saying(words),
         None => error,
@@ -897,6 +878,7 @@ pub(super) fn percent_encode(s: &str) -> String {
 }
 
 mod actions;
+mod error;
 mod flow;
 #[cfg(test)]
 pub(crate) use flow::ThreadNode;

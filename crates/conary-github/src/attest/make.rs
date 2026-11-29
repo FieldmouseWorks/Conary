@@ -462,11 +462,12 @@ pub(super) fn token_waiting(
                     return Ok(read.value);
                 }
                 let what = format!("asking for its OIDC token: HTTP {status}");
-                Err(if passing_status(status) {
+                let err = if passing_status(status) {
                     ApiError::unavailable(what)
                 } else {
                     ApiError::new(what)
-                })
+                };
+                Err(err.with_cause(crate::api::ApiCause::HttpStatus(status)))
             });
         match got {
             Err(e) if e.unavailable && tries < TRIES => {
