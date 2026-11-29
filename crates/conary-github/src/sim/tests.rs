@@ -314,6 +314,106 @@ fn a_comparison_lists_what_head_took_out_as_well_as_what_it_added() {
     assert_eq!(listed, ["CODEOWNERS"]);
 }
 
+#[test]
+fn per_repository_state_and_faults_ignore_repository_case() {
+    use crate::anchor::Anchors;
+    use crate::flow::{Read, Write};
+    use crate::notes::Notes;
+
+    let hub = hub();
+    let lower = REMI.to_ascii_lowercase();
+    let upper = REMI.to_ascii_uppercase();
+    hub.pr(REMI, 3, &head(3));
+    hub.pr(REMI, 4, &head(4));
+
+    // Refused merges match regardless of repository case.
+    hub.refuse(REMI, 3, "blocked");
+    assert_eq!(
+        hub.land(&lower, 3, &head(3), &message()).unwrap(),
+        PrMerge::Refused("blocked".into())
+    );
+    assert!(!hub.pull(REMI, 3).unwrap().is_merged());
+    hub.refuse(&lower, 4, "also blocked");
+    assert_eq!(
+        hub.land(&upper, 4, &head(4), &message()).unwrap(),
+        PrMerge::Refused("also blocked".into())
+    );
+    assert!(!hub.pull(REMI, 4).unwrap().is_merged());
+
+    // Recorded merges match regardless of repository case.
+    hub.create_branch(REMI, "b", TRUNK).unwrap();
+    assert!(matches!(
+        hub.merge(&lower, "b", &head(3), "m").unwrap(),
+        Merged::Commit { .. }
+    ));
+    assert_eq!(hub.merges(REMI), vec![("b".into(), head(3))]);
+    assert_eq!(hub.merges(&upper), vec![("b".into(), head(3))]);
+
+    // Dispatched workflow runs match regardless of repository case.
+    let inputs = BTreeMap::from([("dispatch_id".into(), "d1".into())]);
+    Write::dispatch(&hub, &lower, "ci.yml", "main", &inputs).unwrap();
+    let runs = Read::workflow_runs(&hub, REMI, "ci.yml", 0).unwrap();
+    assert_eq!(runs.len(), 1);
+    let run_id = runs[0].id;
+    assert!(
+        Read::dispatched_run(&hub, &upper, run_id)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(hub.dispatched(REMI).len(), 1);
+    hub.finish_workflow(&upper, run_id, "success");
+    assert_eq!(
+        Read::dispatched_run(&hub, &lower, run_id)
+            .unwrap()
+            .unwrap()
+            .conclusion
+            .as_deref(),
+        Some("success")
+    );
+
+    // Push attribution matches regardless of repository case.
+    hub.pushed_by(REMI, HEAD_REF, &head(3), "bot", "Bot");
+    let pushes = Read::pushes(&hub, &lower, HEAD_REF).unwrap();
+    assert_eq!(pushes.get(&head(3)).map(|u| u.login.as_str()), Some("bot"));
+
+    // Anchor refs match regardless of repository case.
+    let first = Anchors::set(&hub, REMI, "refs/conary/ledger", None, "op 1").unwrap();
+    assert_eq!(
+        Anchors::get(&hub, &lower, "refs/conary/ledger")
+            .unwrap()
+            .unwrap()
+            .commit,
+        first
+    );
+    assert_eq!(
+        hub.ref_at(&upper, "refs/conary/ledger").as_deref(),
+        Some(first.as_str())
+    );
+    assert!(Anchors::set(&hub, &lower, "refs/conary/ledger", None, "clash").is_err());
+    let second = Anchors::set(&hub, &lower, "refs/conary/ledger", Some(&first), "op 2").unwrap();
+    assert_ne!(second, first);
+    hub.put_back_ref(&upper, "refs/conary/ledger", &first);
+    assert_eq!(
+        hub.ref_at(REMI, "refs/conary/ledger").as_deref(),
+        Some(first.as_str())
+    );
+
+    // Notes refs match regardless of repository case.
+    let files = vec![("aa/bb".into(), "note".into())];
+    Notes::set(&hub, REMI, "refs/notes/conary", None, &files).unwrap();
+    assert!(
+        Notes::get(&hub, &lower, "refs/notes/conary")
+            .unwrap()
+            .is_some()
+    );
+    assert!(Notes::set(&hub, &upper, "refs/notes/conary", None, &files).is_err());
+
+    // Repo-scoped faults match regardless of repository case.
+    hub.fail(Call::Pull.repo(REMI));
+    assert!(hub.pull(&lower, 3).is_err());
+    hub.heal(Call::Pull);
+}
+
 mod flow;
 
 mod flow_ci;

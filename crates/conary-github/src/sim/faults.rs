@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use crate::api::{ApiCause, ApiError, PER_PAGE, Page, READ_FOR, Stop, paged};
 use crate::train::Mark;
 
-use super::{Hub, World};
+use super::{Hub, RepoKey, World};
 
 /// Each kind of call the simulated GitHub answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -71,7 +71,7 @@ pub(crate) enum Call {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct On {
     call: Call,
-    repo: Option<String>,
+    repo: Option<RepoKey>,
     pr: Option<u64>,
     mark: Option<Mark>,
     arg: Option<String>,
@@ -101,7 +101,7 @@ impl Call {
 
 impl On {
     pub(crate) fn repo(mut self, repo: &str) -> Self {
-        self.repo = Some(repo.into());
+        self.repo = Some(RepoKey::new(repo));
         self
     }
 
@@ -124,7 +124,7 @@ impl On {
     fn covers(&self, asked: &Asked<'_>, args: &[&str]) -> bool {
         self.arg.as_deref().is_none_or(|a| args.contains(&a))
             && self.call == asked.call
-            && self.repo.as_deref().is_none_or(|r| r == asked.repo)
+            && self.repo.as_ref().is_none_or(|r| r.matches(asked.repo))
             && self.pr.is_none_or(|n| Some(n) == asked.pr)
             && self.mark.is_none_or(|m| Some(m) == asked.mark)
     }

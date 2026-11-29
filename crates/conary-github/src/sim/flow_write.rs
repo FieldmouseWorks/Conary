@@ -1,6 +1,6 @@
 //! The same flow effects as the real API, with the normal fault/call machinery.
 use super::faults::{Asked, Call};
-use super::{Hub, STEWARD};
+use super::{Hub, RepoKey, STEWARD};
 use crate::api::ApiError;
 use crate::flow::{Stage, StageLabels, Write};
 use serde_json::json;
@@ -25,12 +25,16 @@ impl Write for Hub {
                     .get(repo)
                     .and_then(|r| r.branches.get(git_ref).cloned())
                     .unwrap_or_default();
-                world.workflow_runs.entry(repo.into()).or_default().insert(
-                    0,
-                    json!({"id":id,"display_title":format!("conary {dispatch_id}"),
+                world
+                    .workflow_runs
+                    .entry(RepoKey::new(repo))
+                    .or_default()
+                    .insert(
+                        0,
+                        json!({"id":id,"display_title":format!("conary {dispatch_id}"),
                             "status":"queued","conclusion":null,"head_sha":tip,
                             "workflow":workflow,"ref":git_ref,"inputs":inputs}),
-                );
+                    );
                 Ok(())
             },
         )
@@ -227,7 +231,12 @@ impl Write for Hub {
 impl Hub {
     /// A dispatched run ends, as GitHub would end it.
     pub(crate) fn finish_workflow(&self, repo: &str, run: u64, conclusion: &str) {
-        if let Some(runs) = self.world.borrow_mut().workflow_runs.get_mut(repo) {
+        if let Some(runs) = self
+            .world
+            .borrow_mut()
+            .workflow_runs
+            .get_mut(&RepoKey::new(repo))
+        {
             for r in runs.iter_mut().filter(|r| r["id"] == run) {
                 if r["status"] != "completed" {
                     r["status"] = json!("completed");
@@ -253,7 +262,7 @@ impl Hub {
         self.world
             .borrow()
             .workflow_runs
-            .get(repo)
+            .get(&RepoKey::new(repo))
             .cloned()
             .unwrap_or_default()
     }

@@ -356,7 +356,7 @@ fn a_changed_owned_failure_is_rejected_by_the_scope_reread() {
         let mut w = h.world.borrow_mut();
         let r = w
             .workflow_runs
-            .get_mut(REPO)
+            .get_mut(&crate::sim::RepoKey::new(REPO))
             .unwrap()
             .iter_mut()
             .find(|r| r["id"] == run)

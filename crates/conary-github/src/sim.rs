@@ -40,7 +40,7 @@ use conary_core::policy::Touched;
 
 use crate::attest::testing;
 use crate::train::Mark;
-use repos::{Repo, Repos};
+use repos::{Repo, RepoKey, Repos};
 
 mod anchors;
 mod ci;
@@ -107,8 +107,8 @@ pub(crate) struct World {
     checks: HashMap<String, Vec<Value>>,
     annotations: HashMap<u64, Vec<crate::api::Annotation>>,
     /// Dispatched workflow runs by repo, as `dispatch` starts them.
-    workflow_runs: HashMap<String, Vec<Value>>,
-    pushes: HashMap<(String, String), BTreeMap<String, crate::api::User>>,
+    workflow_runs: HashMap<RepoKey, Vec<Value>>,
+    pushes: HashMap<(RepoKey, String), BTreeMap<String, crate::api::User>>,
     history_limits: HashMap<(String, String), usize>,
     commit_records: HashMap<String, Value>,
     diffs: HashMap<(String, String), String>,
@@ -132,20 +132,20 @@ pub(crate) struct World {
     /// The files each patch changes, when it isn't [`SOME_FILE`] alone.
     touched: HashMap<String, Vec<Touched>>,
     /// Every merge made, as (repo, branch, head).
-    merges: Vec<(String, String, String)>,
+    merges: Vec<(RepoKey, String, String)>,
     /// Commits made, as (tree, parent, message), by `make_commit`.
     made: Vec<(String, String, String)>,
     /// PRs whose merge GitHub refuses, and what it says.
-    refused: HashMap<(String, u64), String>,
+    refused: HashMap<(RepoKey, u64), String>,
     /// The last commit sha, check run id and PR number given out.
     shas: u64,
     runs: u64,
     /// Refs outside branches, such as the ledger's anchor, by repo and name.
-    refs: HashMap<(String, String), crate::anchor::Kept>,
+    refs: HashMap<(RepoKey, String), crate::anchor::Kept>,
     /// Every commit a ref has been moved to.
     ref_commits: HashMap<String, crate::anchor::Kept>,
     /// Each repo's notes refs, by repo and name.
-    notes: HashMap<(String, String), crate::notes::Kept>,
+    notes: HashMap<(RepoKey, String), crate::notes::Kept>,
 }
 
 #[derive(Clone, Debug)]
@@ -415,7 +415,7 @@ impl Hub {
         self.world
             .borrow_mut()
             .merges
-            .push((repo.into(), into.into(), head.into()));
+            .push((RepoKey::new(repo), into.into(), head.into()));
         Ok(Some(sha))
     }
 

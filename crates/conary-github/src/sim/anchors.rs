@@ -4,14 +4,14 @@
 use crate::anchor::{Anchors, Kept};
 use crate::api::ApiError;
 
-use super::Hub;
 use super::faults::{Asked, Call};
 use super::forge::not_found;
+use super::{Hub, RepoKey};
 
 impl Anchors for Hub {
     fn get(&self, repo: &str, name: &str) -> Result<Option<Kept>, ApiError> {
         self.read(Asked::new(Call::Ref, repo), &[repo, name], |w| {
-            Ok(w.refs.get(&(repo.to_owned(), name.to_owned())).cloned())
+            Ok(w.refs.get(&(RepoKey::new(repo), name.to_owned())).cloned())
         })
     }
 
@@ -33,7 +33,7 @@ impl Anchors for Hub {
     ) -> Result<String, ApiError> {
         let at = parent.unwrap_or("none");
         self.write(Asked::new(Call::SetRef, repo), &[repo, name, at], || {
-            let key = (repo.to_owned(), name.to_owned());
+            let key = (RepoKey::new(repo), name.to_owned());
             let now = self.world.borrow().refs.get(&key).map(|k| k.commit.clone());
             if now.as_deref() != parent {
                 return Err(ApiError::new(format!(
@@ -59,14 +59,14 @@ impl Hub {
     pub(crate) fn put_back_ref(&self, repo: &str, name: &str, commit: &str) {
         let mut w = self.world.borrow_mut();
         let kept = w.ref_commits[commit].clone();
-        w.refs.insert((repo.to_owned(), name.to_owned()), kept);
+        w.refs.insert((RepoKey::new(repo), name.to_owned()), kept);
     }
 
     /// The commit ref `name` in `repo` is at.
     pub(crate) fn ref_at(&self, repo: &str, name: &str) -> Option<String> {
         let w = self.world.borrow();
         w.refs
-            .get(&(repo.to_owned(), name.to_owned()))
+            .get(&(RepoKey::new(repo), name.to_owned()))
             .map(|k| k.commit.clone())
     }
 }

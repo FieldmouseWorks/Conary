@@ -4,26 +4,38 @@ use std::collections::btree_map;
 
 use super::*;
 
+/// A repository's name in its one spelling for simulator maps and filters:
+/// GitHub ignores case in a repository's name, so every spelling of one
+/// repository is one key.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct RepoKey(String);
+
+impl RepoKey {
+    pub(super) fn new(repo: &str) -> Self {
+        Self(repo.to_ascii_lowercase())
+    }
+
+    pub(super) fn matches(&self, repo: &str) -> bool {
+        self.0.eq_ignore_ascii_case(repo)
+    }
+}
+
 /// Every repository, by its name in its one spelling: GitHub ignores case
 /// in a repository's name, so a lookup in any case finds it.
 #[derive(Clone, Default)]
-pub(super) struct Repos(BTreeMap<String, Repo>);
+pub(super) struct Repos(BTreeMap<RepoKey, Repo>);
 
 impl Repos {
-    fn key(repo: &str) -> String {
-        repo.to_ascii_lowercase()
-    }
-
     pub(super) fn get(&self, repo: &str) -> Option<&Repo> {
-        self.0.get(&Self::key(repo))
+        self.0.get(&RepoKey::new(repo))
     }
 
     pub(super) fn get_mut(&mut self, repo: &str) -> Option<&mut Repo> {
-        self.0.get_mut(&Self::key(repo))
+        self.0.get_mut(&RepoKey::new(repo))
     }
 
-    pub(super) fn entry(&mut self, repo: &str) -> btree_map::Entry<'_, String, Repo> {
-        self.0.entry(Self::key(repo))
+    pub(super) fn entry(&mut self, repo: &str) -> btree_map::Entry<'_, RepoKey, Repo> {
+        self.0.entry(RepoKey::new(repo))
     }
 }
 
@@ -127,7 +139,7 @@ impl Hub {
             .borrow()
             .merges
             .iter()
-            .filter(|m| m.0 == repo)
+            .filter(|m| m.0.matches(repo))
             .map(|m| (m.1.clone(), m.2.clone()))
             .collect()
     }
@@ -306,7 +318,7 @@ impl Hub {
         self.world
             .borrow_mut()
             .refused
-            .insert((repo.into(), number), why.into());
+            .insert((RepoKey::new(repo), number), why.into());
     }
 
     /// PR `number` closes or reopens: `state` is `closed` or `open`.
