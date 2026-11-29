@@ -917,7 +917,25 @@ cleanup fails, the persisted record is retried before any further PR action,
 even for a closed PR. Valid live permissions are stored separately: a targeted
 kick preserves an excluded open PR's valid grant while retrying uncertain
 cleanup for every PR. A selected PR withdraws its live grant even if its next
-read fails. Validation re-reads review coverage and findings, sealed
+read fails, before the train steps. A seated PR's grant waits for its decision
+instead of being withdrawn at the pass's start (Conary#680): when the
+decision, on this pass's read, gives it again unchanged (the same head, the
+same wait in its train, the same status text), it stands, and nothing is
+withdrawn, published or read again for it; the step's own looks under the
+train lock, before stepping and before each landing, guard what the train
+does with it. Any other decision, and a decision that doesn't come (its read
+failed, it errored, it's no longer open), withdraws it before the step, and a
+grant the step's own look withdrew is forgotten, so the next decision
+publishes it afresh. A withdrawal GitHub refuses is that decision's failed
+effect: the decision is still saved and taken. A pass that ends before then,
+halted at GitHub's rate limit or failed whole for any other reason, leaves the
+grant standing until a pass that succeeds, as it stands between two passes,
+however long the mailbox's backoff makes that. Nothing lands on it meanwhile:
+the train lands only in a full pass's step, which looks again under its lock,
+and a merge by GitHub's own rules also needs the train's status, which is a
+success only on a head the train has marked landing, just before its merge
+(`train::land`), and goes back to pending once that landing is retired.
+Validation re-reads review coverage and findings, sealed
 judgment and dependency generations (including conflicts and tombstones),
 local worker results, checks and policy inputs both after publication and
 before using the permission.

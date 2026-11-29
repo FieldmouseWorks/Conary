@@ -136,6 +136,10 @@ impl Pass<'_> {
         let mut passing = std::collections::BTreeSet::new();
         // Records owning deferred dispatches, for those whose PR is closed.
         let mut owning = Vec::new();
+        // Seated PRs whose grant waits for their decision this pass, which
+        // may give it again unchanged ([`renews`]); withdrawn before the
+        // train steps if it doesn't.
+        let mut held_over = std::collections::BTreeSet::new();
         if let Some(data) = &data {
             for pr in data.records()? {
                 let result: Result<()> = (|| {
@@ -190,7 +194,12 @@ impl Pass<'_> {
                                 true
                             }
                         };
-                    if selected || closed {
+                    // A seated PR's grant waits for its decision, which reads
+                    // it afresh (Conary#680); any other's is withdrawn now.
+                    if selected && cancelled.is_ok() && reconciled.is_ok() && seat_granted(&record)
+                    {
+                        held_over.insert(pr);
+                    } else if selected || closed {
                         super::ledger::withdraw_live(pr, data, &mut record)?;
                     }
                     let recorded = match (unread, store.as_deref_mut()) {
@@ -585,6 +594,25 @@ impl Pass<'_> {
                     report.owner_approval =
                         Some(super::approval::owner_approval(repo, pr, &facts.revision));
                 }
+                // The seat's grant given again unchanged stands: nothing is
+                // withdrawn or published, so nothing acts, and the train's
+                // step looks again before it steps and before each landing
+                // (Conary#680). Any other decision withdraws what's held over
+                // first, as the pass's start did. A withdrawal that fails is
+                // the effect's failure, once the decision is saved and its
+                // effect taken: a decision made is saved whatever a write
+                // then does, and a PR decided out of its train still leaves.
+                let mut withdrawal: Result<()> = Ok(());
+                let renewed = held_over.remove(&pr)
+                    && (report.error.is_none() && renews(&record, &facts, &next) || {
+                        if let Some(data) = &data {
+                            withdrawal = super::ledger::withdraw_live(pr, data, &mut record)
+                                .and_then(|()| {
+                                    super::ledger::cleanup(github, repo, pr, data, &mut record)
+                                });
+                        }
+                        false
+                    });
                 report.next = Some(next.clone());
                 record.decision = Some(next.clone());
                 if let Some(data) = &data {
@@ -593,15 +621,36 @@ impl Pass<'_> {
                     if next.step == Step::LeaveTrain {
                         decided.out.push(pr);
                     }
-                    let effect = super::execute::act(
-                        self,
-                        github,
-                        &facts,
-                        &next,
-                        &mut record,
-                        data,
-                        store.as_deref_mut(),
-                    );
+                    // A renewed seat whose train label someone took off or
+                    // changed has it put back, alone: the label grants
+                    // nothing, but the tools that read the labels act on it.
+                    let effect = if renewed && labelled(&facts) {
+                        Ok(Vec::new())
+                    } else if renewed {
+                        github
+                            .stage(
+                                &repo.to_string(),
+                                pr,
+                                Stage::Train,
+                                &facts.settings.stage_labels,
+                            )
+                            .map(|()| Vec::new())
+                            .map_err(|e| (Failure::Status, Box::new(e) as super::persist::Error))
+                    } else {
+                        let acted = super::execute::act(
+                            self,
+                            github,
+                            &facts,
+                            &next,
+                            &mut record,
+                            data,
+                            store.as_deref_mut(),
+                        );
+                        match withdrawal {
+                            Err(e) if acted.is_ok() => Err((Failure::Status, e)),
+                            _ => acted,
+                        }
+                    };
                     match effect {
                         Ok(succeeded) => {
                             record.succeeded.extend(succeeded);
@@ -705,6 +754,30 @@ impl Pass<'_> {
                 report.error = Some(error.to_string());
             }
             reports.push(report);
+        }
+        // A grant held over for a PR whose decision didn't come (its read
+        // failed, it errored, it's no longer open) is withdrawn before the
+        // train steps: no grant outlives a pass that didn't read it again.
+        if let Some(data) = &data {
+            for pr in held_over {
+                let withdrawn = data.load(pr).and_then(|mut record| {
+                    super::ledger::withdraw_live(pr, data, &mut record)?;
+                    super::ledger::cleanup(github, repo, pr, data, &mut record)
+                });
+                if let Err(e) = withdrawn {
+                    let said = format!("withdrawing its grant: {e}");
+                    match reports.iter_mut().find(|r| r.pr == pr) {
+                        Some(report) => {
+                            report.error = Some(match report.error.take() {
+                                Some(was) => format!("{was}; {said}"),
+                                None => said,
+                            })
+                        }
+                        None => recovery.push((pr, said)),
+                    }
+                }
+            }
+            halt(github)?;
         }
         for (pr, error) in recovery {
             if !reports.iter().any(|r| r.pr == pr) {
@@ -888,6 +961,44 @@ pub(super) fn plugin_kind(step: &Step) -> Option<&'static str> {
         Step::Stuck(..) => Some("job"),
         _ => None,
     }
+}
+
+/// Whether `f`'s read shows its train's stage label and none of the flow's
+/// other stage labels: what a renewed seat writes when it doesn't.
+fn labelled(f: &Facts) -> bool {
+    let labels = &f.settings.stage_labels;
+    let train = labels.label(Stage::Train);
+    train.is_none_or(|t| f.labels.iter().any(|l| l.eq_ignore_ascii_case(t)))
+        && f.labels
+            .iter()
+            .filter(|l| labels.owns(l))
+            .all(|l| train.is_some_and(|t| l.eq_ignore_ascii_case(t)))
+}
+
+/// Whether `record`'s live grant is a seat's in its train: its last decision
+/// was the wait a seated PR is granted ([`grants`]).
+fn seat_granted(record: &Record) -> bool {
+    !record.live.is_empty()
+        && record
+            .decision
+            .as_ref()
+            .is_some_and(|d| d.stage == Stage::Train && matches!(d.step, Step::Wait { .. }))
+}
+
+/// Whether `next`, decided on this pass's read of `f`, gives the seat's
+/// grant `record` holds again unchanged: the same head, the same wait in
+/// its train, granted, and the same status text. Only then is there nothing
+/// to withdraw or publish.
+fn renews(record: &Record, f: &Facts, next: &Next) -> bool {
+    record.live.contains(&f.revision.head)
+        && grants(next, f)
+        && next.stage == Stage::Train
+        && matches!(next.step, Step::Wait { .. })
+        && record.decision.as_ref().is_some_and(|d| {
+            d.stage == Stage::Train
+                && matches!(d.step, Step::Wait { .. })
+                && d.description == next.description
+        })
 }
 
 /// Stops a pass that met GitHub's rate limit, failing it with that limit:
