@@ -575,3 +575,87 @@ fn worker_excludes_machine_slot_wait_from_deadline_and_records_waited() {
     );
     assert!(!path.with_extension("waiting").exists());
 }
+
+#[test]
+fn non_timeout_error_after_fractional_wait_is_not_a_deadline_hit() {
+    use conary_core::plugin::{CONTRACT, WAITING_ENV};
+    use conary_github::flow::{Job, JobState, Recipe, Revision};
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("proof-fail-after-wait");
+    let head = "2".repeat(40);
+    let tree = "1".repeat(40);
+    let describe = format!(
+        r#"{{"contract":"conary-plugin v1","by":{{"engine":"wait-proof","session":null}},"kind":"describe","versions":["{CONTRACT}"],"kinds":["proof"],"v2_kinds":[],"v4_kinds":[],"models":[],"capabilities":{{"sandbox":"none","network":false,"devices":[],"mcp":false}},"meters":[]}}"#
+    );
+    // Waits 1.6s (fractional) then exits nonzero after 0.8s active (always
+    // inside the 2s deadline even across a Unix-second boundary).
+    let script = format!(
+        "#!/bin/sh\nreq=$(cat)\ncase \"$req\" in\n  *'\"kind\":\"describe\"'*)\n    printf '%s\\n' '{describe}'\n    exit 0\n    ;;\nesac\ntouch \"${WAITING_ENV}\"\nsleep 1.6\nrm -f \"${WAITING_ENV}\"\nsleep 0.8\nexit 1\n"
+    );
+    let wrote = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"printf %s "$1" > "$0" && chmod 755 "$0""#)
+        .arg(&plugin)
+        .arg(&script)
+        .status()
+        .unwrap();
+    assert!(wrote.success());
+
+    let started = jobs::now();
+    let deadline = started + 2;
+    let path = dir.path().join("3-2.job");
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&jobs::Invocation {
+            executable: plugin,
+            choice: None,
+            task: Task::Proof {
+                repo: "owner/repo".into(),
+                head: head.clone(),
+                tree: tree.clone(),
+                checks: vec!["machine".into()],
+            },
+            deadline,
+            response_bytes: 65_536,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    jobs::worker(&path).unwrap();
+
+    let work = jobs::Work {
+        purpose: jobs::Purpose::Proof,
+        job: Job {
+            id: "3-2".into(),
+            revision: Revision {
+                head,
+                base: "main".into(),
+                description: String::new(),
+            },
+            state: JobState::Running,
+            started,
+            repeated: false,
+        },
+        path: path.clone(),
+        deadline,
+        posted: false,
+        recipes: [("machine".to_string(), Recipe::Run(vec!["check".into()]))].into(),
+        tree: Some(tree),
+        slotless: false,
+        sized: None,
+        handed: vec![],
+        sent: Default::default(),
+    };
+    let completion = jobs::completion(&work, jobs::now()).unwrap();
+    assert!(
+        matches!(&completion.result, Some(Err(why)) if why.contains("exited unsuccessfully")),
+        "{completion:?}"
+    );
+    assert!(completion.waited >= 2, "{completion:?}");
+    assert!(
+        !work.reached_deadline(&completion),
+        "early non-timeout error must not count as a deadline hit: {completion:?}"
+    );
+}

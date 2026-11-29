@@ -141,19 +141,50 @@ pub fn now() -> u64 {
         .as_secs()
 }
 
+const EXCEEDED_DEADLINE: &str = "plugin exceeded deadline";
+
 fn ceil_secs(d: Duration) -> u64 {
     d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0))
 }
 
-fn waited_secs(total: Duration, at: u64, deadline: u64, ok: bool) -> u64 {
+#[derive(Clone, Copy)]
+enum Outcome {
+    Ok,
+    Failed,
+    TimedOut,
+}
+
+/// Returns `(at, waited)` for a worker's [`Completion`] so a valid answer stays
+/// within `deadline + waited`, a non-timeout error before the active deadline
+/// preserves fractional wait (`ceil_secs`) and never collides with
+/// `deadline + waited` to record a false deadline hit, and an actual timeout
+/// keeps `at >= deadline + waited`.
+fn completion_timing(total: Duration, at: u64, deadline: u64, outcome: Outcome) -> (u64, u64) {
     let secs = total.as_secs();
-    if !ok || total.is_zero() {
-        return secs;
+    let ceil = ceil_secs(total);
+    match outcome {
+        Outcome::Ok => {
+            let waited = if total.is_zero() {
+                0
+            } else {
+                secs.max(at.saturating_sub(deadline)).min(ceil)
+            };
+            (at, waited)
+        }
+        Outcome::Failed => {
+            let waited = ceil;
+            let before_deadline = deadline.saturating_add(waited).saturating_sub(1);
+            (at.min(before_deadline), waited)
+        }
+        Outcome::TimedOut => {
+            let waited = if total.is_zero() {
+                0
+            } else {
+                at.saturating_sub(deadline).min(ceil).max(secs)
+            };
+            (at, waited)
+        }
     }
-    // A passing run stayed inside its active deadline, so any overrun past
-    // `deadline + secs` is at most one second of fractional wait rounding
-    // across Unix-second boundaries.
-    secs.max(at.saturating_sub(deadline)).min(ceil_secs(total))
 }
 
 /// Workers lock their own invocation: duplicate launches never run it twice.
@@ -169,7 +200,7 @@ pub fn worker(path: &Path) -> Result<()> {
     let result = (|| {
         let remaining = invocation.deadline.saturating_sub(now());
         if remaining == 0 {
-            return Err("plugin exceeded deadline".into());
+            return Err(EXCEEDED_DEADLINE.into());
         }
         let limits = Limits {
             deadline: Duration::from_secs(remaining),
@@ -183,7 +214,7 @@ pub fn worker(path: &Path) -> Result<()> {
         .map_err(|e| e.to_string())?;
         let remaining = invocation.deadline.saturating_sub(now());
         if remaining == 0 {
-            return Err("plugin exceeded deadline".into());
+            return Err(EXCEEDED_DEADLINE.into());
         }
         // Describe and call share an absolute deadline.
         let plugin = plugin.with_deadline(Duration::from_secs(remaining));
@@ -211,8 +242,17 @@ pub fn worker(path: &Path) -> Result<()> {
             )
             .map_err(|e| e.to_string())
     })();
-    let at = now();
-    let waited = waited_secs(total_waited, at, invocation.deadline, result.is_ok());
+    let outcome = match &result {
+        Ok(_) => Outcome::Ok,
+        Err(why)
+            if why == EXCEEDED_DEADLINE
+                || std::fs::read(path.with_extension("cancel")).is_ok_and(|m| m == DEADLINE) =>
+        {
+            Outcome::TimedOut
+        }
+        Err(_) => Outcome::Failed,
+    };
+    let (at, waited) = completion_timing(total_waited, now(), invocation.deadline, outcome);
     let _ = std::fs::remove_file(&marker);
     persist::save_once(
         &path.with_extension("answer"),
@@ -464,13 +504,37 @@ mod tests {
         assert_eq!(ceil_secs(Duration::from_millis(1)), 1);
 
         // Passing near a deadline after a 1.9s wait uses at most ceil (2s).
-        assert_eq!(waited_secs(Duration::from_millis(1_900), 102, 100, true), 2);
-        assert_eq!(waited_secs(Duration::from_millis(1_900), 101, 100, true), 1);
-        // A timed-out run keeps floored seconds so `reached_deadline` holds.
         assert_eq!(
-            waited_secs(Duration::from_millis(1_900), 101, 100, false),
-            1
+            completion_timing(Duration::from_millis(1_900), 102, 100, Outcome::Ok),
+            (102, 2)
         );
-        assert_eq!(waited_secs(Duration::ZERO, 101, 100, true), 0);
+        assert_eq!(
+            completion_timing(Duration::from_millis(1_900), 101, 100, Outcome::Ok),
+            (101, 1)
+        );
+        // A non-timeout error before the active deadline preserves ceil (2s)
+        // and stays strictly below `deadline + waited`, never counting as a
+        // deadline hit.
+        assert_eq!(
+            completion_timing(Duration::from_millis(1_900), 101, 100, Outcome::Failed),
+            (101, 2)
+        );
+        assert_eq!(
+            completion_timing(Duration::from_millis(1_900), 102, 100, Outcome::Failed),
+            (101, 2)
+        );
+        // An actual timeout keeps `at >= deadline + waited`.
+        assert_eq!(
+            completion_timing(Duration::from_millis(1_900), 101, 100, Outcome::TimedOut),
+            (101, 1)
+        );
+        assert_eq!(
+            completion_timing(Duration::from_millis(1_900), 102, 100, Outcome::TimedOut),
+            (102, 2)
+        );
+        assert_eq!(
+            completion_timing(Duration::ZERO, 101, 100, Outcome::Ok),
+            (101, 0)
+        );
     }
 }
