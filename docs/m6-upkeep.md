@@ -17,29 +17,36 @@ linked here own the live state.
 
 ## Where it stands
 
-- **remi lands through conaryd.** The live setting is
-  `settings.landing {"fieldmouseworks/remi": "conaryd"}`, and
-  [#314](https://github.com/FieldmouseWorks/Conary/issues/314) is still
-  open. Every other repository is the steward's until
-  [#315](https://github.com/FieldmouseWorks/Conary/issues/315)'s groups
-  switch.
-- **The steward still runs upkeep for repos it doesn't land.** For a repo
-  conaryd holds, a pass restarts the repo when it was remade under a deleted
-  repo's name, settles its settings and hook, starts its baseline job, and
-  runs upkeep. Then it stops (`steward.py:324-332`). That leaves gaps for
-  such a repo, remi among them today:
-  - its branches aren't cleaned;
-  - a red default branch isn't watched;
-  - no PR stall reaches the watchdog;
-  - renovate-sweep reads it as uncovered.
-- **Rust already does most of the work. The Python decides when.**
-  `burrow-upkeep` has a subcommand for each piece: `token`, `settle`,
-  `hooks`, `branches`, `watch`, `claims`, `fetch`, `commits`, `ci` and
-  `verdict`. The steward's pass is the only caller of every one of them
-  (`common.upkeep`). So most extraction tasks below add a driver and delete
-  Python. They don't write a second implementation.
+- **The steward is gone.** Its Python was deleted in
+  [burrow#1665](https://github.com/FieldmouseWorks/burrow/pull/1665), merged
+  on 2026-11-29 UTC, and has been off the machine since. Handing a
+  repository back to it is refused.
+- **conaryd lands nine repositories.** remi moved on 2026-11-28 and burrow
+  on 2026-11-29, both dates in the owner's time zone. Six more are paused,
+  and nothing lands them until each has train CI.
+- **The upkeep that stopped with the steward** is owed by these issues:
+  - the list of PRs waiting for the owner
+    ([burrow#1302](https://github.com/FieldmouseWorks/burrow/issues/1302));
+  - the dependency dashboard's and flaky-test jobs, and settings and
+    webhook upkeep
+    ([burrow#1303](https://github.com/FieldmouseWorks/burrow/issues/1303));
+  - stray branches
+    ([burrow#1304](https://github.com/FieldmouseWorks/burrow/issues/1304));
+  - new and renamed repositories
+    ([burrow#1305](https://github.com/FieldmouseWorks/burrow/issues/1305)).
+
+  Nothing repairs a red default branch;
+  [#318](https://github.com/FieldmouseWorks/Conary/issues/318) holds that
+  plan.
+- **Rust does most of the work, and nothing decides when.** `burrow-upkeep`
+  has a subcommand for each piece. The steward's Python, which decided when
+  each one ran, is gone. The drivers the tasks below add are what is still
+  owed. They don't write a second implementation.
 
 ## The gate
+
+The owner's decision set this gate aside, and D went ahead of it: see
+[where D stands](#d-delete-the-stewards-python-s4).
 
 The final deletion (task D) waits on all of the following:
 
