@@ -17,7 +17,7 @@ fn the_gates_results_are_recorded_for_the_candidates_commit_alone() {
     let commit = store.ledger().candidate(id).unwrap().commit.to_string();
     hub.put_checks(&commit.clone(),
         json!([
-            {"id": 2, "name": "check / check", "status": "completed", "conclusion": "success",
+            {"id": 2, "name": "check / check", "app": {"slug": "github-actions"}, "status": "completed", "conclusion": "success",
              "html_url": "https://github.com/FieldmouseWorks/remi/actions/runs/1/job/1"},
             {"id": 3, "name": "slow", "status": "in_progress", "conclusion": null, "html_url": null},
         ]),
@@ -32,7 +32,7 @@ fn the_gates_results_are_recorded_for_the_candidates_commit_alone() {
     // Something else pushed to the train branch counts for nothing.
     let pushed = format!("{:0>40}", "dead");
     hub.put_checks(&pushed.clone(),
-        json!([{"id": 4, "name": "check / check", "status": "completed", "conclusion": "failure", "html_url": null}]),
+        json!([{"id": 4, "name": "check / check", "app": {"slug": "github-actions"}, "status": "completed", "conclusion": "failure", "html_url": null}]),
     );
     hub.change(&pushed, TRUNK, "pushed");
     hub.set_branch(REMI, &train_branch(id), &pushed);
@@ -75,7 +75,7 @@ fn the_gate_is_green_only_once_every_check_passed_and_the_required_ones_reported
     hub.put_checks(
         &commit.clone(),
         json!([
-            {"id": 5, "name": "check / check", "status": "completed", "conclusion": "success",
+            {"id": 5, "name": "check / check", "app": {"slug": "github-actions"}, "status": "completed", "conclusion": "success",
              "html_url": null, "started_at": "2026-10-29T11:00:00Z"},
             {"id": 6, "name": "slow", "status": "in_progress", "conclusion": null,
              "html_url": null, "started_at": "2026-10-29T11:00:00Z"},
@@ -208,7 +208,7 @@ fn gating_unattested(store: &mut Store, hub: &Hub) -> (CandidateId, String, u64)
     let commit = commit_of(store, id);
     hub.put_checks(
         &commit.clone(),
-        json!([{"id": 9, "name": "check / check", "status": "completed", "conclusion": "success",
+        json!([{"id": 9, "name": "check / check", "app": {"slug": "github-actions"}, "status": "completed", "conclusion": "success",
                 "html_url": "https://github.com/FieldmouseWorks/remi/actions/runs/90/job/9",
                 "started_at": "2026-10-29T11:00:00Z"}]),
     );
@@ -286,7 +286,8 @@ fn an_attestation_already_checked_isnt_read_again() {
     };
     assert_eq!(attested(&store), 1);
     // The proof job passes: the gate job's attestation isn't its own.
-    let proof = json!({"id": 19, "name": "proof", "status": "completed", "conclusion": "success",
+    let proof = json!({"id": 19, "name": "proof", "app": {"slug": "github-actions"},
+                       "status": "completed", "conclusion": "success",
                        "html_url": "https://github.com/FieldmouseWorks/remi/actions/runs/190/job/19",
                        "started_at": "2026-10-29T11:05:00Z"});
     hub.add_check(&commit, proof);
@@ -605,9 +606,14 @@ fn a_green_on_passes_nobody_attested_has_a_merge_it_made_recorded_and_makes_no_m
 #[test]
 fn another_apps_run_of_a_required_check_says_nothing_of_the_candidate() {
     // Beside the gate's attested Actions pass, another App's unsigned run
-    // of the gate's name, failed or still going, neither turns the
-    // candidate red nor keeps it waiting.
-    for (conclusion, status) in [(Some("failure"), "completed"), (None, "in_progress")] {
+    // of the gate's name, failed, passed or still going, neither turns the
+    // candidate red nor keeps it waiting, on a pass nothing can attest
+    // included.
+    for (conclusion, status) in [
+        (Some("failure"), "completed"),
+        (Some("success"), "completed"),
+        (None, "in_progress"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let mut store = store(&dir);
         let hub = github(&[3]);
@@ -621,7 +627,7 @@ fn another_apps_run_of_a_required_check_says_nothing_of_the_candidate() {
                    "conclusion": conclusion, "app": {"slug": "another-app"}}),
         );
         let stepped = step_once(&mut store, &hub);
-        assert_eq!(stepped.verdicts, [(id, Verdict::Green)], "{status}");
-        assert_eq!(stepped.landed, [3], "{status}");
+        assert_eq!(stepped.verdicts, [(id, Verdict::Green)], "{conclusion:?}");
+        assert_eq!(stepped.landed, [3], "{conclusion:?}");
     }
 }

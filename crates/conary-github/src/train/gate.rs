@@ -57,29 +57,40 @@ pub(super) fn gate(
 ) -> Result<Gate, TrainError> {
     let full = c.repo.to_string();
     let required = |name: &str| settings.require.iter().any(|r| r == name);
-    // A required check's pass counts only with its producer's attestation,
-    // asked below. Its failure, or a run still going, is its word only from
-    // a run that may attest it: a GitHub Actions job, or one whose
-    // producer's signed statement holds for the candidate. Another App's
-    // unsigned run can't turn the candidate red or keep it pending.
-    let runs: Vec<_> = source
-        .check_runs(&full, c.commit.as_str())?
-        .into_iter()
+    // A run of a required check is its word only when it may attest it: a
+    // GitHub Actions job, or one whose producer's signed statement holds
+    // for the candidate. Another App's run that may not says nothing of it:
+    // failed or still going, it can't turn the candidate red or keep it
+    // pending, and passing beside a run that may attest the check, it can't
+    // leave the candidate waiting on a pass nothing can attest. Passing with
+    // no such run beside it, the candidate waits on the check either way,
+    // and the gate still says why that run's pass doesn't count. A run that
+    // may attest it counts only through its attestation, asked below.
+    let attesting = |r: &CheckRun| {
+        crate::attest::may_attest(
+            r,
+            Some(&settings.trust.producers),
+            &c.repo,
+            c.commit.as_str(),
+        )
+    };
+    let all = source.check_runs(&full, c.commit.as_str())?;
+    let answered: BTreeSet<&str> = all
+        .iter()
+        .filter(|r| required(&r.name) && attesting(r))
+        .map(|r| r.name.as_str())
+        .collect();
+    let runs: Vec<_> = all
+        .iter()
         .filter(|r| {
             let passed = r.status == "completed"
                 && matches!(
                     r.conclusion.as_deref(),
                     Some("success" | "neutral" | "skipped")
                 );
-            !required(&r.name)
-                || passed
-                || crate::attest::may_attest(
-                    r,
-                    Some(&settings.trust.producers),
-                    &c.repo,
-                    c.commit.as_str(),
-                )
+            !required(&r.name) || attesting(r) || passed && !answered.contains(r.name.as_str())
         })
+        .cloned()
         .collect();
     // Newest first from GitHub; recorded in the order they happened. A
     // status of a required check can attest nothing, so it says nothing of

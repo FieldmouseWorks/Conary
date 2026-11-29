@@ -31,8 +31,9 @@ pub struct Evidence {
     pub negative: String,
     /// The machine's producer keys file (`docs/service-attestation.md`):
     /// the services whose signed results count, read each time the
-    /// configuration loads. None trusts no service; one named that doesn't
-    /// read is refused with the configuration.
+    /// configuration loads. None trusts no service. One named that doesn't
+    /// read stops only what needs a producer's word: such a PR waits on why
+    /// ([`unread_keys`]), and the landing gate and the train's step refuse.
     #[serde(default)]
     #[schemars(extend("x-spender" = false))]
     pub producers: Option<std::path::PathBuf>,

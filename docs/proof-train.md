@@ -52,7 +52,7 @@ snapshot of main on 2026-11-12; the issues it links own the live state.
 | 1b | The producer that signs when a proof run ends, keeps the statement beside `end.json`, and reads its key only in the steward's unit | burrow's proof producers, planned by [#311](https://github.com/FieldmouseWorks/Conary/issues/311); requirements in P2 | planning open |
 | 1c | The signing key itself | owner and operator; no task | outside authority |
 | 2a | A new `Attest` variant checked against configured public keys | #309 | open |
-| 2b | A required *status* counts on a candidate through that evidence (`train/gate.rs`) | **P1** | uncovered |
+| 2b | A required check counts on a candidate through that evidence (`train/gate.rs`) | **P1** | built as a signed check run (Conary#692); a required status never counts |
 | 2c | A "Proofs on the machine" section in ci-attestation.md | #309 (format) and P1 (status binding) | open |
 | 3 | `conary/train/` candidates get the repo's proof check started and its status posted | **P3** | uncovered |
 | 3b | Per-PR proofs drop to something cheap | repo configuration, in P6 | uncovered |
@@ -105,6 +105,13 @@ Each is one PR. They are specified here; they aren't filed as issues until
 their dependencies are close to landing, so none becomes a tracker.
 
 ### P1: a required status counts through service evidence (Conary)
+
+**Superseded.** A service's statement rides in its own check run's output
+([service-attestation.md](service-attestation.md)), and the train's gate
+counts a required check from a run whose statement holds for the
+candidate. A required *status* never counts, passed or failed: it can
+attest nothing, so it says nothing of the check (Conary#692). The plan as
+first written follows, for the record.
 
 Depends on #309.
 
