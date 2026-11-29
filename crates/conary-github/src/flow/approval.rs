@@ -312,6 +312,7 @@ mod tests {
             tree: None,
             slotless: false,
             sized: None,
+            wait_cap: None,
             handed: vec![],
             sent: Default::default(),
         }

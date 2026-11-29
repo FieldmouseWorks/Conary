@@ -81,6 +81,7 @@ fn record(c: &Case, id: &str, started: u64) -> ProofRecord {
         note_needed: false,
         sized: crate::flow::durations::Sized::configured(10_800),
         wait: Default::default(),
+        runs_out: started + 10_800,
     }
 }
 fn holder(record: &ProofRecord) -> ProofHolder {

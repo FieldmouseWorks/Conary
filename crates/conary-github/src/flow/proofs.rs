@@ -53,6 +53,8 @@ pub struct ProofRecord {
     pub sized: super::durations::Sized,
     /// Time spent waiting for a machine slot, excluded from deadline and timing.
     pub wait: super::jobs::Wait,
+    /// When it runs out if it never answers ([`super::jobs::Work::runs_out`]).
+    pub runs_out: u64,
 }
 /// A proof that holds one of the scarce proof slots.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +80,8 @@ pub struct Preparation {
     pub answer: Option<Readiness>,
     /// Time spent waiting for a machine slot, excluded from its deadline.
     pub wait: super::jobs::Wait,
+    /// When it runs out if it never answers ([`super::jobs::Work::runs_out`]).
+    pub runs_out: u64,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Readiness {
@@ -412,8 +416,9 @@ pub(super) fn needs_slot(f: &Facts) -> bool {
         .is_some_and(|r| r.ready && !r.slot)
 }
 
-fn deadline(started: u64, timeout: u64, now: u64) -> u64 {
-    let deadline = started.saturating_add(timeout + 300);
+/// When to look again at live work that runs out at `runs_out`.
+pub(super) fn deadline(runs_out: u64, now: u64) -> u64 {
+    let deadline = runs_out.saturating_add(300);
     if now < deadline {
         deadline
     } else {
@@ -449,13 +454,7 @@ pub(super) fn next(f: &Facts, now: u64) -> Option<(Stage, Step, String, Option<P
             (
                 Stage::Proof,
                 Step::Wait {
-                    until: r.wait.waiting_since.is_none().then(|| {
-                        deadline(
-                            r.job.started.saturating_add(r.wait.waited),
-                            r.sized.seconds,
-                            now,
-                        )
-                    }),
+                    until: Some(deadline(r.runs_out, now)),
                 },
                 if r.wait.waiting_since.is_some() {
                     "Machine proof is waiting for a machine slot".into()
@@ -489,16 +488,7 @@ pub(super) fn next(f: &Facts, now: u64) -> Option<(Stage, Step, String, Option<P
         return Some((
             Stage::Proof,
             Step::Wait {
-                until: preparation.wait.waiting_since.is_none().then(|| {
-                    deadline(
-                        preparation
-                            .job
-                            .started
-                            .saturating_add(preparation.wait.waited),
-                        f.settings.proof_timeout,
-                        now,
-                    )
-                }),
+                until: Some(deadline(preparation.runs_out, now)),
             },
             if preparation.wait.waiting_since.is_some() {
                 "Proof preparation is waiting for a machine slot".into()

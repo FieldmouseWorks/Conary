@@ -240,6 +240,7 @@ fn posted_answer(c: &mut Case, seated: bool, now: u64) -> std::path::PathBuf {
         tree: None,
         slotless: false,
         sized: None,
+        wait_cap: None,
         handed: vec![],
         sent: Default::default(),
     });

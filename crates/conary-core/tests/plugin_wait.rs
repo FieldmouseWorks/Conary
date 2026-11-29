@@ -1,8 +1,8 @@
 //! A plugin reporting a machine-slot wait via `CONARY_PLUGIN_WAITING` pauses
 //! its deadline clock while waiting, while still honoring cancellation and its
-//! active deadline once running.
+//! active deadline once running, and ending it once its wait reaches its cap.
 use conary_core::plugin::{
-    Answer, CONTRACT, Context, Failure, Limits, Plugin, Task, WAITING_ENV, WaitWatch,
+    Answer, CONTRACT, Context, EXCEEDED_WAIT, Failure, Limits, Plugin, Task, WAITING_ENV, WaitWatch,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -72,6 +72,7 @@ sleep 0.05"#
     };
     let mut watch = WaitWatch {
         marker: &marker,
+        cap: Duration::from_secs(60),
         on_change: &mut on_change,
     };
     let response = plugin
@@ -121,6 +122,7 @@ sleep 1.0"#
     };
     let mut watch = WaitWatch {
         marker: &marker,
+        cap: Duration::from_secs(60),
         on_change: &mut on_change,
     };
     let err = plugin
@@ -160,6 +162,7 @@ sleep 5"#,
     let mut on_change = |_: bool, _: Duration| Ok(());
     let mut watch = WaitWatch {
         marker: &marker,
+        cap: Duration::from_secs(60),
         on_change: &mut on_change,
     };
     let started = Instant::now();
@@ -198,6 +201,7 @@ fn wait_observer_failure_aborts_plugin() {
     let mut on_change = |_: bool, _: Duration| Err(Failure("cannot persist wait".into()));
     let mut watch = WaitWatch {
         marker: &marker,
+        cap: Duration::from_secs(60),
         on_change: &mut on_change,
     };
     let started = Instant::now();
@@ -207,4 +211,80 @@ fn wait_observer_failure_aborts_plugin() {
     assert!(err.0.contains("cannot persist wait"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(!marker.exists());
+}
+
+/// Issue #679: the wait is free only up to its cap. A plugin that keeps its
+/// marker is ended when its wait reaches the cap, however far its active
+/// deadline is.
+#[test]
+fn a_plugin_still_waiting_at_its_cap_is_ended_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_path = write_plugin(
+        dir.path(),
+        "wait-forever",
+        &format!(r#"touch "${WAITING_ENV}"; sleep 5"#),
+    );
+    let plugin = Plugin::describe(
+        &plugin_path,
+        Limits {
+            deadline: Duration::from_secs(5),
+            response_bytes: 65_536,
+        },
+    )
+    .unwrap()
+    .with_deadline(Duration::from_secs(10));
+    let marker = dir.path().join("job.waiting");
+    let mut events = Vec::new();
+    let mut on_change = |waiting: bool, waited: Duration| {
+        events.push((waiting, waited));
+        Ok(())
+    };
+    let mut watch = WaitWatch {
+        marker: &marker,
+        cap: Duration::from_millis(300),
+        on_change: &mut on_change,
+    };
+    let started = Instant::now();
+    let err = plugin
+        .call_watched(proof_task(), None, Context::Fresh, None, Some(&mut watch))
+        .unwrap_err();
+    assert_eq!(err.0, EXCEEDED_WAIT, "{err}");
+    assert!(started.elapsed() < Duration::from_secs(2), "{events:?}");
+    assert!(!marker.exists());
+    let (waiting, waited) = events.last().copied().unwrap();
+    assert!(!waiting, "{events:?}");
+    assert!(waited >= Duration::from_millis(300), "{events:?}");
+}
+
+/// A plugin that never creates its marker is untouched by the cap, even a
+/// cap of nothing: only a wait it reports is capped.
+#[test]
+fn a_plugin_that_never_waits_is_untouched_by_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_path = write_plugin(dir.path(), "no-wait", "sleep 0.2");
+    let plugin = Plugin::describe(
+        &plugin_path,
+        Limits {
+            deadline: Duration::from_secs(5),
+            response_bytes: 65_536,
+        },
+    )
+    .unwrap()
+    .with_deadline(Duration::from_secs(5));
+    let marker = dir.path().join("job.waiting");
+    let mut events = Vec::new();
+    let mut on_change = |waiting: bool, waited: Duration| {
+        events.push((waiting, waited));
+        Ok(())
+    };
+    let mut watch = WaitWatch {
+        marker: &marker,
+        cap: Duration::ZERO,
+        on_change: &mut on_change,
+    };
+    let response = plugin
+        .call_watched(proof_task(), None, Context::Fresh, None, Some(&mut watch))
+        .unwrap();
+    assert!(matches!(response.answer, Answer::Proof { .. }));
+    assert!(events.is_empty(), "{events:?}");
 }
