@@ -79,6 +79,7 @@ fn daemon(root: &Path, socket: &Path) -> (PathBuf, Store) {
             by: Authority::Status {
                 login: "steward".into(),
             },
+            landed_at: None,
         },
     ] {
         store.record(body).unwrap();

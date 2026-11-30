@@ -189,6 +189,7 @@ impl Book {
             by: Authority::Status {
                 login: "fieldmouseworks-steward[bot]".into(),
             },
+            landed_at: None,
         })
     }
 

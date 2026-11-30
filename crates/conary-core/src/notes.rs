@@ -266,6 +266,7 @@ mod tests {
                 by: Authority::Status {
                     login: "steward".into(),
                 },
+                landed_at: None,
             },
         ] {
             store.record(body).unwrap();
