@@ -947,14 +947,14 @@ fn seat_granted(record: &Record) -> bool {
 /// Whether `next`, decided on this pass's read of `f`, gives the seat's
 /// grant `record` holds again with unchanged state: the same head, the same
 /// wait in its train, granted, and `review-settled` still `success` by one of
-/// the flow's own authors on GitHub (`f.settled_ok`). Description changes
+/// the flow's own authors on GitHub (`f.settled_state`). Description changes
 /// alone never trigger a withdraw/republish cycle (Conary#689).
 fn renews(record: &Record, f: &Facts, next: &Next) -> bool {
     record.live.contains(&f.revision.head)
         && grants(next, f)
         && next.stage == Stage::Train
         && matches!(next.step, Step::Wait { .. })
-        && f.settled_ok
+        && f.settled_state.as_deref() == Some("success")
         && record
             .decision
             .as_ref()

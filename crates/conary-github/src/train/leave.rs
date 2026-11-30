@@ -5,7 +5,9 @@ use super::*;
 
 /// Puts the train's status (`CONTEXT`) on `sha` unless the head's newest
 /// status of `CONTEXT` by one of `config.reviewers` already has the same
-/// state.
+/// state. For `Mark::Landing`, the description must also match (since
+/// `landing_marked` checks the candidate id in the description for crash
+/// recovery).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn mark_if_changed(
     forge: &dyn Forge,
@@ -24,9 +26,17 @@ pub(super) fn mark_if_changed(
         Mark::Refused => "error",
     };
     let statuses = source.statuses(repo, sha)?;
-    if crate::api::status_state_matches(&statuses, CONTEXT, state, |login| {
-        config.reviewers.iter().any(|r| r == login)
-    }) {
+    let matches = statuses
+        .iter()
+        .find(|s| s.context == CONTEXT)
+        .is_some_and(|s| {
+            s.state == state
+                && s.creator
+                    .as_ref()
+                    .is_some_and(|u| config.reviewers.iter().any(|r| r == &u.login))
+                && (mark != Mark::Landing || s.description.as_deref() == Some(description))
+        });
+    if matches {
         return Ok(());
     }
     forge.mark(repo, sha, mark, description, url)?;
@@ -37,11 +47,22 @@ pub(super) fn mark_if_changed(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Leaving {
     Left,
+    /// Left the train, though GitHub permanently refused `conary/train` with
+    /// HTTP 422 (1,000-status cap) so the caller should record the cap and
+    /// stop retrying status writes on this head.
+    LeftCapped,
     /// It wasn't in the train.
     NotIn,
     /// It's in the candidate in flight, whose landing of this PR has
     /// started and isn't settled: it stays until a step settles that.
     Landing(u64),
+}
+
+impl Leaving {
+    /// Whether the PR left the train.
+    pub fn left(self) -> bool {
+        matches!(self, Self::Left | Self::LeftCapped)
+    }
 }
 
 /// [`leave`], under the ledger's lock.
@@ -104,7 +125,7 @@ pub(super) fn out(
         .expect("check: it's in it")
         .clone();
     let head = head_of(store, &member);
-    mark_if_changed(
+    let capped = match mark_if_changed(
         forge,
         source,
         config,
@@ -113,10 +134,20 @@ pub(super) fn out(
         Mark::Waiting,
         said,
         None,
-    )?;
+    ) {
+        Ok(()) => false,
+        // A permanently 422-capped `conary/train` status must not trap a PR in
+        // the train and stall other PRs behind it (Conary#689).
+        Err(TrainError::Api(e)) if e.status_cap() => true,
+        Err(e) => return Err(e),
+    };
     store.reading()?;
     match store.record(body) {
-        Ok(_) => Ok(Leaving::Left),
+        Ok(_) => Ok(if capped {
+            Leaving::LeftCapped
+        } else {
+            Leaving::Left
+        }),
         Err(StoreError::Invalid(Invalid::NotInTrain)) => Ok(Leaving::NotIn),
         Err(e) => Err(e.into()),
     }
@@ -152,7 +183,8 @@ pub(super) fn reseat(
             pr,
             Left::Unready,
             land::RAISED,
-        )? == Leaving::Left
+        )?
+        .left()
         {
             unready.push(pr);
         }
@@ -160,7 +192,7 @@ pub(super) fn reseat(
     let mut reseated = Vec::new();
     for m in store.ledger().below_class(repo) {
         let pr = pr_of(store, m.change);
-        if held_leave(store, forge, source, config, repo, pr, Left::Below)? == Leaving::Left {
+        if held_leave(store, forge, source, config, repo, pr, Left::Below)?.left() {
             reseated.push(pr);
         }
     }

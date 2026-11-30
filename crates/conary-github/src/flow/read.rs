@@ -176,7 +176,7 @@ fn gather(
         stopped: BTreeMap::new(),
         timed_out: BTreeMap::new(),
         has_ci: false,
-        settled_ok: false,
+        settled_state: None,
         open_threads: extra.open_threads,
         changes_requested: false,
         owner_approved: false,
@@ -439,7 +439,7 @@ fn gather(
         };
     }
     facts.has_ci = ci.has_ci;
-    facts.settled_ok = ci.settled_ok;
+    facts.settled_state = ci.settled_state;
     facts.suites = extra.suites;
     facts.effective_runs = ci.runs;
     facts.stopped = ci.stopped;

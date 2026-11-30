@@ -55,38 +55,60 @@ pub(crate) fn act<G: Write>(
     } else {
         &next.description
     };
-    let revoke = match super::status::write(
-        github,
-        &repo,
-        f.number,
-        &f.revision.head,
-        false,
-        text,
-        &f.settings.flow_authors,
-        data,
-        record,
-    ) {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            // Leaving the train takes nothing forward, so a status GitHub won't
-            // take doesn't keep a PR in it and stall the train behind it
-            // (Conary#678). The status is still owed: the error books it again.
-            if next.step == Step::LeaveTrain
-                && let Some(store) = store.as_deref_mut()
-            {
-                let config = super::ledger::config(&f.settings);
-                crate::train::leave(
-                    store,
-                    github,
-                    github,
-                    &config,
-                    &f.repo,
-                    f.number,
-                    conary_core::op::Left::Unready,
-                )
-                .map_err(|e| (Failure::Merge, Box::new(e) as Error))?;
+    let revoke = if !super::pass::grants(next, f)
+        && !record.is_capped(&f.revision.head, SETTLED)
+        && f.settled_state.as_deref() == Some("pending")
+    {
+        // `read::gather` already read `statuses` for this head via `ci::checks`
+        // and confirmed the newest `review-settled` status by a flow author is
+        // already `pending`; skip a second `statuses` GET on non-granting passes.
+        super::status::Outcome::Skipped
+    } else {
+        match super::status::write(
+            github,
+            &repo,
+            f.number,
+            &f.revision.head,
+            false,
+            text,
+            &f.settings.flow_authors,
+            data,
+            record,
+        ) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                // Leaving the train takes nothing forward, so a status GitHub won't
+                // take doesn't keep a PR in it and stall the train behind it
+                // (Conary#678). The status is still owed: the error books it again.
+                if next.step == Step::LeaveTrain
+                    && let Some(store) = store.as_deref_mut()
+                {
+                    let config = super::ledger::config(&f.settings);
+                    let left = crate::train::leave(
+                        store,
+                        github,
+                        github,
+                        &config,
+                        &f.repo,
+                        f.number,
+                        conary_core::op::Left::Unready,
+                    )
+                    .map_err(|e| (Failure::Merge, Box::new(e) as Error))?;
+                    if left == crate::train::Leaving::LeftCapped {
+                        let _ = super::status::record_cap(
+                            github,
+                            &repo,
+                            f.number,
+                            &f.revision.head,
+                            crate::train::CONTEXT,
+                            &f.settings.flow_authors,
+                            data,
+                            record,
+                        );
+                    }
+                }
+                return Err((Failure::Status, e));
             }
-            return Err((Failure::Status, e));
         }
     };
     record.cleanup.remove(&f.revision.head);
@@ -563,7 +585,7 @@ pub(crate) fn act<G: Write>(
             }
             Step::LeaveTrain => {
                 let config = super::ledger::config(&f.settings);
-                crate::train::leave(
+                let left = crate::train::leave(
                     store
                         .as_deref_mut()
                         .ok_or("train needs an anchored ledger")?,
@@ -574,6 +596,18 @@ pub(crate) fn act<G: Write>(
                     f.number,
                     conary_core::op::Left::Unready,
                 )?;
+                if left == crate::train::Leaving::LeftCapped {
+                    super::status::record_cap(
+                        github,
+                        &repo,
+                        f.number,
+                        &f.revision.head,
+                        crate::train::CONTEXT,
+                        &f.settings.flow_authors,
+                        data,
+                        record,
+                    )?;
+                }
             }
             Step::DisableAutoMerge => github.disable_auto_merge(&repo, f.number)?,
             Step::CloseAlreadyLanded => github.close(&repo, f.number)?,

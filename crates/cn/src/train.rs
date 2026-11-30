@@ -278,8 +278,8 @@ pub fn run(cli: &Cli, command: &TrainCommand) -> Result<()> {
         TrainCommand::Leave { pr, why, .. } => {
             train::leave(store, &api, &api, &config, repo, *pr, *why)
                 .map(|left| match left {
-                    Leaving::Left | Leaving::NotIn => {
-                        let gone = left == Leaving::Left;
+                    Leaving::Left | Leaving::LeftCapped | Leaving::NotIn => {
+                        let gone = left.left();
                         let said = if gone { "left" } else { "wasn't in" };
                         (
                             json!({"pr": pr, "left": gone}),

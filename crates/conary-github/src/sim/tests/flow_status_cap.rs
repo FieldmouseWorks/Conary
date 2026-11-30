@@ -4,12 +4,12 @@
 //! (Conary#689).
 
 use super::flow_pass_case::{Case, REPO};
-use super::flow_pass_train::{gate, seated_and_gating, train_repo};
+use super::flow_pass_train::{gate, joined, seated_and_gating, train_repo};
 use super::head;
 use crate::api::Source;
 use crate::flow::*;
 use crate::sim::{Call, On, STEWARD};
-use crate::train::CONTEXT;
+use crate::train::{CONTEXT, Forge, Mark};
 use serde_json::json;
 
 const CAP_MESSAGE: &str = r#"Validation Failed [{"resource":"Status","code":"custom","message":"This SHA and context has reached the maximum number of statuses."}]"#;
@@ -419,4 +419,131 @@ fn status_cap_retries_comment_without_retrying_status_write() {
     assert_eq!(r3[0].error, None, "{r3:?}");
     assert_eq!(flow_status_writes(&c, &head(3)), 1);
     assert_eq!(cap_comments(&c, 3).len(), 1);
+}
+
+/// A seated PR whose `conary/train` status is not `pending` and hits HTTP 422
+/// status-cap still leaves the train cleanly (never trapping the PR or
+/// stalling the train), records the cap, posts one comment, and does not
+/// retry or re-join on that capped head.
+#[test]
+fn seated_pr_leaves_train_cleanly_when_train_status_is_422_capped() {
+    let c = train_repo();
+    seated_and_gating(&c);
+    let now = jobs::now();
+    c.pass(now + 1, false);
+    assert_eq!(joined(&c), 1);
+
+    // Put another account's `conary/train = pending` status on head(3) so
+    // `train::leave` must attempt `forge.mark(Mark::Waiting)` (another account
+    // never counts as the flow's own), then refuse that write with 422 cap.
+    c.hub.post_status(
+        &head(3),
+        json!({
+            "context": CONTEXT,
+            "state": "pending",
+            "description": "outsider train status",
+            "creator": {"login": "outsider", "type": "User"}
+        }),
+    );
+    let marks_before = train_mark_writes(&c, &head(3));
+    c.hub
+        .refuse_status(On::from(Call::Mark).with(&head(3)), 422, CAP_MESSAGE);
+    c.hub.label(REPO, 3, &["hold"]);
+
+    let r1 = c.pass(now + 2, false);
+    assert_eq!(r1[0].error, None, "{r1:?}");
+    assert_eq!(r1[0].next.as_ref().unwrap().step, Step::LeaveTrain);
+    assert_eq!(joined(&c), 0, "422-capped PR must still vacate the train");
+    assert_eq!(train_mark_writes(&c, &head(3)), marks_before + 1);
+    assert!(c.record().is_capped(&head(3), CONTEXT));
+    assert_eq!(cap_comments(&c, 3).len(), 1);
+    assert!(cap_comments(&c, 3)[0].contains(CONTEXT));
+
+    // Releasing the hold on the same capped head must not re-join or retry `Call::Mark`.
+    c.hub.label(REPO, 3, &[]);
+    let r2 = c.pass(now + 3, false);
+    assert_eq!(r2[0].error, None, "{r2:?}");
+    assert_eq!(joined(&c), 0);
+    assert_eq!(
+        r2[0].next.as_ref().unwrap().step,
+        Step::Wait { until: None }
+    );
+    assert_eq!(train_mark_writes(&c, &head(3)), marks_before + 1);
+    assert_eq!(cap_comments(&c, 3).len(), 1);
+}
+
+/// `Mark::Landing` is never skipped on a state-only `"success"` match: even if
+/// `conary/train` already carries `"success"` with a different description,
+/// `land_next` writes `Mark::Landing` with the active candidate's description
+/// so `landing_marked` crash recovery matches it.
+#[test]
+fn landing_mark_is_always_written_with_the_candidates_description() {
+    let c = train_repo();
+    let (id, commit) = seated_and_gating(&c);
+    let now = jobs::now();
+    c.pass(now + 1, false);
+    // Simulate a stale `"success"` train status with a different description.
+    c.hub
+        .mark(
+            REPO,
+            &head(3),
+            Mark::Landing,
+            "landing with candidate stale",
+            None,
+        )
+        .unwrap();
+    let marks_before = train_mark_writes(&c, &head(3));
+    gate(&c, &commit, "success");
+    // Pause right before `land` fails so we can inspect the written `Mark::Landing`
+    // description before `retired` flips it back to pending.
+    c.hub.fail(Call::Land);
+    c.pass(now + 2, false);
+    assert_eq!(train_mark_writes(&c, &head(3)), marks_before + 1);
+    let latest_train = c
+        .hub
+        .statuses(REPO, &head(3))
+        .unwrap()
+        .into_iter()
+        .find(|s| s.context == CONTEXT)
+        .unwrap();
+    assert_eq!(latest_train.state, "success");
+    assert_eq!(
+        latest_train.description.as_deref(),
+        Some(format!("landing with candidate {id}").as_str())
+    );
+    // Healing `Land` lets crash recovery recognize `landing_marked` and finish.
+    c.hub.heal(Call::Land);
+    c.pass(now + 3, false);
+    assert!(c.hub.merged(REPO, 3).is_some());
+}
+
+/// A non-excluded waiting PR reuses `Facts::settled_state` from `read::gather`
+/// (`ci::checks`) so `execute::act` does not make an extra `GET /statuses`
+/// call when `review-settled` is already `pending`.
+#[test]
+fn waiting_pr_reuses_read_statuses_without_extra_statuses_get() {
+    let c = Case::new();
+    // Put a pending check run so the PR enters the full pipeline (`ci::checks`)
+    // and waits with `review-settled = pending`.
+    c.hub.put_checks(
+        &head(3),
+        json!([{"id": 1, "name": "ci", "status": "in_progress", "conclusion": null}]),
+    );
+    let now = jobs::now();
+    // Pass 1 has no `review-settled` status yet (`settled_state == None`), so
+    // `execute::act` reads `statuses` and writes `review-settled = pending`.
+    let pass1_before = c.hub.count(Call::Statuses);
+    let r1 = c.pass(now, false);
+    assert_eq!(r1[0].error, None, "{r1:?}");
+    let pass1_gets = c.hub.count(Call::Statuses) - pass1_before;
+    assert_eq!(flow_status_writes(&c, &head(3)), 1);
+
+    // Pass 2 reuses `Facts::settled_state == Some("pending")` from `ci::checks`
+    // in `execute::act`, saving 1 `Statuses` GET and making 0 `FlowStatus` POSTs.
+    let pass2_before = c.hub.count(Call::Statuses);
+    let r2 = c.pass(now + 1, false);
+    assert_eq!(r2[0].error, None, "{r2:?}");
+    let pass2_gets = c.hub.count(Call::Statuses) - pass2_before;
+    assert_eq!(flow_status_writes(&c, &head(3)), 1);
+    assert_eq!(pass2_gets + 1, pass1_gets);
 }

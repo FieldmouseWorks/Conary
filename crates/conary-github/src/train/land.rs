@@ -55,9 +55,7 @@ pub(super) fn decided_out(
                     .iter()
                     .any(|m| ledger.change(m.change).is_some_and(|c| c.pr == pr))
             });
-        if !landing
-            && held_leave(store, forge, source, config, repo, pr, Left::Unready)? == Leaving::Left
-        {
+        if !landing && held_leave(store, forge, source, config, repo, pr, Left::Unready)?.left() {
             left.push(pr);
         }
     }
@@ -240,10 +238,10 @@ pub(super) fn land_next(
             )? {
                 return Ok(None);
             }
-            mark_if_changed(
-                forge,
-                source,
-                config,
+            // Always write `Mark::Landing` directly: `landing_marked` binds
+            // crash recovery to both `"success"` and the exact candidate id in
+            // the description, and this only runs right before a merge.
+            forge.mark(
                 &full,
                 head.as_str(),
                 Mark::Landing,
@@ -338,7 +336,7 @@ fn unsettled(
     pr: u64,
     stepped: &mut Stepped,
 ) -> Result<(), TrainError> {
-    mark_if_changed(
+    match mark_if_changed(
         forge,
         source,
         config,
@@ -347,7 +345,11 @@ fn unsettled(
         Mark::Waiting,
         UNSETTLED,
         None,
-    )?;
+    ) {
+        Ok(()) => {}
+        Err(TrainError::Api(e)) if e.status_cap() => {}
+        Err(e) => return Err(e),
+    }
     store.reading()?;
     store.record(Body::Leave {
         change,
