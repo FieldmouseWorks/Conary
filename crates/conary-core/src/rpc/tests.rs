@@ -70,6 +70,7 @@ fn ledger_then(
             by: Authority::Status {
                 login: "steward".into(),
             },
+            landed_at: None,
         },
         observe(two, 2, ActorKind::Person, None),
     ]
@@ -343,6 +344,7 @@ fn an_undo_and_what_it_reverts_name_each_other() {
                 by: Authority::Status {
                     login: "steward".into(),
                 },
+                landed_at: None,
             },
         ]
     });

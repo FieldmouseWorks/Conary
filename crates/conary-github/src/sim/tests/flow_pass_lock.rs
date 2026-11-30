@@ -611,6 +611,7 @@ fn a_pass_never_records_outside_where_another_writer_recorded_a_land() {
                         by: conary_core::op::Authority::Status {
                             login: "another-steward[bot]".into(),
                         },
+                        landed_at: None,
                     };
                     other.store.record(body).unwrap();
                     other.publish(hub).unwrap();

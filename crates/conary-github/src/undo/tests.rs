@@ -111,6 +111,7 @@ fn land(store: &mut Store, change: ChangeId, before: &str, after: &str) {
             by: Authority::Status {
                 login: STEWARD.into(),
             },
+            landed_at: None,
         })
         .unwrap();
 }
@@ -580,4 +581,5 @@ fn a_stopped_run_that_merged_after_its_rival_landed_is_trunk_moving_outside() {
 }
 
 mod group;
+mod order;
 mod reason;

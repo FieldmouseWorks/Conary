@@ -111,6 +111,7 @@ fn store(dir: &std::path::Path) -> (Store, ChangeId) {
                 by: Authority::Status {
                     login: "steward".into(),
                 },
+                landed_at: None,
             });
         }
         for body in bodies {

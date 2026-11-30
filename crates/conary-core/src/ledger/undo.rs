@@ -3,13 +3,13 @@
 //! what it reverts and what asked for it, and once it lands they're
 //! reverted, until it's undone in turn.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use serde::Serialize;
 
-use super::{Invalid, Ledger, Status};
-use crate::id::ChangeId;
-use crate::op::{Asked, Body};
+use super::{Change, Invalid, Ledger, Status};
+use crate::id::{ChangeId, CommitId};
+use crate::op::{Asked, Body, Repo};
 
 /// What an undo change reverts, and what asked for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -87,6 +87,188 @@ impl Ledger {
             }
         }
         Ok(())
+    }
+
+    /// Additional rules a new undo op is held to on admission (beyond
+    /// [`Self::check_undo`], which historical signed logs still replay under):
+    /// a time-based or session-based undo may only revert changes that have a
+    /// net effect within what was asked for (not a finished rollback), and
+    /// time-based admission uses trunk-order-bounded landing times.
+    pub(super) fn admit_undo(
+        &self,
+        change: ChangeId,
+        reverts: &[ChangeId],
+        asked: &Asked,
+    ) -> Result<(), Invalid> {
+        let repo = &self.existing(change)?.repo;
+        match asked {
+            Asked::Change => Ok(()),
+            Asked::Actor { session } => {
+                let in_scope = |c: &Change| c.author.session.as_deref() == Some(session.as_str());
+                for &id in reverts {
+                    if !self.net_in_scope(id, &in_scope) {
+                        return Err(Invalid::NotAsked(id));
+                    }
+                }
+                Ok(())
+            }
+            Asked::Since { since } => {
+                let times = self.effective_landing_times(repo);
+                let in_scope = |c: &Change| times.get(&c.id).copied().is_some_and(|t| t > *since);
+                for &id in reverts {
+                    if !self.net_in_scope(id, &in_scope) {
+                        return Err(Invalid::NotAsked(id));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether `id` has a net effect among the landings `in_scope` names,
+    /// taking each original change and its undo chain together.
+    ///
+    /// An original landed change is net-in-scope iff `in_scope` matches it. A
+    /// landed undo `u` is net-in-scope iff `in_scope` matches `u` and at least
+    /// one change it reverts was not net-in-scope: reverting an in-scope change
+    /// cancels it out, while reverting an out-of-scope change (such as a
+    /// pre-cutoff change undone after the cutoff) flips it out of its prior
+    /// state and does have a net effect.
+    pub fn net_in_scope(&self, id: ChangeId, in_scope: &dyn Fn(&Change) -> bool) -> bool {
+        fn eval(
+            ledger: &Ledger,
+            id: ChangeId,
+            in_scope: &dyn Fn(&Change) -> bool,
+            memo: &mut HashMap<ChangeId, bool>,
+        ) -> bool {
+            if let Some(&cached) = memo.get(&id) {
+                return cached;
+            }
+            let Some(c) = ledger.change(id) else {
+                return false;
+            };
+            if c.landing.is_none() || !in_scope(c) {
+                memo.insert(id, false);
+                return false;
+            }
+            let net = match &c.undo {
+                None => true,
+                Some(undo) => undo
+                    .reverts
+                    .iter()
+                    .any(|&r| !eval(ledger, r, in_scope, memo)),
+            };
+            memo.insert(id, net);
+            net
+        }
+        eval(self, id, in_scope, &mut HashMap::new())
+    }
+
+    /// Every landed change in `repo`, grouped into disjoint linear chains
+    /// oldest-first by trunk's `before -> after` commit links (bridging any
+    /// unique `Outside` op that names its `before`). A fork, join or gap
+    /// starts a separate chain.
+    pub fn trunk_chains(&self, repo: &Repo) -> Vec<Vec<ChangeId>> {
+        let landed: Vec<&Change> = self
+            .changes()
+            .filter(|c| &c.repo == repo && c.landing.is_some())
+            .collect();
+        let mut by_before: HashMap<&CommitId, Vec<ChangeId>> = HashMap::new();
+        for c in &landed {
+            let l = c.landing.as_ref().expect("filtered landed");
+            by_before.entry(&l.before).or_default().push(c.id);
+        }
+        let mut outside_next: HashMap<&CommitId, Vec<&CommitId>> = HashMap::new();
+        for o in &self.outside {
+            if &o.repo == repo
+                && let Some(before) = &o.before
+            {
+                let nexts = outside_next.entry(before).or_default();
+                if !nexts.contains(&&o.after) {
+                    nexts.push(&o.after);
+                }
+            }
+        }
+        let next_landing = |start: ChangeId| -> Option<ChangeId> {
+            let mut at = &self.changes[&start].landing.as_ref().expect("landed").after;
+            let mut visited = BTreeSet::from([at]);
+            loop {
+                let lands = by_before.get(at).map_or(&[][..], Vec::as_slice);
+                let outs = outside_next.get(at).map_or(&[][..], Vec::as_slice);
+                match (lands, outs) {
+                    ([next], []) => return (*next != start).then_some(*next),
+                    ([], [next_commit]) => {
+                        if !visited.insert(next_commit) {
+                            return None;
+                        }
+                        at = next_commit;
+                    }
+                    _ => return None,
+                }
+            }
+        };
+        let mut raw_next: HashMap<ChangeId, ChangeId> = HashMap::new();
+        let mut in_degree: HashMap<ChangeId, usize> = HashMap::new();
+        for c in &landed {
+            if let Some(next) = next_landing(c.id) {
+                raw_next.insert(c.id, next);
+                *in_degree.entry(next).or_default() += 1;
+            }
+        }
+        let mut next_of: HashMap<ChangeId, ChangeId> = HashMap::new();
+        let mut has_prev: BTreeSet<ChangeId> = BTreeSet::new();
+        for (from, to) in raw_next {
+            if in_degree.get(&to) == Some(&1) {
+                next_of.insert(from, to);
+                has_prev.insert(to);
+            }
+        }
+        let mut chains = Vec::new();
+        let mut placed = BTreeSet::new();
+        for c in &landed {
+            if has_prev.contains(&c.id) || placed.contains(&c.id) {
+                continue;
+            }
+            let mut chain = Vec::new();
+            let mut cur = Some(c.id);
+            while let Some(id) = cur {
+                if !placed.insert(id) {
+                    break;
+                }
+                chain.push(id);
+                cur = next_of.get(&id).copied();
+            }
+            if !chain.is_empty() {
+                chains.push(chain);
+            }
+        }
+        for c in &landed {
+            if placed.insert(c.id) {
+                chains.push(vec![c.id]);
+            }
+        }
+        chains
+    }
+
+    /// Each landed change's effective landing time in `repo`: its recorded
+    /// merge time when known, or for a historical landing whose `at` is only
+    /// its ingestion timestamp, bounded above by any later landing in the same
+    /// trunk chain.
+    pub fn effective_landing_times(&self, repo: &Repo) -> HashMap<ChangeId, i64> {
+        let mut times = HashMap::new();
+        for chain in self.trunk_chains(repo) {
+            let mut upper: Option<i64> = None;
+            for id in chain.into_iter().rev() {
+                let l = self.changes[&id].landing.as_ref().expect("landed");
+                let t = match l.landed_at {
+                    Some(t) => t,
+                    None => upper.map_or(l.at, |u| l.at.min(u)),
+                };
+                upper = Some(upper.map_or(t, |u| u.min(t)));
+                times.insert(id, t);
+            }
+        }
+        times
     }
 
     /// The undo of `id` that's open or has landed, if any. A change takes

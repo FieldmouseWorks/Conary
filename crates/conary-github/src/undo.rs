@@ -15,7 +15,7 @@
 //! on the undo operation, including when ingestion recovers an interrupted
 //! request. Keep secrets, personal data and prompt text out of reasons.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use conary_core::ledger::{Change, Invalid};
 use conary_core::op::{Asked, Body, Repo};
@@ -382,7 +382,8 @@ pub fn undo(
         .ok_or(UndoError::Unknown(change))?
         .repo
         .clone();
-    let recorded = strays(store, source, config, &repo)? + refresh(store, source, config, change)?;
+    let (stray_ops, merged_at_by_pr) = strays(store, source, config, &repo)?;
+    let recorded = stray_ops + refresh(store, source, config, change)?;
     let ledger = store.ledger();
     let x = ledger.change(change).expect("in the ledger");
     if x.landing.is_none() {
@@ -403,6 +404,7 @@ pub fn undo(
         &[change],
         &Asked::Change,
         &reason,
+        &merged_at_by_pr,
         &mut Vec::new(),
     )?
     .ok_or(UndoError::Nothing(change))?;
@@ -411,8 +413,8 @@ pub fn undo(
 }
 
 /// Opens one PR in each repo that reverts every change `session` landed
-/// there and nothing reverts yet, newest first, and records it as their
-/// undo. Run again, it finds those, and opens one only for what's landed
+/// there with a net effect still on trunk, newest first, and records it as
+/// their undo. Run again, it finds those, and opens one only for what's landed
 /// since or was left out.
 pub fn undo_actor(
     store: &mut Store,
@@ -440,9 +442,7 @@ pub fn undo_actor(
         gone: Vec::new(),
     };
     for repo in repos {
-        match group(store, forge, source, config, &repo, &asked, &reason, &|c| {
-            by(c)
-        }) {
+        match group(store, forge, source, config, &repo, &asked, &reason) {
             Ok(one) => {
                 got.undos.extend(one.undos);
                 got.gone.extend(one.gone);
@@ -457,9 +457,10 @@ pub fn undo_actor(
 }
 
 /// Opens the PR that reverts everything that landed on `repo`'s trunk
-/// after `since` (milliseconds since the Unix epoch) and nothing reverts
-/// yet, newest first, and records it as their undo. Run again, it finds
-/// that, and opens another only for what's landed since or was left out.
+/// after `since` (milliseconds since the Unix epoch, by merge time) with a
+/// net effect since then, newest first in trunk order, and records it as their
+/// undo. Run again, it finds that, and opens another only for what's landed
+/// since or was left out.
 pub fn undo_since(
     store: &mut Store,
     forge: &dyn Reverts,
@@ -474,16 +475,17 @@ pub fn undo_since(
         return Err(UndoError::Unkept(repo.clone()).into());
     }
     let asked = Asked::Since { since };
-    let after = |c: &Change| c.landing.as_ref().is_some_and(|l| l.at > since);
-    let got = group(store, forge, source, config, repo, &asked, &reason, &after)?;
+    let got = group(store, forge, source, config, repo, &asked, &reason)?;
     if got.undos.is_empty() && got.gone.is_empty() {
         return Err(UndoError::NoneLanded(asked).into());
     }
     Ok(got)
 }
 
-/// The undos of `repo`'s landed changes that `asked` names (`pick`): the
-/// ones open already, found, and one opened for those that have none.
+/// The undos of `repo`'s landed changes that `asked` names: the ones open
+/// already, found, and one opened for those that have none, ordered newest
+/// first by trunk's real landing order and taking each original change and its
+/// undo chain together.
 #[allow(clippy::too_many_arguments)]
 fn group(
     store: &mut Store,
@@ -493,25 +495,24 @@ fn group(
     repo: &Repo,
     asked: &Asked,
     reason: &str,
-    pick: &dyn Fn(&Change) -> bool,
 ) -> Result<Undid, Stopped> {
-    let picked = |store: &Store| -> Vec<ChangeId> {
-        let mut picked: Vec<&Change> = store
-            .ledger()
-            .changes()
-            .filter(|c| &c.repo == repo && c.landing.is_some() && c.reverted_by.is_none())
-            .filter(|c| pick(c))
-            .collect();
-        picked.sort_by_key(|c| std::cmp::Reverse((c.landing.as_ref().map(|l| l.at), c.pr)));
-        picked.into_iter().map(|c| c.id).collect()
-    };
-    let mut recorded = strays(store, source, config, repo)?;
-    for id in picked(store) {
-        recorded += refresh(store, source, config, id)?;
+    let (mut recorded, merged_at_by_pr) = strays(store, source, config, repo)?;
+    let initial_times = order::landing_times(store.ledger(), repo, &merged_at_by_pr);
+    let (roots, unlanded_undos) =
+        order::refresh_targets(store.ledger(), repo, asked, &initial_times);
+    let mut seen = BTreeSet::new();
+    for (id, pr) in unlanded_undos {
+        recorded += ingest::pull(store, source, config, repo, pr)?.recorded;
+        recorded += refresh_tree(store, source, config, repo, id, &mut seen)?;
     }
+    for id in roots {
+        recorded += refresh_tree(store, source, config, repo, id, &mut seen)?;
+    }
+    let times = order::landing_times(store.ledger(), repo, &merged_at_by_pr);
+    let picked = order::select_newest_first(store.ledger(), source, repo, asked, &times)?;
     let mut got: Vec<Undone> = Vec::new();
     let mut todo = Vec::new();
-    for id in picked(store) {
+    for id in picked {
         match found(store.ledger(), id, 0) {
             Ok(Some(f)) => {
                 if !got.iter().any(|g| g.change == f.change) {
@@ -527,7 +528,16 @@ fn group(
     let mut gone = Vec::new();
     if !todo.is_empty() {
         match open(
-            store, forge, source, config, repo, &todo, asked, reason, &mut gone,
+            store,
+            forge,
+            source,
+            config,
+            repo,
+            &todo,
+            asked,
+            reason,
+            &merged_at_by_pr,
+            &mut gone,
         ) {
             Ok(Some(opened)) => got.push(opened),
             Ok(None) => {}
@@ -592,6 +602,7 @@ fn open(
     changes: &[ChangeId],
     asked: &Asked,
     reason: &str,
+    merged_at_by_pr: &HashMap<u64, i64>,
     gone: &mut Vec<ChangeId>,
 ) -> Result<Option<Undone>, Stopped> {
     let from = gone.len();
@@ -658,7 +669,16 @@ fn open(
         forge.delete_branch(&full, &branch)?;
         gone.extend(reverts);
         return open(
-            store, forge, source, config, repo, &left, asked, reason, gone,
+            store,
+            forge,
+            source,
+            config,
+            repo,
+            &left,
+            asked,
+            reason,
+            merged_at_by_pr,
+            gone,
         );
     }
     let x: Vec<&Change> = reverts
@@ -691,8 +711,8 @@ fn open(
         &marker,
     );
     let pr = forge.open_pull(&full, &branch, &trunk_name, &title, &body)?;
-    let (undo, recorded) =
-        record(store, source, config, repo, pr, &marker).map_err(|error| Stopped {
+    let (undo, recorded) = record(store, source, config, repo, pr, &marker, merged_at_by_pr)
+        .map_err(|error| Stopped {
             unrecorded: Some(Unrecorded {
                 repo: repo.clone(),
                 pr,
@@ -774,10 +794,20 @@ fn refresh(
         .ok_or(UndoError::Unknown(change))?
         .repo
         .clone();
+    refresh_tree(store, source, config, &repo, change, &mut BTreeSet::new())
+}
+
+fn refresh_tree(
+    store: &mut Store,
+    source: &dyn Source,
+    config: &Config,
+    repo: &Repo,
+    change: ChangeId,
+    seen: &mut BTreeSet<ChangeId>,
+) -> Result<usize, UndoError> {
     let mut recorded = 0;
     let mut todo = vec![change];
     // The ledger refuses a cycle of undos, so this is a tree.
-    let mut seen = BTreeSet::new();
     while let Some(id) = todo.pop() {
         if !seen.insert(id) {
             continue;
@@ -791,7 +821,7 @@ fn refresh(
             .map(|u| ledger.change(*u).expect("in the ledger").pr)
             .collect();
         for pr in held {
-            recorded += ingest::pull(store, source, config, &repo, pr)?.recorded;
+            recorded += ingest::pull(store, source, config, repo, pr)?.recorded;
         }
         todo.extend(
             store
@@ -809,15 +839,25 @@ fn refresh(
 /// `repo`: each PR from one of the repo's own undo branches the ledger
 /// doesn't hold as an undo yet, open, closed or merged, its branch there
 /// still or not. A group's PR is on its newest change's branch, so this is
-/// how each of the others it reverts finds it. Ops written.
+/// how each of the others it reverts finds it. Also returns GitHub's parsed
+/// merge times (`pr -> ms`) from the same PR list so historical landings
+/// without a recorded merge time don't cost extra API calls.
 fn strays(
     store: &mut Store,
     source: &dyn Source,
     config: &Config,
     repo: &Repo,
-) -> Result<usize, UndoError> {
+) -> Result<(usize, HashMap<u64, i64>), UndoError> {
     let mut recorded = 0;
+    let mut merged_at_by_pr = HashMap::new();
     for pr in source.pulls(&repo.to_string(), Pulls::All)? {
+        if let Some(at) = pr
+            .merged_at
+            .as_deref()
+            .and_then(|at| ingest::parse_merge_time(at).ok())
+        {
+            merged_at_by_pr.insert(pr.number, at);
+        }
         let held = store
             .ledger()
             .by_pr(repo, pr.number)
@@ -827,7 +867,7 @@ fn strays(
         }
         recorded += ingest::pull(store, source, config, repo, pr.number)?.recorded;
     }
-    Ok(recorded)
+    Ok((recorded, merged_at_by_pr))
 }
 
 /// Ingests the undo's PR, whose marker says what it reverts, and makes
@@ -839,9 +879,15 @@ fn record(
     repo: &Repo,
     pr: u64,
     marker: &Marker,
+    merged_at_by_pr: &HashMap<u64, i64>,
 ) -> Result<(ChangeId, usize), UndoError> {
+    let mut recorded = if matches!(marker.asked, Asked::Since { .. }) {
+        order::record_legacy_times(store, repo, &marker.reverts, merged_at_by_pr)?
+    } else {
+        0
+    };
     let got = ingest::pull(store, source, config, repo, pr)?;
-    let mut recorded = got.recorded;
+    recorded += got.recorded;
     match store.record(Body::Undo {
         change: got.change,
         reverts: marker.reverts.clone(),
@@ -920,6 +966,8 @@ fn body(
     }
     format!("{}\n\n{body}\n\n{}", marker.reason, marker.line())
 }
+
+pub(crate) mod order;
 
 #[cfg(test)]
 mod tests;
