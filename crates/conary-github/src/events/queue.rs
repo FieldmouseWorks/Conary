@@ -8,7 +8,7 @@ use crate::flow::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -36,6 +36,12 @@ struct State {
     // pass also asks the anchor's repository.
     #[serde(default)]
     limited: Option<u64>,
+    // Last machine pause acted on by a take, so a newly written machine pause
+    // promotes every vacating (or running) repo once to drain it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    machine_pause: Option<crate::flow::Pause>,
+    #[serde(skip)]
+    revision: u64,
 }
 /// What the machine's pause lets start, read from the flow's data
 /// directory at each look at the mailbox.
@@ -98,6 +104,12 @@ impl State {
             .cloned()
             .collect()
     }
+    /// Every repo the mailbox knows of, including any with an active pass.
+    fn all_repos(&self) -> BTreeSet<String> {
+        let mut repos = self.repos();
+        repos.extend(self.running.iter().cloned());
+        repos
+    }
     /// Whether a pending repo may start now: not held, and no pass of it
     /// running.
     fn may_start(&self, repo: &str, held: &Held<'_>) -> bool {
@@ -131,13 +143,24 @@ fn backoff(now: u64, attempts: u32) -> u64 {
     now.saturating_add(60 * (1u64 << attempts.min(6)))
 }
 
-pub struct Queue {
+enum MachinePause {
+    None,
+    Active(crate::flow::Pause),
+    Unreadable,
+}
+
+struct Shared {
     state: Mutex<State>,
     changed: Condvar,
+}
+
+pub struct Queue {
+    shared: Arc<Shared>,
     path: PathBuf,
     /// The flow's data directory, the passes' root, where the machine's
     /// pause is.
     data: PathBuf,
+    _pause_watch: Option<conary_core::watch::FileWatch>,
     _lock: persist::LocalLock,
 }
 impl Queue {
@@ -157,11 +180,34 @@ impl Queue {
         let running = std::mem::take(&mut state.running);
         state.pending.extend(running);
         persist::save(&path, &state)?;
-        Ok(Self {
+        let shared = Arc::new(Shared {
             state: Mutex::new(state),
             changed: Condvar::new(),
+        });
+        let watcher_shared = Arc::clone(&shared);
+        let pause_watch = match conary_core::watch::FileWatch::watch_nested(
+            data,
+            "flow",
+            "machine.pause",
+            move || {
+                let _state = watcher_shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                watcher_shared.changed.notify_all();
+            },
+        ) {
+            Ok(watch) => Some(watch),
+            Err(e) => {
+                eprintln!("conaryd: can't watch for the machine's pause: {e}");
+                None
+            }
+        };
+        Ok(Self {
+            shared,
             path,
             data: data.to_owned(),
+            _pause_watch: pause_watch,
             _lock: lock,
         })
     }
@@ -175,39 +221,40 @@ impl Queue {
     /// [`Self::change`], unless `f` refuses: then nothing is saved or
     /// changed.
     fn try_change<T>(&self, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.shared.state.lock().unwrap();
         let mut next = state.clone();
         let result = f(&mut next)?;
+        next.revision = state.revision.wrapping_add(1);
         persist::save(&self.path, &next)?;
         *state = next;
-        self.changed.notify_all();
+        self.shared.changed.notify_all();
         Ok(result)
     }
     /// What the machine's pause lets start now, of `repos`: read afresh,
     /// under the state's lock, so a kick that comes with a resume can't
     /// slip between this read and the sleep it would wake.
-    fn gate(&self, repos: BTreeSet<String>) -> Gate {
+    fn inspect_gate(&self, repos: BTreeSet<String>) -> (MachinePause, Gate) {
         match crate::flow::pause::read_machine(&self.data) {
-            Ok(None) => Gate::Open,
-            Ok(Some(_)) => {
+            Ok(None) => (MachinePause::None, Gate::Open),
+            Ok(Some(pause)) => {
                 let now = crate::flow::jobs::now();
-                Gate::Vacating(
-                    repos
-                        .into_iter()
-                        .filter(|repo| {
-                            // Under the state's lock: a panic reading its
-                            // records would poison it, so it's work to take
-                            // off, for its pass to meet.
-                            std::panic::catch_unwind(|| {
-                                repo.parse::<conary_core::op::Repo>()
-                                    .map_or(true, |parsed| {
-                                        crate::flow::pause::vacating(&self.data, &parsed, now)
-                                    })
-                            })
-                            .unwrap_or(true)
+                let data = &self.data;
+                let vacating = repos
+                    .into_iter()
+                    .filter(|repo| {
+                        // Under the state's lock: a panic reading its
+                        // records would poison it, so it's work to take
+                        // off, for its pass to meet.
+                        std::panic::catch_unwind(|| {
+                            repo.parse::<conary_core::op::Repo>()
+                                .map_or(true, |parsed| {
+                                    crate::flow::pause::vacating(data, &parsed, now)
+                                })
                         })
-                        .collect(),
-                )
+                        .unwrap_or(true)
+                    })
+                    .collect();
+                (MachinePause::Active(pause), Gate::Vacating(vacating))
             }
             Err(_) => {
                 // Not its text: no pass starts until it reads. Under the
@@ -216,7 +263,7 @@ impl Queue {
                     &mut std::io::stderr(),
                     b"conaryd: the machine's pause doesn't read; no flow pass starts until it does\n",
                 );
-                Gate::Vacating(BTreeSet::new())
+                (MachinePause::Unreadable, Gate::Vacating(BTreeSet::new()))
             }
         }
     }
@@ -255,7 +302,21 @@ impl Queue {
     /// status events, bookings and recovery, as a held repo does.
     pub fn take(&self, now: u64) -> Result<Option<Work>> {
         self.change(|s| {
-            let gate = self.gate(s.repos());
+            let (pause, gate) = self.inspect_gate(s.all_repos());
+            match pause {
+                MachinePause::None => s.machine_pause = None,
+                MachinePause::Active(p) => {
+                    if s.machine_pause.as_ref() != Some(&p) {
+                        s.machine_pause = Some(p);
+                        for repo in s.all_repos() {
+                            if !gate.holds(&repo) || s.running.contains(&repo) {
+                                s.pending.insert(repo);
+                            }
+                        }
+                    }
+                }
+                MachinePause::Unreadable => {}
+            }
             let held = s.held(now, &gate);
             for (repo, ids) in std::mem::take(&mut s.status_events) {
                 if s.running.contains(&repo) {
@@ -346,7 +407,8 @@ impl Queue {
     /// Until when GitHub's rate limit holds every repository, if it does
     /// at `now`.
     pub fn limited(&self, now: u64) -> Option<u64> {
-        self.state
+        self.shared
+            .state
             .lock()
             .unwrap()
             .limited
@@ -354,7 +416,13 @@ impl Queue {
     }
     /// A repo's booked recovery, if its last pass failed.
     pub fn recovery(&self, repo: &str) -> Option<Recovery> {
-        self.state.lock().unwrap().recovery.get(repo).copied()
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .recovery
+            .get(repo)
+            .copied()
     }
     /// Dispatch one mailbox entry through the supplied shared pass entry.
     /// A failed pass books its repo's recovery; only the mailbox's own
@@ -440,8 +508,8 @@ impl Queue {
                         *broken.lock().unwrap() = Some(e);
                         // Under the state's lock, so the sleeper either
                         // sees it or is already waiting to be woken.
-                        let _state = self.state.lock().unwrap();
-                        self.changed.notify_all();
+                        let _state = self.shared.state.lock().unwrap();
+                        self.shared.changed.notify_all();
                     }
                 });
             }
@@ -454,52 +522,70 @@ impl Queue {
     /// [`Self::wait`], or not at all once `stop` says so. `stop` is asked
     /// under the state's lock.
     fn sleep(&self, stop: impl Fn() -> bool) {
-        let state = self.state.lock().unwrap();
-        if stop() {
-            return;
-        }
-        let gate = self.gate(state.repos());
-        let now = crate::flow::jobs::now();
-        let held = state.held(now, &gate);
-        // A running repo's kicks, status events, bookings and recovery wake
-        // nothing before its pass ends, which wakes the sleeper itself.
-        if state.pending.iter().any(|r| state.may_start(r, &held))
-            || state
-                .status_events
-                .keys()
-                .any(|r| !state.running.contains(r))
-        {
-            return;
-        }
-        // A held repo's own bookings wake nothing before its recovery does,
-        // a repo the machine's pause holds wakes nothing at all, and nothing
-        // wakes before GitHub's rate limit lets go of them all.
-        let limited = state.limited.filter(|until| *until > now);
-        let soonest = state
-            .waits
-            .iter()
-            .filter(|(repo, _)| state.may_start(repo, &held))
-            .flat_map(|(_, w)| w.values().copied())
-            .chain(
-                state
-                    .recovery
-                    .iter()
-                    .filter(|(repo, _)| !state.running.contains(*repo) && !gate.holds(repo))
-                    .map(|(_, r)| r.at),
-            )
-            .chain(limited)
-            .min()
-            .map(|at| limited.map_or(at, |until| at.max(until)));
-        match soonest {
-            Some(at) => {
-                drop(
-                    self.changed
-                        .wait_timeout(state, Duration::from_secs(at.saturating_sub(now)))
-                        .unwrap(),
-                );
+        let mut state = self.shared.state.lock().unwrap();
+        let initial_revision = state.revision;
+        loop {
+            if stop() || state.revision != initial_revision {
+                return;
             }
-            None => {
-                drop(self.changed.wait(state).unwrap());
+            let all = state.all_repos();
+            let (pause, gate) = self.inspect_gate(all.clone());
+            let new_pause_needs_pass = matches!(
+                pause,
+                MachinePause::Active(ref p) if state.machine_pause.as_ref() != Some(p)
+            ) && all
+                .iter()
+                .any(|r| !gate.holds(r) || state.running.contains(r));
+            if new_pause_needs_pass {
+                return;
+            }
+            let now = crate::flow::jobs::now();
+            let held = state.held(now, &gate);
+            // A running repo's kicks, status events, bookings and recovery wake
+            // nothing before its pass ends, which wakes the sleeper itself.
+            if state.pending.iter().any(|r| state.may_start(r, &held))
+                || state
+                    .status_events
+                    .keys()
+                    .any(|r| !state.running.contains(r))
+            {
+                return;
+            }
+            // A held repo's own bookings wake nothing before its recovery does,
+            // a repo the machine's pause holds wakes nothing at all, and nothing
+            // wakes before GitHub's rate limit lets go of them all.
+            let limited = state.limited.filter(|until| *until > now);
+            let soonest = state
+                .waits
+                .iter()
+                .filter(|(repo, _)| state.may_start(repo, &held))
+                .flat_map(|(_, w)| w.values().copied())
+                .chain(
+                    state
+                        .recovery
+                        .iter()
+                        .filter(|(repo, _)| !state.running.contains(*repo) && !gate.holds(repo))
+                        .map(|(_, r)| r.at),
+                )
+                .chain(limited)
+                .min()
+                .map(|at| limited.map_or(at, |until| at.max(until)));
+            match soonest {
+                Some(at) if at <= now => return,
+                Some(at) => {
+                    let (next, waited) = self
+                        .shared
+                        .changed
+                        .wait_timeout(state, Duration::from_secs(at.saturating_sub(now)))
+                        .unwrap();
+                    state = next;
+                    if waited.timed_out() {
+                        return;
+                    }
+                }
+                None => {
+                    state = self.shared.changed.wait(state).unwrap();
+                }
             }
         }
     }

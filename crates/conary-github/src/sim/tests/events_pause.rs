@@ -180,3 +180,147 @@ fn ending_a_pass_that_isnt_running_is_an_error_not_a_panic() {
     kick(&queue, "o/r");
     assert_eq!(queue.take(10).unwrap().unwrap().repo, "o/r");
 }
+
+/// Writing the machine pause wakes a sleeper waiting on a future booking so a
+/// vacating repository drains promptly; once nothing vacates (or another future
+/// wait is booked), the paused sleeper does not spin.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_machine_pause_wakes_a_sleeping_worker_to_vacate_without_spinning() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let queue = Arc::new(Queue::open(&root).unwrap());
+    let now = crate::flow::jobs::now();
+    kick(&queue, "o/worker");
+    let work = queue.take(now).unwrap().unwrap();
+    queue.finish(&work, &[booked(now + 3600)], now).unwrap();
+    granted(&root, "o/worker");
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    let waiter = {
+        let queue = Arc::clone(&queue);
+        let wakes = Arc::clone(&wakes);
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let now = crate::flow::jobs::now();
+                if let Some(work) = queue.take(now).unwrap() {
+                    let _ = tx.send(work);
+                    return;
+                }
+                queue.wait();
+                wakes.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    };
+
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(wakes.load(Ordering::Relaxed), 0);
+    let paused_at = Instant::now();
+    pause(&root);
+    let woken = match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(work) => {
+            waiter.join().unwrap();
+            work
+        }
+        Err(_) => {
+            stop.store(true, Ordering::Relaxed);
+            kick(&queue, "o/worker");
+            waiter.join().unwrap();
+            panic!("machine pause did not wake sleeping worker");
+        }
+    };
+    assert_eq!(woken.repo, "o/worker");
+    assert!(
+        paused_at.elapsed() < Duration::from_secs(3),
+        "wake took {:?}",
+        paused_at.elapsed()
+    );
+
+    // Finishing while still vacating (booked for later) does not spin.
+    let now = crate::flow::jobs::now();
+    queue.finish(&woken, &[booked(now + 3600)], now).unwrap();
+    assert_eq!(queue.take(crate::flow::jobs::now()).unwrap(), None);
+
+    let vacating_wakes = Arc::new(AtomicUsize::new(0));
+    let vacating_stop = Arc::new(AtomicBool::new(false));
+    let vacating_sleeper = {
+        let queue = Arc::clone(&queue);
+        let vacating_wakes = Arc::clone(&vacating_wakes);
+        let vacating_stop = Arc::clone(&vacating_stop);
+        thread::spawn(move || {
+            while !vacating_stop.load(Ordering::Relaxed)
+                && queue.take(crate::flow::jobs::now()).unwrap().is_none()
+            {
+                queue.wait();
+                vacating_wakes.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    };
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        vacating_wakes.load(Ordering::Relaxed),
+        0,
+        "paused vacating queue spun while booked for later"
+    );
+    vacating_stop.store(true, Ordering::Relaxed);
+    kick(&queue, "o/unblock");
+    vacating_sleeper.join().unwrap();
+    let unblock = queue.take(crate::flow::jobs::now()).unwrap();
+    assert_eq!(unblock, None);
+
+    // Once nothing vacates, the paused queue stays asleep until resumed.
+    Data::open(&root, &"o/worker".parse().unwrap())
+        .unwrap()
+        .save(3, &Record::default())
+        .unwrap();
+    kick(&queue, "o/worker");
+
+    let idle_wakes = Arc::new(AtomicUsize::new(0));
+    let idle_stop = Arc::new(AtomicBool::new(false));
+    let (idle_tx, idle_rx) = mpsc::channel();
+    let idle = {
+        let queue = Arc::clone(&queue);
+        let idle_wakes = Arc::clone(&idle_wakes);
+        let idle_stop = Arc::clone(&idle_stop);
+        thread::spawn(move || {
+            while !idle_stop.load(Ordering::Relaxed) {
+                if let Some(work) = queue.take(crate::flow::jobs::now()).unwrap() {
+                    let _ = idle_tx.send(work);
+                    return;
+                }
+                queue.wait();
+                idle_wakes.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    };
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        idle_wakes.load(Ordering::Relaxed),
+        0,
+        "paused drained queue spun"
+    );
+
+    crate::flow::pause::resume_machine(&root).unwrap();
+    let resumed = match idle_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(work) => {
+            idle.join().unwrap();
+            work
+        }
+        Err(_) => {
+            idle_stop.store(true, Ordering::Relaxed);
+            kick(&queue, "o/worker");
+            idle.join().unwrap();
+            panic!("resume_machine did not wake sleeping queue");
+        }
+    };
+    assert!(
+        resumed.repo == "o/worker" || resumed.repo == "o/unblock",
+        "{resumed:?}"
+    );
+}

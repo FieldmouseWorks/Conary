@@ -115,9 +115,9 @@ pub fn resume(root: &Path, repo: &Repo) -> Result<()> {
     remove(&path(root, repo))
 }
 
-/// Lift the machine's pause, if it has one. A paused machine's conaryd
-/// started no pass and booked nothing, so nothing wakes at this: the next
-/// kick, delivery or restart does, and each repository's pass then carries
+/// Lift the machine's pause, if it has one. Writing or removing the
+/// machine's pause wakes a sleeping `conaryd` so any vacating (or resumed)
+/// repository's pass starts promptly, and each repository's pass carries
 /// on from its PRs' saved state.
 pub fn resume_machine(root: &Path) -> Result<()> {
     remove(&machine_path(root))
