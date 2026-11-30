@@ -4,6 +4,10 @@
 //! repository's lock.
 use std::process::{Command, Output};
 
+#[allow(dead_code)]
+#[path = "support/github.rs"]
+mod hub;
+
 fn cn(data: &std::path::Path, args: &[&str]) -> Output {
     let output = Command::new(env!("CARGO_BIN_EXE_cn"))
         .arg("flow")
@@ -139,4 +143,65 @@ fn a_drop_and_an_undo_are_refused_while_paused() {
     std::fs::write(data.path().join("flow/machine.pause"), b"{").unwrap();
     let unreadable = refused(data.path(), &["train", "drop", "o/other", &candidate]);
     assert!(!unreadable.contains("ledger"), "{unreadable}");
+}
+
+/// `cn undo --actor` checks the repositories that hold the session's changes
+/// once the ledger is open and refuses when any of them is paused, without
+/// touching GitHub for that repository.
+#[test]
+fn an_actor_undo_is_refused_when_its_repo_is_paused() {
+    use conary_core::op::{Actor, ActorKind, Body, Repo};
+    use conary_core::{ChangeId, log};
+    use conary_github::{Api, Tokens, anchor};
+
+    let url = hub::github(&[("o/r", hub::Pulls::Unavailable)]);
+    let ledger = hub::ledger(&url);
+    let key = log::load_signing_key(&log::key_path(ledger.path())).unwrap();
+    let api = Api::new(&url, Tokens::given("a token"));
+    let mut anchored = anchor::open(ledger.path(), key, &api, hub::ANCHOR).unwrap();
+    anchored
+        .store
+        .record(Body::Observe {
+            change: ChangeId::new().unwrap(),
+            repo: "o/r".parse::<Repo>().unwrap(),
+            pr: 3,
+            author: Actor {
+                kind: ActorKind::Agent,
+                login: "agent".into(),
+                session: Some("s".into()),
+            },
+        })
+        .unwrap();
+    anchored.publish(&api).unwrap();
+    drop(anchored);
+
+    let data = tempfile::tempdir().unwrap();
+    cn(data.path(), &["pause", "o/r", "--reason", "its own"]);
+    let data_arg = data.path().to_str().unwrap();
+
+    let paused = hub::cn(
+        ledger.path(),
+        &url,
+        &[
+            "undo", "--reason", "red", "--actor", "s", "--data", data_arg,
+        ],
+    );
+    assert!(!paused.status.success());
+    let stderr = String::from_utf8_lossy(&paused.stderr);
+    assert!(
+        stderr.contains("the machine or the repository was paused before this effect"),
+        "{stderr}"
+    );
+
+    cn(data.path(), &["resume", "o/r"]);
+    let unpaused = hub::cn(
+        ledger.path(),
+        &url,
+        &[
+            "undo", "--reason", "red", "--actor", "s", "--data", data_arg,
+        ],
+    );
+    assert!(!unpaused.status.success());
+    let stderr = String::from_utf8_lossy(&unpaused.stderr);
+    assert!(!stderr.contains("paused"), "{stderr}");
 }

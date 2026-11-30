@@ -174,6 +174,8 @@ pub enum UndoError {
     /// The ledger holds no change of the repo, so nothing there is its to
     /// undo.
     Unkept(Repo),
+    /// Refused before opening or moving a revert PR (e.g. a flow pause).
+    Refused(String),
 }
 
 impl UndoError {
@@ -219,6 +221,7 @@ impl std::fmt::Display for UndoError {
                 "#{pr}, from {branch}, has no undo marker in its body: put it back or close #{pr}"
             ),
             Self::Unkept(repo) => write!(f, "the ledger keeps no change of {repo}"),
+            Self::Refused(reason) => f.write_str(reason),
         }
     }
 }
@@ -422,6 +425,22 @@ pub fn undo_actor(
     session: &str,
     reason: &str,
 ) -> Result<Undid, Stopped> {
+    undo_actor_if(store, forge, source, config, session, reason, |_| {
+        Ok::<_, std::convert::Infallible>(())
+    })
+}
+
+/// Like [`undo_actor`], rechecking `check` for each repository right before
+/// opening or updating its undo PR.
+pub fn undo_actor_if<E: std::fmt::Display>(
+    store: &mut Store,
+    forge: &dyn Reverts,
+    source: &dyn Source,
+    config: &Config,
+    session: &str,
+    reason: &str,
+    mut check: impl FnMut(&Repo) -> Result<(), E>,
+) -> Result<Undid, Stopped> {
     let reason = conary_core::op::undo_reason(reason).map_err(|_| UndoError::Reason)?;
     let asked = Asked::Actor {
         session: session.to_owned(),
@@ -440,6 +459,9 @@ pub fn undo_actor(
         gone: Vec::new(),
     };
     for repo in repos {
+        if let Err(e) = check(&repo) {
+            return Err(Stopped::from(UndoError::Refused(e.to_string())).after(got.undos, got.gone));
+        }
         match group(store, forge, source, config, &repo, &asked, &reason, &|c| {
             by(c)
         }) {

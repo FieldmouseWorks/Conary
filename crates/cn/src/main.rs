@@ -18,7 +18,7 @@ use conary_core::{reader, rpc};
 use conary_github::anchor::{self, Anchored};
 use conary_github::class;
 use conary_github::flow::pause;
-use conary_github::undo::{self, How, Stopped, Undid, Undone, Unrecorded};
+use conary_github::undo::{self, How, Stopped, Undid, UndoError, Undone, Unrecorded};
 use conary_github::{Api, Config, Etags, Ingested, Tokens, ingest, notes};
 
 mod attest;
@@ -552,12 +552,36 @@ fn run(cli: &Cli) -> Result<()> {
                     })
                 }
                 (_, Some(session), _) => {
-                    undo::undo_actor(&mut a.store, &api, &api, &config, session, reason)
+                    let mut repos: Vec<Repo> = a
+                        .store
+                        .ledger()
+                        .changes()
+                        .filter(|c| c.author.session.as_deref() == Some(session.as_str()))
+                        .map(|c| c.repo.clone())
+                        .collect();
+                    repos.sort();
+                    repos.dedup();
+                    pause::refuse(data, &repos).map_err(own)?;
+                    undo::undo_actor_if(&mut a.store, &api, &api, &config, session, reason, |r| {
+                        pause::refuse(data, std::slice::from_ref(r))
+                    })
                 }
                 (_, _, Some((since, repo))) => {
+                    pause::refuse(data, std::slice::from_ref(repo)).map_err(own)?;
                     undo::undo_since(&mut a.store, &api, &api, &config, repo, since, reason)
                 }
                 _ => unreachable!("clap asks for one of them"),
+            };
+            let got = match got {
+                Err(stopped)
+                    if matches!(&*stopped.error, UndoError::Refused(_))
+                        && stopped.done.undos.is_empty()
+                        && stopped.done.gone.is_empty()
+                        && stopped.unrecorded.is_none() =>
+                {
+                    return Err(stopped.into());
+                }
+                other => other,
             };
             // What it opened is told first, the undos a run that stopped
             // had by then included: they're PRs on GitHub, whatever stops
