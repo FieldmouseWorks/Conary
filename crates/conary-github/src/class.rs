@@ -1,5 +1,5 @@
-//! A change's class, and the evidence it needs (`docs/DESIGN.md` section
-//! 4.4): what the machine's policy says of the files a PR's revision
+//! A change's class, and the evidence it needs (burrow's `docs/CANON.md`):
+//! what the machine's policy says of the files a PR's revision
 //! touches, recorded in the ledger as a `classify` op.
 
 use std::path::Path;

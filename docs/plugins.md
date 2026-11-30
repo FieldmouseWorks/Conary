@@ -83,7 +83,7 @@ PR the work is for: the fix pushes to its branch, and the judge seals its
 verdict to it. A proof's `head` is the commit whose tree is `tree`: the
 commit a proof producer signs and posts its check run on. It signs the
 result it posts, a failure as a pass, in the run's output
-([service-attestation.md](service-attestation.md)): the flow reads a
+([service producer attestations](ci-attestation.md#service-producer-attestations)): the flow reads a
 proof's state only from a run whose statement holds, so an unsigned run of
 a proof's name, a failed one included, is no result of the proof, and the
 flow runs it.

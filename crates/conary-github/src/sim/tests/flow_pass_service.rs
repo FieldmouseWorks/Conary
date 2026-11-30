@@ -1,4 +1,4 @@
-//! Service-key producer evidence (`docs/service-attestation.md`) through the
+//! Service-key producer evidence (`docs/ci-attestation.md`, service producer attestations) through the
 //! real pass: a proof and a negative a trusted service signed grant
 //! permission beside the CI gate's attestation, and nothing altered,
 //! unknown or author-controlled does.

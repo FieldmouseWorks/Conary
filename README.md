@@ -49,23 +49,19 @@ that can't be built on git, with the case written down. Nor does it run
 builds or tests: CI and other runners produce evidence, and Conary records
 it.
 
-The full design, including what's parked and why, is
-[docs/DESIGN.md](docs/DESIGN.md).
+The design, the platform it runs in and what's parked and why live in
+[the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md).
 
 ## Where it stands
 
-Early. It runs on one machine, remi, over one owner's repositories, alongside
-[burrow's steward](https://github.com/FieldmouseWorks/burrow/blob/main/docs/repo-baseline.md#the-pr-flow-the-steward),
-the service that gets PRs reviewed and merges them there today. Conary takes the
-steward's jobs over one at a time. So far it records every PR in those
-repositories, runs their merge trains, decides each change's class (which
-ones need a review round, and which a person) and opens undos. On remi it
-also works out its own landing decision for each PR after every steward pass
-and logs where the two disagree, acting on none of it; the steward still asks
-for the reviews and says when a PR is settled.
+Early. `conaryd` lands the repositories its machine configures: it records
+every PR, decides each change's class (which ones need a review round, and
+which a person), asks for reviews, runs proofs and the merge train, lands
+what the evidence allows, and opens undos. `cn flow pause OWNER/REPO --reason
+TEXT` stops a repository's landing at once, with no conaryd, GitHub or
+deploy needed, and `cn flow resume` carries on from each PR's saved state.
 
-Where it's going, what's done and what's next are in the
-[roadmap](docs/DESIGN.md#12-roadmap).
+Where it's going, what's done and what's next are in the Canon's roadmap.
 
 ## Trying it
 
@@ -77,8 +73,7 @@ full clone and cargo:
 
 `cn why` fetches the notes from `origin` and names the PR that last touched
 that line, what it was for, who made it and what it landed on. After that,
-`git log --notes=conary` shows every landed commit's note
-([notes](docs/notes.md)).
+`git log --notes=conary` shows every landed commit's note.
 
 ## Using it
 
@@ -90,39 +85,39 @@ writes it): `cn init` sets it up once, and every write moves it on, so a log
 that loses ops is refused. It prints JSON; add `--human` for people.
 
     cn init
-    cn backfill FieldmouseWorks/burrow --reviewer <steward-app>[bot] \
+    cn backfill FieldmouseWorks/burrow --reviewer <landing-app>[bot] \
       --review-author chatgpt-codex-connector[bot]
-    cn ingest FieldmouseWorks/burrow 61 --reviewer <steward-app>[bot] \
+    cn ingest FieldmouseWorks/burrow 61 --reviewer <landing-app>[bot] \
       --review-author chatgpt-codex-connector[bot]
-    cn sync FieldmouseWorks/burrow FieldmouseWorks/remi --reviewer <steward-app>[bot] \
+    cn sync FieldmouseWorks/burrow owner/repo --reviewer <landing-app>[bot] \
       --review-author chatgpt-codex-connector[bot]    # a line per repository; `cn sync --help`
     cn log --human
-    cn why -C ~/src/burrow modules/claude.nix:40 --human
+    cn why -C ~/src/burrow flake.nix:1 --human
     cn at 1762300800000 log --human    # as the ledger stood then (ms since the epoch)
     cn verify    # the log against the anchor on GitHub, all of its history
 
 Each write also brings the repository's notes up to date, and `cn why` in a
-clone with no ledger beside it answers from them ([notes](docs/notes.md)).
+clone with no ledger beside it answers from them.
 
 `cn class` says what a PR's class is at a head, and whether it's
 documentation only, so needs green CI and no review round
-([class](docs/DESIGN.md#44-class)). The policy is a JSON file
+([class](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)). The policy is a JSON file
 (`CONARY_POLICY`) the machine gives it. The PR's labels can only raise
 it: `r2` makes it R2, and `review` asks for a review round, and a raise
 stays once it's recorded. The class is recorded once per revision,
 policy and labels, so asking again costs no more than reading the PR.
 
-    cn class FieldmouseWorks/remi 174 --head <sha> --human
+    cn class owner/repo 174 --head <sha> --human
 
 `cn policy FILE` checks a policy file the way `cn class` reads it, refusing
 a key it doesn't know, so a machine that checks its file when it builds it
 can't pair a newer policy with an older cn.
 
 `cn train` runs a repository's train ([the
-train](docs/DESIGN.md#47-the-train)) for the steward, as its App: `join` puts
+train](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)) for the landing flow, as its App: `join` puts
 a settled PR in at its head, classed by the same policy (an R2 one rides
 alone), once `--raised` names every raise label (`cn class`'s `raised`) it
-has, the ones the steward settled it with, and `step`, on each of the repository's events,
+has, the ones the flow settled it with, and `step`, on each of the repository's events,
 builds the next candidate, reads its gate, and lands a green one's PRs in
 order. `--require` names the checks the gate waits for even before they
 report, and a step needs one: jobs of a shared CI, such as burrow's, whose
@@ -132,19 +127,19 @@ names (`CONARY_SIGNER_WORKFLOW`) and made on one of GitHub's runners or on a
 self-hosted one started fresh for that job, whose name starts with
 `--fresh-runners`.
 Services can also attest results with machine-configured public keys;
-[`--producer-keys`](docs/service-attestation.md) names the trusted keys and
+[`--producer-keys`](docs/ci-attestation.md#service-producer-attestations) names the trusted keys and
 the checks each can attest. This uses the same verifier as CI and flow.
 `verdict` records one `step` can't tell: `dropped`, for a gate that never
 finished.
 
     export CONARY_SIGNER_WORKFLOW=FieldmouseWorks/burrow/.github/workflows/flake-check.yml
-    cn train join FieldmouseWorks/remi 174 --head <sha> --raised review
-    cn train step FieldmouseWorks/remi --require 'check / check' --fresh-runners fresh-remi-
-    cn train verdict FieldmouseWorks/remi <candidate> dropped
-    cn train show FieldmouseWorks/remi --human
+    cn train join owner/repo 174 --head <sha> --raised review
+    cn train step owner/repo --require 'check / check' --fresh-runners fresh-
+    cn train verdict owner/repo <candidate> dropped
+    cn train show owner/repo --human
 
 `cn undo` opens the PR that reverts a landed change and records it as the
-change's undo ([undo](docs/DESIGN.md#5-undo)); by session or time, one PR
+change's undo ([undo](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)); by session or time, one PR
 per repo reverts each change, newest first. A revert that conflicts with
 what came after it opens all the same, for its conflict to be resolved.
 Every request needs `--reason`: a nonblank operational explanation, kept
@@ -152,9 +147,9 @@ on the undo operation and at the start of its PR body. For a red run, give
 the run's URL, failing checks and first error line. Reasons enter permanent
 history: never include secrets, personal data or prompt text.
 
-    cn undo FieldmouseWorks/remi#174 --reason 'Red run https://github.com/FieldmouseWorks/remi/actions/runs/123: check / check failed; error: build failed'
+    cn undo owner/repo#174 --reason 'Red run https://github.com/owner/repo/actions/runs/123: check / check failed; error: build failed'
     cn undo --actor https://claude.ai/code/session_01... --reason 'The session deployed the wrong configuration'
-    cn undo --since 1793750400000 --repo FieldmouseWorks/remi --reason 'Deployments since this time broke the health check'
+    cn undo --since 1793750400000 --repo owner/repo --reason 'Deployments since this time broke the health check'
 
 `cn attest` is a CI job's side of the same evidence: it writes a gate's or
 a negative run's attestation in [the format](docs/ci-attestation.md), and
@@ -174,16 +169,15 @@ token, on stdin, may hand the machine something
 `cn lessons check` checks the [lessons register](docs/lessons.toml) as the
 gate does, and `cn lessons exit M6` is the lessons part of a milestone's exit
 check: it fails while an open lesson applies to a component the milestone
-ships ([Properties](docs/DESIGN.md#properties)).
+ships ([the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)).
 
 `cn --help` and each command's `--help` list the rest, environment variables
 included.
 
 `conaryd` serves the same ledger over a Unix socket, as JSON-RPC, for
-anything on the box ([conaryd](docs/conaryd.md)), and `conary-mcp` offers it
-to agents as MCP tools ([the MCP server](docs/mcp.md)). It can also tell a
-gate whether CI already attested a pass on the same tree
-([gate reuse](docs/gate-reuse.md)).
+anything on the box, and `conary-mcp` offers it to agents as MCP tools. It
+can also tell a gate whether CI already attested a pass on the same tree.
+Their calls and configuration are in [the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md).
 
 ## Building
 
@@ -223,6 +217,3 @@ existing attested gate in
 ## License
 
 MIT licensed. See [LICENSE](LICENSE).
-
-Explicit landing passes and dry-run decision comparisons are documented in
-[cn flow](docs/flow.md). They do not switch repositories away from the steward.

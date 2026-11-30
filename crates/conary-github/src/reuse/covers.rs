@@ -1,7 +1,7 @@
 //! Whether CI's attested pass on exactly a tree covers named checks, asked
 //! by a local process for itself (`cn gate-reuse covers`): a machine's own
 //! deploy step, which may trust what its merge train gated on the same
-//! tree rather than build those checks again (`docs/gate-reuse.md`,
+//! tree rather than build those checks again (burrow's `docs/CANON.md`,
 //! "Asking locally"). It is the lookup with the requester's rule taken out,
 //! since nobody asks over the network, and "the same gate" put as "this
 //! pass covers these checks"; every other rule is the lookup's own code.
@@ -56,7 +56,7 @@ pub fn covers_as_configured(path: &Path, ledger: Result<&Ledger, String>, asked:
 /// Whether one check run's attested pass, on a commit GitHub links to
 /// `asked`'s commit or a candidate the ledger says made its tree, covers
 /// every check `asked` names. It holds the pass to the lookup's rules
-/// (`docs/gate-reuse.md`, "What's a hit") but the first and the fifth:
+/// (burrow's `docs/CANON.md`, "What's a hit") but the first and the fifth:
 /// GitHub says the commit holds the tree, or it's a miss; the pass's gate
 /// ran on the tree alone; CI's own attestation, by the configured signer
 /// and runners, says `pass` on exactly the tree; and its predicate's

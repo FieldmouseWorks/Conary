@@ -14,7 +14,7 @@ pub enum LessonsCommand {
     },
     /// The lessons part of a milestone's exit check: fails while an open
     /// lesson applies to a component the milestone ships. Passing it doesn't
-    /// pass the milestone; its exit check in docs/DESIGN.md's roadmap does.
+    /// pass the milestone; its exit check in the roadmap in burrow's docs/CANON.md does.
     Exit {
         /// The milestone, one the register declares (M6, M7).
         milestone: String,

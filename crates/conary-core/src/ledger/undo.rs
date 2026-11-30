@@ -1,4 +1,4 @@
-//! Undo in the ledger (`docs/DESIGN.md` section 5): an undo is a change of
+//! Undo in the ledger (burrow's `docs/CANON.md`): an undo is a change of
 //! its own, whose PR reverts landed changes in its repo. It's recorded with
 //! what it reverts and what asked for it, and once it lands they're
 //! reverted, until it's undone in turn.

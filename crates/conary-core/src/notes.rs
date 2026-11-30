@@ -1,4 +1,4 @@
-//! A landed change's note (`docs/DESIGN.md` section 7, `docs/notes.md`):
+//! A landed change's note (burrow's `docs/CANON.md`):
 //! the public-safe slice of the ledger that rides on `refs/notes/conary`,
 //! on the trunk commit its landing made, for any clone to read. A note is a
 //! readout: it says what the ledger says, and nothing signs it.

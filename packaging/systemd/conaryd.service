@@ -5,7 +5,7 @@
 
 [Unit]
 Description=Conary ledger daemon
-Documentation=https://github.com/FieldmouseWorks/Conary/blob/main/docs/conaryd.md
+Documentation=https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md
 Documentation=https://github.com/FieldmouseWorks/Conary/blob/main/docs/standalone.md
 After=network-online.target
 Wants=network-online.target

@@ -57,7 +57,7 @@ fn a_signature_from_the_authoring_runner_cannot_grant_permission() {
     );
     pending(&c);
 }
-/// The reviewer's word is a gate, not evidence (DESIGN.md 4.3): a head
+/// The reviewer's word is a gate, not evidence (burrow's `docs/CANON.md`): a head
 /// the connector calls clean lands on its attested CI and negative, with no
 /// receipt asked of the review, and the ledger records the connector's word
 /// beside them, unattested.

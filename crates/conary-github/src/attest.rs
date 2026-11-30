@@ -1,4 +1,4 @@
-//! Attested evidence (`docs/DESIGN.md` section 9): the one verifier the
+//! Attested evidence (burrow's `docs/CANON.md`): the one verifier the
 //! flow and the train count a producer's result through.
 //!
 //! - CI (`docs/ci-attestation.md`): a private repo's gate result, or a PR's
@@ -6,7 +6,7 @@
 //!   audience names the digest of the statement it came with. It counts
 //!   only once GitHub's signature, the signer workflow, the statement and
 //!   the check run all agree.
-//! - A service on the machine ([`service`], `docs/service-attestation.md`):
+//! - A service on the machine ([`service`], `docs/ci-attestation.md`, service producer attestations):
 //!   a statement in its check run's output, signed with a producer key the
 //!   machine's own configuration trusts for that producer and check.
 
@@ -729,8 +729,7 @@ fn commit_statement(statement: &str) -> Result<(&str, Predicate), String> {
 /// service's, which reports its one check whole. [`attested`] counts such
 /// a result for the checks it ran; whether anything covers the rest is the
 /// counting policy's call. The flow counts nothing for them, the train only
-/// a required machine proof of the same candidate (`docs/DESIGN.md`
-/// section 4.7).
+/// a required machine proof of the same candidate (burrow's `docs/CANON.md`).
 pub fn skipped(attest: &Attest) -> Result<Vec<String>, String> {
     match attest {
         Attest::Service { .. } => Ok(Vec::new()),

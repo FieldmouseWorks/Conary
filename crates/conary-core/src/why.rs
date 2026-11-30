@@ -1,4 +1,4 @@
-//! `why`: the change that landed a line (`docs/DESIGN.md` section 7), from
+//! `why`: the change that landed a line (burrow's `docs/CANON.md`), from
 //! the ledger, or from the notes on the checkout's origin where the ledger
 //! can't be reached.
 

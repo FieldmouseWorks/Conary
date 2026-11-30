@@ -1,6 +1,6 @@
 //! A check whose proof-plugin invocation reaches its deadline twice on the
 //! same tree is a stall the flow reports, never a third start
-//! (`docs/flow.md`, "Deadlines").
+//! (burrow's `docs/CANON.md`, "Deadlines").
 use super::flow_pass_case::{Case, REPO, example};
 use super::flow_pass_slots::work;
 use super::head;

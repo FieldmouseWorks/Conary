@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// How one deferred check is started: a `workflow_dispatch` workflow of the
 /// repository, run from `ref` (the default branch if omitted). The workflow
 /// gets the inputs `pr`, `head`, `base`, `check` and `dispatch_id`; see
-/// docs/flow.md for what it must do with them.
+/// burrow's docs/CANON.md for what it must do with them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Start {

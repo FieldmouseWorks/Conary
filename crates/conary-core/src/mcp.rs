@@ -1,4 +1,4 @@
-//! The MCP server's side of MCP (`docs/mcp.md`): the ledger's calls
+//! The MCP server's side of MCP (burrow's `docs/CANON.md`): the ledger's calls
 //! ([`rpc::METHODS`]) as tools, each forwarded to conaryd, which answers
 //! it, and `why`, which blames the line here, in the agent's own process,
 //! and asks conaryd for the repository's landings. Over stdio, a line a

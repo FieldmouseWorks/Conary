@@ -1,4 +1,4 @@
-//! Degraded outcomes in the ledger (`docs/DESIGN.md` section 4.6): a path
+//! Degraded outcomes in the ledger (burrow's `docs/CANON.md`): a path
 //! that half-worked for one revision of a change is recorded once while it
 //! lasts, and a later op says it works again. Nothing is removed: the
 //! change keeps every degradation, cleared or not.

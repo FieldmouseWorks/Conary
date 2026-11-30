@@ -1,4 +1,4 @@
-//! `cn train`: a repo's train (`docs/DESIGN.md` section 4.7), for the
+//! `cn train`: a repo's train (burrow's `docs/CANON.md`), for the
 //! steward to run as its App until conaryd runs the landing flow. It joins
 //! the changes the steward settled, builds and splits the candidates, reads
 //! their gates, and lands the green ones.
@@ -60,7 +60,7 @@ pub enum TrainCommand {
         /// with holds it out until it's settled with it.
         #[arg(long = "raised", value_name = "LABEL")]
         raised: Vec<String>,
-        /// The class policy, a JSON file (docs/DESIGN.md section 4.4). Its
+        /// The class policy, a JSON file (burrow's docs/CANON.md). Its
         /// class is the policy's (`cn class`): an R2 one rides in a
         /// candidate of its own, which lands only while trunk is still the
         /// candidate's base.
@@ -150,7 +150,7 @@ pub enum TrainCommand {
         #[arg(long = "fresh-runners", env = "CONARY_FRESH_RUNNERS", value_name = "PREFIX", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         fresh: Option<String>,
         /// The machine's producer keys, a JSON file
-        /// (docs/service-attestation.md): the services on it (reviewers,
+        /// (docs/ci-attestation.md, service producer attestations): the services on it (reviewers,
         /// proof, judge and negative jobs) whose signed results count, each
         /// for the checks it names. A machine setting, like the signer: with
         /// none, no service's result counts.

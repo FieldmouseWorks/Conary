@@ -1,4 +1,4 @@
-//! The train on GitHub (`docs/DESIGN.md` section 4.7). The ledger says what
+//! The train on GitHub (burrow's `docs/CANON.md`). The ledger says what
 //! a repo's train does next ([`Ledger::next`]); this does it on GitHub,
 //! behind [`Forge`], and records each step. A candidate is built with the
 //! merges API on its build branch, so nothing on the box runs git, and the

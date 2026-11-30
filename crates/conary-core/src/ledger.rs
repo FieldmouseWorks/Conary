@@ -1,4 +1,4 @@
-//! The ledger (`docs/DESIGN.md` section 4): every change, revision, piece of
+//! The ledger (burrow's `docs/CANON.md`): every change, revision, piece of
 //! evidence and landing, as the op log's ops build it up. It's only ever
 //! built by replaying ops, and an op it can't apply is refused before it's
 //! written.

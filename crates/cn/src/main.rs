@@ -227,13 +227,13 @@ enum Command {
         /// The head to class.
         #[arg(long)]
         head: String,
-        /// The class policy, a JSON file (docs/DESIGN.md section 4.4).
+        /// The class policy, a JSON file (burrow's docs/CANON.md).
         #[arg(long, env = "CONARY_POLICY")]
         policy: PathBuf,
         #[command(flatten)]
         github: GithubArgs,
     },
-    /// Check a class policy file (docs/DESIGN.md section 4.4): read as `cn
+    /// Check a class policy file (burrow's docs/CANON.md): read as `cn
     /// class` reads it, a key this cn doesn't know, a bad pattern or a repo
     /// named twice refused. Says the digest a `classify` op names it by. A
     /// machine checks its file when it builds it, so a cn too old for it
@@ -254,7 +254,7 @@ enum Command {
         #[command(subcommand)]
         command: attest::AttestCommand,
     },
-    /// Gate reuse asked on the machine itself (docs/gate-reuse.md).
+    /// Gate reuse asked on the machine itself (burrow's docs/CANON.md).
     GateReuse {
         #[command(subcommand)]
         command: reuse::GateReuseCommand,

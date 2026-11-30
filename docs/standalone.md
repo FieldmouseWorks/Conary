@@ -84,7 +84,7 @@ standard Linux paths managed by systemd:
 
    Add any local users who should query `/run/conary/conaryd.sock` (for
    example via `conary-mcp`) to the `conary` group. Anyone who can open the
-   socket can read the full ledger ([`docs/conaryd.md`](conaryd.md)).
+   socket can read the full ledger ([the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)).
 
 2. Prepare `/var/lib/conary` and initialize the ledger as the `conary` user
    (`conaryd` refuses to start until `cn init` has initialized and anchored
@@ -117,14 +117,31 @@ standard Linux paths managed by systemd:
 
    By default the sample unit serves only the read-only ledger Unix socket at
    `/run/conary/conaryd.sock`. To enable verified webhook ingress and flow
-   passes ([`docs/conaryd.md#verified-flow-events`](conaryd.md#verified-flow-events))
-   or gate-reuse lookups ([`docs/gate-reuse.md`](gate-reuse.md)):
+   passes, or gate-reuse lookups (both in [the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)):
 
    - Place your machine-owned JSON configs and webhook secret in
      `/etc/conary` owned by `conary:conary` with restrictive permissions
      (`0600` for secrets). Keep flow mailbox `data` under `/var/lib/conary`
      (for example `/var/lib/conary/data`), which `ProtectSystem=strict` keeps
      writable via `StateDirectory=conary`.
+   - The events configuration is machine-owned JSON, with unknown fields
+     rejected; `cn flow settings --schema` prints every option. A minimal
+     `/etc/conary/events.json`:
+
+     ```json
+     {
+       "listen": "127.0.0.1:8090",
+       "secret_path": "/etc/conary/webhook-secret",
+       "repos": ["example/project"],
+       "data": "/var/lib/conary/data",
+       "flow_config": "/etc/conary/flow.json",
+       "policy": "/etc/conary/policy.json",
+       "token_command": "/usr/local/bin/conary-token",
+       "anchor_repo": "example/ledger",
+       "worker": "/usr/local/bin/cn"
+     }
+     ```
+
    - Either set `CONARY_EVENTS_CONFIG=/etc/conary/events.json` and/or
      `CONARY_GATE_REUSE_CONFIG=/etc/conary/gate-reuse.json` in
      `/etc/conary/conaryd.env`, or override `ExecStart` with
@@ -247,7 +264,7 @@ in `crates/conary-github/src/api/`:
   - **Checks: Read & write** —
     `POST /repos/{repo}/check-suites/{suite}/rerequest`
   - **Commit statuses: Read & write** — `POST /repos/{repo}/statuses/{head}`
-    (`conary/settled`)
+    (`review-settled`, and the train's `conary/train`)
   - **Issues: Read & write** — `POST /repos/{repo}/issues/{pr}/labels`,
     `DELETE /repos/{repo}/issues/{pr}/labels/{label}`,
     `POST /repos/{repo}/issues/{pr}/comments`
@@ -264,5 +281,4 @@ in `crates/conary-github/src/api/`:
 For the exact list of webhook events to subscribe to when running
 `conaryd --events-config` (exported programmatically by
 `conary_github::events::hook_events()`), authentication requirements, and
-receiver configuration, see
-[`docs/conaryd.md#verified-flow-events`](conaryd.md#verified-flow-events).
+receiver configuration, see [the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md).

@@ -1,4 +1,4 @@
-//! The lessons register, `docs/lessons.toml` (`docs/DESIGN.md`, Properties):
+//! The lessons register, `docs/lessons.toml` (burrow's `docs/CANON.md`, Properties):
 //! what the pipeline Conary replaces taught, one entry per lesson, kept until
 //! Conary builds the part it bears on.
 //!

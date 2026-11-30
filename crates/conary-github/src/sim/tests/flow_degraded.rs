@@ -1,6 +1,6 @@
 //! A degraded outcome is recorded in the ledger, counts as its check's
 //! failure and is named in the PR's decision, until the path works again
-//! (`docs/flow.md`, "Degraded paths"). These read the decision and the op
+//! (burrow's `docs/CANON.md`, "Degraded paths"). These read the decision and the op
 //! log as JSON, as `cn flow` and a ledger reader see them.
 use super::flow_pass_case::{Case, REPO};
 use super::flow_pass_slots::{prepared, step, two};

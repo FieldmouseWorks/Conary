@@ -95,7 +95,7 @@ pub struct CheckRun {
     /// rerun is in the suite of the run it reruns.
     pub check_suite: Option<CheckSuite>,
     /// What it reports: a service producer's signed statement rides in its
-    /// text (`docs/service-attestation.md`).
+    /// text (`docs/ci-attestation.md`, service producer attestations).
     #[serde(default)]
     pub output: Option<CheckOutput>,
     /// The App that made it, as GitHub's REST answer names it: none when

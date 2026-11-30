@@ -149,7 +149,8 @@ fn retries_and_explicit_waits_wake_at_their_first_permitted_second() {
 }
 #[test]
 fn documented_runtime_config_parses_and_preserves_repo_identity() {
-    let docs = include_str!("../../../../../docs/conaryd.md");
+    // The minimal `events.json` standalone installs are shown.
+    let docs = include_str!("../../../../../docs/standalone.md");
     let json = docs
         .split("```json\n")
         .nth(1)
