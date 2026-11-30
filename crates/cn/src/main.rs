@@ -50,10 +50,6 @@ impl Cli {
     pub(crate) fn ledger(&self) -> PathBuf {
         self.ledger.clone().unwrap_or_else(log::default_dir)
     }
-
-    pub(crate) fn explicit_ledger(&self) -> Option<&Path> {
-        self.ledger.as_deref()
-    }
 }
 
 #[derive(clap::Args)]
@@ -542,8 +538,7 @@ fn run(cli: &Cli) -> Result<()> {
             events_config,
             github,
         } => {
-            let data =
-                flow::resolve_data(data.as_deref(), events_config.as_deref(), &cli.ledger())?;
+            let data = flow::resolve_data(data.as_deref(), events_config.as_deref())?;
             // Before anything is opened, the anchor's a read of GitHub: the
             // machine's pause and the repository's named here.
             let named_repo = change

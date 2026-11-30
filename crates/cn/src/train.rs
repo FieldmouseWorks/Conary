@@ -70,7 +70,7 @@ pub fn run(cli: &Cli, command: &TrainCommand) -> Result<()> {
             github,
         } => (repo, candidate, data, events_config, github),
     };
-    let data = crate::flow::resolve_data(data.as_deref(), events_config.as_deref(), &cli.ledger())?;
+    let data = crate::flow::resolve_data(data.as_deref(), events_config.as_deref())?;
     // Before anything is opened: the anchor's is a read of GitHub.
     pause::refuse(&data, std::slice::from_ref(repo)).map_err(crate::own)?;
     let (mut a, api, config) = write_train(cli, github)?;

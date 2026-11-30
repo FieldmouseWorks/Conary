@@ -319,20 +319,67 @@ fn pause_resume_status_resolve_events_config_and_require_target_data_dir() {
         .unwrap();
     assert!(!failed.status.success());
 
-    // CONARY_LEDGER resolves <ledger>/data when --data and --events-config are absent.
+    // CONARY_LEDGER alone never substitutes for --data / --events-config on
+    // pause-sensitive commands, and leaves <ledger>/data untouched.
     let ledger = tmp.path().join("ledger");
-    let via_ledger = Command::new(env!("CARGO_BIN_EXE_cn"))
-        .args(["flow", "pause", "--all", "--reason", "via-ledger"])
-        .env_clear()
-        .env("CONARY_LEDGER", &ledger)
-        .output()
-        .unwrap();
-    assert!(
-        via_ledger.status.success(),
-        "{}",
-        String::from_utf8_lossy(&via_ledger.stderr)
-    );
-    assert!(ledger.join("data/flow/machine.pause").exists());
+    std::fs::create_dir_all(&ledger).unwrap();
+    let flow_cfg = tmp.path().join("flow.json");
+    let policy_cfg = tmp.path().join("policy.json");
+    std::fs::write(&flow_cfg, "{}").unwrap();
+    std::fs::write(&policy_cfg, "{}").unwrap();
+    let candidate = conary_core::CandidateId::new().unwrap().to_string();
+    for args in [
+        vec!["flow", "pause", "--all", "--reason", "via-ledger"],
+        vec!["flow", "resume", "--all"],
+        vec!["flow", "status", "--all"],
+        vec![
+            "flow",
+            "pass",
+            "o/r",
+            "--config",
+            flow_cfg.to_str().unwrap(),
+            "--policy",
+            policy_cfg.to_str().unwrap(),
+        ],
+        vec![
+            "flow",
+            "kick",
+            "o/r",
+            "--config",
+            flow_cfg.to_str().unwrap(),
+            "--policy",
+            policy_cfg.to_str().unwrap(),
+        ],
+        vec![
+            "undo",
+            "--reason",
+            "red",
+            "--anchor-repo",
+            "o/anchor",
+            "o/r#3",
+        ],
+        vec![
+            "train",
+            "drop",
+            "--anchor-repo",
+            "o/anchor",
+            "o/r",
+            candidate.as_str(),
+        ],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_cn"))
+            .args(&args)
+            .env_clear()
+            .env("CONARY_LEDGER", &ledger)
+            .env("GH_TOKEN", "token")
+            .env("GITHUB_API_URL", "http://127.0.0.1:1")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("CONARY_DATA"), "{args:?}: {stderr}");
+    }
+    assert!(!ledger.join("data/flow/machine.pause").exists());
 }
 
 #[test]
@@ -356,10 +403,32 @@ fn undo_and_train_drop_honor_conary_events_config_for_pauses() {
         String::from_utf8_lossy(&pause_out.stderr)
     );
 
+    let flow_cfg = tmp.path().join("flow.json");
+    let policy_cfg = tmp.path().join("policy.json");
+    std::fs::write(&flow_cfg, "{}").unwrap();
+    std::fs::write(&policy_cfg, "{}").unwrap();
     let candidate = conary_core::CandidateId::new().unwrap().to_string();
     for args in [
         vec!["undo", "--reason", "red", "o/r#3"],
         vec!["train", "drop", "o/r", candidate.as_str()],
+        vec![
+            "flow",
+            "pass",
+            "o/r",
+            "--config",
+            flow_cfg.to_str().unwrap(),
+            "--policy",
+            policy_cfg.to_str().unwrap(),
+        ],
+        vec![
+            "flow",
+            "kick",
+            "o/r",
+            "--config",
+            flow_cfg.to_str().unwrap(),
+            "--policy",
+            policy_cfg.to_str().unwrap(),
+        ],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_cn"))
             .arg("--ledger")
@@ -372,8 +441,14 @@ fn undo_and_train_drop_honor_conary_events_config_for_pauses() {
             .env("GH_TOKEN", "token")
             .output()
             .unwrap();
-        assert!(!out.status.success());
+        assert!(!out.status.success(), "{args:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("paused"), "{args:?}: {stderr}");
+        assert!(
+            !stderr.contains("CONARY_DATA"),
+            "{args:?} should resolve CONARY_EVENTS_CONFIG: {stderr}"
+        );
+        if matches!(args[0], "undo" | "train") {
+            assert!(stderr.contains("paused"), "{args:?}: {stderr}");
+        }
     }
 }

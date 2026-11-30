@@ -128,45 +128,30 @@ pub struct Args {
     #[arg(long, env = "CONARY_ANCHOR_REPO")]
     anchor_repo: Option<String>,
 }
-fn configured_data(
-    data: Option<&std::path::Path>,
-    events_config: Option<&std::path::Path>,
-) -> super::Result<Option<PathBuf>> {
-    if let Some(data) = data {
-        return Ok(Some(data.to_path_buf()));
-    }
-    if let Some(path) = events_config {
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let runtime: Runtime =
-            serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-        return Ok(Some(runtime.data));
-    }
-    Ok(None)
-}
-
 pub(crate) fn resolve_data(
     data: Option<&std::path::Path>,
     events_config: Option<&std::path::Path>,
-    ledger: &std::path::Path,
 ) -> super::Result<PathBuf> {
-    Ok(configured_data(data, events_config)?.unwrap_or_else(|| ledger.join("data")))
-}
-
-fn resolve_target_data(target: &TargetArgs, cli: &super::Cli) -> super::Result<PathBuf> {
-    if let Some(data) = configured_data(target.data.as_deref(), target.events_config.as_deref())? {
-        return Ok(data);
+    if let Some(data) = data {
+        return Ok(data.to_path_buf());
     }
-    if let Some(ledger) = cli.explicit_ledger() {
-        return Ok(ledger.join("data"));
+    if let Some(path) = events_config {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (runtime, _) =
+            schema::load::<Runtime>(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        return Ok(runtime.data);
     }
-    Err("pass --data (CONARY_DATA) or --events-config (CONARY_EVENTS_CONFIG) so pause/resume/status targets conaryd's data directory (or --ledger / CONARY_LEDGER for <ledger>/data)".into())
+    Err("pass --data (CONARY_DATA) or --events-config (CONARY_EVENTS_CONFIG) so this command targets conaryd's data directory".into())
 }
 
 pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
     let args = match command {
         FlowCommand::Settings(args) => return settings(args),
         FlowCommand::Pause(args) => {
-            let data = resolve_target_data(&args.target, cli)?;
+            let data = resolve_data(
+                args.target.data.as_deref(),
+                args.target.events_config.as_deref(),
+            )?;
             let paused = |scope| Pause {
                 scope,
                 reason: args.reason.clone(),
@@ -188,7 +173,7 @@ pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
             return Ok(());
         }
         FlowCommand::Resume(args) => {
-            let data = resolve_target_data(args, cli)?;
+            let data = resolve_data(args.data.as_deref(), args.events_config.as_deref())?;
             return match args.repo() {
                 Some(repo) => pause::resume(&data, repo),
                 None => pause::resume_machine(&data),
@@ -196,7 +181,10 @@ pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
             .map_err(own);
         }
         FlowCommand::Status(args) => {
-            let data = resolve_target_data(&args.target, cli)?;
+            let data = resolve_data(
+                args.target.data.as_deref(),
+                args.target.events_config.as_deref(),
+            )?;
             let Some(repo) = args.target.repo() else {
                 let pause = pause::read_machine(&data).map_err(own)?;
                 println!(
@@ -217,7 +205,7 @@ pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
         FlowCommand::Pass(args) | FlowCommand::Kick(args) => args,
     };
     let ledger = cli.ledger();
-    let data = resolve_data(args.data.as_deref(), args.events_config.as_deref(), &ledger)?;
+    let data = resolve_data(args.data.as_deref(), args.events_config.as_deref())?;
     let dry_run = args.dry_run;
     let config = Config::load(&args.config).map_err(own)?;
     let policy = Policy::load(&args.policy)?;
