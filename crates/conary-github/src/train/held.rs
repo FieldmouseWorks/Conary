@@ -133,12 +133,33 @@ pub fn leave(
     store: &mut Store,
     forge: &dyn Forge,
     source: &dyn Source,
+    config: &Config,
     repo: &Repo,
     pr: u64,
     why: Left,
 ) -> Result<Leaving, TrainError> {
+    leave_checked(store, forge, source, config, repo, pr, why, &mut |_, _| {
+        false
+    })
+}
+
+/// [`leave`], treating heads where `is_capped(pr, head)` returns `true` as
+/// already capped for `conary/train`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn leave_checked(
+    store: &mut Store,
+    forge: &dyn Forge,
+    source: &dyn Source,
+    config: &Config,
+    repo: &Repo,
+    pr: u64,
+    why: Left,
+    is_capped: &mut dyn FnMut(u64, &str) -> bool,
+) -> Result<Leaving, TrainError> {
     holding_repo(store, repo, |store| {
-        store.holding(|store| held_leave(store, forge, source, repo, pr, why))
+        store.holding(|store| {
+            held_leave_with(store, forge, source, config, repo, pr, why, is_capped)
+        })
     })
     .map_err(TrainError::Lock)??
 }
@@ -151,11 +172,12 @@ pub fn drop_candidate(
     store: &mut Store,
     forge: &dyn Forge,
     source: &dyn Source,
+    config: &Config,
     repo: &Repo,
     candidate: CandidateId,
 ) -> Result<(), TrainError> {
     holding_repo(store, repo, |store| {
-        store.holding(|store| held_drop_candidate(store, forge, source, repo, candidate))
+        store.holding(|store| held_drop_candidate(store, forge, source, config, repo, candidate))
     })
     .map_err(TrainError::Lock)??
 }
@@ -183,9 +205,11 @@ pub fn step(
     settings: &Settings,
 ) -> Result<Stepped, TrainError> {
     let before_land = &mut |_: &mut Store, _: u64| Ok(true);
+    let is_capped = &mut |_: u64, _: &str| false;
     let look = &mut Look {
         out: &[],
         before_land,
+        is_capped,
     };
     step_before_land(store, forge, source, config, repo, settings, look)
 }

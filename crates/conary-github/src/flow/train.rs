@@ -246,8 +246,16 @@ fn held<G: Write>(
                          verify_settled: bool|
      -> bool {
         let pr = facts.number;
-        let looked = data.load(pr).and_then(|record| {
-            super::execute::permission(pass, github, facts, step, &record, &mut Some(&mut *store))?;
+        let looked = data.load(pr).and_then(|mut record| {
+            super::execute::permission(
+                pass,
+                github,
+                facts,
+                step,
+                data,
+                &mut record,
+                &mut Some(&mut *store),
+            )?;
             if verify_settled {
                 let statuses = github.statuses(&repo.to_string(), &facts.revision.head)?;
                 let settled = statuses
@@ -343,6 +351,10 @@ fn held<G: Write>(
                             }
                         }
                     },
+                    is_capped: &mut |pr, head| {
+                        data.load(pr)
+                            .is_ok_and(|record| record.is_capped(head, crate::train::CONTEXT))
+                    },
                 },
             )?)
         });
@@ -359,7 +371,30 @@ fn held<G: Write>(
                 .chain(stepped.unready.iter().copied())
                 .chain(stepped.reseated.iter().copied())
                 .chain(stepped.released.iter().copied())
+                .chain(stepped.capped.iter().map(|c| c.pr))
                 .collect();
+            // A head the step met the train status's cap on is recorded, as a
+            // join or leave that met it is: no seat stands on it, and it
+            // doesn't join again on it.
+            for c in &stepped.capped {
+                let recorded = data.load(c.pr).and_then(|mut record| {
+                    super::status::record_cap(
+                        github,
+                        &repo.to_string(),
+                        c.pr,
+                        &c.head,
+                        crate::train::CONTEXT,
+                        &pass.config.settings.flow_authors,
+                        data,
+                        &mut record,
+                    )
+                });
+                if let Err(e) = recorded
+                    && let Some(report) = reports.iter_mut().find(|r| r.pr == c.pr)
+                {
+                    report.error = Some(format!("recording its train status cap: {e}"));
+                }
+            }
             for report in reports.iter_mut().filter(|r| touched.contains(&r.pr)) {
                 if let Some(next) = &mut report.next {
                     next.wait_until = Some(pass.now.saturating_add(1));

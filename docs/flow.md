@@ -924,11 +924,28 @@ kick preserves an excluded open PR's valid grant while retrying uncertain
 cleanup for every PR. A selected PR withdraws its live grant even if its next
 read fails, before the train steps. A seated PR's grant waits for its decision
 instead of being withdrawn at the pass's start (Conary#680): when the
-decision, on this pass's read, gives it again unchanged (the same head, the
-same wait in its train, the same status text), it stands, and nothing is
-withdrawn, published or read again for it; the step's own looks under the
-train lock, before stepping and before each landing, guard what the train
-does with it. Any other decision, and a decision that doesn't come (its read
+decision, on this pass's read, gives it again with unchanged state (the same
+head, the same wait in its train, and `review-settled` still `success` by one
+of the flow's own authors), it stands, and nothing is withdrawn, published or
+read again for it; the step's own looks under the train lock, before stepping
+and before each landing, guard what the train does with it. More generally,
+every commit status the flow or train writes (`review-settled` and
+`conary/train`) is skipped when the head's newest status of that context by
+one of the flow's own authors already has the same state, whatever its
+description text says (Conary#689). A status from another account never counts
+as the flow's own, a state change is always written, and landing still reads
+`review-settled` from GitHub. If GitHub answers a status write with its
+permanent HTTP 422 1,000-status cap error for a head, the flow records the cap
+for that head, stops retrying the status write on future passes, blocks
+landing on that head, and posts one comment per capped head explaining that a
+new commit is needed (with no new label and no second context). A seated PR
+whose `review-settled` revoke meets the cap leaves the train, since the
+train's landing would read the older success still standing. A
+`conary/train` write the train's step meets the cap on goes ahead without
+the status (a landing it can't mark is refused out, never merged unmarked),
+and the flow records the cap it reports, so the train never waits on or
+seats a capped head. Any other
+decision, and a decision that doesn't come (its read
 failed, it errored, it's no longer open), withdraws it before the step, and a
 grant the step's own look withdrew is forgotten, so the next decision
 publishes it afresh. A withdrawal GitHub refuses is that decision's failed

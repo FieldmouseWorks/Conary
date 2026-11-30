@@ -153,7 +153,7 @@ fn a_pr_joins_once_its_new_tests_failed_on_its_base_and_its_job_attests_it() {
         Some(Attest::GithubToken { statement: s, .. }) if s == &format!("{statement}\n")
     ));
     // Out and in again, it's counted from the ledger, downloading nothing.
-    leave(&mut store, &hub, &hub, &repo(), 3, Left::Unready).unwrap();
+    leave(&mut store, &hub, &hub, &config(), &repo(), 3, Left::Unready).unwrap();
     let downloads = hub.count(Call::Artifact);
     hub.remove_checks(&head(3));
     // Only for the check asked for: another's word is no negative of this.

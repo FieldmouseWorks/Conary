@@ -10,7 +10,7 @@ pub(crate) fn act<G: Write>(
     pass: &Pass<'_>,
     github: &G,
     f: &Facts,
-    next: &Next,
+    next: &mut Next,
     record: &mut Record,
     data: &Data,
     mut store: Option<&mut Store>,
@@ -55,32 +55,92 @@ pub(crate) fn act<G: Write>(
     } else {
         &next.description
     };
-    if let Err(e) = github.status(&repo, &f.revision.head, false, text) {
-        // Leaving the train takes nothing forward, so a status GitHub won't
-        // take doesn't keep a PR in it and stall the train behind it
-        // (Conary#678). The status is still owed: the error books it again.
-        if next.step == Step::LeaveTrain
-            && let Some(store) = store.as_deref_mut()
-        {
-            crate::train::leave(
-                store,
-                github,
-                github,
-                &f.repo,
-                f.number,
-                conary_core::op::Left::Unready,
-            )
-            .map_err(|e| (Failure::Merge, Box::new(e) as Error))?;
+    let revoke = if !super::pass::grants(next, f)
+        && !record.is_capped(&f.revision.head, SETTLED)
+        && f.settled_state.as_deref() == Some("pending")
+    {
+        // `read::gather` already read `statuses` for this head via `ci::checks`
+        // and confirmed the newest `review-settled` status by a flow author is
+        // already `pending`; skip a second `statuses` GET on non-granting passes.
+        super::status::Outcome::Skipped
+    } else {
+        match super::status::write(
+            github,
+            &repo,
+            f.number,
+            &f.revision.head,
+            false,
+            text,
+            &f.settings.flow_authors,
+            data,
+            record,
+        ) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                // Leaving the train takes nothing forward, so a status GitHub won't
+                // take doesn't keep a PR in it and stall the train behind it
+                // (Conary#678). The status is still owed: the error books it again.
+                if next.step == Step::LeaveTrain
+                    && let Some(store) = store.as_deref_mut()
+                {
+                    let config = super::ledger::config(&f.settings);
+                    let left = crate::train::leave_checked(
+                        store,
+                        github,
+                        github,
+                        &config,
+                        &f.repo,
+                        f.number,
+                        conary_core::op::Left::Unready,
+                        &mut |pr, head| is_train_capped(data, f.number, record, pr, head),
+                    )
+                    .map_err(|e| (Failure::Merge, Box::new(e) as Error))?;
+                    if left == crate::train::Leaving::LeftCapped {
+                        let _ = super::status::record_cap(
+                            github,
+                            &repo,
+                            f.number,
+                            &f.revision.head,
+                            crate::train::CONTEXT,
+                            &f.settings.flow_authors,
+                            data,
+                            record,
+                        );
+                    }
+                }
+                return Err((Failure::Status, e));
+            }
         }
-        return Err((Failure::Status, Box::new(e) as Error));
-    }
+    };
     record.cleanup.remove(&f.revision.head);
     data.save(f.number, record)
         .map_err(|e| (Failure::Status, e))?;
+    // A revoke GitHub won't take leaves the head's older success standing:
+    // - A seated PR can't keep its seat (the train's landing reads it), so it
+    //   leaves via `Step::LeaveTrain` and the pass takes it out.
+    // - An unseated PR blocks non-cleanup decisions into `CAP_WAIT` until a
+    //   new commit arrives, while vacating cleanups (`cap_allows_cleanup`)
+    //   still run so stale queued merges or workers are still cleared.
+    let kind = if revoke == super::status::Outcome::Capped && f.train.seat.is_some() {
+        if next.step != Step::LeaveTrain {
+            next.stage = Stage::None;
+            next.step = Step::LeaveTrain;
+            next.description = super::status::CAP_WAIT.into();
+            next.wait_until = None;
+        }
+        failure(&next.step)
+    } else if revoke == super::status::Outcome::Capped
+        && !super::status::cap_allows_cleanup(&next.step)
+    {
+        wait_for_cap(next);
+        return Ok(vec![]);
+    } else {
+        kind
+    };
     if matches!(next.step, Step::Retry { .. }) {
         return Ok(vec![]);
     }
-    let mut prepare = || -> Result<()> {
+    let mut prepare = || -> Result<bool> {
         let settled = super::pass::grants(next, f);
         let mut scope = || {
             let ledger = now(&mut store, pass.ledger)?;
@@ -99,18 +159,46 @@ pub(crate) fn act<G: Write>(
             }
             // Every grant, including a seated train's Wait, revalidates
             // after preparatory calls and immediately before publication.
-            permission(pass, github, f, &next.step, record, &mut store)?;
+            permission(pass, github, f, &next.step, data, record, &mut store)?;
             record.cleanup.insert(f.revision.head.clone());
             data.save(f.number, record)?;
-            github.status(&repo, &f.revision.head, true, &next.description)?;
-            permission(pass, github, f, &next.step, record, &mut store)?;
+            let outcome = super::status::write(
+                github,
+                &repo,
+                f.number,
+                &f.revision.head,
+                true,
+                &next.description,
+                &f.settings.flow_authors,
+                data,
+                record,
+            )?;
+            if outcome == super::status::Outcome::Capped {
+                return Ok(false);
+            }
+            permission(pass, github, f, &next.step, data, record, &mut store)?;
         }
-        Ok(())
+        Ok(true)
     };
-    if let Err(error) = prepare() {
-        let cleanup = super::ledger::cleanup(github, &f.repo, f.number, data, record);
-        return Err((Failure::Status, cleanup.err().unwrap_or(error)));
+    match prepare() {
+        Ok(true) => {}
+        Ok(false) => {
+            wait_for_cap(next);
+            return Ok(vec![]);
+        }
+        Err(error) => {
+            let cleanup = super::ledger::cleanup(
+                github,
+                &f.repo,
+                f.number,
+                data,
+                record,
+                &f.settings.flow_authors,
+            );
+            return Err((Failure::Status, cleanup.err().unwrap_or(error)));
+        }
     }
+    let mut capped_in_run = false;
     let mut run = || -> Result<Vec<Failure>> {
         let repo = f.repo.to_string();
         match &next.step {
@@ -323,7 +411,17 @@ pub(crate) fn act<G: Write>(
                 // Nothing on GitHub changes to bring a refusal back: its
                 // status says it now.
                 if !accepted {
-                    github.status(&repo, &f.revision.head, false, &text)?;
+                    super::status::write(
+                        github,
+                        &repo,
+                        f.number,
+                        &f.revision.head,
+                        false,
+                        &text,
+                        &f.settings.flow_authors,
+                        data,
+                        record,
+                    )?;
                     return Ok(vec![Failure::Status]);
                 }
             }
@@ -362,7 +460,15 @@ pub(crate) fn act<G: Write>(
                         })
                         .ok_or("review-settled permission was not observed")?;
                     // The last look before the merge's intent is saved.
-                    permission(pass, github, f, &next.step, record, &mut Some(&mut *ledger))?;
+                    permission(
+                        pass,
+                        github,
+                        f,
+                        &next.step,
+                        data,
+                        record,
+                        &mut Some(&mut *ledger),
+                    )?;
                     super::ledger::begin(f, record)?;
                     record.landing.as_mut().expect("saved intent").permission =
                         Some(crate::ingest::Permission {
@@ -387,7 +493,17 @@ pub(crate) fn act<G: Write>(
                     )?))
                 })??;
                 let Some(merged) = merged else {
-                    github.status(&repo, &f.revision.head, false, WITHDRAWN)?;
+                    super::status::write(
+                        github,
+                        &repo,
+                        f.number,
+                        &f.revision.head,
+                        false,
+                        WITHDRAWN,
+                        &f.settings.flow_authors,
+                        data,
+                        record,
+                    )?;
                     return Err("another writer recorded about the PR before its merge".into());
                 };
                 match merged {
@@ -422,8 +538,22 @@ pub(crate) fn act<G: Write>(
                 // keeping the lock order strict with `train::step`.
                 let joined = crate::train::holding_repo(store, &f.repo, |store| {
                     store.holding(|store| -> Result<_> {
-                        permission(pass, github, f, &next.step, record, &mut Some(&mut *store))?;
-                        Ok(crate::train::join(
+                        permission(
+                            pass,
+                            github,
+                            f,
+                            &next.step,
+                            data,
+                            record,
+                            &mut Some(&mut *store),
+                        )?;
+                        let negatives = pass
+                            .config
+                            .evidence
+                            .as_ref()
+                            .ok_or("producer verifier missing")?
+                            .negatives(&pass.config.settings.producers)?;
+                        match crate::train::join(
                             store,
                             github,
                             github,
@@ -433,17 +563,37 @@ pub(crate) fn act<G: Write>(
                             &f.revision.head,
                             &record.memory.raised.iter().cloned().collect::<Vec<_>>(),
                             pass.policy,
-                            Some(
-                                &pass
-                                    .config
-                                    .evidence
-                                    .as_ref()
-                                    .ok_or("producer verifier missing")?
-                                    .negatives(&pass.config.settings.producers)?,
-                            ),
-                        )?)
+                            Some(&negatives),
+                        )? {
+                            crate::train::Joined::Capped => {
+                                super::status::record_cap(
+                                    github,
+                                    &repo,
+                                    f.number,
+                                    &f.revision.head,
+                                    crate::train::CONTEXT,
+                                    &f.settings.flow_authors,
+                                    data,
+                                    record,
+                                )?;
+                                Ok(None)
+                            }
+                            joined => Ok(Some(joined)),
+                        }
                     })
                 })???;
+                let Some(joined) = joined else {
+                    super::ledger::cleanup(
+                        github,
+                        &f.repo,
+                        f.number,
+                        data,
+                        record,
+                        &f.settings.flow_authors,
+                    )?;
+                    capped_in_run = true;
+                    return Ok(vec![]);
+                };
                 if !matches!(
                     joined,
                     crate::train::Joined::Joined | crate::train::Joined::Already
@@ -452,16 +602,31 @@ pub(crate) fn act<G: Write>(
                 }
             }
             Step::LeaveTrain => {
-                crate::train::leave(
+                let config = super::ledger::config(&f.settings);
+                let left = crate::train::leave_checked(
                     store
                         .as_deref_mut()
                         .ok_or("train needs an anchored ledger")?,
                     github,
                     github,
+                    &config,
                     &f.repo,
                     f.number,
                     conary_core::op::Left::Unready,
+                    &mut |pr, head| is_train_capped(data, f.number, record, pr, head),
                 )?;
+                if left == crate::train::Leaving::LeftCapped {
+                    super::status::record_cap(
+                        github,
+                        &repo,
+                        f.number,
+                        &f.revision.head,
+                        crate::train::CONTEXT,
+                        &f.settings.flow_authors,
+                        data,
+                        record,
+                    )?;
+                }
             }
             Step::DisableAutoMerge => github.disable_auto_merge(&repo, f.number)?,
             Step::CloseAlreadyLanded => github.close(&repo, f.number)?,
@@ -494,9 +659,18 @@ pub(crate) fn act<G: Write>(
     };
     let result = run();
     if result.is_err() {
-        if let Err(error) = super::ledger::cleanup(github, &f.repo, f.number, data, record) {
+        if let Err(error) = super::ledger::cleanup(
+            github,
+            &f.repo,
+            f.number,
+            data,
+            record,
+            &f.settings.flow_authors,
+        ) {
             return Err((Failure::Status, error));
         }
+    } else if capped_in_run {
+        wait_for_cap(next);
     } else {
         record.cleanup.remove(&f.revision.head);
         if next.step != Step::Merge && super::pass::grants(next, f) {
@@ -504,6 +678,13 @@ pub(crate) fn act<G: Write>(
         }
     }
     result.map_err(|error| (kind, error))
+}
+
+fn wait_for_cap(next: &mut Next) {
+    next.stage = Stage::None;
+    next.step = Step::Wait { until: None };
+    next.description = super::status::CAP_WAIT.into();
+    next.wait_until = None;
 }
 fn failure(step: &Step) -> Failure {
     match step {
@@ -541,12 +722,14 @@ const WITHDRAWN: &str = "Permission inputs changed; read the PR again";
 /// and the effect they permit: an effect that needs the lock takes its hold
 /// first and looks under it, and here the last wait for it comes before the
 /// evidence, the scope, the approval and the pause are last read.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn permission<G: Write>(
     pass: &Pass<'_>,
     github: &G,
     f: &Facts,
     step: &Step,
-    record: &Record,
+    data: &Data,
+    record: &mut Record,
     store: &mut Option<&mut Store>,
 ) -> Result<()> {
     let mut look = || -> Result<()> {
@@ -585,7 +768,26 @@ pub(super) fn permission<G: Write>(
     };
     let result = look();
     if result.is_err() {
-        github.status(&f.repo.to_string(), &f.revision.head, false, WITHDRAWN)?;
+        super::status::write(
+            github,
+            &f.repo.to_string(),
+            f.number,
+            &f.revision.head,
+            false,
+            WITHDRAWN,
+            &f.settings.flow_authors,
+            data,
+            record,
+        )?;
     }
     result
+}
+
+fn is_train_capped(data: &Data, current_pr: u64, current: &Record, pr: u64, head: &str) -> bool {
+    if pr == current_pr {
+        current.is_capped(head, crate::train::CONTEXT)
+    } else {
+        data.load(pr)
+            .is_ok_and(|record| record.is_capped(head, crate::train::CONTEXT))
+    }
 }

@@ -272,14 +272,12 @@ fn grant_races(mode: &str) {
             .unwrap();
         };
         if mode == "seated" && on == On::from(Call::FlowStatus).mark(Mark::Waiting) {
-            // Recovery first withdraws the previous pass's permission.
-            // Pause on the executor's next write, after its new decision.
-            let again = on.clone();
-            c.hub
-                .race(on.clone(), move |hub| hub.race(again, write_pause));
-        } else {
-            c.hub.race(on.clone(), write_pause);
+            // Recovery already revoked `review-settled` to pending; execute::act
+            // skips the unchanged pending status (Conary#689), so its writes
+            // are FlowStage and FlowStatus(Landing), both tested above/below.
+            continue;
         }
+        c.hub.race(on.clone(), write_pause);
         let reports = c.pass(now + 1, false);
         let expected = match mode {
             "join" => Step::JoinTrain,
@@ -709,16 +707,18 @@ fn permission_still_rechecks_exiting_cancelled_workers() {
                 crate::flow::jobs::worker(&work.path).unwrap();
             };
             let on = if call == Call::FlowStatus {
-                On::from(call).mark(Mark::Waiting)
+                // Recovery already wrote pending on a seated PR, so execute::act
+                // skips the unchanged pending write (Conary#689) and only writes
+                // Landing when granting.
+                On::from(call).mark(if mode == "seated" {
+                    Mark::Landing
+                } else {
+                    Mark::Waiting
+                })
             } else {
                 On::from(call)
             };
-            if mode == "seated" && call == Call::FlowStatus {
-                let again = on.clone();
-                c.hub.race(on, move |hub| hub.race(again, finish));
-            } else {
-                c.hub.race(on, finish);
-            }
+            c.hub.race(on, finish);
             let reports = c.pass(now + 2, false);
             let expected = match mode {
                 "direct" | "bot" => Step::Merge,

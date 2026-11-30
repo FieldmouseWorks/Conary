@@ -27,6 +27,7 @@ use crate::ingest::{self, Config, IngestError};
 mod gate;
 mod held;
 mod land;
+mod leave;
 mod message;
 mod negative;
 mod release;
@@ -35,9 +36,11 @@ use gate::{Gate, gate};
 #[cfg(test)]
 pub(crate) use held::lock_path;
 pub use held::{drop_candidate, join, leave, step};
-pub(crate) use held::{holding_repo, step_before_land};
-pub(crate) use land::Look;
-use land::{decided_out, land_next, open_landing, stopped_landing};
+pub(crate) use held::{holding_repo, leave_checked, step_before_land};
+pub(crate) use land::{Look, open_landing};
+use land::{decided_out, land_next, open_landing_checked, stopped_landing};
+pub use leave::Leaving;
+use leave::{Marked, dropped, held_drop_candidate, held_leave_with, mark_if_changed, reseat};
 pub use message::{Message, messages};
 pub use negative::{Negatives, verify as verify_negative};
 pub use release::Unread;
@@ -255,6 +258,9 @@ pub enum Joined {
     /// The train asks for a negative, and its revision has none that
     /// counts yet: why.
     Unproven(String),
+    /// Its head's train status is at GitHub's 1,000-status cap: nothing the
+    /// train says on it would show, so it doesn't join on that head.
+    Capped,
 }
 
 /// [`join`], under the ledger's lock.
@@ -301,7 +307,7 @@ fn held_join(
         .expect("ingest recorded it")
         .raised();
     if raised != conary_core::policy::raises(settled.iter().map(String::as_str)) {
-        reseat(store, forge, source, repo)?;
+        reseat(store, forge, source, config, repo, &mut |_, _| false)?;
         return Ok(Joined::Raised);
     }
     let body = Body::Join {
@@ -313,7 +319,7 @@ fn held_join(
     match store.ledger().admit(&body) {
         Ok(()) => {}
         Err(Invalid::Duplicate) => {
-            reseat(store, forge, source, repo)?;
+            reseat(store, forge, source, config, repo, &mut |_, _| false)?;
             return Ok(Joined::Already);
         }
         Err(Invalid::Held(why)) => return Ok(Joined::Held(why)),
@@ -325,185 +331,21 @@ fn held_join(
             return Ok(Joined::Unproven(why));
         }
     }
-    forge.mark(
+    if mark_if_changed(
+        forge,
+        source,
+        config,
         &repo.to_string(),
         head,
         Mark::Waiting,
         "in the train, waiting to land",
         None,
-    )?;
+    )? == Marked::Capped
+    {
+        return Ok(Joined::Capped);
+    }
     store.record(body)?;
     Ok(Joined::Joined)
-}
-
-/// What leaving did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Leaving {
-    Left,
-    /// It wasn't in the train.
-    NotIn,
-    /// It's in the candidate in flight, whose landing of this PR has
-    /// started and isn't settled: it stays until a step settles that.
-    Landing(u64),
-}
-
-/// [`leave`], under the ledger's lock.
-fn held_leave(
-    store: &mut Store,
-    forge: &dyn Forge,
-    source: &dyn Source,
-    repo: &Repo,
-    pr: u64,
-    why: Left,
-) -> Result<Leaving, TrainError> {
-    let said = if why == Left::Below {
-        land::BELOW
-    } else {
-        "out of the train"
-    };
-    out(store, forge, source, repo, pr, why, said)
-}
-
-/// [`leave`], its head's train status saying `said`.
-fn out(
-    store: &mut Store,
-    forge: &dyn Forge,
-    source: &dyn Source,
-    repo: &Repo,
-    pr: u64,
-    why: Left,
-    said: &str,
-) -> Result<Leaving, TrainError> {
-    let change = change_of(store, repo, pr)?;
-    let body = Body::Leave {
-        change,
-        why,
-        trunk: None,
-    };
-    match store.ledger().check(&body) {
-        Ok(()) => {}
-        Err(Invalid::NotInTrain) => return Ok(Leaving::NotIn),
-        Err(e) => return Err(StoreError::Invalid(e).into()),
-    }
-    // In flight, every change the candidate has left to land stays in, as
-    // its leaving would stop the candidate; stopped, the one landing.
-    if let Some((c, landing)) = open_landing(store, source, repo)?
-        && let left = if c.state == State::Green {
-            &c.changes[c.landed.len()..]
-        } else {
-            &c.changes[c.landed.len()..=c.landed.len()]
-        }
-        && left.iter().any(|m| m.change == change)
-    {
-        return Ok(Leaving::Landing(landing));
-    }
-    let member = store
-        .ledger()
-        .train(repo)
-        .and_then(|t| t.joined().iter().find(|m| m.change == change))
-        .expect("check: it's in it")
-        .clone();
-    let head = head_of(store, &member);
-    forge.mark(&repo.to_string(), head.as_str(), Mark::Waiting, said, None)?;
-    store.reading()?;
-    match store.record(body) {
-        Ok(_) => Ok(Leaving::Left),
-        Err(StoreError::Invalid(Invalid::NotInTrain)) => Ok(Leaving::NotIn),
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// Takes each change in the repo's train raised by a label since it joined
-/// out ([`conary_core::Ledger::raised_since_join`], [`Left::Unready`]): the
-/// steward settled it without the label, so it's settled again with it
-/// before it joins again. Then puts each change below its class (an R2
-/// revision that isn't alone: [`conary_core::Ledger::below_class`]) back in
-/// alone, at the back ([`Left::Below`]). Either takes it out of a gating
-/// candidate, which then waits again without it. One a green candidate has
-/// left to land stays for now: [`land_next`] does either instead of landing
-/// it, once the merges ahead of it are settled. The PRs it took out, and
-/// the PRs it reseated.
-fn reseat(
-    store: &mut Store,
-    forge: &dyn Forge,
-    source: &dyn Source,
-    repo: &Repo,
-) -> Result<(Vec<u64>, Vec<u64>), TrainError> {
-    store.refresh()?;
-    let mut unready = Vec::new();
-    for m in store.ledger().raised_since_join(repo) {
-        let pr = pr_of(store, m.change);
-        if out(store, forge, source, repo, pr, Left::Unready, land::RAISED)? == Leaving::Left {
-            unready.push(pr);
-        }
-    }
-    let mut reseated = Vec::new();
-    for m in store.ledger().below_class(repo) {
-        let pr = pr_of(store, m.change);
-        if held_leave(store, forge, source, repo, pr, Left::Below)? == Leaving::Left {
-            reseated.push(pr);
-        }
-    }
-    Ok((unready, reseated))
-}
-
-/// [`drop_candidate`], under the ledger's lock.
-fn held_drop_candidate(
-    store: &mut Store,
-    forge: &dyn Forge,
-    source: &dyn Source,
-    repo: &Repo,
-    candidate: CandidateId,
-) -> Result<(), TrainError> {
-    let Some(c) = store
-        .ledger()
-        .candidate(candidate)
-        .filter(|c| &c.repo == repo)
-        .cloned()
-    else {
-        return Err(TrainError::NotHere(candidate));
-    };
-    store
-        .ledger()
-        .check(&Body::Verdict {
-            candidate,
-            verdict: Verdict::Dropped,
-        })
-        .map_err(StoreError::Invalid)?;
-    if let Some((open, pr)) = open_landing(store, source, repo)?
-        && open.id == candidate
-    {
-        return Err(TrainError::Landing(pr));
-    }
-    dropped(store, forge, &c, "dropped")
-}
-
-/// Records a candidate dropped. A green one (alone, or green on passes
-/// nobody attested) may have its next head saying it's landing, from a step
-/// stopped before its merge: that goes to pending first, since the
-/// candidate isn't landing it any more.
-fn dropped(
-    store: &mut Store,
-    forge: &dyn Forge,
-    c: &Candidate,
-    why: &str,
-) -> Result<(), TrainError> {
-    if c.state == State::Green {
-        let next = &c.changes[c.landed.len()];
-        let description = format!("candidate {} {why}, waiting in the train again", c.id);
-        forge.mark(
-            &c.repo.to_string(),
-            head_of(store, next).as_str(),
-            Mark::Waiting,
-            &description,
-            None,
-        )?;
-    }
-    store.record(Body::Verdict {
-        candidate: c.id,
-        verdict: Verdict::Dropped,
-    })?;
-    Ok(())
 }
 
 /// The most changes a candidate holds when nothing says otherwise.
@@ -606,6 +448,15 @@ pub struct Refused {
     pub why: String,
 }
 
+/// A PR whose head GitHub took no more train statuses for, at its
+/// 1,000-status cap: for the steward to record, so it neither holds a seat
+/// nor joins again on that head.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Capped {
+    pub pr: u64,
+    pub head: String,
+}
+
 /// What one step did, and where it left the train.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Stepped {
@@ -634,6 +485,8 @@ pub struct Stepped {
     /// Candidates whose landings all came through, with the tree trunk
     /// ended on recorded.
     pub finished: Vec<CandidateId>,
+    /// The PRs it took out or reseated whose train status GitHub refused.
+    pub capped: Vec<Capped>,
     pub now: Now,
 }
 
@@ -661,13 +514,24 @@ fn held_step(
         unread,
         reseated: Vec::new(),
         finished: Vec::new(),
+        capped: Vec::new(),
         now: Now::Idle,
     };
     let trunk = forge.default_branch(&repo.to_string())?;
     stepped.now = loop {
         store.refresh()?;
-        stepped.finished.extend(finish(store, forge, source, repo)?);
-        if let Some(now) = stopped_landing(store, forge, source, config, repo, &trunk)? {
+        let ended = finish(store, forge, source, config, repo, &mut stepped, look)?;
+        stepped.finished.extend(ended);
+        if let Some(now) = stopped_landing(
+            store,
+            forge,
+            source,
+            config,
+            repo,
+            &trunk,
+            &mut stepped,
+            look,
+        )? {
             break now;
         }
         // Before anything is built or gated, every change decided out or
@@ -675,8 +539,8 @@ fn held_step(
         // alone.
         stepped
             .unready
-            .extend(decided_out(store, forge, source, repo, look.out)?);
-        let (unready, reseated) = reseat(store, forge, source, repo)?;
+            .extend(decided_out(store, forge, source, config, repo, look)?);
+        let (unready, reseated) = reseat(store, forge, source, config, repo, look.is_capped)?;
         stepped.unready.extend(unready);
         stepped.reseated.extend(reseated);
         let Some(id) = in_flight_or_built(store, forge, repo, &trunk, settings, &mut stepped)?
@@ -720,9 +584,9 @@ fn held_step(
                         // The PR red alone is told first: once the verdict
                         // is in, no step comes back to the candidate.
                         if let [alone] = c.changes.as_slice() {
-                            stepped
-                                .red
-                                .push(red_alone(store, forge, repo, id, alone, failed)?);
+                            stepped.red.push(red_alone(
+                                store, forge, source, config, repo, id, alone, failed,
+                            )?);
                         }
                         store.record(Body::Verdict {
                             candidate: id,
@@ -807,9 +671,12 @@ fn in_flight_or_built(
 /// Tells a PR red alone in a candidate why it left: the train's status on
 /// its head, a failure naming the checks, for the steward to hand on as it
 /// does red CI.
+#[allow(clippy::too_many_arguments)]
 fn red_alone(
     store: &Store,
     forge: &dyn Forge,
+    source: &dyn Source,
+    config: &Config,
     repo: &Repo,
     candidate: CandidateId,
     alone: &Member,
@@ -817,7 +684,11 @@ fn red_alone(
 ) -> Result<Red, TrainError> {
     let names: Vec<&str> = failed.iter().map(|f| f.check.as_str()).collect();
     let description = format!("red alone in candidate {candidate}: {}", names.join(", "));
-    forge.mark(
+    // Capped, it still leaves red alone: its PR hears why from the step.
+    let _ = mark_if_changed(
+        forge,
+        source,
+        config,
         &repo.to_string(),
         head_of(store, alone).as_str(),
         Mark::Red,
@@ -838,7 +709,10 @@ fn finish(
     store: &mut Store,
     forge: &dyn Forge,
     source: &dyn Source,
+    config: &Config,
     repo: &Repo,
+    stepped: &mut Stepped,
+    look: &mut Look<'_>,
 ) -> Result<Vec<CandidateId>, TrainError> {
     let ledger = store.ledger();
     let landed: Vec<(CandidateId, CommitId)> = ledger
@@ -860,7 +734,7 @@ fn finish(
     let mut finished = Vec::new();
     for (id, after) in landed {
         let c = store.ledger().candidate(id).expect("landed").clone();
-        land::retired(store, forge, source, &c)?;
+        land::retired(store, forge, source, config, &c, stepped, look)?;
         let tree = tree_id(&forge.tree(&repo.to_string(), after.as_str())?)?;
         store.record(Body::Finish {
             candidate: id,

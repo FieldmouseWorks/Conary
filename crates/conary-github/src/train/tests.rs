@@ -175,7 +175,7 @@ fn a_ready_pr_joins_at_its_head_as_github_shows_it() {
     // The new head took it out.
     assert!(store.ledger().train(&repo()).unwrap().joined().is_empty());
     assert!(
-        leave(&mut store, &hub, &hub, &repo(), 3, Left::Unready)
+        leave(&mut store, &hub, &hub, &config(), &repo(), 3, Left::Unready)
             .is_ok_and(|left| left == Leaving::NotIn)
     );
 }
@@ -442,15 +442,15 @@ fn a_candidate_is_dropped_only_in_its_own_repo_and_only_once() {
     let (id, _) = gating(&step_once(&mut store, &hub));
     let other: Repo = "FieldmouseWorks/burrow".parse().unwrap();
     assert!(matches!(
-        drop_candidate(&mut store, &hub, &hub, &other, id),
+        drop_candidate(&mut store, &hub, &hub, &config(), &other, id),
         Err(TrainError::NotHere(_))
     ));
     let unknown = CandidateId::new().unwrap();
     assert!(matches!(
-        drop_candidate(&mut store, &hub, &hub, &repo(), unknown),
+        drop_candidate(&mut store, &hub, &hub, &config(), &repo(), unknown),
         Err(TrainError::NotHere(_))
     ));
-    drop_candidate(&mut store, &hub, &hub, &repo(), id).unwrap();
-    assert!(drop_candidate(&mut store, &hub, &hub, &repo(), id).is_err());
+    drop_candidate(&mut store, &hub, &hub, &config(), &repo(), id).unwrap();
+    assert!(drop_candidate(&mut store, &hub, &hub, &config(), &repo(), id).is_err());
     assert_eq!(joined(&store), [3]);
 }

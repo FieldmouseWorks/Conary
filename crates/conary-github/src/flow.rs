@@ -56,6 +56,7 @@ mod write;
 pub use write::{SETTLED, StageLabels, Write, review_body};
 
 mod ask;
+mod config;
 mod execute;
 #[cfg(test)]
 pub(crate) use execute::act as execute_for_test;
@@ -63,7 +64,8 @@ pub(crate) mod observe;
 mod pass;
 pub mod schema;
 pub use ask::ReviewAsk;
-pub use pass::{Config, Pass, Plugins, Report};
+pub use config::{Config, Plugins};
+pub use pass::{Pass, Report};
 
 mod judging;
 pub use judging::{judging_context, read_judging_context, review_bodies};
@@ -88,6 +90,7 @@ pub(crate) mod switches;
 pub use switches::{DegradedPr, Held, Holding, InEffect, Status, Switch, status};
 
 pub(crate) mod ledger;
+pub(crate) mod status;
 
 mod approval;
 pub use approval::{Door, Labeller, Request, Subject, owner_approval};

@@ -52,13 +52,13 @@ fn next(c: &Case, now: u64) -> Next {
     reports.remove(0).next.unwrap()
 }
 
-/// The `review-settled` status the flow last wrote on the head.
-fn status(c: &Case) -> String {
+/// The `review-settled` status state on the head.
+fn status_state(c: &Case) -> String {
     crate::api::Source::statuses(&c.hub, REPO, &head(3))
         .unwrap()
         .into_iter()
         .find(|s| s.context == SETTLED)
-        .and_then(|s| s.description)
+        .map(|s| s.state)
         .unwrap()
 }
 fn asked(c: &Case) -> usize {
@@ -129,9 +129,11 @@ fn a_refused_rerun_is_quoted_as_github_gave_it_and_never_asked_again() {
         n.recovery.as_ref().unwrap().answer,
         Answer::Refused(SAID.into())
     );
-    // The status says it in the same pass, GitHub's words first.
+    // The saved decision quotes GitHub's words; review-settled stays pending
+    // without spending another status write on an unchanged state (Conary#689).
     assert!(n.description.starts_with(SAID), "{}", n.description);
-    assert_eq!(status(&c), n.description);
+    assert_eq!(status_state(&c), "pending");
+    assert_eq!(c.hub.count(Call::FlowStatus), 1);
     assert_eq!(c.hub.count(Call::FlowRerun), 1);
     // Wakes, events and passes after it ask nothing more, and keep quoting
     // it, overdue since the same deadline. Each pass reads its record
@@ -147,8 +149,9 @@ fn a_refused_rerun_is_quoted_as_github_gave_it_and_never_asked_again() {
             after.recovery.as_ref().unwrap().answer,
             Answer::Refused(SAID.into())
         );
-        assert_eq!(status(&c), n.description);
+        assert_eq!(status_state(&c), "pending");
     }
+    assert_eq!(c.hub.count(Call::FlowStatus), 1);
     assert_eq!(asked(&c), 1);
 }
 
@@ -169,10 +172,13 @@ fn a_rerun_github_didnt_answer_is_never_asked_again() {
             "{n:?}"
         );
         assert!(
-            status(&c).starts_with("Overdue; GitHub didn't answer the ask to rerun check"),
+            n.description
+                .starts_with("Overdue; GitHub didn't answer the ask to rerun check"),
             "{}",
-            status(&c)
+            n.description
         );
+        assert_eq!(status_state(&c), "pending");
+        assert_eq!(c.hub.count(Call::FlowStatus), 1);
         c.hub.heal(Call::FlowRerun);
         for now in [START + STALL + 600, START + 3 * STALL] {
             assert_eq!(next(&c, now).step, Step::Wait { until: None });
@@ -319,8 +325,9 @@ fn a_refused_rerun_at_a_fix_none_can_take_stays_quoted_while_it_cant() {
             after.recovery.as_ref().unwrap().answer,
             Answer::Refused(SAID.into())
         );
-        assert_eq!(status(&c), n.description);
+        assert_eq!(status_state(&c), "pending");
     }
+    assert_eq!(c.hub.count(Call::FlowStatus), 1);
     assert_eq!(asked(&c), 1);
     // Once a fix can be handed, it is, and the recovery isn't what the PR
     // waits on any more.
