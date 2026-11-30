@@ -938,7 +938,13 @@ as the flow's own, a state change is always written, and landing still reads
 permanent HTTP 422 1,000-status cap error for a head, the flow records the cap
 for that head, stops retrying the status write on future passes, blocks
 landing on that head, and posts one comment per capped head explaining that a
-new commit is needed (with no new label and no second context). Any other
+new commit is needed (with no new label and no second context). A seated PR
+whose `review-settled` revoke meets the cap leaves the train, since the
+train's landing would read the older success still standing. A
+`conary/train` write the train's step meets the cap on goes ahead without
+the status (a landing it can't mark is refused out, never merged unmarked),
+and the flow records the cap it reports, so the train never waits on or
+seats a capped head. Any other
 decision, and a decision that doesn't come (its read
 failed, it errored, it's no longer open), withdraws it before the step, and a
 grant the step's own look withdrew is forgotten, so the next decision

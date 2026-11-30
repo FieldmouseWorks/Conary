@@ -114,10 +114,23 @@ pub(crate) fn act<G: Write>(
     record.cleanup.remove(&f.revision.head);
     data.save(f.number, record)
         .map_err(|e| (Failure::Status, e))?;
-    if revoke == super::status::Outcome::Capped && super::pass::grants(next, f) {
+    // A revoke GitHub won't take leaves the head's older success standing,
+    // which the train's landing reads: a seat on it can't stand, granted or
+    // not, so it leaves, and the pass takes it out of the train's step.
+    let kind = if revoke == super::status::Outcome::Capped && f.train.seat.is_some() {
+        if next.step != Step::LeaveTrain {
+            next.stage = Stage::None;
+            next.step = Step::LeaveTrain;
+            next.description = super::status::CAP_WAIT.into();
+            next.wait_until = None;
+        }
+        failure(&next.step)
+    } else if revoke == super::status::Outcome::Capped && super::pass::grants(next, f) {
         wait_for_cap(next);
         return Ok(vec![]);
-    }
+    } else {
+        kind
+    };
     if matches!(next.step, Step::Retry { .. }) {
         return Ok(vec![]);
     }
@@ -545,9 +558,8 @@ pub(crate) fn act<G: Write>(
                             &record.memory.raised.iter().cloned().collect::<Vec<_>>(),
                             pass.policy,
                             Some(&negatives),
-                        ) {
-                            Ok(joined) => Ok(Some(joined)),
-                            Err(crate::train::TrainError::Api(e)) if e.status_cap() => {
+                        )? {
+                            crate::train::Joined::Capped => {
                                 super::status::record_cap(
                                     github,
                                     &repo,
@@ -560,7 +572,7 @@ pub(crate) fn act<G: Write>(
                                 )?;
                                 Ok(None)
                             }
-                            Err(e) => Err(e.into()),
+                            joined => Ok(Some(joined)),
                         }
                     })
                 })???;

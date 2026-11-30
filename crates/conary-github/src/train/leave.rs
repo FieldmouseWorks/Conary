@@ -3,11 +3,42 @@
 
 use super::*;
 
-/// Puts the train's status (`CONTEXT`) on `sha` unless the head's newest
-/// status of `CONTEXT` by one of `config.reviewers` already has the same
-/// state. For `Mark::Landing`, the description must also match (since
-/// `landing_marked` checks the candidate id in the description for crash
-/// recovery).
+/// What putting the train's status (`CONTEXT`) on a head did.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Marked {
+    /// GitHub shows it: written now, or already the newest of the train's.
+    Shown,
+    /// GitHub refused it for good, the head's `CONTEXT` at its 1,000-status
+    /// cap (HTTP 422): what the head said before still stands. No write on
+    /// that head will ever take, so the op it was for goes ahead without it
+    /// rather than failing every step (Conary#689); a landing is the one
+    /// thing that can't.
+    Capped,
+}
+
+/// Puts the train's status on `sha`, a cap GitHub refuses it for being
+/// [`Marked::Capped`].
+pub(super) fn put_mark(
+    forge: &dyn Forge,
+    repo: &str,
+    sha: &str,
+    mark: Mark,
+    description: &str,
+    url: Option<&str>,
+) -> Result<Marked, TrainError> {
+    match forge.mark(repo, sha, mark, description, url) {
+        Ok(()) => Ok(Marked::Shown),
+        Err(e) if e.status_cap() => Ok(Marked::Capped),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Puts the train's status (`CONTEXT`) on `sha` ([`put_mark`]) unless the
+/// head's newest status of `CONTEXT` by one of `config.reviewers` already
+/// has the same state. For `Mark::Landing`, the description must also match
+/// (since `landing_marked` checks the candidate id in the description for
+/// crash recovery).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn mark_if_changed(
     forge: &dyn Forge,
@@ -18,7 +49,7 @@ pub(super) fn mark_if_changed(
     mark: Mark,
     description: &str,
     url: Option<&str>,
-) -> Result<(), TrainError> {
+) -> Result<Marked, TrainError> {
     let state = match mark {
         Mark::Landing => "success",
         Mark::Waiting => "pending",
@@ -37,10 +68,9 @@ pub(super) fn mark_if_changed(
                 && (mark != Mark::Landing || s.description.as_deref() == Some(description))
         });
     if matches {
-        return Ok(());
+        return Ok(Marked::Shown);
     }
-    forge.mark(repo, sha, mark, description, url)?;
-    Ok(())
+    put_mark(forge, repo, sha, mark, description, url)
 }
 
 /// What leaving did.
@@ -125,7 +155,9 @@ pub(super) fn out(
         .expect("check: it's in it")
         .clone();
     let head = head_of(store, &member);
-    let capped = match mark_if_changed(
+    // A capped status doesn't trap a PR in the train, stalling the PRs
+    // behind it (Conary#689).
+    let capped = mark_if_changed(
         forge,
         source,
         config,
@@ -134,13 +166,7 @@ pub(super) fn out(
         Mark::Waiting,
         said,
         None,
-    ) {
-        Ok(()) => false,
-        // A permanently 422-capped `conary/train` status must not trap a PR in
-        // the train and stall other PRs behind it (Conary#689).
-        Err(TrainError::Api(e)) if e.status_cap() => true,
-        Err(e) => return Err(e),
-    };
+    )? == Marked::Capped;
     store.reading()?;
     match store.record(body) {
         Ok(_) => Ok(if capped {
@@ -246,7 +272,9 @@ pub(super) fn dropped(
     if c.state == State::Green {
         let next = &c.changes[c.landed.len()];
         let description = format!("candidate {} {why}, waiting in the train again", c.id);
-        mark_if_changed(
+        // Capped, its head may still say it's landing: its own landing
+        // mark is capped too, so it never lands on that head.
+        let _ = mark_if_changed(
             forge,
             source,
             config,

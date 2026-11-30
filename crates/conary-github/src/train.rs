@@ -40,7 +40,7 @@ pub(crate) use held::{holding_repo, step_before_land};
 pub(crate) use land::Look;
 use land::{decided_out, land_next, open_landing, stopped_landing};
 pub use leave::Leaving;
-use leave::{dropped, held_drop_candidate, held_leave, mark_if_changed, reseat};
+use leave::{Marked, dropped, held_drop_candidate, held_leave, mark_if_changed, put_mark, reseat};
 pub use message::{Message, messages};
 pub use negative::{Negatives, verify as verify_negative};
 pub use release::Unread;
@@ -258,6 +258,9 @@ pub enum Joined {
     /// The train asks for a negative, and its revision has none that
     /// counts yet: why.
     Unproven(String),
+    /// Its head's train status is at GitHub's 1,000-status cap: nothing the
+    /// train says on it would show, so it doesn't join on that head.
+    Capped,
 }
 
 /// [`join`], under the ledger's lock.
@@ -328,7 +331,7 @@ fn held_join(
             return Ok(Joined::Unproven(why));
         }
     }
-    mark_if_changed(
+    if mark_if_changed(
         forge,
         source,
         config,
@@ -337,7 +340,10 @@ fn held_join(
         Mark::Waiting,
         "in the train, waiting to land",
         None,
-    )?;
+    )? == Marked::Capped
+    {
+        return Ok(Joined::Capped);
+    }
     store.record(body)?;
     Ok(Joined::Joined)
 }
@@ -442,6 +448,15 @@ pub struct Refused {
     pub why: String,
 }
 
+/// A PR whose head GitHub took no more train statuses for, at its
+/// 1,000-status cap: for the steward to record, so it neither holds a seat
+/// nor joins again on that head.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Capped {
+    pub pr: u64,
+    pub head: String,
+}
+
 /// What one step did, and where it left the train.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Stepped {
@@ -470,6 +485,8 @@ pub struct Stepped {
     /// Candidates whose landings all came through, with the tree trunk
     /// ended on recorded.
     pub finished: Vec<CandidateId>,
+    /// The PRs it took out or reseated whose train status GitHub refused.
+    pub capped: Vec<Capped>,
     pub now: Now,
 }
 
@@ -497,6 +514,7 @@ fn held_step(
         unread,
         reseated: Vec::new(),
         finished: Vec::new(),
+        capped: Vec::new(),
         now: Now::Idle,
     };
     let trunk = forge.default_branch(&repo.to_string())?;
@@ -658,7 +676,8 @@ fn red_alone(
 ) -> Result<Red, TrainError> {
     let names: Vec<&str> = failed.iter().map(|f| f.check.as_str()).collect();
     let description = format!("red alone in candidate {candidate}: {}", names.join(", "));
-    mark_if_changed(
+    // Capped, it still leaves red alone: its PR hears why from the step.
+    let _ = mark_if_changed(
         forge,
         source,
         config,

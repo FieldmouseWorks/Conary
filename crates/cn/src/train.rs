@@ -272,6 +272,12 @@ pub fn run(cli: &Cli, command: &TrainCommand) -> Result<()> {
                     json!({"pr": pr, "joined": false, "unproven": why}),
                     format!("{repo}#{pr}: not in the train yet: {why}"),
                 ),
+                Joined::Capped => (
+                    json!({"pr": pr, "joined": false, "capped": head}),
+                    format!(
+                        "{repo}#{pr}: not in the train: {head} reached GitHub's 1,000-status cap for the train's status; push a new commit"
+                    ),
+                ),
             })
             .map_err(Into::into)
         }

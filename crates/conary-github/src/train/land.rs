@@ -240,69 +240,82 @@ pub(super) fn land_next(
             }
             // Always write `Mark::Landing` directly: `landing_marked` binds
             // crash recovery to both `"success"` and the exact candidate id in
-            // the description, and this only runs right before a merge.
-            forge.mark(
+            // the description, and this only runs right before a merge. One
+            // GitHub won't take is no landing: the head can't say it's
+            // landing, so it's refused out rather than merged unmarked, and
+            // the step goes on without it.
+            if put_mark(
+                forge,
                 &full,
                 head.as_str(),
                 Mark::Landing,
                 &landing_with(c.id),
                 None,
-            )?;
-            // Read again with the mark up, for a retarget or a label since the
-            // read above: GitHub's merge pins the head, not the base or the
-            // labels, so this is the last the train can look before the merge
-            // lands somewhere. One raised (`r2`, `review`) by a label it didn't
-            // join with, recorded or only on its PR yet, leaves as an unsettled
-            // one does, its landing mark gone first: the steward settled it
-            // without the label, and settles it again with it before it joins
-            // again.
-            let last = source.pull(&full, pr)?;
-            if raised_since_join(store, repo, next.change, &last) {
-                mark_if_changed(
-                    forge,
-                    source,
-                    config,
-                    &full,
-                    head.as_str(),
-                    Mark::Waiting,
-                    RAISED,
-                    None,
-                )?;
-                store.reading()?;
-                store.record(Body::Leave {
-                    change: next.change,
-                    why: Left::Unready,
-                    trunk: None,
-                })?;
-                stepped.unready.push(pr);
-                return Ok(None);
-            }
-            let base = last.base.name;
-            if base != trunk {
-                let why = format!("it targets {base}, not {trunk}");
-                (why.clone(), why)
+            )? == Marked::Capped
+            {
+                capped(stepped, pr, &head);
+                (CAPPED.to_owned(), CAPPED.to_owned())
             } else {
-                let message = Message::new(&last.title, pr, messages.iter().map(String::as_str));
-                match forge.land(&full, pr, head.as_str(), &message)? {
-                    PrMerge::Merged => {
-                        stepped.landed.push(pr);
-                        store.reading()?;
-                        ingest::pull(store, source, config, repo, pr)?;
-                        if moved(store) {
-                            return Ok(None);
-                        }
-                        return Ok(Some(landing(store, c)));
+                // Read again with the mark up, for a retarget or a label since the
+                // read above: GitHub's merge pins the head, not the base or the
+                // labels, so this is the last the train can look before the merge
+                // lands somewhere. One raised (`r2`, `review`) by a label it didn't
+                // join with, recorded or only on its PR yet, leaves as an unsettled
+                // one does, its landing mark gone first: the steward settled it
+                // without the label, and settles it again with it before it joins
+                // again.
+                let last = source.pull(&full, pr)?;
+                if raised_since_join(store, repo, next.change, &last) {
+                    if mark_if_changed(
+                        forge,
+                        source,
+                        config,
+                        &full,
+                        head.as_str(),
+                        Mark::Waiting,
+                        RAISED,
+                        None,
+                    )? == Marked::Capped
+                    {
+                        capped(stepped, pr, &head);
                     }
-                    PrMerge::Refused(why) => {
-                        let description = format!("GitHub refused its merge: {why}");
-                        (why, description)
+                    store.reading()?;
+                    store.record(Body::Leave {
+                        change: next.change,
+                        why: Left::Unready,
+                        trunk: None,
+                    })?;
+                    stepped.unready.push(pr);
+                    return Ok(None);
+                }
+                let base = last.base.name;
+                if base != trunk {
+                    let why = format!("it targets {base}, not {trunk}");
+                    (why.clone(), why)
+                } else {
+                    let message =
+                        Message::new(&last.title, pr, messages.iter().map(String::as_str));
+                    match forge.land(&full, pr, head.as_str(), &message)? {
+                        PrMerge::Merged => {
+                            stepped.landed.push(pr);
+                            store.reading()?;
+                            ingest::pull(store, source, config, repo, pr)?;
+                            if moved(store) {
+                                return Ok(None);
+                            }
+                            return Ok(Some(landing(store, c)));
+                        }
+                        PrMerge::Refused(why) => {
+                            let description = format!("GitHub refused its merge: {why}");
+                            (why, description)
+                        }
                     }
                 }
             }
         }
     };
     // Its head may say it's landing; it isn't, and nothing else may.
-    mark_if_changed(
+    if mark_if_changed(
         forge,
         source,
         config,
@@ -311,7 +324,10 @@ pub(super) fn land_next(
         Mark::Refused,
         &description,
         None,
-    )?;
+    )? == Marked::Capped
+    {
+        capped(stepped, pr, &head);
+    }
     store.reading()?;
     store.record(Body::Leave {
         change: next.change,
@@ -336,7 +352,7 @@ fn unsettled(
     pr: u64,
     stepped: &mut Stepped,
 ) -> Result<(), TrainError> {
-    match mark_if_changed(
+    if mark_if_changed(
         forge,
         source,
         config,
@@ -345,10 +361,9 @@ fn unsettled(
         Mark::Waiting,
         UNSETTLED,
         None,
-    ) {
-        Ok(()) => {}
-        Err(TrainError::Api(e)) if e.status_cap() => {}
-        Err(e) => return Err(e),
+    )? == Marked::Capped
+    {
+        capped(stepped, pr, head);
     }
     store.reading()?;
     store.record(Body::Leave {
@@ -383,7 +398,7 @@ fn reseat_if_below(
     {
         return Ok(false);
     }
-    mark_if_changed(
+    if mark_if_changed(
         forge,
         source,
         config,
@@ -392,7 +407,10 @@ fn reseat_if_below(
         Mark::Waiting,
         BELOW,
         None,
-    )?;
+    )? == Marked::Capped
+    {
+        capped(stepped, pr, head);
+    }
     store.reading()?;
     store.record(Body::Leave {
         change,
@@ -510,7 +528,9 @@ pub(super) fn stopped_landing(
             }
         };
         if let Some(description) = description {
-            mark_if_changed(
+            // Capped, its head may still say it's landing: its own landing
+            // mark is capped too, so it never lands on that head.
+            let _ = mark_if_changed(
                 forge,
                 source,
                 config,
@@ -529,6 +549,20 @@ pub(super) fn stopped_landing(
         .clone();
     retired(store, forge, source, config, &c)?;
     Ok(None)
+}
+
+/// Why the train took out a PR whose landing mark GitHub refused for good.
+pub(super) const CAPPED: &str =
+    "its head reached GitHub's 1,000-status cap for the train's status; push a new commit";
+
+/// Tells the step's owner `pr`'s head took no more train statuses.
+fn capped(stepped: &mut Stepped, pr: u64, head: &CommitId) {
+    if !stepped.capped.iter().any(|c| c.pr == pr) {
+        stepped.capped.push(Capped {
+            pr,
+            head: head.as_str().to_owned(),
+        });
+    }
 }
 
 /// What the train's status on a head it's landing says.
@@ -572,7 +606,9 @@ pub(super) fn retired(
     let head = head_of(store, &c.changes[last]);
     if landing_marked(source, &full, head.as_str(), c.id)? {
         let description = format!("landed with candidate {}", c.id);
-        mark_if_changed(
+        // Capped, the head landed still says it's landing: nothing lands on
+        // it again but through the train, whose mark on it is capped too.
+        let _ = mark_if_changed(
             forge,
             source,
             config,

@@ -598,6 +598,10 @@ impl Pass<'_> {
                             data,
                             store.as_deref_mut(),
                         );
+                        // A revoke GitHub won't take sends a seat out.
+                        if next.step == Step::LeaveTrain && !decided.out.contains(&pr) {
+                            decided.out.push(pr);
+                        }
                         match withdrawal {
                             Err(e) if acted.is_ok() => Err((Failure::Status, e)),
                             _ => acted,

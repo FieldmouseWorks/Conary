@@ -367,7 +367,30 @@ fn held<G: Write>(
                 .chain(stepped.unready.iter().copied())
                 .chain(stepped.reseated.iter().copied())
                 .chain(stepped.released.iter().copied())
+                .chain(stepped.capped.iter().map(|c| c.pr))
                 .collect();
+            // A head the step met the train status's cap on is recorded, as a
+            // join or leave that met it is: no seat stands on it, and it
+            // doesn't join again on it.
+            for c in &stepped.capped {
+                let recorded = data.load(c.pr).and_then(|mut record| {
+                    super::status::record_cap(
+                        github,
+                        &repo.to_string(),
+                        c.pr,
+                        &c.head,
+                        crate::train::CONTEXT,
+                        &pass.config.settings.flow_authors,
+                        data,
+                        &mut record,
+                    )
+                });
+                if let Err(e) = recorded
+                    && let Some(report) = reports.iter_mut().find(|r| r.pr == c.pr)
+                {
+                    report.error = Some(format!("recording its train status cap: {e}"));
+                }
+            }
             for report in reports.iter_mut().filter(|r| touched.contains(&r.pr)) {
                 if let Some(next) = &mut report.next {
                     next.wait_until = Some(pass.now.saturating_add(1));

@@ -547,3 +547,88 @@ fn waiting_pr_reuses_read_statuses_without_extra_statuses_get() {
     assert_eq!(flow_status_writes(&c, &head(3)), 1);
     assert_eq!(pass2_gets + 1, pass1_gets);
 }
+
+/// A seated PR whose flow-authored `review-settled = success` can't be
+/// revoked (HTTP 422 cap) leaves the train: the train's landing reads that
+/// stale success from GitHub, so a seat left standing on it would merge
+/// (Codex on Conary#712).
+#[test]
+fn seated_pr_whose_revoke_is_422_capped_leaves_and_never_lands() {
+    let c = train_repo();
+    let (_, commit) = seated_and_gating(&c);
+    let now = jobs::now();
+    c.pass(now + 1, false);
+    assert_eq!(joined(&c), 1);
+    assert_eq!(
+        latest_settled(&c, &head(3)),
+        Some(("success".into(), Some(STEWARD.into())))
+    );
+    // A newer `review-settled` by another account: the flow's own success is
+    // no longer the newest, so its grant isn't renewed and its revoke must
+    // write, which GitHub refuses for good. The train's landing still reads
+    // the steward's older success.
+    c.hub.post_status(
+        &head(3),
+        json!({
+            "context": SETTLED,
+            "state": "success",
+            "description": "outsider settled status",
+            "creator": {"login": "outsider", "type": "User"}
+        }),
+    );
+    c.hub
+        .refuse_status(On::from(Call::FlowStatus).with(&head(3)), 422, CAP_MESSAGE);
+    gate(&c, &commit, "success");
+
+    let r = c.pass(now + 2, false);
+    assert!(c.hub.merged(REPO, 3).is_none(), "{r:?}");
+    assert_eq!(c.hub.count(Call::Land), 0);
+    assert_eq!(r[0].next.as_ref().unwrap().step, Step::LeaveTrain, "{r:?}");
+    assert_eq!(joined(&c), 0, "a capped revoke must vacate the seat");
+    assert!(c.record().is_capped(&head(3), SETTLED));
+    assert_eq!(cap_comments(&c, 3).len(), 1);
+
+    let writes = flow_status_writes(&c, &head(3));
+    for i in 3..6 {
+        let r = c.pass(now + i, false);
+        assert_eq!(r[0].error, None, "pass {i}: {r:?}");
+        assert!(c.hub.merged(REPO, 3).is_none());
+        assert_eq!(joined(&c), 0);
+    }
+    assert_eq!(flow_status_writes(&c, &head(3)), writes);
+    assert_eq!(cap_comments(&c, 3).len(), 1);
+}
+
+/// A train status write in the train's step that meets the 422 cap neither
+/// lands the PR nor wedges the train in an error loop: the landing mark GitHub
+/// won't take refuses the PR out of the train, and the cap is recorded so it
+/// doesn't join again on that head (Codex on Conary#712).
+#[test]
+fn a_422_capped_landing_mark_refuses_the_pr_and_records_the_cap() {
+    let c = train_repo();
+    let (_, commit) = seated_and_gating(&c);
+    let now = jobs::now();
+    c.pass(now + 1, false);
+    gate(&c, &commit, "success");
+    c.hub
+        .refuse_status(On::from(Call::Mark).with(&head(3)), 422, CAP_MESSAGE);
+
+    let r = c.pass(now + 2, false);
+    assert_eq!(r[0].error, None, "{r:?}");
+    assert!(c.hub.merged(REPO, 3).is_none());
+    assert_eq!(c.hub.count(Call::Land), 0);
+    assert_eq!(joined(&c), 0, "a capped landing mark must take it out");
+    assert!(c.record().is_capped(&head(3), CONTEXT));
+    assert_eq!(cap_comments(&c, 3).len(), 1);
+
+    let marks = train_mark_writes(&c, &head(3));
+    for i in 3..7 {
+        let r = c.pass(now + i, false);
+        assert_eq!(r[0].error, None, "pass {i}: {r:?}");
+        assert!(c.hub.merged(REPO, 3).is_none());
+        assert_eq!(joined(&c), 0, "pass {i}");
+    }
+    assert_eq!(c.hub.count(Call::Land), 0);
+    assert_eq!(train_mark_writes(&c, &head(3)), marks);
+    assert_eq!(cap_comments(&c, 3).len(), 1);
+}

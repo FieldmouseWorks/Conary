@@ -66,7 +66,8 @@ fn release_one(
     let Gate::Green = gate(store, forge, source, config, settings, &c)? else {
         return Ok(false);
     };
-    super::mark_if_changed(
+    // A cap doesn't keep it held: its gate passed.
+    let _ = super::mark_if_changed(
         forge,
         source,
         config,
