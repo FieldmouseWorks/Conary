@@ -1,0 +1,138 @@
+{
+  "conary": "note v1",
+  "change": "67g2701f0njambtdy52zgwfjm0",
+  "repo": {
+    "owner": "fieldmouseworks",
+    "name": "conary"
+  },
+  "pr": 704,
+  "url": "https://github.com/fieldmouseworks/conary/pull/704",
+  "summary": "ledger: a reader reads the log forward, and the socket and gate reuse share one",
+  "task": "FieldmouseWorks/Conary#699",
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "session": null
+  },
+  "class": "R0",
+  "landing": {
+    "revision": "3473151d2c71bd83004e56fa26863f45b01f38f7302dc9a1b09fa287a57188ad",
+    "before": "e3238d60d79d08b7280f57888e982f173a2bb927",
+    "after": "5fbc40d83fef8a31c8f8f938002604ee493a6908",
+    "by": {
+      "kind": "status",
+      "login": "fieldmouseworks-steward[bot]"
+    },
+    "at": 1795997911913
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "check / commits",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/46324018047/job/141538504809"
+    },
+    {
+      "kind": "ci",
+      "check": "check / lane into main",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/46324018047/job/141538504499"
+    },
+    {
+      "kind": "ci",
+      "check": "codeql / pick",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/46324017959/job/141538504017"
+    },
+    {
+      "kind": "ci",
+      "check": "lint",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/46324017647/job/141538502829"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/46324017654/job/141538502594"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#704)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/46324017654"
+    },
+    {
+      "kind": "ci",
+      "check": "house/rust-first (#704)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/46324017654"
+    },
+    {
+      "kind": "ci",
+      "check": "house/timers (#704)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/46324017654"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#704)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/46324017654"
+    },
+    {
+      "kind": "ci",
+      "check": "house/guide-size (#704)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/46324017654"
+    },
+    {
+      "kind": "ci",
+      "check": "house/model-names (#704)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/46324017654"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#704)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/46324017654"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#704)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/46324017654"
+    },
+    {
+      "kind": "ci",
+      "check": "check / negative",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/46324018047/job/141538504860"
+    },
+    {
+      "kind": "ci",
+      "check": "codeql / analyze (rust)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/46324017959/job/141538635568"
+    },
+    {
+      "kind": "ci",
+      "check": "check / check",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/46324018047/job/141538528382"
+    },
+    {
+      "kind": "ci",
+      "check": "conary/judgment",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/runs/141544973290"
+    },
+    {
+      "kind": "negative",
+      "check": "check / negative",
+      "result": "fail",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/46324018047/job/141538504860"
+    }
+  ]
+}
