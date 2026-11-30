@@ -253,14 +253,17 @@ pub(super) fn land_next(
             )? {
                 return Ok(None);
             }
-            // Always write `Mark::Landing` directly: `landing_marked` binds
-            // crash recovery to both `"success"` and the exact candidate id in
-            // the description, and this only runs right before a merge. One
+            // Reuse an exact flow-authored `Mark::Landing` for `c.id` already
+            // newest on GitHub so retries after transient merge failures don't
+            // burn status slots or hit the 422 cap; any stale or outsider
+            // `"success"` still gets overwritten (`mark_if_changed`). One
             // GitHub won't take is no landing: the head can't say it's
             // landing, so it's refused out rather than merged unmarked, and
             // the step goes on without it.
-            if put_mark(
+            if mark_if_changed(
                 forge,
+                source,
+                config,
                 &full,
                 head.as_str(),
                 Mark::Landing,

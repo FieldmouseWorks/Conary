@@ -40,9 +40,7 @@ pub(crate) use held::{holding_repo, leave_checked, step_before_land};
 pub(crate) use land::{Look, open_landing};
 use land::{decided_out, land_next, open_landing_checked, stopped_landing};
 pub use leave::Leaving;
-use leave::{
-    Marked, dropped, held_drop_candidate, held_leave_with, mark_if_changed, put_mark, reseat,
-};
+use leave::{Marked, dropped, held_drop_candidate, held_leave_with, mark_if_changed, reseat};
 pub use message::{Message, messages};
 pub use negative::{Negatives, verify as verify_negative};
 pub use release::Unread;

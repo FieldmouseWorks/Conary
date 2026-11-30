@@ -19,7 +19,7 @@ pub(super) enum Marked {
 
 /// Puts the train's status on `sha`, a cap GitHub refuses it for being
 /// [`Marked::Capped`].
-pub(super) fn put_mark(
+fn put_mark(
     forge: &dyn Forge,
     repo: &str,
     sha: &str,

@@ -926,3 +926,46 @@ fn unseated_pr_whose_revoke_is_422_capped_waits_for_cap() {
         Some(("pending".into(), Some(STEWARD.into())))
     );
 }
+
+/// Retrying after a transient merge failure reuses the existing exact
+/// flow-authored `Mark::Landing` status instead of posting unconditionally and
+/// hitting a 422 cap on slot 1,000 (Codex P2 on Conary#712).
+#[test]
+fn retry_after_transient_merge_failure_reuses_exact_landing_mark() {
+    let c = train_repo();
+    let (id, commit) = seated_and_gating(&c);
+    let now = jobs::now();
+    c.pass(now + 1, false);
+    gate(&c, &commit, "success");
+
+    // Pass 1 writes `Mark::Landing` with `landing with candidate {id}`, then
+    // `Call::Land` fails transiently.
+    c.hub.fail(Call::Land);
+    c.pass(now + 2, false);
+    c.hub.heal(Call::Land);
+    let landing_desc = format!("landing with candidate {id}");
+    let landing_writes = || {
+        c.hub
+            .asked(Call::Mark)
+            .iter()
+            .filter(|args| args.iter().any(|a| a == &landing_desc))
+            .count()
+    };
+    assert_eq!(landing_writes(), 1);
+
+    // Simulate slot #1,000 having just been used by that `Mark::Landing`: any
+    // new `Call::Mark` POST on `head(3)` would fail with 422.
+    c.hub
+        .refuse_status(On::from(Call::Mark).with(&head(3)), 422, CAP_MESSAGE);
+    let r = c.pass(now + 3, false);
+    assert_eq!(r[0].error, None, "{r:?}");
+    assert!(
+        c.hub.merged(REPO, 3).is_some(),
+        "retry should merge cleanly"
+    );
+    assert_eq!(
+        landing_writes(),
+        1,
+        "retry must reuse the existing exact landing mark"
+    );
+}
