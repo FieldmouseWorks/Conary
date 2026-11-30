@@ -69,7 +69,13 @@ pub fn run(cli: &Cli, command: &TrainCommand) -> Result<()> {
     // Before anything is opened: the anchor's is a read of GitHub.
     pause::refuse(data, std::slice::from_ref(repo)).map_err(crate::own)?;
     let (mut a, api, config) = write_train(cli, github)?;
-    let done = train::drop_candidate(&mut a.store, &api, &api, &config, repo, *candidate);
+    let done =
+        match train::drop_candidate_if(&mut a.store, &api, &api, &config, repo, *candidate, || {
+            pause::refuse(data, std::slice::from_ref(repo)).map_err(|e| e.to_string())
+        }) {
+            Err(err @ train::TrainError::Refused(_)) => return Err(err.into()),
+            other => other,
+        };
     // What was recorded before a failure is anchored all the same.
     a.publish(&api)?;
     write_notes(&api, &a, github, repo)?;
