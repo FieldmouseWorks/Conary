@@ -76,6 +76,7 @@ impl Book {
             by: Authority::Status {
                 login: "fieldmouseworks-steward[bot]".into(),
             },
+            landed_at: None,
         });
     }
 
@@ -390,4 +391,184 @@ fn an_undo_reason_cannot_be_replaced() {
         Err(Invalid::AlreadyUndo)
     );
     assert_eq!(b.ledger.change(u).unwrap().undo, before);
+}
+
+#[test]
+fn admit_refuses_since_and_actor_undo_of_a_finished_rollback() {
+    let mut b = Book::default();
+    let cutoff = 100;
+    // P landed before cutoff; U_p reverts P after cutoff -> undo --since cutoff MAY revert U_p.
+    let p = b.change();
+    let rev_p = b.ledger.change(p).unwrap().current.unwrap();
+    b.ok(Body::Land {
+        change: p,
+        revision: rev_p,
+        before: commit(1),
+        after: commit(2),
+        by: Authority::Status {
+            login: "steward".into(),
+        },
+        landed_at: Some(50),
+    });
+    let u_p = b.undo_of(p);
+    let rev_up = b.ledger.change(u_p).unwrap().current.unwrap();
+    b.ok(Body::Land {
+        change: u_p,
+        revision: rev_up,
+        before: commit(2),
+        after: commit(3),
+        by: Authority::Status {
+            login: "steward".into(),
+        },
+        landed_at: Some(150),
+    });
+    // A landed after cutoff; U_a reverts A after cutoff -> undo --since cutoff MUST NOT revert U_a.
+    let a = b.change();
+    let rev_a = b.ledger.change(a).unwrap().current.unwrap();
+    b.ok(Body::Land {
+        change: a,
+        revision: rev_a,
+        before: commit(3),
+        after: commit(4),
+        by: Authority::Status {
+            login: "steward".into(),
+        },
+        landed_at: Some(160),
+    });
+    let u_a = b.undo_of(a);
+    let rev_ua = b.ledger.change(u_a).unwrap().current.unwrap();
+    b.ok(Body::Land {
+        change: u_a,
+        revision: rev_ua,
+        before: commit(4),
+        after: commit(5),
+        by: Authority::Status {
+            login: "steward".into(),
+        },
+        landed_at: Some(170),
+    });
+
+    let try_ua = b.change();
+    assert_eq!(
+        b.undo(try_ua, &[u_a], Asked::Since { since: cutoff }),
+        Err(Invalid::NotAsked(u_a))
+    );
+    // An explicit single-change undo of U_a is still allowed.
+    b.undo(try_ua, &[u_a], Asked::Change).unwrap();
+    // A time-based undo of U_p (post-cutoff rollback of a pre-cutoff change) IS allowed.
+    let try_up = b.change();
+    b.undo(try_up, &[u_p], Asked::Since { since: cutoff })
+        .unwrap();
+
+    // Actor selection: session S lands s_orig and S itself reverts it with s_undo ->
+    // `Asked::Actor { S }` must not revert s_undo, while an undo by S of another's change MAY be.
+    let session = "https://claude.ai/code/session_self";
+    let s_orig = b.change_in(remi(), Some(session));
+    b.land(s_orig);
+    let s_undo = b.change_in(remi(), Some(session));
+    b.undo(s_undo, &[s_orig], Asked::Change).unwrap();
+    b.land(s_undo);
+    let try_self = b.change();
+    assert_eq!(
+        b.undo(
+            try_self,
+            &[s_undo],
+            Asked::Actor {
+                session: session.into(),
+            }
+        ),
+        Err(Invalid::NotAsked(s_undo))
+    );
+
+    let ext_orig = b.change_in(remi(), Some("https://claude.ai/code/session_other"));
+    b.land(ext_orig);
+    let s_reverts_ext = b.change_in(remi(), Some(session));
+    b.undo(s_reverts_ext, &[ext_orig], Asked::Change).unwrap();
+    b.land(s_reverts_ext);
+    let try_ext = b.change();
+    b.undo(
+        try_ext,
+        &[s_reverts_ext],
+        Asked::Actor {
+            session: session.into(),
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn land_uses_recorded_merge_time_and_trunk_order_for_since_validation() {
+    let mut b = Book::default();
+    // Historical wire format without `landed_at` round-trips identically.
+    let c0 = b.change();
+    let rev0 = b.ledger.change(c0).unwrap().current.unwrap();
+    let legacy = Body::Land {
+        change: c0,
+        revision: rev0,
+        before: commit(10),
+        after: commit(11),
+        by: Authority::Status {
+            login: "steward".into(),
+        },
+        landed_at: None,
+    };
+    let wire = serde_json::to_value(&legacy).unwrap();
+    assert!(wire.get("landed_at").is_none(), "{wire}");
+    assert_eq!(serde_json::from_value::<Body>(wire).unwrap(), legacy);
+
+    // Record legacy landing with a late op timestamp (5000), followed on trunk by c1 with
+    // recorded merge time 1500: trunk order proves c0 landed <= 1500.
+    b.n = 5000;
+    b.ok(legacy);
+    let c1 = b.change();
+    let rev1 = b.ledger.change(c1).unwrap().current.unwrap();
+    b.ok(Body::Land {
+        change: c1,
+        revision: rev1,
+        before: commit(11),
+        after: commit(12),
+        by: Authority::Status {
+            login: "steward".into(),
+        },
+        landed_at: Some(1500),
+    });
+    assert_eq!(
+        b.ledger.change(c1).unwrap().landing.as_ref().unwrap().at,
+        1500
+    );
+
+    // Even before LandedAt is recorded, trunk order blocks `--since 2000` on c0.
+    let u = b.change();
+    assert_eq!(
+        b.undo(u, &[c0], Asked::Since { since: 2000 }),
+        Err(Invalid::NotAsked(c0))
+    );
+    // LandedAt records c0's merge time once and refuses replacement.
+    b.ok(Body::LandedAt {
+        change: c0,
+        at: 1000,
+    });
+    assert_eq!(
+        b.ledger.change(c0).unwrap().landing.as_ref().unwrap().at,
+        1000
+    );
+    assert_eq!(
+        b.record(Body::LandedAt {
+            change: c0,
+            at: 1000,
+        }),
+        Err(Invalid::Duplicate)
+    );
+    assert_eq!(
+        b.record(Body::LandedAt {
+            change: c0,
+            at: 3000,
+        }),
+        Err(Invalid::AlreadyLanded)
+    );
+    assert_eq!(
+        b.undo(u, &[c0], Asked::Since { since: 1000 }),
+        Err(Invalid::NotAsked(c0))
+    );
+    b.undo(u, &[c0], Asked::Since { since: 999 }).unwrap();
 }

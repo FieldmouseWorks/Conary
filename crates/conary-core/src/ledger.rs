@@ -69,7 +69,14 @@ pub struct Landing {
     pub before: CommitId,
     pub after: CommitId,
     pub by: Authority,
+    /// When the landing occurred (milliseconds since the Unix epoch): the
+    /// recorded merge time when present, or the `Land` op's timestamp for
+    /// historical landings recorded before merge times were stored.
     pub at: i64,
+    /// The recorded merge time from `Land` or `LandedAt`, or `None` for
+    /// historical landings whose `at` is only the op's timestamp.
+    #[serde(skip)]
+    pub landed_at: Option<i64>,
     /// The green candidate it landed through, when it came through the train.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub candidate: Option<CandidateId>,
@@ -377,6 +384,12 @@ impl Ledger {
         self.check(body)?;
         match body {
             Body::Undo { reason: None, .. } => Err(Invalid::UndoReason),
+            Body::Undo {
+                change,
+                reverts,
+                asked,
+                ..
+            } => self.admit_undo(*change, reverts, asked),
             Body::Intent {
                 change,
                 summary,
@@ -502,6 +515,19 @@ impl Ledger {
                 }
                 if self.by_trunk.contains_key(&(c.repo.clone(), after.clone())) {
                     return Err(Invalid::TrunkCommitTaken(after.clone()));
+                }
+            }
+            Body::LandedAt { change, at } => {
+                let c = self.existing(*change)?;
+                let Some(landing) = &c.landing else {
+                    return Err(Invalid::NotLandedYet(*change));
+                };
+                if let Some(was) = landing.landed_at {
+                    return Err(if was == *at {
+                        Invalid::Duplicate
+                    } else {
+                        Invalid::AlreadyLanded
+                    });
                 }
             }
             Body::Outside { .. } => {}
@@ -714,6 +740,7 @@ impl Ledger {
                 before,
                 after,
                 by,
+                landed_at,
                 ..
             } => {
                 self.by_trunk.insert((c.repo.clone(), after.clone()), c.id);
@@ -722,9 +749,16 @@ impl Ledger {
                     before: before.clone(),
                     after: after.clone(),
                     by: by.clone(),
-                    at,
+                    at: landed_at.unwrap_or(at),
+                    landed_at: *landed_at,
                     candidate: through,
                 });
+            }
+            Body::LandedAt { at: landed_at, .. } => {
+                if let Some(landing) = &mut c.landing {
+                    landing.at = *landed_at;
+                    landing.landed_at = Some(*landed_at);
+                }
             }
             Body::Close { .. } => c.closed = true,
             Body::Reopen { .. } => c.closed = false,

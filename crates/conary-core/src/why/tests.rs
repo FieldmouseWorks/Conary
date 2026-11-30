@@ -57,6 +57,7 @@ fn a_line_is_found_by_the_landing_that_brought_its_commit_onto_trunk() {
                 by: Authority::Status {
                     login: "steward".into(),
                 },
+                landed_at: None,
             },
         ] {
             store.record(body).unwrap();
