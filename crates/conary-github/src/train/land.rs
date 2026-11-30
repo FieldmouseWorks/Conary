@@ -20,12 +20,15 @@ pub(super) const RAISED: &str = "out of the train: labelled to raise its class s
 pub(super) const BELOW: &str = "back in the train alone, classed R2 since it joined";
 
 /// What a step's owner says of the PRs it lands: the ones it decided out of
-/// the train ([`decided_out`]), and its look again right before each PR is
+/// the train ([`decided_out`]), its look again right before each PR is
 /// marked landing and merged (after the last ledger write ahead of the
-/// merge), whose `false` stops the step without marking or merging it.
+/// merge), whose `false` stops the step without marking or merging it, and
+/// whether a `(pr, head)` has already hit GitHub's permanent 422 status cap for
+/// the train's status so guaranteed-failing cleanup writes are not retried.
 pub(crate) struct Look<'a> {
     pub(crate) out: &'a [u64],
     pub(crate) before_land: &'a mut dyn FnMut(&mut Store, u64) -> Result<bool, TrainError>,
+    pub(crate) is_capped: &'a mut dyn FnMut(u64, &str) -> bool,
 }
 
 /// Takes out of the train each PR its owner decided `out`, as it would have
@@ -89,7 +92,7 @@ pub(super) fn land_next(
     look: &mut Look<'_>,
 ) -> Result<Option<Now>, TrainError> {
     let repo = &c.repo;
-    retired(store, forge, source, config, c)?;
+    retired(store, forge, source, config, c, stepped, look)?;
     let next = &c.changes[c.landed.len()];
     let pr = pr_of(store, next.change);
     let head = head_of(store, next);
@@ -484,6 +487,7 @@ pub(super) fn open_landing(
 /// Otherwise, or once it landed some other way or closed, the head goes to
 /// pending, since the candidate isn't landing it any more. Either way its
 /// last landing's head is retired ([`retired`]).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn stopped_landing(
     store: &mut Store,
     forge: &dyn Forge,
@@ -491,6 +495,8 @@ pub(super) fn stopped_landing(
     config: &Config,
     repo: &Repo,
     trunk: &str,
+    stepped: &mut Stepped,
+    look: &mut Look<'_>,
 ) -> Result<Option<Now>, TrainError> {
     let Some(c) = landing_candidate(store, repo).filter(|c| c.state != State::Green) else {
         return Ok(None);
@@ -530,15 +536,16 @@ pub(super) fn stopped_landing(
         if let Some(description) = description {
             // Capped, its head may still say it's landing: its own landing
             // mark is capped too, so it never lands on that head.
-            let _ = mark_if_changed(
+            clear_landing_mark(
                 forge,
                 source,
                 config,
                 &full,
-                head.as_str(),
-                Mark::Waiting,
+                pr,
+                &head,
                 &description,
-                None,
+                stepped,
+                look,
             )?;
         }
     }
@@ -547,8 +554,40 @@ pub(super) fn stopped_landing(
         .candidate(c.id)
         .expect("the train's candidate")
         .clone();
-    retired(store, forge, source, config, &c)?;
+    retired(store, forge, source, config, &c, stepped, look)?;
     Ok(None)
+}
+
+/// Resets an old `Mark::Landing` status back to `Mark::Waiting` unless
+/// `(pr, head)` has already hit GitHub's 422 cap for `conary/train`, recording
+/// any newly encountered cap in `stepped.capped`.
+#[allow(clippy::too_many_arguments)]
+fn clear_landing_mark(
+    forge: &dyn Forge,
+    source: &dyn Source,
+    config: &Config,
+    full: &str,
+    pr: u64,
+    head: &CommitId,
+    description: &str,
+    stepped: &mut Stepped,
+    look: &mut Look<'_>,
+) -> Result<(), TrainError> {
+    if !(look.is_capped)(pr, head.as_str())
+        && mark_if_changed(
+            forge,
+            source,
+            config,
+            full,
+            head.as_str(),
+            Mark::Waiting,
+            description,
+            None,
+        )? == Marked::Capped
+    {
+        capped(stepped, pr, head);
+    }
+    Ok(())
 }
 
 /// Why the train took out a PR whose landing mark GitHub refused for good.
@@ -598,25 +637,30 @@ pub(super) fn retired(
     source: &dyn Source,
     config: &Config,
     c: &Candidate,
+    stepped: &mut Stepped,
+    look: &mut Look<'_>,
 ) -> Result<(), TrainError> {
     let Some(last) = c.landed.len().checked_sub(1) else {
         return Ok(());
     };
     let full = c.repo.to_string();
-    let head = head_of(store, &c.changes[last]);
-    if landing_marked(source, &full, head.as_str(), c.id)? {
+    let last_change = &c.changes[last];
+    let pr = pr_of(store, last_change.change);
+    let head = head_of(store, last_change);
+    if !(look.is_capped)(pr, head.as_str()) && landing_marked(source, &full, head.as_str(), c.id)? {
         let description = format!("landed with candidate {}", c.id);
         // Capped, the head landed still says it's landing: nothing lands on
         // it again but through the train, whose mark on it is capped too.
-        let _ = mark_if_changed(
+        clear_landing_mark(
             forge,
             source,
             config,
             &full,
-            head.as_str(),
-            Mark::Waiting,
+            pr,
+            &head,
             &description,
-            None,
+            stepped,
+            look,
         )?;
     }
     Ok(())

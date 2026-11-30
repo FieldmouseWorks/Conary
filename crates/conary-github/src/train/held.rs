@@ -185,9 +185,11 @@ pub fn step(
     settings: &Settings,
 ) -> Result<Stepped, TrainError> {
     let before_land = &mut |_: &mut Store, _: u64| Ok(true);
+    let is_capped = &mut |_: u64, _: &str| false;
     let look = &mut Look {
         out: &[],
         before_land,
+        is_capped,
     };
     step_before_land(store, forge, source, config, repo, settings, look)
 }

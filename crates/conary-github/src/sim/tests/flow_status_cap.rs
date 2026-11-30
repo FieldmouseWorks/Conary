@@ -632,3 +632,58 @@ fn a_422_capped_landing_mark_refuses_the_pr_and_records_the_cap() {
     assert_eq!(train_mark_writes(&c, &head(3)), marks);
     assert_eq!(cap_comments(&c, 3).len(), 1);
 }
+
+/// When the last candidate stopped while landing (broken-green with an
+/// unfinished landing whose PR has since closed) and resetting its old landing
+/// mark hits the 422 status cap, `stopped_landing` forwards `Marked::Capped`
+/// into `stepped.capped` so the flow records it, comments once, and stops
+/// retrying the guaranteed-failing write on subsequent empty-queue passes
+/// (Codex on Conary#712).
+#[test]
+fn stopped_landing_records_422_cap_and_stops_retrying() {
+    let c = train_repo();
+    let (id, commit) = seated_and_gating(&c);
+    let now = jobs::now();
+    c.pass(now + 1, false);
+    gate(&c, &commit, "success");
+    // Open the landing by writing `Mark::Landing`, then fail the merge so
+    // `head(3)` still says it's landing.
+    c.hub.fail(Call::Land);
+    c.pass(now + 2, false);
+    c.hub.heal(Call::Land);
+    assert_eq!(
+        c.hub
+            .statuses(REPO, &head(3))
+            .unwrap()
+            .into_iter()
+            .find(|s| s.context == CONTEXT)
+            .map(|s| s.state),
+        Some("success".into())
+    );
+
+    // Close the PR with no other queued PRs and refuse further `conary/train`
+    // writes at the 422 cap.
+    c.hub.edit_pull(REPO, 3, |p| p["state"] = json!("closed"));
+    let marks_before = train_mark_writes(&c, &head(3));
+    c.hub
+        .refuse_status(On::from(Call::Mark).with(&head(3)), 422, CAP_MESSAGE);
+
+    let r1 = c.pass(now + 3, false);
+    assert!(r1.is_empty(), "closed PR leaves no open PR reports: {r1:?}");
+    assert!(matches!(
+        super::flow_pass_train::state(&c, id),
+        conary_core::ledger::State::Broken { green: true, .. }
+    ));
+    assert_eq!(train_mark_writes(&c, &head(3)), marks_before + 1);
+    assert!(c.record().is_capped(&head(3), CONTEXT));
+    assert_eq!(cap_comments(&c, 3).len(), 1);
+
+    // Subsequent passes with the broken-green candidate still on top make 0 new
+    // `Call::Mark` POSTs and post no duplicate cap comments.
+    for i in 4..8 {
+        let r = c.pass(now + i, false);
+        assert!(r.is_empty(), "pass {i}: {r:?}");
+    }
+    assert_eq!(train_mark_writes(&c, &head(3)), marks_before + 1);
+    assert_eq!(cap_comments(&c, 3).len(), 1);
+}

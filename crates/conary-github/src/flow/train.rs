@@ -351,6 +351,10 @@ fn held<G: Write>(
                             }
                         }
                     },
+                    is_capped: &mut |pr, head| {
+                        data.load(pr)
+                            .is_ok_and(|record| record.is_capped(head, crate::train::CONTEXT))
+                    },
                 },
             )?)
         });

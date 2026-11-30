@@ -520,10 +520,18 @@ fn held_step(
     let trunk = forge.default_branch(&repo.to_string())?;
     stepped.now = loop {
         store.refresh()?;
-        stepped
-            .finished
-            .extend(finish(store, forge, source, config, repo)?);
-        if let Some(now) = stopped_landing(store, forge, source, config, repo, &trunk)? {
+        let ended = finish(store, forge, source, config, repo, &mut stepped, look)?;
+        stepped.finished.extend(ended);
+        if let Some(now) = stopped_landing(
+            store,
+            forge,
+            source,
+            config,
+            repo,
+            &trunk,
+            &mut stepped,
+            look,
+        )? {
             break now;
         }
         // Before anything is built or gated, every change decided out or
@@ -703,6 +711,8 @@ fn finish(
     source: &dyn Source,
     config: &Config,
     repo: &Repo,
+    stepped: &mut Stepped,
+    look: &mut Look<'_>,
 ) -> Result<Vec<CandidateId>, TrainError> {
     let ledger = store.ledger();
     let landed: Vec<(CandidateId, CommitId)> = ledger
@@ -724,7 +734,7 @@ fn finish(
     let mut finished = Vec::new();
     for (id, after) in landed {
         let c = store.ledger().candidate(id).expect("landed").clone();
-        land::retired(store, forge, source, config, &c)?;
+        land::retired(store, forge, source, config, &c, stepped, look)?;
         let tree = tree_id(&forge.tree(&repo.to_string(), after.as_str())?)?;
         store.record(Body::Finish {
             candidate: id,
