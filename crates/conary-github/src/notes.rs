@@ -1,4 +1,4 @@
-//! Writing the ledger's notes (`docs/notes.md`): each landed change's note
+//! Writing the ledger's notes (burrow's `docs/CANON.md`): each landed change's note
 //! on the trunk commit its landing made, on `refs/notes/conary` in the
 //! change's own repository, so a clone that can't reach the ledger can still
 //! read it. A note is derived from the ledger, so writing them again is

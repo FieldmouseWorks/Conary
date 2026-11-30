@@ -1,4 +1,4 @@
-//! A change's negative (`docs/DESIGN.md` section 4.3, rule 2): its new
+//! A change's negative (burrow's `docs/CANON.md`, rule 2): its new
 //! tests run on its base's code, which they have to fail. burrow's shared CI
 //! runs it on every PR and attests what it found
 //! (`docs/ci-attestation.md`, "Negative runs"); a train that asks for it

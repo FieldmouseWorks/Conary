@@ -1,4 +1,4 @@
-//! A mark that doesn't parse is a degraded path too (`docs/flow.md`,
+//! A mark that doesn't parse is a degraded path too (burrow's `docs/CANON.md`,
 //! "Degraded paths"): a sealed verdict, the reviewer's summary or
 //! Renovate's release-age wait on the PR, a worker's stop marker, or an
 //! answer to another kind of work. Each is recorded once while it lasts,

@@ -1,5 +1,5 @@
 //! A proof's deadline is sized from its recipes' own history, never above
-//! `proof_timeout` (`docs/flow.md`, "Deadlines").
+//! `proof_timeout` (burrow's `docs/CANON.md`, "Deadlines").
 use super::flow_pass_case::{Case, REPO, example};
 use super::flow_pass_slots::work;
 use super::head;

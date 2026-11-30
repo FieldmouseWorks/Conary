@@ -1,4 +1,4 @@
-//! The ledger's anchor kept off the box (`docs/DESIGN.md` section 4.6): a
+//! The ledger's anchor kept off the box (burrow's `docs/CANON.md`): a
 //! ref on GitHub naming the ledger's key and the newest op its writer
 //! published. A hash chain can't show whole ops cut from its end, or a log
 //! removed and started over, so the writer checks the log against this ref

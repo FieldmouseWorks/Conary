@@ -1,4 +1,4 @@
-//! Service-key evidence in the train (`docs/service-attestation.md`): a
+//! Service-key evidence in the train (`docs/ci-attestation.md`, service producer attestations): a
 //! required check a trusted service signed counts for the candidate's own
 //! commit and tree, an R2 one's included, and a negative a trusted service
 //! signed lets a PR join. Another tree, commit, key or log doesn't.

@@ -1,4 +1,4 @@
-//! What the op log records (`docs/DESIGN.md` section 4.6): one operation per
+//! What the op log records (burrow's `docs/CANON.md`): one operation per
 //! write to the ledger, each naming the one before it.
 
 use serde::{Deserialize, Serialize};
@@ -161,7 +161,7 @@ pub enum Left {
     Empty,
     /// GitHub refused its merge.
     Refused,
-    /// It's in below its revision's class (`docs/DESIGN.md` section 4.4),
+    /// It's in below its revision's class (burrow's `docs/CANON.md`),
     /// classed R2 after it joined: it's back in at once, alone, at the back,
     /// at the same revision.
     Below,
@@ -169,7 +169,7 @@ pub enum Left {
 
 /// A producer's own word that a result came from its run on what it ran
 /// on, kept as it was checked (`docs/ci-attestation.md`,
-/// `docs/service-attestation.md`), so it can be checked again for as long
+/// `docs/ci-attestation.md`, service producer attestations), so it can be checked again for as long
 /// as its signer's key is published or trusted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -187,7 +187,7 @@ pub enum Attest {
     },
 }
 
-/// How a candidate's gate ended (`docs/DESIGN.md` section 4.7).
+/// How a candidate's gate ended (burrow's `docs/CANON.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
@@ -200,7 +200,7 @@ pub enum Verdict {
     Dropped,
 }
 
-/// What asked for an undo (`docs/DESIGN.md` section 5), which is what its
+/// What asked for an undo (burrow's `docs/CANON.md`), which is what its
 /// revert reverts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "by", rename_all = "snake_case")]
@@ -214,7 +214,7 @@ pub enum Asked {
     Since { since: i64 },
 }
 
-/// What half-worked (`docs/DESIGN.md` section 4.6): a path that went on
+/// What half-worked (burrow's `docs/CANON.md`): a path that went on
 /// without the answer it was for. Whatever came through it counts as its
 /// check's failure until a later [`Body::Restored`] says it works again.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -248,7 +248,7 @@ pub enum Degraded {
 }
 
 /// Which mark a [`Degraded::Mark`] names: a closed set, one per mark the
-/// flow's decision reads from the PR's comments (`docs/flow.md`, "Degraded
+/// flow's decision reads from the PR's comments (burrow's `docs/CANON.md`, "Degraded
 /// paths").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -272,7 +272,7 @@ impl std::fmt::Display for Mark {
 }
 
 /// Which read a [`Degraded::Read`] names: a closed set, one per read the
-/// flow's decision takes (`docs/flow.md`, "Degraded paths").
+/// flow's decision takes (burrow's `docs/CANON.md`, "Degraded paths").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reading {

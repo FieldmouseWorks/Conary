@@ -1,4 +1,4 @@
-//! `cn gate-reuse`: gate reuse asked locally (`docs/gate-reuse.md`,
+//! `cn gate-reuse`: gate reuse asked locally (burrow's `docs/CANON.md`,
 //! "Asking locally"). conaryd answers CI's lookup over HTTP; a process on
 //! the machine itself asks here, under the same configuration.
 

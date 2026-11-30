@@ -1,5 +1,5 @@
 //! Each read of GitHub goes to the end of its data, page by page, as the
-//! simulated GitHub serves it (FP9 of `docs/m6-properties.md`): a head with
+//! simulated GitHub serves it (burrow's `docs/CANON.md`): a head with
 //! more check suites than one query holds, and more pages of check runs than
 //! any fixed cap, is read in full and its PR lands on the real checks.
 use super::flow_pass_case::{Case, REPO};

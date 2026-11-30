@@ -1,6 +1,6 @@
 //! Permission is based on independently attested producer records, never
 //! controller-posted assertions. Plugins remain a work protocol. The
-//! reviewer's word is a gate, not evidence (DESIGN.md 4.3), so nothing here
+//! reviewer's word is a gate, not evidence (burrow's `docs/CANON.md`), so nothing here
 //! asks for it: the flow's decision waits for it, and `scope::current`
 //! refuses permission when it changed since.
 use super::persist::Result;
@@ -29,7 +29,7 @@ pub struct Evidence {
     /// The check whose attested negative run a new test needs.
     #[schemars(extend("x-spender" = false))]
     pub negative: String,
-    /// The machine's producer keys file (`docs/service-attestation.md`):
+    /// The machine's producer keys file (`docs/ci-attestation.md`, service producer attestations):
     /// the services whose signed results count, read each time the
     /// configuration loads. None trusts no service. One named that doesn't
     /// read stops only what needs a producer's word: such a PR waits on why
@@ -138,7 +138,7 @@ pub fn major_receipt(revision: &Revision, generation: u64, verdict: Option<Major
     .expect("receipt")
 }
 /// A proof's definition, as a service's statement names it
-/// (`docs/service-attestation.md`): the SHA-256 of its recipe's JSON.
+/// (`docs/ci-attestation.md`, service producer attestations): the SHA-256 of its recipe's JSON.
 pub fn recipe_digest(recipe: &Recipe) -> String {
     receipt_digest(&serde_json::to_vec(recipe).expect("a recipe is JSON"))
 }

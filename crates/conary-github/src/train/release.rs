@@ -1,5 +1,5 @@
-//! A change red alone whose gate passed since (`docs/DESIGN.md` section
-//! 4.7): a third try someone asked for, or a pass GitHub showed late. The
+//! A change red alone whose gate passed since (burrow's `docs/CANON.md`):
+//! a third try someone asked for, or a pass GitHub showed late. The
 //! verdict stays, and the change may join again.
 
 use conary_core::op::{Body, Repo};

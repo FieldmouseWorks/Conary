@@ -70,7 +70,7 @@ pub fn read(dir: &Path, key: &VerifyingKey) -> Result<Ledger, ReadError> {
 }
 
 /// The same, as it stood at `at`, in milliseconds since the Unix epoch
-/// (`at` in docs/DESIGN.md, section 5): the whole log verified as ever, and
+/// (`at` in burrow's docs/CANON.md): the whole log verified as ever, and
 /// only what it held then replayed.
 pub fn read_at(dir: &Path, key: &VerifyingKey, at: i64) -> Result<Ledger, ReadError> {
     replay(until(&log::read_anchored(dir, key)?, at))

@@ -1,4 +1,4 @@
-//! Degraded outcomes (`docs/DESIGN.md` section 4.6, `docs/flow.md`
+//! Degraded outcomes (burrow's `docs/CANON.md`,
 //! "Degraded paths"): a path that half-worked and went on without its
 //! answer. A pass collects each one it meets, names it in the PR's
 //! decision, counts it as its check's failure, and appends it to the ledger

@@ -1,4 +1,4 @@
-//! A failed gate's second try (`docs/DESIGN.md` section 4.7). A gate that
+//! A failed gate's second try (burrow's `docs/CANON.md`). A gate that
 //! died concludes as a failing test does (a full disk is an exit of 1 too),
 //! and what it attests isn't read here, so no failure is red on its first
 //! try. GitHub's run attempt is the only record of the try, so a step run

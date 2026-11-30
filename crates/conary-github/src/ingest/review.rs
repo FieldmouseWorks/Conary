@@ -1,5 +1,5 @@
 //! The reviewer's word on a PR's head, recorded as `review` results that
-//! nothing attests (DESIGN.md 4.3): what the configured reviewer adapter reads
+//! nothing attests (burrow's `docs/CANON.md`): what the configured reviewer adapter reads
 //! from `review_authors`'s posts, and the markers the steward put on the
 //! reviews it posted before.
 use std::sync::LazyLock;
@@ -72,7 +72,7 @@ pub(super) fn review_marker(
 /// What the reviewer said of this head, as the flow reads it through the
 /// configured [`crate::flow::ReviewAdapter`]: each finished verdict, a pass
 /// for clean and a fail for findings, recorded unattested, since nothing
-/// attests a reviewer's word (DESIGN.md 4.3). Its posts name the commit and
+/// attests a reviewer's word (burrow's `docs/CANON.md`). Its posts name the commit and
 /// not the base, so only those dated at or after the last retarget
 /// (`since`) are about this revision.
 pub(super) fn reviewer(

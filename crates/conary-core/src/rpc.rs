@@ -1,4 +1,4 @@
-//! The ledger's calls (`docs/DESIGN.md` section 7), as conaryd serves them
+//! The ledger's calls (burrow's `docs/CANON.md`), as conaryd serves them
 //! over its socket and the MCP server offers them as tools: JSON-RPC 2.0,
 //! one request per line and one response per line. Each call is in
 //! [`METHODS`], with the JSON Schema of its params, so every transport

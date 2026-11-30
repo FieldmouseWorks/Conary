@@ -1,4 +1,4 @@
-//! A required CI result that skipped checks (`docs/DESIGN.md` section 4.7):
+//! A required CI result that skipped checks (burrow's `docs/CANON.md`):
 //! it counts once each check it skipped is a required machine proof a
 //! service attests on the same candidate, and waits on anything less.
 

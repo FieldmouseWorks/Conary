@@ -4,7 +4,7 @@
 //! records nothing the second time.
 //!
 //! It only ever reads GitHub. Evidence is recorded as GitHub reports it and is
-//! never counted for landing here (`docs/DESIGN.md` section 4.3).
+//! never counted for landing here (burrow's `docs/CANON.md`).
 
 use std::sync::LazyLock;
 
@@ -33,7 +33,7 @@ pub struct Config {
     /// else's marker is text in a comment.
     pub reviewers: Vec<String>,
     /// The reviewer's logins: what they say of a head is recorded as a review,
-    /// never attested (DESIGN.md 4.3). None records no reviewer's word.
+    /// never attested (burrow's `docs/CANON.md`). None records no reviewer's word.
     pub review_authors: Vec<String>,
     /// The reviewer protocol adapter used to parse `review_authors`'s posts
     /// and name their review check in the ledger.

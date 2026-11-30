@@ -1,6 +1,6 @@
 //! Breaking a review loop that won't settle, and a stall the flow couldn't
 //! bring back, by handing the PR to the stuck role (burrow#945, burrow#961;
-//! [review-loop.md](../../../../docs/review-loop.md) owns the policy).
+//! [the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md) owns the policy).
 //!
 //! A loop goes to the stuck role, once for the PR, when another fix round
 //! is due and one of these holds: the reviewers had findings for

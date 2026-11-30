@@ -1,5 +1,5 @@
-//! Service-key evidence (`docs/DESIGN.md` section 9, "Jobs on remi";
-//! `docs/service-attestation.md`): a result a service on the machine
+//! Service-key evidence (burrow's `docs/CANON.md`; `docs/ci-attestation.md`,
+//! service producer attestations): a result a service on the machine
 //! produced (a reviewer, a proof, judge or negative job), signed with that
 //! service's own Ed25519 key, which no authoring session or sandbox can
 //! read. The signed statement rides in the output of the check run that
@@ -273,7 +273,7 @@ pub(super) fn check(
 /// run's, for exactly `commit` and `definition`, with a conclusion that
 /// says the same. None for a run whose output carries no statement, or one
 /// that doesn't hold: it says nothing of the proof. A producer signs its
-/// failures as its passes (`docs/service-attestation.md`). The tree, and
+/// failures as its passes (`docs/ci-attestation.md`, service producer attestations). The tree, and
 /// admission's rule that only a pass counts, are [`check`]'s, for the
 /// landing gate.
 pub fn signed(

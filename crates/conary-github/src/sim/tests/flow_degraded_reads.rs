@@ -1,5 +1,5 @@
 //! A read of GitHub that fails or stops short is a degraded path too
-//! (`docs/flow.md`, "Degraded paths"): recorded once while it lasts,
+//! (burrow's `docs/CANON.md`, "Degraded paths"): recorded once while it lasts,
 //! counted as its check's failure, named in the PR's decision, and cleared
 //! once the same read answers. Read as JSON, as `cn flow` and a ledger
 //! reader see them, so the table runs on a tree that has no such path.

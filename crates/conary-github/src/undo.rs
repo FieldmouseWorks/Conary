@@ -1,4 +1,4 @@
-//! Undo on GitHub (`docs/DESIGN.md` section 5): the PR that reverts a
+//! Undo on GitHub (burrow's `docs/CANON.md`): the PR that reverts a
 //! landed change, opened and recorded in the ledger as its undo. The revert
 //! is built the way the train builds a candidate, through GitHub's API
 //! ([`Branches`]): a commit of the tree trunk had before the change landed,

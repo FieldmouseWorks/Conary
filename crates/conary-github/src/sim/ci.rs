@@ -346,7 +346,7 @@ impl Hub {
 
     /// A proof's producer answering on `sha` of `repo`, as a service posts
     /// its check run: `name` completed with `conclusion` and its signed
-    /// statement of that result (`docs/service-attestation.md`), `pass` for
+    /// statement of that result (`docs/ci-attestation.md`, service producer attestations), `pass` for
     /// a success, `fail` for a failure, of the check as `definition`
     /// defines it; or, with no conclusion, still running and saying nothing
     /// yet. Signed by [`testing::PRODUCER`], which a test's machine trusts

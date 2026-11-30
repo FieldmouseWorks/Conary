@@ -1,4 +1,4 @@
-//! A candidate's gate (`docs/DESIGN.md` section 4.7): the checks on its
+//! A candidate's gate (burrow's `docs/CANON.md`): the checks on its
 //! commit, recorded as its evidence, and what they add up to. Any check's
 //! failure is red, which needs no proof. Green rests on the required
 //! checks, and each of their passes counts only with its producer's
