@@ -47,6 +47,18 @@ pub(crate) fn blocked_by_cap(record: &Record, f: &Facts, next: &Next) -> bool {
         && record.is_capped(head, crate::train::CONTEXT)
 }
 
+/// Whether `step` is a vacating/cleanup action that must still run even
+/// when `review-settled` has hit GitHub's permanent 1,000-status cap.
+pub(crate) fn cap_allows_cleanup(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::DisableAutoMerge
+            | Step::CloseAlreadyLanded
+            | Step::StopJob(_)
+            | Step::CancelDeferred(_)
+    )
+}
+
 /// Records that `(head, context)` hit GitHub's permanent 422 status cap,
 /// removes `head` from local live/cleanup sets when `SETTLED` is capped, and
 /// ensures the PR has its one comment for `head`.

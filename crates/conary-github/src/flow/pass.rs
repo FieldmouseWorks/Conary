@@ -526,10 +526,15 @@ impl Pass<'_> {
                         Some(super::approval::owner_approval(repo, pr, &facts.revision));
                 }
                 // A head that already hit GitHub's permanent 1,000-status cap
-                // cannot be granted landing or train permission: wait for a
-                // new commit, or vacate its train seat so it does not stall
-                // other PRs.
-                if grants(&next, &facts) && super::status::blocked_by_cap(&record, &facts, &next) {
+                // cannot be granted landing or train permission, and when
+                // `review-settled` is capped an older `success` status can
+                // remain visible: block non-cleanup steps until a new commit
+                // arrives, or vacate its train seat so it does not stall other
+                // PRs.
+                if (grants(&next, &facts) && super::status::blocked_by_cap(&record, &facts, &next))
+                    || (record.is_capped(&facts.revision.head, SETTLED)
+                        && !super::status::cap_allows_cleanup(&next.step))
+                {
                     next.stage = Stage::None;
                     next.step = if facts.train.seat.is_some() {
                         Step::LeaveTrain

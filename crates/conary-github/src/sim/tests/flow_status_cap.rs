@@ -857,3 +857,72 @@ fn stopped_landing_cap_does_not_block_vacating_the_seated_pr() {
     assert_eq!(joined(&c), 0);
     assert_eq!(train_mark_writes(&c, &head(3)), marks_before);
 }
+
+/// When an unseated PR already carries a flow-authored `review-settled = success`
+/// and a non-granting decision (such as a newly added `hold`) hits HTTP 422
+/// while revoking it, non-cleanup decisions must block into `CAP_WAIT` rather
+/// than proceeding while the stale `success` remains visible on GitHub
+/// (Codex P1 on Conary#712).
+#[test]
+fn unseated_pr_whose_revoke_is_422_capped_waits_for_cap() {
+    let c = Case::new();
+    c.clean_review();
+    c.hub.post_status(
+        &head(3),
+        json!({
+            "context": SETTLED,
+            "state": "success",
+            "description": "prior settled grant",
+            "creator": {"login": STEWARD, "type": "Bot"}
+        }),
+    );
+    c.hub
+        .refuse_status(On::from(Call::FlowStatus).with(&head(3)), 422, CAP_MESSAGE);
+    let now = jobs::now();
+
+    // Pass 1: a newly added `hold` tries to revoke `review-settled` -> 422 cap.
+    // Even though `hold` isn't a grant step, the old `success` remains visible,
+    // so execution blocks on `CAP_WAIT` and records the cap.
+    c.hub.label(REPO, 3, &["hold"]);
+    let r1 = c.pass(now, false);
+    assert_eq!(r1[0].error, None, "{r1:?}");
+    let next1 = r1[0].next.as_ref().unwrap();
+    assert_eq!(next1.step, Step::Wait { until: None });
+    assert_eq!(next1.description, crate::flow::status::CAP_WAIT);
+    assert!(c.record().is_capped(&head(3), SETTLED));
+    assert_eq!(flow_status_writes(&c, &head(3)), 1);
+    assert_eq!(cap_comments(&c, 3).len(), 1);
+    assert!(c.hub.merged(REPO, 3).is_none());
+
+    // Pass 2: remove `hold` and post failing CI so `decide` would normally
+    // launch a fix worker (`Step::HandFix`), then verify `CAP_WAIT` still
+    // blocks non-cleanup work without launching workers or retrying status POSTs.
+    c.hub.label(REPO, 3, &[]);
+    c.hub.ci(&head(3), &[("check", "failure")]);
+    let r2 = c.pass(now + 1, false);
+    assert_eq!(r2[0].error, None, "{r2:?}");
+    let next2 = r2[0].next.as_ref().unwrap();
+    assert_eq!(next2.step, Step::Wait { until: None });
+    assert_eq!(next2.description, crate::flow::status::CAP_WAIT);
+    assert!(c.deferred.0.borrow().is_empty(), "{r2:?}");
+    assert_eq!(flow_status_writes(&c, &head(3)), 1);
+    assert_eq!(cap_comments(&c, 3).len(), 1);
+
+    // Pass 3 (dry-run): agrees on `Step::Wait` + `CAP_WAIT`.
+    let r3 = c.pass(now + 2, true);
+    let next3 = r3[0].next.as_ref().unwrap();
+    assert_eq!(next3.step, Step::Wait { until: None });
+    assert_eq!(next3.description, crate::flow::status::CAP_WAIT);
+
+    // Pass 4: pushing a new commit lifts the cap and writes `review-settled` normally.
+    c.hub.push(REPO, 3, &head(4));
+    c.hub.refresh_flow(REPO, 3);
+    c.hub.label(REPO, 3, &["hold"]);
+    let r4 = c.pass(now + 3, false);
+    assert_eq!(r4[0].error, None, "{r4:?}");
+    assert_eq!(flow_status_writes(&c, &head(4)), 1);
+    assert_eq!(
+        latest_settled(&c, &head(4)),
+        Some(("pending".into(), Some(STEWARD.into())))
+    );
+}

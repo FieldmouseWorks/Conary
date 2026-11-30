@@ -115,9 +115,12 @@ pub(crate) fn act<G: Write>(
     record.cleanup.remove(&f.revision.head);
     data.save(f.number, record)
         .map_err(|e| (Failure::Status, e))?;
-    // A revoke GitHub won't take leaves the head's older success standing,
-    // which the train's landing reads: a seat on it can't stand, granted or
-    // not, so it leaves, and the pass takes it out of the train's step.
+    // A revoke GitHub won't take leaves the head's older success standing:
+    // - A seated PR can't keep its seat (the train's landing reads it), so it
+    //   leaves via `Step::LeaveTrain` and the pass takes it out.
+    // - An unseated PR blocks non-cleanup decisions into `CAP_WAIT` until a
+    //   new commit arrives, while vacating cleanups (`cap_allows_cleanup`)
+    //   still run so stale queued merges or workers are still cleared.
     let kind = if revoke == super::status::Outcome::Capped && f.train.seat.is_some() {
         if next.step != Step::LeaveTrain {
             next.stage = Stage::None;
@@ -126,7 +129,9 @@ pub(crate) fn act<G: Write>(
             next.wait_until = None;
         }
         failure(&next.step)
-    } else if revoke == super::status::Outcome::Capped && super::pass::grants(next, f) {
+    } else if revoke == super::status::Outcome::Capped
+        && !super::status::cap_allows_cleanup(&next.step)
+    {
         wait_for_cap(next);
         return Ok(vec![]);
     } else {
