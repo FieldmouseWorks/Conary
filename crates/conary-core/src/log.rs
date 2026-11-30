@@ -679,44 +679,35 @@ impl Lock {
 
     /// [`Self::again`], waiting no longer than `wait` for another writer to
     /// let go: [`LogError::Busy`] then. A free lock is taken at once, here.
-    /// A held one is waited for in the kernel, as any writer waits, on a
-    /// thread of its own, which hands the lock back once it has it. One this
-    /// writer stopped waiting for is let go of as soon as it's taken, so a
-    /// waiter it left behind holds nothing.
+    /// A held one is polled with bounded backoff (`try_lock`) on the caller's
+    /// thread so a timed-out wait never leaves a detached thread or open
+    /// descriptor behind.
     fn within(dir: &Path, wait: std::time::Duration) -> Result<Self, LogError> {
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(dir.join(LOCK_FILE))?;
-        match file.try_lock() {
-            Ok(()) => {
-                return Ok(Self {
-                    dir: dir.to_owned(),
-                    file,
-                });
-            }
-            Err(std::fs::TryLockError::WouldBlock) => {}
-            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
-        }
         let started = std::time::Instant::now();
-        let (taken, waited) = std::sync::mpsc::sync_channel(1);
-        let at = dir.to_owned();
-        std::thread::Builder::new()
-            .name("ledger-lock".into())
-            .spawn(move || {
-                let lock = file.lock().map(|()| Self { dir: at, file });
-                // Given up on, it's dropped, which lets the lock go.
-                let _ = taken.send(lock);
-            })?;
-        match waited.recv_timeout(wait) {
-            Ok(lock) => Ok(lock?),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                Err(LogError::Busy(started.elapsed()))
+        let mut delay = std::time::Duration::from_millis(1);
+        let max_delay = std::time::Duration::from_millis(50);
+        loop {
+            match file.try_lock() {
+                Ok(()) => {
+                    return Ok(Self {
+                        dir: dir.to_owned(),
+                        file,
+                    });
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Err(io::Error::other("the wait for the ledger's lock stopped").into())
-            }
+            let elapsed = started.elapsed();
+            let Some(remaining) = wait.checked_sub(elapsed).filter(|r| !r.is_zero()) else {
+                return Err(LogError::Busy(elapsed));
+            };
+            std::thread::sleep(delay.min(remaining));
+            delay = (delay * 2).min(max_delay);
         }
     }
 

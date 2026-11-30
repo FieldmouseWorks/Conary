@@ -58,11 +58,12 @@ Early. `conaryd` lands the repositories its machine configures: it records
 every PR, decides each change's class (which ones need a review round, and
 which a person), asks for reviews, runs proofs and the merge train, lands
 what the evidence allows, and opens undos. `cn flow pause OWNER/REPO --reason
-TEXT` stops a repository's landing at once, with no conaryd, GitHub or
-deploy needed, and `cn flow resume` carries on from each PR's saved state.
-`cn flow pause --all` stops the whole machine's: conaryd then passes a
-repository only while its records show work to take off (workers, seats,
-grants, a submitted merge, a deferred run), and once there's none asks
+TEXT` (pointed at `conaryd`'s data directory with `--data`/`CONARY_DATA` or
+`--events-config`/`CONARY_EVENTS_CONFIG`) stops a repository's landing at once,
+with no conaryd, GitHub or deploy needed, and `cn flow resume` carries on from
+each PR's saved state. `cn flow pause --all` stops the whole machine's: conaryd
+then passes a repository only while its records show work to take off (workers,
+seats, grants, a submitted merge, a deferred run), and once there's none asks
 GitHub nothing for it until `cn flow resume --all`.
 
 Where it's going, what's done and what's next are in the Canon's roadmap.

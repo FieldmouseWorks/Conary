@@ -97,3 +97,4 @@ mod stuck;
 pub use stuck::{Disputed, ENDED as STUCK_ENDED, Handoff, Stuck, followup as stuck_followup};
 
 pub(crate) mod publish;
+pub(crate) mod retire;

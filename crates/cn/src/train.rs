@@ -28,8 +28,11 @@ pub enum TrainCommand {
         /// The flow's data directory, where its pauses are: a drop is
         /// refused while the machine or the repository is paused, or a
         /// pause there doesn't read.
-        #[arg(long, env = "CONARY_DATA", default_value_os_t = conary_core::log::default_dir().join("data"))]
-        data: PathBuf,
+        #[arg(long, env = "CONARY_DATA")]
+        data: Option<PathBuf>,
+        /// `conaryd`'s events configuration, used for its `data` directory when `--data` / `CONARY_DATA` isn't set.
+        #[arg(long, env = "CONARY_EVENTS_CONFIG")]
+        events_config: Option<PathBuf>,
         #[command(flatten)]
         github: Box<GithubArgs>,
     },
@@ -57,21 +60,23 @@ pub fn query(cli: &Cli, q: &TrainQuery, at: Option<i64>) -> Result<()> {
 }
 
 pub fn run(cli: &Cli, command: &TrainCommand) -> Result<()> {
-    let (repo, candidate, data, github) = match command {
+    let (repo, candidate, data, events_config, github) = match command {
         TrainCommand::Query(q) => return query(cli, q, None),
         TrainCommand::Drop {
             repo,
             candidate,
             data,
+            events_config,
             github,
-        } => (repo, candidate, data, github),
+        } => (repo, candidate, data, events_config, github),
     };
+    let data = crate::flow::resolve_data(data.as_deref(), events_config.as_deref(), &cli.ledger())?;
     // Before anything is opened: the anchor's is a read of GitHub.
-    pause::refuse(data, std::slice::from_ref(repo)).map_err(crate::own)?;
+    pause::refuse(&data, std::slice::from_ref(repo)).map_err(crate::own)?;
     let (mut a, api, config) = write_train(cli, github)?;
     let done =
         match train::drop_candidate_if(&mut a.store, &api, &api, &config, repo, *candidate, || {
-            pause::refuse(data, std::slice::from_ref(repo)).map_err(|e| e.to_string())
+            pause::refuse(&data, std::slice::from_ref(repo)).map_err(|e| e.to_string())
         }) {
             Err(err @ train::TrainError::Refused(_)) => return Err(err.into()),
             other => other,

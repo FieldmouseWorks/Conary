@@ -234,6 +234,23 @@ fn stop_due(d: &Dispatch) -> Option<u64> {
         .map(|t| t.saturating_add(RETRY))
 }
 
+pub(super) fn next_stop_check(record: &Record, config: &DeferredConfig, now: u64) -> Option<u64> {
+    record
+        .dispatches
+        .iter()
+        .filter(|d| !d.vacated && d.cancel_asked.is_none())
+        .map(|d| {
+            stop_due(d)
+                .unwrap_or_else(|| {
+                    d.sent_at
+                        .saturating_add(config.start_timeout)
+                        .min(now.saturating_add(60))
+                })
+                .max(now.saturating_add(1))
+        })
+        .min()
+}
+
 fn failed(run: &crate::api::WorkflowRun) -> bool {
     run.status == "completed"
         && matches!(

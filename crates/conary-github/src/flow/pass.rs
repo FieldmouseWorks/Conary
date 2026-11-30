@@ -84,7 +84,7 @@ impl Pass<'_> {
                     let reconciled = if record.landing.is_some() || !record.pending.is_empty() {
                         match store.as_deref_mut() {
                             Some(store) => super::ledger::reconcile(
-                                self,
+                                &self.config.settings,
                                 github,
                                 repo,
                                 data,

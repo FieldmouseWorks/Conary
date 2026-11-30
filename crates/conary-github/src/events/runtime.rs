@@ -158,7 +158,7 @@ impl Live {
             .iter()
             .any(|r| r.to_string().eq_ignore_ascii_case(&work.repo))
         {
-            return Ok(vec![]);
+            return runtime.retire(ledger, work, queue, etags);
         }
         runtime.pass(ledger, work, queue, etags)
     }
@@ -312,6 +312,115 @@ impl Runtime {
         }
         reports
     }
+    /// Drain local and remote vacating work for a repository removed from
+    /// live configuration instead of dropping pending work silently.
+    pub fn retire(
+        &self,
+        ledger: &Path,
+        work: &Work,
+        queue: &std::sync::Arc<Queue>,
+        etags: Option<&Etags>,
+    ) -> Result<Vec<flow::Report>> {
+        let now = flow::jobs::now();
+        let Ok(repo) = work.repo.parse::<Repo>() else {
+            return Ok(vec![]);
+        };
+        if !flow::pause::vacating(&self.data, &repo, now) {
+            return Ok(vec![]);
+        }
+        let local = flow::retire::local(&self.data, &repo)?;
+        if !local.needs_remote {
+            return Ok(flow::retire::local_reports(&repo, &local.errors));
+        }
+        if let Some(etags) = etags {
+            // Only upkeep of a cache: what can't be swept stays.
+            etags.sweep();
+        }
+        let api =
+            Api::new(&self.api, Tokens::command(&self.token_command)?).with_store(etags.cloned());
+        self.retire_remote(api, ledger, &repo, queue, &local, now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retire_through(
+        &self,
+        api: Api,
+        ledger: &std::path::Path,
+        work: &Work,
+        queue: &std::sync::Arc<Queue>,
+    ) -> Result<Vec<flow::Report>> {
+        let now = flow::jobs::now();
+        let Ok(repo) = work.repo.parse::<Repo>() else {
+            return Ok(vec![]);
+        };
+        if !flow::pause::vacating(&self.data, &repo, now) {
+            return Ok(vec![]);
+        }
+        let local = flow::retire::local(&self.data, &repo)?;
+        if !local.needs_remote {
+            return Ok(flow::retire::local_reports(&repo, &local.errors));
+        }
+        self.retire_remote(api, ledger, &repo, queue, &local, now)
+    }
+
+    fn retire_remote(
+        &self,
+        api: Api,
+        ledger: &std::path::Path,
+        repo: &Repo,
+        queue: &std::sync::Arc<Queue>,
+        local: &flow::retire::Local,
+        now: u64,
+    ) -> Result<Vec<flow::Report>> {
+        let api = api
+            .with_event_queue(std::sync::Arc::clone(queue))
+            .stopping_at_limits();
+        let config = match &self.flow_config {
+            FlowConfig::One(path) => flow::Config::load(path)?,
+            FlowConfig::Each(_) => flow::Config::default(),
+        };
+        let mut anchored = if local.needs_ledger
+            && let Some(anchor_repo) = self.anchor_repo.as_deref()
+        {
+            Some(anchor::open(
+                ledger,
+                log::load_signing_key(&log::key_path(ledger))?,
+                &api,
+                anchor_repo,
+            )?)
+        } else {
+            None
+        };
+        let reports = flow::retire::remote(
+            &self.data,
+            repo,
+            &config,
+            &api,
+            anchored.as_mut().map(|a| &mut a.store),
+            now,
+            &local.errors,
+        );
+        if let Some(anchored) = &mut anchored
+            && api.limited().is_none()
+        {
+            anchored.publish(&api)?;
+        }
+        match api.limited() {
+            Some(limit) => {
+                let cause = limit.cause().map(ToString::to_string).unwrap_or_default();
+                let asked = limit
+                    .retry_after()
+                    .map(|s| format!(", GitHub asking to be left alone {s}s"))
+                    .unwrap_or_default();
+                eprintln!(
+                    "conaryd: retiring {repo} met GitHub's rate limit ({cause}{asked}) and stopped there"
+                );
+                Err(limit.into())
+            }
+            None => reports,
+        }
+    }
+
     /// Launches this repository's workers, and kicks it again as each one
     /// exits, so the next pass reads its answer, its failure or its
     /// cancellation without waiting for GitHub or a deadline.

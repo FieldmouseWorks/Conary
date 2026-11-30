@@ -40,8 +40,12 @@ pub struct TargetArgs {
     /// The machine: every repository its flow runs.
     #[arg(long, conflicts_with = "repo")]
     all: bool,
-    #[arg(long, env = "CONARY_DATA", default_value_os_t = log::default_dir().join("data"))]
-    data: PathBuf,
+    /// The flow's data directory (`conaryd`'s `data`).
+    #[arg(long, env = "CONARY_DATA")]
+    data: Option<PathBuf>,
+    /// `conaryd`'s events configuration, used for its `data` directory when `--data` / `CONARY_DATA` isn't set.
+    #[arg(long, env = "CONARY_EVENTS_CONFIG")]
+    events_config: Option<PathBuf>,
 }
 #[derive(Clone)]
 enum Target {
@@ -106,9 +110,12 @@ pub struct Args {
     /// Read and decide only. JSON lines, one complete decision per PR.
     #[arg(long)]
     dry_run: bool,
-    /// Mutable state, separate from the append-only ledger.
-    #[arg(long, env = "CONARY_DATA", default_value_os_t = log::default_dir().join("data"))]
-    data: PathBuf,
+    /// Mutable state, separate from the append-only ledger (`conaryd`'s `data`).
+    #[arg(long, env = "CONARY_DATA")]
+    data: Option<PathBuf>,
+    /// `conaryd`'s events configuration, used for its `data` directory when `--data` / `CONARY_DATA` isn't set.
+    #[arg(long, env = "CONARY_EVENTS_CONFIG")]
+    events_config: Option<PathBuf>,
     #[arg(long, env = "CONARY_FLOW_CONFIG")]
     config: PathBuf,
     #[arg(long, env = "CONARY_POLICY")]
@@ -121,11 +128,45 @@ pub struct Args {
     #[arg(long, env = "CONARY_ANCHOR_REPO")]
     anchor_repo: Option<String>,
 }
+fn configured_data(
+    data: Option<&std::path::Path>,
+    events_config: Option<&std::path::Path>,
+) -> super::Result<Option<PathBuf>> {
+    if let Some(data) = data {
+        return Ok(Some(data.to_path_buf()));
+    }
+    if let Some(path) = events_config {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let runtime: Runtime =
+            serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        return Ok(Some(runtime.data));
+    }
+    Ok(None)
+}
+
+pub(crate) fn resolve_data(
+    data: Option<&std::path::Path>,
+    events_config: Option<&std::path::Path>,
+    ledger: &std::path::Path,
+) -> super::Result<PathBuf> {
+    Ok(configured_data(data, events_config)?.unwrap_or_else(|| ledger.join("data")))
+}
+
+fn resolve_target_data(target: &TargetArgs, cli: &super::Cli) -> super::Result<PathBuf> {
+    if let Some(data) = configured_data(target.data.as_deref(), target.events_config.as_deref())? {
+        return Ok(data);
+    }
+    if let Some(ledger) = cli.explicit_ledger() {
+        return Ok(ledger.join("data"));
+    }
+    Err("pass --data (CONARY_DATA) or --events-config (CONARY_EVENTS_CONFIG) so pause/resume/status targets conaryd's data directory (or --ledger / CONARY_LEDGER for <ledger>/data)".into())
+}
+
 pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
     let args = match command {
         FlowCommand::Settings(args) => return settings(args),
         FlowCommand::Pause(args) => {
-            let data = &args.target.data;
+            let data = resolve_target_data(&args.target, cli)?;
             let paused = |scope| Pause {
                 scope,
                 reason: args.reason.clone(),
@@ -134,12 +175,12 @@ pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
             let paused = match args.target.repo() {
                 Some(repo) => {
                     let paused = paused(Scope::Repository);
-                    pause::pause(data, repo, &paused).map_err(own)?;
+                    pause::pause(&data, repo, &paused).map_err(own)?;
                     paused
                 }
                 None => {
                     let paused = paused(Scope::Machine);
-                    pause::pause_machine(data, &paused).map_err(own)?;
+                    pause::pause_machine(&data, &paused).map_err(own)?;
                     paused
                 }
             };
@@ -147,16 +188,17 @@ pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
             return Ok(());
         }
         FlowCommand::Resume(args) => {
+            let data = resolve_target_data(args, cli)?;
             return match args.repo() {
-                Some(repo) => pause::resume(&args.data, repo),
-                None => pause::resume_machine(&args.data),
+                Some(repo) => pause::resume(&data, repo),
+                None => pause::resume_machine(&data),
             }
             .map_err(own);
         }
         FlowCommand::Status(args) => {
-            let data = &args.target.data;
+            let data = resolve_target_data(&args.target, cli)?;
             let Some(repo) = args.target.repo() else {
-                let pause = pause::read_machine(data).map_err(own)?;
+                let pause = pause::read_machine(&data).map_err(own)?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({ "pause": pause }))?
@@ -168,12 +210,14 @@ pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
                 .as_ref()
                 .ok_or("a repository's status needs its flow configuration: --config")?;
             let config = Config::load(config).map_err(own)?;
-            let status = flow::status(data, repo, &config, jobs::now()).map_err(own)?;
+            let status = flow::status(&data, repo, &config, jobs::now()).map_err(own)?;
             println!("{}", serde_json::to_string_pretty(&status)?);
             return Ok(());
         }
         FlowCommand::Pass(args) | FlowCommand::Kick(args) => args,
     };
+    let ledger = cli.ledger();
+    let data = resolve_data(args.data.as_deref(), args.events_config.as_deref(), &ledger)?;
     let dry_run = args.dry_run;
     let config = Config::load(&args.config).map_err(own)?;
     let policy = Policy::load(&args.policy)?;
@@ -187,7 +231,7 @@ pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
     // dry run writes nothing there.
     // A store that can't be made, or made its reader's alone, isn't used:
     // every read is asked in full, and the pass goes on.
-    let store = (!dry_run).then(|| conary_github::etags::kept(Etags::flow(&args.data), "cn flow"));
+    let store = (!dry_run).then(|| conary_github::etags::kept(Etags::flow(&data), "cn flow"));
     let api = Api::new(&args.api, tokens)
         .with_store(store.flatten())
         .stopping_at_limits();
@@ -199,8 +243,8 @@ pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
             .as_deref()
             .ok_or("flow evidence and train operations require --anchor-repo")?;
         Some(anchor::open(
-            &cli.ledger,
-            log::load_signing_key(&log::key_path(&cli.ledger))?,
+            &ledger,
+            log::load_signing_key(&log::key_path(&ledger))?,
             &api,
             anchor_repo,
         )?)
@@ -220,7 +264,7 @@ pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
     let pass = Pass {
         config: &config,
         policy: &policy,
-        root: &args.data,
+        root: &data,
         launcher: &process,
         now: jobs::now(),
         dry_run,

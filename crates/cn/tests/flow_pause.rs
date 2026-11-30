@@ -205,3 +205,175 @@ fn an_actor_undo_is_refused_when_its_repo_is_paused() {
     let stderr = String::from_utf8_lossy(&unpaused.stderr);
     assert!(!stderr.contains("paused"), "{stderr}");
 }
+
+fn write_events_config(path: &std::path::Path, data: &std::path::Path) {
+    let config = serde_json::json!({
+        "listen": "127.0.0.1:8090",
+        "secret_path": "/etc/conary/webhook-secret",
+        "repos": ["o/r"],
+        "data": data,
+        "flow_config": "/etc/conary/flow.json",
+        "policy": "/etc/conary/policy.json",
+        "token_command": "true",
+        "anchor_repo": "o/ledger",
+        "worker": "/usr/bin/cn"
+    });
+    std::fs::write(path, config.to_string()).unwrap();
+}
+
+#[test]
+fn pause_resume_status_resolve_events_config_and_require_target_data_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let xdg_state = tmp.path().join("xdg-state");
+    std::fs::create_dir_all(&xdg_state).unwrap();
+
+    // Without --data, --events-config, or --ledger, pause/resume/status fail closed
+    // and never touch the implicit default ledger data directory.
+    let missing = Command::new(env!("CARGO_BIN_EXE_cn"))
+        .args(["flow", "pause", "--all", "--reason", "maintenance"])
+        .env_clear()
+        .env("XDG_STATE_HOME", &xdg_state)
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(
+        !xdg_state.join("conary/data/flow/machine.pause").exists(),
+        "default state path should stay untouched"
+    );
+
+    // --events-config and CONARY_EVENTS_CONFIG target runtime.data.
+    let data = tmp.path().join("conaryd-data");
+    let events_cfg = tmp.path().join("events.json");
+    write_events_config(&events_cfg, &data);
+
+    let paused = Command::new(env!("CARGO_BIN_EXE_cn"))
+        .args(["flow", "pause", "--all", "--events-config"])
+        .arg(&events_cfg)
+        .args(["--reason", "maintenance"])
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(
+        paused.status.success(),
+        "{}",
+        String::from_utf8_lossy(&paused.stderr)
+    );
+    let machine_pause = data.join("flow/machine.pause");
+    assert!(machine_pause.exists());
+
+    let status = Command::new(env!("CARGO_BIN_EXE_cn"))
+        .args(["flow", "status", "--all"])
+        .env_clear()
+        .env("CONARY_EVENTS_CONFIG", &events_cfg)
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["pause"]["scope"], "machine");
+    assert_eq!(status["pause"]["reason"], "maintenance");
+
+    let resumed = Command::new(env!("CARGO_BIN_EXE_cn"))
+        .args(["flow", "resume", "--all"])
+        .env_clear()
+        .env("CONARY_EVENTS_CONFIG", &events_cfg)
+        .output()
+        .unwrap();
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert!(!machine_pause.exists());
+
+    // --data / CONARY_DATA takes precedence even when CONARY_EVENTS_CONFIG is broken.
+    let override_data = tmp.path().join("override-data");
+    let overridden = Command::new(env!("CARGO_BIN_EXE_cn"))
+        .args(["flow", "pause", "--all", "--data"])
+        .arg(&override_data)
+        .args(["--reason", "override"])
+        .env_clear()
+        .env("CONARY_EVENTS_CONFIG", tmp.path().join("missing.json"))
+        .output()
+        .unwrap();
+    assert!(
+        overridden.status.success(),
+        "{}",
+        String::from_utf8_lossy(&overridden.stderr)
+    );
+    assert!(override_data.join("flow/machine.pause").exists());
+    assert!(!machine_pause.exists());
+
+    // Unreadable/invalid --events-config fails closed when --data is absent.
+    let bad_cfg = tmp.path().join("bad-events.json");
+    std::fs::write(&bad_cfg, b"{").unwrap();
+    let failed = Command::new(env!("CARGO_BIN_EXE_cn"))
+        .args(["flow", "pause", "--all", "--events-config"])
+        .arg(&bad_cfg)
+        .args(["--reason", "bad"])
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+
+    // CONARY_LEDGER resolves <ledger>/data when --data and --events-config are absent.
+    let ledger = tmp.path().join("ledger");
+    let via_ledger = Command::new(env!("CARGO_BIN_EXE_cn"))
+        .args(["flow", "pause", "--all", "--reason", "via-ledger"])
+        .env_clear()
+        .env("CONARY_LEDGER", &ledger)
+        .output()
+        .unwrap();
+    assert!(
+        via_ledger.status.success(),
+        "{}",
+        String::from_utf8_lossy(&via_ledger.stderr)
+    );
+    assert!(ledger.join("data/flow/machine.pause").exists());
+}
+
+#[test]
+fn undo_and_train_drop_honor_conary_events_config_for_pauses() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("conaryd-data");
+    let events_cfg = tmp.path().join("events.json");
+    let ledger = tmp.path().join("ledger");
+    std::fs::create_dir_all(&ledger).unwrap();
+    write_events_config(&events_cfg, &data);
+
+    let pause_out = Command::new(env!("CARGO_BIN_EXE_cn"))
+        .args(["flow", "pause", "o/r", "--reason", "events pause"])
+        .env_clear()
+        .env("CONARY_EVENTS_CONFIG", &events_cfg)
+        .output()
+        .unwrap();
+    assert!(
+        pause_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pause_out.stderr)
+    );
+
+    let candidate = conary_core::CandidateId::new().unwrap().to_string();
+    for args in [
+        vec!["undo", "--reason", "red", "o/r#3"],
+        vec!["train", "drop", "o/r", candidate.as_str()],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_cn"))
+            .arg("--ledger")
+            .arg(&ledger)
+            .args(&args)
+            .args(["--anchor-repo", "o/anchor"])
+            .env_clear()
+            .env("CONARY_EVENTS_CONFIG", &events_cfg)
+            .env("GITHUB_API_URL", "http://127.0.0.1:1")
+            .env("GH_TOKEN", "token")
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("paused"), "{args:?}: {stderr}");
+    }
+}

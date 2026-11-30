@@ -72,7 +72,7 @@ pub(crate) fn classify<G: Write>(
 /// Ingestion verifies the actual GitHub merge and historical permission;
 /// a nondefault target closes without inventing a trunk landing.
 pub(crate) fn reconcile<G: Write>(
-    pass: &Pass<'_>,
+    settings: &Settings,
     github: &G,
     repo: &conary_core::op::Repo,
     data: &Data,
@@ -84,14 +84,7 @@ pub(crate) fn reconcile<G: Write>(
         store.reading()?;
         let pull = github.pull(&repo.to_string(), pr)?;
         let receipts = submissions(record);
-        crate::ingest::submitted(
-            store,
-            github,
-            &config(&pass.config.settings),
-            repo,
-            &pull,
-            &receipts,
-        )?;
+        crate::ingest::submitted(store, github, &config(settings), repo, &pull, &receipts)?;
         let finished = store.ledger().by_pr(repo, pr).is_some_and(|c| {
             matches!(
                 c.status(),

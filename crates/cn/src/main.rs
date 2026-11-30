@@ -36,14 +36,24 @@ mod train;
     after_help = "Exits 75 when GitHub couldn't be asked just now (its rate limit, its own errors, the network): run it again later. Exits 65 when the ledger refused what was asked, so nothing was done: asked again, it refuses again until the ledger changes. `cn attest job` exits 65 when the token doesn't hold."
 )]
 struct Cli {
-    /// The ledger's directory.
-    #[arg(long, global = true, env = "CONARY_LEDGER", default_value_os_t = log::default_dir())]
-    ledger: PathBuf,
+    /// Ledger directory (default: $XDG_STATE_HOME/conary).
+    #[arg(long, global = true, env = "CONARY_LEDGER")]
+    ledger: Option<PathBuf>,
     /// Print for people instead of JSON.
     #[arg(long, global = true)]
     human: bool,
     #[command(subcommand)]
     command: Command,
+}
+
+impl Cli {
+    pub(crate) fn ledger(&self) -> PathBuf {
+        self.ledger.clone().unwrap_or_else(log::default_dir)
+    }
+
+    pub(crate) fn explicit_ledger(&self) -> Option<&Path> {
+        self.ledger.as_deref()
+    }
 }
 
 #[derive(clap::Args)]
@@ -215,8 +225,11 @@ enum Command {
         /// The flow's data directory, where its pauses are: an undo is
         /// refused while the machine is paused, or the repository it
         /// reverts in, or a pause there doesn't read.
-        #[arg(long, env = "CONARY_DATA", default_value_os_t = log::default_dir().join("data"))]
-        data: PathBuf,
+        #[arg(long, env = "CONARY_DATA")]
+        data: Option<PathBuf>,
+        /// `conaryd`'s events configuration, used for its `data` directory when `--data` / `CONARY_DATA` isn't set.
+        #[arg(long, env = "CONARY_EVENTS_CONFIG")]
+        events_config: Option<PathBuf>,
         #[command(flatten)]
         github: GithubArgs,
     },
@@ -419,7 +432,8 @@ fn run(cli: &Cli) -> Result<()> {
             // The ledger as it is before GitHub is read, then GitHub,
             // before the lock: a class the ledger holds needs no lock, and
             // other writers wait only for the recording.
-            let mut ledger = reader::Reader::open(&cli.ledger, public_key(cli)?)?;
+            let ledger_dir = cli.ledger();
+            let mut ledger = reader::Reader::open(&ledger_dir, public_key(cli)?)?;
             let asked = class::ask(
                 &mut ledger,
                 &api,
@@ -428,7 +442,7 @@ fn run(cli: &Cli) -> Result<()> {
                 repo,
                 *pr,
                 head,
-                &cli.ledger,
+                &ledger_dir,
             )?;
             drop(ledger);
             let got = match asked {
@@ -479,17 +493,13 @@ fn run(cli: &Cli) -> Result<()> {
         }
         Command::Init { remote } => {
             let api = Api::new(&remote.api, tokens(remote)?);
-            let made = anchor::init(
-                &cli.ledger,
-                &log::key_path(&cli.ledger),
-                &api,
-                &remote.anchor_repo,
-            )?;
+            let ledger = cli.ledger();
+            let made = anchor::init(&ledger, &log::key_path(&ledger), &api, &remote.anchor_repo)?;
             let seq = made.anchor.map_or(0, |a| a.seq);
             if cli.human {
                 println!(
                     "{}: the ledger, anchored on {} at op {seq}",
-                    cli.ledger.display(),
+                    ledger.display(),
                     remote.anchor_repo
                 );
             } else {
@@ -500,9 +510,10 @@ fn run(cli: &Cli) -> Result<()> {
             }
         }
         Command::Verify { remote } => {
-            let key = log::load_public_key(&log::public_path(&log::key_path(&cli.ledger)))?;
+            let ledger = cli.ledger();
+            let key = log::load_public_key(&log::public_path(&log::key_path(&ledger)))?;
             let api = Api::new(&remote.api, tokens(remote)?);
-            let anchor = anchor::verify(&cli.ledger, &key, &api, &remote.anchor_repo)?;
+            let anchor = anchor::verify(&ledger, &key, &api, &remote.anchor_repo)?;
             let seq = anchor.map_or(0, |a| a.seq);
             if cli.human {
                 println!(
@@ -528,8 +539,11 @@ fn run(cli: &Cli) -> Result<()> {
             since,
             repo,
             data,
+            events_config,
             github,
         } => {
+            let data =
+                flow::resolve_data(data.as_deref(), events_config.as_deref(), &cli.ledger())?;
             // Before anything is opened, the anchor's a read of GitHub: the
             // machine's pause and the repository's named here.
             let named_repo = change
@@ -537,7 +551,7 @@ fn run(cli: &Cli) -> Result<()> {
                 .and_then(|c| c.split_once('#'))
                 .and_then(|(r, _)| r.parse::<Repo>().ok());
             let known: Vec<Repo> = repo.iter().cloned().chain(named_repo).collect();
-            pause::refuse(data, &known).map_err(own)?;
+            pause::refuse(&data, &known).map_err(own)?;
             let (mut a, api, config) = write(cli, github)?;
             let got = match (change, actor, since.zip(repo.as_ref())) {
                 (Some(change), ..) => {
@@ -545,9 +559,9 @@ fn run(cli: &Cli) -> Result<()> {
                     // A change named by its id: its repository's pause, once
                     // the ledger says which, before anything is asked of it.
                     let reverts = a.store.ledger().change(id).map(|c| c.repo.clone());
-                    pause::refuse(data, reverts.as_slice()).map_err(own)?;
+                    pause::refuse(&data, reverts.as_slice()).map_err(own)?;
                     undo::undo_if(&mut a.store, &api, &api, &config, id, reason, |r| {
-                        pause::refuse(data, std::slice::from_ref(r))
+                        pause::refuse(&data, std::slice::from_ref(r))
                     })
                     .map(|u| Undid {
                         undos: vec![u],
@@ -564,13 +578,13 @@ fn run(cli: &Cli) -> Result<()> {
                         .collect();
                     repos.sort();
                     repos.dedup();
-                    pause::refuse(data, &repos).map_err(own)?;
+                    pause::refuse(&data, &repos).map_err(own)?;
                     undo::undo_actor_if(&mut a.store, &api, &api, &config, session, reason, |r| {
-                        pause::refuse(data, std::slice::from_ref(r))
+                        pause::refuse(&data, std::slice::from_ref(r))
                     })
                 }
                 (_, _, Some((since, repo))) => {
-                    pause::refuse(data, std::slice::from_ref(repo)).map_err(own)?;
+                    pause::refuse(&data, std::slice::from_ref(repo)).map_err(own)?;
                     undo::undo_since_if(
                         &mut a.store,
                         &api,
@@ -579,7 +593,7 @@ fn run(cli: &Cli) -> Result<()> {
                         repo,
                         since,
                         reason,
-                        |r| pause::refuse(data, std::slice::from_ref(r)),
+                        |r| pause::refuse(&data, std::slice::from_ref(r)),
                     )
                 }
                 _ => unreachable!("clap asks for one of them"),
@@ -654,7 +668,7 @@ fn query(cli: &Cli, q: &Query, at: Option<i64>) -> Result<()> {
                 .and_then(|(f, n)| Some((f, n.parse::<u32>().ok()?)))
                 .ok_or("give the line as FILE:LINE")?;
             let file = Path::new(file);
-            let why = if log::public_path(&log::key_path(&cli.ledger)).exists() {
+            let why = if log::public_path(&log::key_path(&cli.ledger())).exists() {
                 why::why(&read(cli, at)?, dir, file, n)?
             } else if at.is_none() {
                 why::why_from_notes(dir, file, n)?
@@ -708,13 +722,9 @@ fn write(cli: &Cli, github: &GithubArgs) -> Result<(Anchored, Api, Config)> {
 /// train` and `cn class`, whose operations take the repository's train lock
 /// first and take the ledger's writer lock only after it (never in reverse).
 fn open_unlocked(cli: &Cli, github: &GithubArgs, api: &Api) -> Result<Anchored> {
-    let key = log::load_signing_key(&log::key_path(&cli.ledger))?;
-    Ok(anchor::open(
-        &cli.ledger,
-        key,
-        api,
-        &github.remote.anchor_repo,
-    )?)
+    let ledger = cli.ledger();
+    let key = log::load_signing_key(&log::key_path(&ledger))?;
+    Ok(anchor::open(&ledger, key, api, &github.remote.anchor_repo)?)
 }
 
 fn write_train(cli: &Cli, github: &GithubArgs) -> Result<(Anchored, Api, Config)> {
@@ -729,7 +739,7 @@ fn writer(cli: &Cli, github: &GithubArgs) -> Result<(Api, Config)> {
     // A store that can't be made, or made its reader's alone, isn't used:
     // every read is asked in full, and the command goes on.
     let api = Api::new(&github.remote.api, tokens(&github.remote)?)
-        .with_store(conary_github::etags::kept(Etags::open(&cli.ledger), "cn"));
+        .with_store(conary_github::etags::kept(Etags::open(&cli.ledger()), "cn"));
     let review_adapter = match github.review_adapter.as_deref() {
         Some(spec) => conary_github::flow::ReviewAdapter::parse(spec)?,
         None => conary_github::flow::ReviewAdapter::default(),
@@ -747,8 +757,9 @@ fn writer(cli: &Cli, github: &GithubArgs) -> Result<(Api, Config)> {
 /// dropped. A command's reads under it must still hold when it writes,
 /// unlike a flow pass's, which takes the lock only for each write.
 fn open(cli: &Cli, github: &GithubArgs, api: &Api) -> Result<Anchored> {
-    let key = log::load_signing_key(&log::key_path(&cli.ledger))?;
-    let mut anchored = anchor::open(&cli.ledger, key, api, &github.remote.anchor_repo)?;
+    let ledger = cli.ledger();
+    let key = log::load_signing_key(&log::key_path(&ledger))?;
+    let mut anchored = anchor::open(&ledger, key, api, &github.remote.anchor_repo)?;
     anchored.store.hold()?;
     Ok(anchored)
 }
@@ -773,17 +784,19 @@ fn links(github: &GithubArgs, repo: &Repo) -> Links {
 /// lock and never leaves the box.
 fn read(cli: &Cli, at: Option<i64>) -> Result<Ledger> {
     let key = public_key(cli)?;
+    let ledger = cli.ledger();
     Ok(match at {
-        None => reader::read(&cli.ledger, &key)?,
-        Some(t) => reader::read_at(&cli.ledger, &key, t)?,
+        None => reader::read(&ledger, &key)?,
+        Some(t) => reader::read_at(&ledger, &key, t)?,
     })
 }
 
 /// The key the ledger's log is checked with.
 fn public_key(cli: &Cli) -> Result<ed25519_dalek::VerifyingKey> {
+    let ledger = cli.ledger();
     Ok(
-        log::load_public_key(&log::public_path(&log::key_path(&cli.ledger)))
-            .map_err(|e| format!("{e} (has `cn init` set up {}?)", cli.ledger.display()))?,
+        log::load_public_key(&log::public_path(&log::key_path(&ledger)))
+            .map_err(|e| format!("{e} (has `cn init` set up {}?)", ledger.display()))?,
     )
 }
 

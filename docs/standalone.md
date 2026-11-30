@@ -151,6 +151,14 @@ standard Linux paths managed by systemd:
      [`packaging/systemd/conaryd.service`](../packaging/systemd/conaryd.service).
      Whatever stops a role's work stops its conaryd, for its unit to start
      again.
+   - To pause or resume `conaryd` against its configured `data` directory,
+     pass `--events-config /etc/conary/events.json` (or `--data
+     /var/lib/conary/data`) as the `conary` user:
+
+     ```sh
+     sudo -u conary /usr/local/bin/cn flow pause --all --events-config /etc/conary/events.json --reason "maintenance"
+     sudo -u conary /usr/local/bin/cn flow resume --all --events-config /etc/conary/events.json
+     ```
    - If you run custom flow plugins or token helpers that require a JIT
      runtime (such as Node.js), relax `MemoryDenyWriteExecute=no` in a
      drop-in override.

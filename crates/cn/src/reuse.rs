@@ -76,7 +76,7 @@ pub fn run(cli: &Cli, command: &GateReuseCommand) -> Result<()> {
     };
     // Read once, verified against its public key, and left as it was.
     let ledger = public_key(cli)
-        .and_then(|key| Ok(reader::read(&cli.ledger, &key)?))
+        .and_then(|key| Ok(reader::read(&cli.ledger(), &key)?))
         .map_err(|e| e.to_string());
     let answer = reuse::covers_as_configured(config, ledger.as_ref().map_err(Clone::clone), &asked);
     println!("{}", Value::Object(answer.json()));

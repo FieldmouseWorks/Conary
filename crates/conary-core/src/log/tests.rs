@@ -780,3 +780,33 @@ fn a_writer_waits_for_the_lock_no_longer_than_its_bound() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
+
+#[test]
+fn repeated_lock_timeouts_leave_no_waiter_threads_or_open_descriptors() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = Lock::take(dir.path()).unwrap();
+    let wait = std::time::Duration::from_millis(5);
+    for _ in 0..20 {
+        assert!(matches!(
+            Lock::within(dir.path(), wait),
+            Err(LogError::Busy(_))
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for entry in std::fs::read_dir("/proc/self/task").unwrap() {
+            let comm = std::fs::read_to_string(entry.unwrap().path().join("comm")).unwrap();
+            assert_ne!(comm.trim(), "ledger-lock");
+        }
+        let target = std::fs::canonicalize(dir.path().join(LOCK_FILE)).unwrap();
+        let open = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| std::fs::read_link(e.path()).ok())
+            .filter_map(|p| std::fs::canonicalize(p).ok())
+            .filter(|p| *p == target)
+            .count();
+        assert_eq!(open, 1);
+    }
+    drop(held);
+}
