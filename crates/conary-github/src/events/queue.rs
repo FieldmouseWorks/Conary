@@ -310,6 +310,15 @@ impl Queue {
                         s.machine_pause = Some(p);
                         for repo in s.all_repos() {
                             if !gate.holds(&repo) || s.running.contains(&repo) {
+                                if !gate.holds(&repo)
+                                    && !s.running.contains(&repo)
+                                    && let Some(recovery) = s.recovery.get_mut(&repo)
+                                {
+                                    // Let the first vacating pass for this pause bypass
+                                    // an earlier failure's backoff; keep `attempts` so a
+                                    // new failure during the pause still backs off.
+                                    recovery.at = recovery.at.min(now);
+                                }
                                 s.pending.insert(repo);
                             }
                         }

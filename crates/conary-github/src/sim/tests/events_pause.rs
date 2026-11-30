@@ -324,3 +324,40 @@ fn a_machine_pause_wakes_a_sleeping_worker_to_vacate_without_spinning() {
         "{resumed:?}"
     );
 }
+
+/// A newly written machine pause lets a vacating repo take its first pass
+/// at once instead of waiting out a pre-pause recovery backoff; a new failure
+/// during the pause still backs off.
+#[test]
+fn a_new_machine_pause_bypasses_an_existing_recovery_delay_to_vacate() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let queue = Queue::open(root).unwrap();
+    let now = 1000;
+    kick(&queue, "o/r");
+    let work = queue.take(now).unwrap().unwrap();
+    let prior = queue.fail(&work, now, None).unwrap();
+    assert_eq!(
+        prior,
+        Recovery {
+            at: 1060,
+            attempts: 1
+        }
+    );
+    assert_eq!(queue.take(now + 10).unwrap(), None);
+
+    granted(root, "o/r");
+    pause(root);
+    let vacate = queue.take(now + 10).unwrap().unwrap();
+    assert_eq!(vacate.repo, "o/r");
+
+    let next = queue.fail(&vacate, now + 10, None).unwrap();
+    assert_eq!(
+        next,
+        Recovery {
+            at: now + 10 + 120,
+            attempts: 2
+        }
+    );
+    assert_eq!(queue.take(now + 10).unwrap(), None);
+}
