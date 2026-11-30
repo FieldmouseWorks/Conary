@@ -378,6 +378,22 @@ pub fn undo(
     change: ChangeId,
     reason: &str,
 ) -> Result<Undone, Stopped> {
+    undo_if(store, forge, source, config, change, reason, |_| {
+        Ok::<_, std::convert::Infallible>(())
+    })
+}
+
+/// Like [`undo`], checking `check` before reading GitHub, again right before
+/// creating branches or commits, and once more right before opening the PR.
+pub fn undo_if<E: std::fmt::Display>(
+    store: &mut Store,
+    forge: &dyn Reverts,
+    source: &dyn Source,
+    config: &Config,
+    change: ChangeId,
+    reason: &str,
+    mut check: impl FnMut(&Repo) -> Result<(), E>,
+) -> Result<Undone, Stopped> {
     let reason = conary_core::op::undo_reason(reason).map_err(|_| UndoError::Reason)?;
     let repo = store
         .ledger()
@@ -385,6 +401,9 @@ pub fn undo(
         .ok_or(UndoError::Unknown(change))?
         .repo
         .clone();
+    if let Err(e) = check(&repo) {
+        return Err(UndoError::Refused(e.to_string()).into());
+    }
     let (stray_ops, merged_at_by_pr) = strays(store, source, config, &repo)?;
     let recorded = stray_ops + refresh(store, source, config, change)?;
     let ledger = store.ledger();
@@ -398,6 +417,7 @@ pub fn undo(
     if let Some(found) = found(ledger, change, recorded)? {
         return Ok(found);
     }
+    let mut check = |r: &Repo| check(r).map_err(|e| e.to_string());
     let mut got = open(
         store,
         forge,
@@ -409,6 +429,7 @@ pub fn undo(
         &reason,
         &merged_at_by_pr,
         &mut Vec::new(),
+        &mut check,
     )?
     .ok_or(UndoError::Nothing(change))?;
     got.recorded += recorded;
@@ -460,11 +481,14 @@ pub fn undo_actor_if<E: std::fmt::Display>(
         undos: Vec::new(),
         gone: Vec::new(),
     };
+    let mut check = |r: &Repo| check(r).map_err(|e| e.to_string());
     for repo in repos {
-        if let Err(e) = check(&repo) {
-            return Err(Stopped::from(UndoError::Refused(e.to_string())).after(got.undos, got.gone));
+        if let Err(msg) = check(&repo) {
+            return Err(Stopped::from(UndoError::Refused(msg)).after(got.undos, got.gone));
         }
-        match group(store, forge, source, config, &repo, &asked, &reason) {
+        match group(
+            store, forge, source, config, &repo, &asked, &reason, &mut check,
+        ) {
             Ok(one) => {
                 got.undos.extend(one.undos);
                 got.gone.extend(one.gone);
@@ -492,12 +516,37 @@ pub fn undo_since(
     since: i64,
     reason: &str,
 ) -> Result<Undid, Stopped> {
+    undo_since_if(store, forge, source, config, repo, since, reason, |_| {
+        Ok::<_, std::convert::Infallible>(())
+    })
+}
+
+/// Like [`undo_since`], checking `check` before reading GitHub, again right
+/// before creating branches or commits, and once more right before opening
+/// the PR.
+#[allow(clippy::too_many_arguments)]
+pub fn undo_since_if<E: std::fmt::Display>(
+    store: &mut Store,
+    forge: &dyn Reverts,
+    source: &dyn Source,
+    config: &Config,
+    repo: &Repo,
+    since: i64,
+    reason: &str,
+    mut check: impl FnMut(&Repo) -> Result<(), E>,
+) -> Result<Undid, Stopped> {
     let reason = conary_core::op::undo_reason(reason).map_err(|_| UndoError::Reason)?;
     if !store.ledger().changes().any(|c| &c.repo == repo) {
         return Err(UndoError::Unkept(repo.clone()).into());
     }
+    if let Err(e) = check(repo) {
+        return Err(UndoError::Refused(e.to_string()).into());
+    }
     let asked = Asked::Since { since };
-    let got = group(store, forge, source, config, repo, &asked, &reason)?;
+    let mut check = |r: &Repo| check(r).map_err(|e| e.to_string());
+    let got = group(
+        store, forge, source, config, repo, &asked, &reason, &mut check,
+    )?;
     if got.undos.is_empty() && got.gone.is_empty() {
         return Err(UndoError::NoneLanded(asked).into());
     }
@@ -517,6 +566,7 @@ fn group(
     repo: &Repo,
     asked: &Asked,
     reason: &str,
+    check: &mut dyn FnMut(&Repo) -> Result<(), String>,
 ) -> Result<Undid, Stopped> {
     let (mut recorded, merged_at_by_pr) = strays(store, source, config, repo)?;
     let initial_times = order::landing_times(store.ledger(), repo, &merged_at_by_pr);
@@ -560,6 +610,7 @@ fn group(
             reason,
             &merged_at_by_pr,
             &mut gone,
+            check,
         ) {
             Ok(Some(opened)) => got.push(opened),
             Ok(None) => {}
@@ -626,6 +677,7 @@ fn open(
     reason: &str,
     merged_at_by_pr: &HashMap<u64, i64>,
     gone: &mut Vec<ChangeId>,
+    check: &mut dyn FnMut(&Repo) -> Result<(), String>,
 ) -> Result<Option<Undone>, Stopped> {
     let from = gone.len();
     let full = repo.to_string();
@@ -634,6 +686,9 @@ fn open(
         .branch(&full, &trunk_name)?
         .ok_or_else(|| UndoError::NoTrunk(trunk_name.clone()))?;
     let trunk_tree = forge.tree(&full, &trunk)?;
+    if let Err(msg) = check(repo) {
+        return Err(UndoError::Refused(msg).into());
+    }
     let ledger = store.ledger();
     let revert = |x: &Change| -> Result<String, UndoError> {
         let landing = x.landing.as_ref().expect("picked as landed");
@@ -701,6 +756,7 @@ fn open(
             reason,
             merged_at_by_pr,
             gone,
+            check,
         );
     }
     let x: Vec<&Change> = reverts
@@ -732,6 +788,10 @@ fn open(
         conflicts,
         &marker,
     );
+    if let Err(msg) = check(repo) {
+        let _ = forge.delete_branch(&full, &branch);
+        return Err(UndoError::Refused(msg).into());
+    }
     let pr = forge.open_pull(&full, &branch, &trunk_name, &title, &body)?;
     let (undo, recorded) = record(store, source, config, repo, pr, &marker, merged_at_by_pr)
         .map_err(|error| Stopped {

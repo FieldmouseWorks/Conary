@@ -546,7 +546,10 @@ fn run(cli: &Cli) -> Result<()> {
                     // the ledger says which, before anything is asked of it.
                     let reverts = a.store.ledger().change(id).map(|c| c.repo.clone());
                     pause::refuse(data, reverts.as_slice()).map_err(own)?;
-                    undo::undo(&mut a.store, &api, &api, &config, id, reason).map(|u| Undid {
+                    undo::undo_if(&mut a.store, &api, &api, &config, id, reason, |r| {
+                        pause::refuse(data, std::slice::from_ref(r))
+                    })
+                    .map(|u| Undid {
                         undos: vec![u],
                         gone: Vec::new(),
                     })
@@ -568,7 +571,16 @@ fn run(cli: &Cli) -> Result<()> {
                 }
                 (_, _, Some((since, repo))) => {
                     pause::refuse(data, std::slice::from_ref(repo)).map_err(own)?;
-                    undo::undo_since(&mut a.store, &api, &api, &config, repo, since, reason)
+                    undo::undo_since_if(
+                        &mut a.store,
+                        &api,
+                        &api,
+                        &config,
+                        repo,
+                        since,
+                        reason,
+                        |r| pause::refuse(data, std::slice::from_ref(r)),
+                    )
                 }
                 _ => unreachable!("clap asks for one of them"),
             };
