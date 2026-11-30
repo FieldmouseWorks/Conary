@@ -11,48 +11,73 @@ pub enum FlowCommand {
     Pass(Args),
     /// Request the same pass now, optionally for one pull request.
     Kick(Args),
-    /// A dry pass beside what the steward running the repository says of
-    /// each PR now: one JSON line per PR, disagreements first, then a tally.
-    Compare(Args),
     /// Every option of the flow's configuration and conaryd's events and
     /// gate-reuse configurations: their schema, or what a machine's files
     /// set.
     Settings(SettingsArgs),
-    /// Pause the repository: the next decision stops every worker its PRs
-    /// have running and starts nothing, until it's resumed. Needs no
-    /// conaryd, GitHub, build or deploy, and is always allowed.
+    /// Pause the repository, or with `--all` the machine: the next decision
+    /// stops every worker its PRs have running and starts nothing, until
+    /// it's resumed. Paused, the machine's conaryd passes a repository only
+    /// while it has work to stop. Needs no conaryd, GitHub, build or deploy,
+    /// and is always allowed.
     Pause(PauseArgs),
-    /// Lift the repository's pause: the next pass carries on from each PR's
-    /// saved state.
-    Resume(ResumeArgs),
+    /// Lift the repository's pause, or with `--all` the machine's: the next
+    /// pass carries on from each PR's saved state. A repository's pause
+    /// beneath the machine's stays.
+    Resume(TargetArgs),
     /// Every switch in effect (the pause, holds, omitted plugins, the train
     /// off, no person list, no evidence verifier) and the PRs and workers
-    /// each one holds. Reads the data directory and the configuration
-    /// alone: no GitHub, conaryd, token or lock.
+    /// each one holds; with `--all`, the machine's pause alone. Reads the
+    /// data directory and the configuration alone: no GitHub, conaryd, token
+    /// or lock.
     Status(StatusArgs),
+}
+/// A repository, or with `--all` (or a quoted `'*'`) the whole machine.
+#[derive(clap::Args)]
+pub struct TargetArgs {
+    #[arg(required_unless_present = "all", value_parser = target)]
+    repo: Option<Target>,
+    /// The machine: every repository its flow runs.
+    #[arg(long, conflicts_with = "repo")]
+    all: bool,
+    #[arg(long, env = "CONARY_DATA", default_value_os_t = log::default_dir().join("data"))]
+    data: PathBuf,
+}
+#[derive(Clone)]
+enum Target {
+    Machine,
+    Repo(Repo),
+}
+fn target(s: &str) -> Result<Target, String> {
+    match s {
+        "*" => Ok(Target::Machine),
+        _ => s.parse().map(Target::Repo),
+    }
+}
+impl TargetArgs {
+    /// The repository named, or none for the machine.
+    fn repo(&self) -> Option<&Repo> {
+        match &self.repo {
+            Some(Target::Repo(repo)) if !self.all => Some(repo),
+            _ => None,
+        }
+    }
 }
 #[derive(clap::Args)]
 pub struct StatusArgs {
-    repo: Repo,
-    #[arg(long, env = "CONARY_DATA", default_value_os_t = log::default_dir().join("data"))]
-    data: PathBuf,
+    #[command(flatten)]
+    target: TargetArgs,
+    /// The repository's flow configuration; the machine's pause needs none.
     #[arg(long, env = "CONARY_FLOW_CONFIG")]
-    config: PathBuf,
+    config: Option<PathBuf>,
 }
 #[derive(clap::Args)]
 pub struct PauseArgs {
-    repo: Repo,
+    #[command(flatten)]
+    target: TargetArgs,
     /// Why it's paused, shown in each PR's decision while it is.
     #[arg(long)]
     reason: String,
-    #[arg(long, env = "CONARY_DATA", default_value_os_t = log::default_dir().join("data"))]
-    data: PathBuf,
-}
-#[derive(clap::Args)]
-pub struct ResumeArgs {
-    repo: Repo,
-    #[arg(long, env = "CONARY_DATA", default_value_os_t = log::default_dir().join("data"))]
-    data: PathBuf,
 }
 #[derive(clap::Args)]
 pub struct SettingsArgs {
@@ -100,26 +125,56 @@ pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
     let args = match command {
         FlowCommand::Settings(args) => return settings(args),
         FlowCommand::Pause(args) => {
-            let paused = Pause {
-                scope: Scope::Repository,
+            let data = &args.target.data;
+            let paused = |scope| Pause {
+                scope,
                 reason: args.reason.clone(),
                 at: jobs::now(),
             };
-            pause::pause(&args.data, &args.repo, &paused).map_err(own)?;
+            let paused = match args.target.repo() {
+                Some(repo) => {
+                    let paused = paused(Scope::Repository);
+                    pause::pause(data, repo, &paused).map_err(own)?;
+                    paused
+                }
+                None => {
+                    let paused = paused(Scope::Machine);
+                    pause::pause_machine(data, &paused).map_err(own)?;
+                    paused
+                }
+            };
             println!("{}", serde_json::to_string(&paused)?);
             return Ok(());
         }
-        FlowCommand::Resume(args) => return pause::resume(&args.data, &args.repo).map_err(own),
+        FlowCommand::Resume(args) => {
+            return match args.repo() {
+                Some(repo) => pause::resume(&args.data, repo),
+                None => pause::resume_machine(&args.data),
+            }
+            .map_err(own);
+        }
         FlowCommand::Status(args) => {
-            let config = Config::load(&args.config).map_err(own)?;
-            let status = flow::status(&args.data, &args.repo, &config, jobs::now()).map_err(own)?;
+            let data = &args.target.data;
+            let Some(repo) = args.target.repo() else {
+                let pause = pause::read_machine(data).map_err(own)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "pause": pause }))?
+                );
+                return Ok(());
+            };
+            let config = args
+                .config
+                .as_ref()
+                .ok_or("a repository's status needs its flow configuration: --config")?;
+            let config = Config::load(config).map_err(own)?;
+            let status = flow::status(data, repo, &config, jobs::now()).map_err(own)?;
             println!("{}", serde_json::to_string_pretty(&status)?);
             return Ok(());
         }
-        FlowCommand::Pass(args) | FlowCommand::Kick(args) | FlowCommand::Compare(args) => args,
+        FlowCommand::Pass(args) | FlowCommand::Kick(args) => args,
     };
-    let compare = matches!(command, FlowCommand::Compare(_));
-    let dry_run = args.dry_run || compare;
+    let dry_run = args.dry_run;
     let config = Config::load(&args.config).map_err(own)?;
     let policy = Policy::load(&args.policy)?;
     let tokens: Tokens = super::choose_tokens(
@@ -189,19 +244,6 @@ pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
         anchored.publish(&api)?;
     }
     let reports = reports?;
-    if compare {
-        let (lines, tally) = conary_github::flow::beside(
-            &api,
-            reports,
-            &config.settings.flow_authors,
-            &config.settings.stage_labels,
-        );
-        for line in lines {
-            println!("{}", serde_json::to_string(&line)?);
-        }
-        println!("{}", serde_json::to_string(&tally)?);
-        return Ok(());
-    }
     for report in reports {
         println!("{}", serde_json::to_string(&report)?);
     }

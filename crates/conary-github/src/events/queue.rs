@@ -37,40 +37,70 @@ struct State {
     #[serde(default)]
     limited: Option<u64>,
 }
-/// Which repos may not start a pass now.
-enum Held {
-    /// GitHub's rate limit holds every one of them.
-    All,
-    /// Those whose failed pass holds them until their recovery time.
-    These(BTreeSet<String>),
+/// What the machine's pause lets start, read from the flow's data
+/// directory at each look at the mailbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Gate {
+    /// No machine pause: every repo may.
+    Open,
+    /// The machine is paused, or its pause doesn't read: only these repos,
+    /// which have work to take off ([`crate::flow::pause::vacating`]), may. None may when
+    /// the pause doesn't read, since no pass could tell what to stop.
+    Vacating(BTreeSet<String>),
 }
-impl Held {
-    fn contains(&self, repo: &str) -> bool {
+impl Gate {
+    /// Whether the machine's pause holds `repo`: its kicks stay pending and
+    /// its bookings and recovery booked, waking nothing, until a pass of it
+    /// may start again.
+    fn holds(&self, repo: &str) -> bool {
         match self {
-            Self::All => true,
-            Self::These(repos) => repos.contains(repo),
+            Self::Open => false,
+            Self::Vacating(repos) => !repos.contains(repo),
         }
+    }
+}
+/// Which repos may not start a pass now.
+struct Held<'a> {
+    /// GitHub's rate limit holds every one of them.
+    all: bool,
+    /// Those whose failed pass holds them until their recovery time.
+    these: BTreeSet<String>,
+    gate: &'a Gate,
+}
+impl Held<'_> {
+    fn contains(&self, repo: &str) -> bool {
+        self.all || self.these.contains(repo) || self.gate.holds(repo)
     }
 }
 impl State {
     /// Repos held, kicks and bookings alike: every one while GitHub's rate
-    /// limit holds them, or those whose failed pass holds them until their
-    /// recovery time.
-    fn held(&self, now: u64) -> Held {
-        if self.limited.is_some_and(|until| until > now) {
-            return Held::All;
-        }
-        Held::These(
-            self.recovery
+    /// limit holds them, those whose failed pass holds them until their
+    /// recovery time, and those the machine's pause holds.
+    fn held<'a>(&self, now: u64, gate: &'a Gate) -> Held<'a> {
+        Held {
+            all: self.limited.is_some_and(|until| until > now),
+            these: self
+                .recovery
                 .iter()
                 .filter(|(_, r)| r.at > now)
                 .map(|(repo, _)| repo.clone())
                 .collect(),
-        )
+            gate,
+        }
+    }
+    /// Every repo the mailbox has anything of.
+    fn repos(&self) -> BTreeSet<String> {
+        self.pending
+            .iter()
+            .chain(self.status_events.keys())
+            .chain(self.waits.keys())
+            .chain(self.recovery.keys())
+            .cloned()
+            .collect()
     }
     /// Whether a pending repo may start now: not held, and no pass of it
     /// running.
-    fn may_start(&self, repo: &str, held: &Held) -> bool {
+    fn may_start(&self, repo: &str, held: &Held<'_>) -> bool {
         !held.contains(repo) && !self.running.contains(repo)
     }
 }
@@ -105,6 +135,9 @@ pub struct Queue {
     state: Mutex<State>,
     changed: Condvar,
     path: PathBuf,
+    /// The flow's data directory, the passes' root, where the machine's
+    /// pause is.
+    data: PathBuf,
     _lock: persist::LocalLock,
 }
 impl Queue {
@@ -128,6 +161,7 @@ impl Queue {
             state: Mutex::new(state),
             changed: Condvar::new(),
             path,
+            data: data.to_owned(),
             _lock: lock,
         })
     }
@@ -136,13 +170,55 @@ impl Queue {
         self._lock.duplicate()
     }
     fn change<T>(&self, f: impl FnOnce(&mut State) -> T) -> Result<T> {
+        self.try_change(|s| Ok(f(s)))
+    }
+    /// [`Self::change`], unless `f` refuses: then nothing is saved or
+    /// changed.
+    fn try_change<T>(&self, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
         let mut state = self.state.lock().unwrap();
         let mut next = state.clone();
-        let result = f(&mut next);
+        let result = f(&mut next)?;
         persist::save(&self.path, &next)?;
         *state = next;
         self.changed.notify_all();
         Ok(result)
+    }
+    /// What the machine's pause lets start now, of `repos`: read afresh,
+    /// under the state's lock, so a kick that comes with a resume can't
+    /// slip between this read and the sleep it would wake.
+    fn gate(&self, repos: BTreeSet<String>) -> Gate {
+        match crate::flow::pause::read_machine(&self.data) {
+            Ok(None) => Gate::Open,
+            Ok(Some(_)) => {
+                let now = crate::flow::jobs::now();
+                Gate::Vacating(
+                    repos
+                        .into_iter()
+                        .filter(|repo| {
+                            // Under the state's lock: a panic reading its
+                            // records would poison it, so it's work to take
+                            // off, for its pass to meet.
+                            std::panic::catch_unwind(|| {
+                                repo.parse::<conary_core::op::Repo>()
+                                    .map_or(true, |parsed| {
+                                        crate::flow::pause::vacating(&self.data, &parsed, now)
+                                    })
+                            })
+                            .unwrap_or(true)
+                        })
+                        .collect(),
+                )
+            }
+            Err(_) => {
+                // Not its text: no pass starts until it reads. Under the
+                // state's lock, so a log that can't be written panics nothing.
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    b"conaryd: the machine's pause doesn't read; no flow pass starts until it does\n",
+                );
+                Gate::Vacating(BTreeSet::new())
+            }
+        }
     }
     pub fn kick(&self, kick: Kick) -> Result<()> {
         // A pass reads repo-wide occupancy and train state even for one PR.
@@ -173,9 +249,14 @@ impl Queue {
     /// A running repo's status events, due bookings and recovery stay as
     /// they are until its pass ends, as they did while one pass ran at a
     /// time; its kicks set its dirty bit, and it runs again after.
+    ///
+    /// While the machine is paused, only a repo with work to take off may
+    /// start ([`crate::flow::pause::vacating`]); the rest keep their kicks,
+    /// status events, bookings and recovery, as a held repo does.
     pub fn take(&self, now: u64) -> Result<Option<Work>> {
         self.change(|s| {
-            let held = s.held(now);
+            let gate = self.gate(s.repos());
+            let held = s.held(now, &gate);
             for (repo, ids) in std::mem::take(&mut s.status_events) {
                 if s.running.contains(&repo) {
                     s.status_events.insert(repo, ids); // Its response IDs are still coming.
@@ -211,8 +292,8 @@ impl Queue {
         })
     }
     pub fn finish(&self, work: &Work, reports: &[Report], now: u64) -> Result<()> {
-        self.change(|s| {
-            assert!(s.running.remove(&work.repo), "{} wasn't running", work.repo);
+        self.try_change(|s| {
+            ran(s, work)?;
             s.recovery.remove(&work.repo);
             let waits = s.waits.entry(work.repo.clone()).or_default();
             waits.clear(); // A repo pass reports every open PR; closed PRs lose bookings.
@@ -233,6 +314,7 @@ impl Queue {
                 }
             }
             // Pending was populated independently while active; never clear it.
+            Ok(())
         })
     }
     /// Books a recovery for a repo whose whole pass failed, before any
@@ -246,8 +328,8 @@ impl Queue {
     /// carries a wait, a minute when GitHub names none. A failure with no
     /// `limit` holds its own repository by its backoff alone.
     pub fn fail(&self, work: &Work, now: u64, limit: Option<u64>) -> Result<Recovery> {
-        self.change(|s| {
-            assert!(s.running.remove(&work.repo), "{} wasn't running", work.repo);
+        self.try_change(|s| {
+            ran(s, work)?;
             let until = limit.map(|seconds| now.saturating_add(seconds));
             if let Some(until) = until {
                 s.limited = Some(s.limited.map_or(until, |held| held.max(until)));
@@ -258,7 +340,7 @@ impl Queue {
             });
             recovery.at = backoff(now, recovery.attempts).max(until.unwrap_or(0));
             recovery.attempts = recovery.attempts.saturating_add(1);
-            *recovery
+            Ok(*recovery)
         })
     }
     /// Until when GitHub's rate limit holds every repository, if it does
@@ -291,7 +373,9 @@ impl Queue {
         };
         self.settle(work, started, clock, pass)
     }
-    /// Runs `work`'s pass, taken at `started`, and books what it came to.
+    /// Runs `work`'s pass, taken at `started`, and books what it came to. A
+    /// pass that panics failed, as one that returns an error does: its repo
+    /// is booked for recovery, never left running with no pass.
     fn settle(
         &self,
         work: Work,
@@ -299,7 +383,9 @@ impl Queue {
         clock: impl Fn() -> u64,
         pass: impl FnOnce(&Work) -> Result<Vec<Report>>,
     ) -> Result<Ran> {
-        match pass(&work) {
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pass(&work)))
+            .unwrap_or_else(|_| Err(Box::new(Panicked) as persist::Error));
+        match ran {
             Ok(reports) => {
                 self.finish(&work, &reports, started)?;
                 Ok(Ran::Finished)
@@ -319,7 +405,8 @@ impl Queue {
     /// on a thread of its own as soon as it's due, whatever other repos'
     /// passes are doing, and a repo's next pass waits for its last.
     /// `failed` hears of each failed pass, for the log. A mailbox that
-    /// can't be written stops the worker once the passes running end.
+    /// can't be written, or a panic past a pass, stops the worker once the
+    /// passes running end.
     pub fn work(
         &self,
         pass: impl Fn(&Work) -> Result<Vec<Report>> + Sync,
@@ -338,16 +425,23 @@ impl Queue {
                     continue;
                 };
                 scope.spawn(move || {
-                    match self.settle(work, started, crate::flow::jobs::now, pass) {
-                        Ok(Ran::Failed { repo, recovery }) => failed(&repo, recovery),
-                        Ok(_) => {}
-                        Err(e) => {
-                            *broken.lock().unwrap() = Some(e);
-                            // Under the state's lock, so the sleeper either
-                            // sees it or is already waiting to be woken.
-                            let _state = self.state.lock().unwrap();
-                            self.changed.notify_all();
+                    // A panic past the pass (its booking, or `failed`
+                    // writing the log) stops the worker as a broken
+                    // mailbox does, rather than ending this thread alone.
+                    let settled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        match self.settle(work, started, crate::flow::jobs::now, pass)? {
+                            Ran::Failed { repo, recovery } => failed(&repo, recovery),
+                            Ran::Idle | Ran::Finished => {}
                         }
+                        Ok(())
+                    }))
+                    .unwrap_or_else(|_| Err(Box::new(Panicked) as persist::Error));
+                    if let Err(e) = settled {
+                        *broken.lock().unwrap() = Some(e);
+                        // Under the state's lock, so the sleeper either
+                        // sees it or is already waiting to be woken.
+                        let _state = self.state.lock().unwrap();
+                        self.changed.notify_all();
                     }
                 });
             }
@@ -364,8 +458,9 @@ impl Queue {
         if stop() {
             return;
         }
+        let gate = self.gate(state.repos());
         let now = crate::flow::jobs::now();
-        let held = state.held(now);
+        let held = state.held(now, &gate);
         // A running repo's kicks, status events, bookings and recovery wake
         // nothing before its pass ends, which wakes the sleeper itself.
         if state.pending.iter().any(|r| state.may_start(r, &held))
@@ -377,7 +472,8 @@ impl Queue {
             return;
         }
         // A held repo's own bookings wake nothing before its recovery does,
-        // and nothing wakes before GitHub's rate limit lets go of them all.
+        // a repo the machine's pause holds wakes nothing at all, and nothing
+        // wakes before GitHub's rate limit lets go of them all.
         let limited = state.limited.filter(|until| *until > now);
         let soonest = state
             .waits
@@ -388,7 +484,7 @@ impl Queue {
                 state
                     .recovery
                     .iter()
-                    .filter(|(repo, _)| !state.running.contains(*repo))
+                    .filter(|(repo, _)| !state.running.contains(*repo) && !gate.holds(repo))
                     .map(|(_, r)| r.at),
             )
             .chain(limited)
@@ -408,6 +504,26 @@ impl Queue {
         }
     }
 }
+/// Marks `work`'s pass as ended: an error, saving nothing, if it wasn't
+/// running, which only a bug in the mailbox's own bookkeeping could make.
+fn ran(s: &mut State, work: &Work) -> Result<()> {
+    if s.running.remove(&work.repo) {
+        Ok(())
+    } else {
+        Err(format!("{} wasn't running", work.repo).into())
+    }
+}
+/// A pass that panicked: its repository is booked for recovery as for any
+/// failed pass. The panic's own message is in the log already, written as
+/// it happened.
+#[derive(Debug)]
+pub struct Panicked;
+impl std::fmt::Display for Panicked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the flow pass panicked")
+    }
+}
+impl std::error::Error for Panicked {}
 fn booking(next: &Next, now: u64) -> Option<u64> {
     // Already-consumed overdue deadlines must not form an immediate busy loop.
     next.wait_until

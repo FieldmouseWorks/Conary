@@ -17,6 +17,7 @@ use conary_core::{ChangeId, Ledger, Policy};
 use conary_core::{reader, rpc};
 use conary_github::anchor::{self, Anchored};
 use conary_github::class;
+use conary_github::flow::pause;
 use conary_github::undo::{self, How, Stopped, Undid, Undone, Unrecorded};
 use conary_github::{Api, Config, Etags, Ingested, Tokens, ingest, notes};
 
@@ -211,6 +212,11 @@ enum Command {
         /// The repo `--since` reverts, as OWNER/NAME.
         #[arg(long, requires = "since")]
         repo: Option<Repo>,
+        /// The flow's data directory, where its pauses are: an undo is
+        /// refused while the machine is paused, or the repository it
+        /// reverts in, or a pause there doesn't read.
+        #[arg(long, env = "CONARY_DATA", default_value_os_t = log::default_dir().join("data"))]
+        data: PathBuf,
         #[command(flatten)]
         github: GithubArgs,
     },
@@ -295,6 +301,10 @@ enum AtQuery {
 }
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+/// The library's errors, as this command's.
+fn own(e: Box<dyn std::error::Error + Send + Sync>) -> Box<dyn std::error::Error> {
+    e
+}
 
 /// The exit status when GitHub couldn't be asked just now (its rate limit,
 /// its own errors, the network), BSD's EX_TEMPFAIL: running it again later
@@ -517,12 +527,25 @@ fn run(cli: &Cli) -> Result<()> {
             actor,
             since,
             repo,
+            data,
             github,
         } => {
+            // Before anything is opened, the anchor's a read of GitHub: the
+            // machine's pause and the repository's named here.
+            let named_repo = change
+                .as_deref()
+                .and_then(|c| c.split_once('#'))
+                .and_then(|(r, _)| r.parse::<Repo>().ok());
+            let known: Vec<Repo> = repo.iter().cloned().chain(named_repo).collect();
+            pause::refuse(data, &known).map_err(own)?;
             let (mut a, api, config) = write(cli, github)?;
             let got = match (change, actor, since.zip(repo.as_ref())) {
                 (Some(change), ..) => {
                     let id = named(a.store.ledger(), change)?;
+                    // A change named by its id: its repository's pause, once
+                    // the ledger says which, before anything is asked of it.
+                    let reverts = a.store.ledger().change(id).map(|c| c.repo.clone());
+                    pause::refuse(data, reverts.as_slice()).map_err(own)?;
                     undo::undo(&mut a.store, &api, &api, &config, id, reason).map(|u| Undid {
                         undos: vec![u],
                         gone: Vec::new(),

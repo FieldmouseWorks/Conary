@@ -2,7 +2,7 @@
 mod queue;
 mod runtime;
 use crate::flow::persist::{self, Result};
-pub use queue::{Queue, Ran, Recovery, Work};
+pub use queue::{Panicked, Queue, Ran, Recovery, Work};
 use ring::hmac;
 pub use runtime::{FlowConfig, Live, Runtime};
 pub(crate) use runtime::{repo_names, repos};

@@ -165,7 +165,7 @@ impl Live {
     /// The worker: each repository's pass runs as it comes due, beside the
     /// other repositories' and never beside another of its own. A failed
     /// pass books its repository's recovery and the rest go on. Only the
-    /// mailbox's own errors stop it. Every pass reads GitHub on condition
+    /// mailbox's own errors, or a panic past a pass, stop it. Every pass reads GitHub on condition
     /// from the flow's one store of its answers, opened here, once, in the
     /// data directory (which takes effect only at a restart). The log names
     /// the repository and its retry, never an error's text, which no

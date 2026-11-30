@@ -57,6 +57,9 @@ pub enum LogError {
     /// No signing key: a writer only ever uses the ledger's own, which
     /// `cn init` makes once.
     NoKey(PathBuf),
+    /// Another writer held the lock for all of [`LOCK_WAIT`] (or the wait
+    /// asked): this writer gave up rather than queue behind it for ever.
+    Busy(std::time::Duration),
 }
 
 impl std::fmt::Display for LogError {
@@ -71,6 +74,11 @@ impl std::fmt::Display for LogError {
                 f,
                 "{}: no anchor for the op log; `cn init` sets a ledger up, and `cn verify` checks one against GitHub",
                 path.display()
+            ),
+            Self::Busy(waited) => write!(
+                f,
+                "op log: another writer held the ledger's lock for over {}s; try again once it lets go",
+                waited.as_secs()
             ),
             Self::NoKey(path) => write!(
                 f,
@@ -632,6 +640,12 @@ pub struct Lock {
     file: File,
 }
 
+/// The longest a writer waits for another to let go of the ledger's lock.
+/// The longest hold is a landing's: a few of GitHub's reads and its merge,
+/// each given a minute at most, under one hold. Past this, the holder is
+/// stuck rather than slow, and every other writer would queue behind it.
+pub const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 impl Drop for Lock {
     /// Lets the lock go here, not when the file's last copy closes: a child
     /// another thread forks keeps a copy until it execs, and would hold the
@@ -642,7 +656,8 @@ impl Drop for Lock {
 }
 
 impl Lock {
-    /// Makes `dir` if it isn't there yet, and waits for any other writer.
+    /// Makes `dir` if it isn't there yet, and waits for any other writer,
+    /// for [`LOCK_WAIT`] at most.
     /// Then it sweeps the ledger's own temporaries [`replace`] or
     /// [`create_key`] left in it, stopped before its rename or link
     /// ([`crate::leftover`]): by age, as the key and its public half are put
@@ -655,20 +670,54 @@ impl Lock {
         Ok(lock)
     }
 
-    /// Waits for any other writer, in a directory the lock was taken in
-    /// before: each [`OpLog::writer`] takes it this way, without syncing the
-    /// directories on the way down again.
+    /// Waits for any other writer, for [`LOCK_WAIT`] at most, in a directory
+    /// the lock was taken in before: each [`OpLog::writer`] takes it this
+    /// way, without syncing the directories on the way down again.
     fn again(dir: &Path) -> Result<Self, LogError> {
+        Self::within(dir, LOCK_WAIT)
+    }
+
+    /// [`Self::again`], waiting no longer than `wait` for another writer to
+    /// let go: [`LogError::Busy`] then. A free lock is taken at once, here.
+    /// A held one is waited for in the kernel, as any writer waits, on a
+    /// thread of its own, which hands the lock back once it has it. One this
+    /// writer stopped waiting for is let go of as soon as it's taken, so a
+    /// waiter it left behind holds nothing.
+    fn within(dir: &Path, wait: std::time::Duration) -> Result<Self, LogError> {
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(dir.join(LOCK_FILE))?;
-        file.lock()?;
-        Ok(Self {
-            dir: dir.to_owned(),
-            file,
-        })
+        match file.try_lock() {
+            Ok(()) => {
+                return Ok(Self {
+                    dir: dir.to_owned(),
+                    file,
+                });
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let started = std::time::Instant::now();
+        let (taken, waited) = std::sync::mpsc::sync_channel(1);
+        let at = dir.to_owned();
+        std::thread::Builder::new()
+            .name("ledger-lock".into())
+            .spawn(move || {
+                let lock = file.lock().map(|()| Self { dir: at, file });
+                // Given up on, it's dropped, which lets the lock go.
+                let _ = taken.send(lock);
+            })?;
+        match waited.recv_timeout(wait) {
+            Ok(lock) => Ok(lock?),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(LogError::Busy(started.elapsed()))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(io::Error::other("the wait for the ledger's lock stopped").into())
+            }
+        }
     }
 
     pub fn dir(&self) -> &Path {

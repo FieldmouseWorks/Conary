@@ -127,7 +127,7 @@ pub struct JobArgs {
     #[arg(long = "repo", value_name = "OWNER/NAME", required = true)]
     repos: Vec<conary_core::op::Repo>,
     /// The workflow whose jobs may, as `owner/repo/.github/workflows/FILE`:
-    /// the machine's, as `cn train step` takes it.
+    /// the machine's, as the train takes it.
     #[arg(
         long = "signer-workflow",
         env = "CONARY_SIGNER_WORKFLOW",
@@ -135,7 +135,7 @@ pub struct JobArgs {
     )]
     signer: Signer,
     /// What the name of each self-hosted runner started fresh for one job
-    /// starts with, as `cn train step` takes it. With none, only GitHub's
+    /// starts with, as the train takes it. With none, only GitHub's
     /// own runners count.
     #[arg(long = "fresh-runners", env = "CONARY_FRESH_RUNNERS", value_name = "PREFIX", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     fresh: Option<String>,
