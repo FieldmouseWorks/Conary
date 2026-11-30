@@ -112,6 +112,7 @@ fn the_flows_temporaries_are_named_as_the_sweep_knows_them() {
         "pause",
         "open",
         "durations.json",
+        "retire.json",
     ] {
         assert!(!is_temporary(kept), "{kept}");
     }

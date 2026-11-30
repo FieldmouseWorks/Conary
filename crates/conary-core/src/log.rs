@@ -21,9 +21,11 @@ use crate::id::OpId;
 use crate::op::{Body, Op, Unsigned};
 
 mod follow;
+mod lock;
 mod open;
 mod verified;
 pub use follow::{Follow, Next, Step};
+pub use lock::{LOCK_WAIT, Lock};
 pub use open::{Opening, Prepared};
 use verified::Mark;
 
@@ -630,90 +632,6 @@ pub fn has_anchor(dir: &Path) -> bool {
 pub fn read_anchored(dir: &Path, key: &VerifyingKey) -> Result<Vec<Op>, LogError> {
     let anchor = load_anchor(dir)?;
     read_marked(dir, key, anchor)
-}
-
-/// The ledger's writer lock, on the lock file in its directory: one writer
-/// at a time, until it's dropped. A writer takes it before it reads what it
-/// checks the log against, so neither can change under it.
-pub struct Lock {
-    dir: PathBuf,
-    file: File,
-}
-
-/// The longest a writer waits for another to let go of the ledger's lock.
-/// The longest hold is a landing's: a few of GitHub's reads and its merge,
-/// each given a minute at most, under one hold. Past this, the holder is
-/// stuck rather than slow, and every other writer would queue behind it.
-pub const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
-
-impl Drop for Lock {
-    /// Lets the lock go here, not when the file's last copy closes: a child
-    /// another thread forks keeps a copy until it execs, and would hold the
-    /// lock past this writer's end.
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
-    }
-}
-
-impl Lock {
-    /// Makes `dir` if it isn't there yet, and waits for any other writer,
-    /// for [`LOCK_WAIT`] at most.
-    /// Then it sweeps the ledger's own temporaries [`replace`] or
-    /// [`create_key`] left in it, stopped before its rename or link
-    /// ([`crate::leftover`]): by age, as the key and its public half are put
-    /// in place without the lock.
-    pub fn take(dir: &Path) -> Result<Self, LogError> {
-        publish_dir(dir)?;
-        let lock = Self::again(dir)?;
-        // Only upkeep: one that can't be swept stays.
-        crate::leftover::sweep(dir, is_replacement, crate::leftover::STALE);
-        Ok(lock)
-    }
-
-    /// Waits for any other writer, for [`LOCK_WAIT`] at most, in a directory
-    /// the lock was taken in before: each [`OpLog::writer`] takes it this
-    /// way, without syncing the directories on the way down again.
-    fn again(dir: &Path) -> Result<Self, LogError> {
-        Self::within(dir, LOCK_WAIT)
-    }
-
-    /// [`Self::again`], waiting no longer than `wait` for another writer to
-    /// let go: [`LogError::Busy`] then. A free lock is taken at once, here.
-    /// A held one is polled with bounded backoff (`try_lock`) on the caller's
-    /// thread so a timed-out wait never leaves a detached thread or open
-    /// descriptor behind.
-    fn within(dir: &Path, wait: std::time::Duration) -> Result<Self, LogError> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join(LOCK_FILE))?;
-        let started = std::time::Instant::now();
-        let mut delay = std::time::Duration::from_millis(1);
-        let max_delay = std::time::Duration::from_millis(50);
-        loop {
-            match file.try_lock() {
-                Ok(()) => {
-                    return Ok(Self {
-                        dir: dir.to_owned(),
-                        file,
-                    });
-                }
-                Err(std::fs::TryLockError::WouldBlock) => {}
-                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
-            }
-            let elapsed = started.elapsed();
-            let Some(remaining) = wait.checked_sub(elapsed).filter(|r| !r.is_zero()) else {
-                return Err(LogError::Busy(elapsed));
-            };
-            std::thread::sleep(delay.min(remaining));
-            delay = (delay * 2).min(max_delay);
-        }
-    }
-
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
 }
 
 /// The log, open for appending. It holds its directory's [`Lock`] only

@@ -543,3 +543,191 @@ fn an_unlisted_repo_retries_failed_retirement_cleanup_until_github_recovers() {
     assert!(final_record.cleanup.is_empty());
     assert!(!crate::flow::pause::vacating(root, &repo, now + 60));
 }
+
+const EACH_ANCHOR: &str = "conary-test/ledger";
+
+struct PendingLandingFixture {
+    case: super::flow_pass_case::Case,
+    ledger: std::path::PathBuf,
+    verifying: ed25519_dalek::VerifyingKey,
+    merged_sha: String,
+    policy_path: std::path::PathBuf,
+    secret_path: std::path::PathBuf,
+    keep_flow: std::path::PathBuf,
+    retired_flow: std::path::PathBuf,
+}
+
+fn each_retire_fixture() -> PendingLandingFixture {
+    use super::flow_pass_case::{Case, REPO};
+    use crate::anchor;
+    use crate::sim::Call;
+    use conary_core::log;
+    use serde_json::json;
+
+    let case = Case::new();
+    case.clean_review();
+    let root = case.dir.path();
+    let ledger = root.join("ledger");
+    let key_path = log::key_path(&ledger);
+    anchor::init(&ledger, &key_path, &case.hub, EACH_ANCHOR).unwrap();
+    let signing = log::load_signing_key(&key_path).unwrap();
+    let verifying = signing.verifying_key();
+    let mut anchored = anchor::open(&ledger, signing, &case.hub, EACH_ANCHOR).unwrap();
+
+    case.hub.fail(Call::Land);
+    let repo: conary_core::op::Repo = REPO.parse().unwrap();
+    let pass = crate::flow::Pass {
+        config: &case.config,
+        policy: &case.policy,
+        root,
+        launcher: &case.deferred,
+        now: crate::flow::jobs::now(),
+        dry_run: false,
+        ledger: None,
+    };
+    let reports = pass
+        .run(&case.hub, &repo, None, Some(&mut anchored.store))
+        .unwrap();
+    assert!(
+        reports.iter().any(|r| r.pr == 3 && r.error.is_some()),
+        "{reports:?}"
+    );
+    anchored.publish(&case.hub).unwrap();
+    drop(anchored);
+
+    case.hub.heal(Call::Land);
+    let message = crate::train::Message::new("landed", 3, []);
+    let merged_sha = case.hub.squash(REPO, 3, &super::head(3), &message).unwrap();
+
+    let policy_path = root.join("policy.json");
+    let secret_path = root.join("secret");
+    let keep_flow = root.join("keep-flow.json");
+    let retired_flow = root.join("retired-flow.json");
+    std::fs::write(&policy_path, "{}").unwrap();
+    std::fs::write(&secret_path, b"s").unwrap();
+    std::fs::write(&keep_flow, "{}").unwrap();
+    std::fs::write(
+        &retired_flow,
+        json!({"settings": {"flow_authors": [crate::sim::STEWARD]}}).to_string(),
+    )
+    .unwrap();
+
+    PendingLandingFixture {
+        case,
+        ledger,
+        verifying,
+        merged_sha,
+        policy_path,
+        secret_path,
+        keep_flow,
+        retired_flow,
+    }
+}
+
+fn assert_retired_landed(fixture: &PendingLandingFixture) {
+    use super::flow_pass_case::REPO;
+    use conary_core::log;
+    use conary_core::op::Body;
+
+    let root = fixture.case.dir.path();
+    let repo: conary_core::op::Repo = REPO.parse().unwrap();
+    let saved = Data::read(root, &repo, 3).unwrap();
+    assert!(saved.landing.is_none(), "{:?}", saved.landing);
+    assert!(saved.pending.is_empty(), "{:?}", saved.pending);
+    assert!(saved.live.is_empty());
+    assert!(saved.cleanup.is_empty());
+    assert!(!crate::flow::pause::vacating(
+        root,
+        &repo,
+        crate::flow::jobs::now()
+    ));
+
+    let ops = log::read(&fixture.ledger, &fixture.verifying, None).unwrap();
+    assert!(
+        ops.iter().any(
+            |op| matches!(&op.op.body, Body::Land { after, .. } if after.to_string() == fixture.merged_sha)
+        ),
+        "expected Body::Land for {}, got {ops:?}",
+        fixture.merged_sha
+    );
+}
+
+#[test]
+fn an_unlisted_repo_with_per_repo_flow_config_reconciles_pending_landing() {
+    use super::flow_pass_case::REPO;
+    use crate::events::{FlowConfig, Runtime, Work};
+    use std::collections::BTreeMap;
+
+    let fixture = each_retire_fixture();
+    let root = fixture.case.dir.path().to_path_buf();
+    let runtime = Runtime {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        secret_path: fixture.secret_path.clone(),
+        repos: vec!["o/keep".parse().unwrap()],
+        data: root,
+        flow_config: FlowConfig::Each(BTreeMap::from([(
+            "o/keep".into(),
+            fixture.keep_flow.clone(),
+        )])),
+        policy: fixture.policy_path.clone(),
+        token_command: "true".into(),
+        anchor_repo: Some(EACH_ANCHOR.into()),
+        worker: "/nonexistent".into(),
+        api: "http://127.0.0.1:1".into(),
+    };
+    let reports = runtime
+        .retire_with_github(
+            &fixture.case.hub,
+            &fixture.ledger,
+            &Work { repo: REPO.into() },
+            None,
+        )
+        .unwrap();
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_retired_landed(&fixture);
+}
+
+#[test]
+fn an_unlisted_repo_with_per_repo_flow_config_falls_back_to_started_config() {
+    use super::flow_pass_case::REPO;
+    use crate::events::{Live, Work};
+    use serde_json::json;
+
+    let fixture = each_retire_fixture();
+    let root = fixture.case.dir.path();
+    let repo: conary_core::op::Repo = REPO.parse().unwrap();
+    std::fs::remove_file(crate::flow::persist::dir(root, &repo).join("retire.json")).unwrap();
+
+    let events_path = root.join("events.json");
+    let write_events = |repos: serde_json::Value, flow_config: serde_json::Value| {
+        let doc = json!({
+            "listen": "127.0.0.1:8090",
+            "secret_path": fixture.secret_path,
+            "repos": repos,
+            "data": root,
+            "flow_config": flow_config,
+            "policy": fixture.policy_path,
+            "token_command": "true",
+            "anchor_repo": EACH_ANCHOR,
+            "worker": "/nonexistent",
+            "api": "http://127.0.0.1:1",
+        });
+        std::fs::write(&events_path, doc.to_string()).unwrap();
+    };
+    write_events(
+        json!([REPO, "o/keep"]),
+        json!({REPO: fixture.retired_flow, "o/keep": fixture.keep_flow}),
+    );
+    let live = Live::open(&events_path).unwrap();
+    write_events(json!(["o/keep"]), json!({"o/keep": fixture.keep_flow}));
+
+    let reports = live
+        .retire_with_github(
+            &fixture.case.hub,
+            &fixture.ledger,
+            &Work { repo: REPO.into() },
+        )
+        .unwrap();
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_retired_landed(&fixture);
+}

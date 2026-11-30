@@ -65,6 +65,7 @@ impl Pass<'_> {
         // train steps if it doesn't.
         let mut held_over = std::collections::BTreeSet::new();
         if let Some(data) = &data {
+            super::retire::remember(data, &self.config.settings)?;
             for pr in data.records()? {
                 let result: Result<()> = (|| {
                     let mut record = data.load(pr)?;

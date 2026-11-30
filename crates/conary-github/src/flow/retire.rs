@@ -2,13 +2,74 @@
 //! dispatches when a repository is retired from `events` configuration.
 
 use std::collections::BTreeSet;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use conary_core::Store;
 use conary_core::op::Repo;
+use serde::{Deserialize, Serialize};
 
 use super::persist::{self, Result};
-use super::{Config, Data, Level, Next, Report, Stage, Step, Write, deferred, jobs, ledger, pause};
+use super::{Data, Level, Next, Report, Stage, Step, Write, deferred, jobs, ledger, pause};
+
+const SETTINGS_FILE: &str = "retire.json";
+
+/// Non-secret repository settings remembered across live passes so removing a
+/// repo from `FlowConfig::Each` can still reconcile pending landings and clean
+/// up statuses and deferred runs without reading key files.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Settings {
+    pub flow_authors: BTreeSet<String>,
+    pub review_authors: BTreeSet<String>,
+    pub review_adapter: super::ReviewAdapter,
+    pub deferred: super::DeferredConfig,
+}
+
+impl Settings {
+    pub(crate) fn from_flow(settings: &super::Settings) -> Self {
+        Self {
+            flow_authors: settings.flow_authors.clone(),
+            review_authors: settings.review_authors.clone(),
+            review_adapter: settings.review_adapter.clone(),
+            deferred: settings.deferred.clone(),
+        }
+    }
+
+    pub(crate) fn into_flow(self) -> super::Settings {
+        super::Settings {
+            flow_authors: self.flow_authors,
+            review_authors: self.review_authors,
+            review_adapter: self.review_adapter,
+            deferred: self.deferred,
+            ..super::Settings::default()
+        }
+    }
+}
+
+/// Persists the repository's non-secret retirement settings beside its flow
+/// records when they have not been saved yet or have changed.
+pub(crate) fn remember(data: &Data, settings: &super::Settings) -> Result<()> {
+    let snapshot = Settings::from_flow(settings);
+    let path = data.dir().join(SETTINGS_FILE);
+    if let Ok(bytes) = std::fs::read(&path)
+        && serde_json::from_slice::<Settings>(&bytes).ok().as_ref() == Some(&snapshot)
+    {
+        return Ok(());
+    }
+    persist::save(&path, &snapshot)
+}
+
+/// Loads previously remembered non-secret retirement settings for `repo`, if
+/// any live pass recorded them.
+pub(crate) fn remembered(root: &Path, repo: &Repo) -> Result<Option<Settings>> {
+    let path = persist::dir(root, repo).join(SETTINGS_FILE);
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
 
 /// Summary of local retirement work and whether remote calls are still needed.
 pub(crate) struct Local {
@@ -95,7 +156,7 @@ pub(crate) fn local(root: &Path, repo: &Repo) -> Result<Local> {
 pub(crate) fn remote<G: Write>(
     root: &Path,
     repo: &Repo,
-    config: &Config,
+    settings: &super::Settings,
     github: &G,
     mut store: Option<&mut Store>,
     now: u64,
@@ -123,29 +184,16 @@ pub(crate) fn remote<G: Write>(
         };
         let reconciled = if record.landing.is_some() || !record.pending.is_empty() {
             match store.as_deref_mut() {
-                Some(store) => ledger::reconcile(
-                    &config.settings,
-                    github,
-                    repo,
-                    &data,
-                    store,
-                    pr,
-                    &mut record,
-                ),
+                Some(store) => {
+                    ledger::reconcile(settings, github, repo, &data, store, pr, &mut record)
+                }
                 None => Err("pending landing needs an anchored ledger".into()),
             }
         } else {
             Ok(())
         };
         let withdrawn = ledger::withdraw_live(pr, &data, &mut record);
-        let cleaned = ledger::cleanup(
-            github,
-            repo,
-            pr,
-            &data,
-            &mut record,
-            &config.settings.flow_authors,
-        );
+        let cleaned = ledger::cleanup(github, repo, pr, &data, &mut record, &settings.flow_authors);
         let abandoned = if record.dispatches.is_empty() {
             Ok(())
         } else {
@@ -155,7 +203,7 @@ pub(crate) fn remote<G: Write>(
                 pr,
                 &mut record,
                 &data,
-                &config.settings.deferred,
+                &settings.deferred,
                 now,
             )
         };
@@ -176,7 +224,7 @@ pub(crate) fn remote<G: Write>(
             ));
             continue;
         }
-        let deferred_wait = deferred::next_stop_check(&record, &config.settings.deferred, now);
+        let deferred_wait = deferred::next_stop_check(&record, &settings.deferred, now);
         let pending_wait = record
             .landing
             .iter()
