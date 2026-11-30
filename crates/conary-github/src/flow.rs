@@ -98,3 +98,4 @@ pub use stuck::{Disputed, ENDED as STUCK_ENDED, Handoff, Stuck, followup as stuc
 
 pub(crate) mod publish;
 pub(crate) mod retire;
+pub use retire::remember_anchor;

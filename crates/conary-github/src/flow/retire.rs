@@ -14,19 +14,17 @@ use super::{Data, Level, Next, Report, Stage, Step, Write, deferred, jobs, ledge
 
 const SETTINGS_FILE: &str = "retire.json";
 
-/// Non-secret repository settings remembered across live passes so removing a
-/// repo from `FlowConfig::Each` can still reconcile pending landings and clean
-/// up statuses and deferred runs without reading key files.
+/// Non-secret repository flow settings remembered across live passes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct Settings {
+pub(crate) struct FlowSettings {
     pub flow_authors: BTreeSet<String>,
     pub review_authors: BTreeSet<String>,
     pub review_adapter: super::ReviewAdapter,
     pub deferred: super::DeferredConfig,
 }
 
-impl Settings {
+impl FlowSettings {
     pub(crate) fn from_flow(settings: &super::Settings) -> Self {
         Self {
             flow_authors: settings.flow_authors.clone(),
@@ -47,22 +45,60 @@ impl Settings {
     }
 }
 
+/// Non-secret repository state remembered across live passes so removing a
+/// repo from `FlowConfig::Each` or clearing `anchor_repo` in `events` config
+/// can still reconcile pending landings and clean up statuses and deferred runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Remembered {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow: Option<FlowSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor_repo: Option<String>,
+}
+
+fn read_existing(path: &Path) -> Result<Option<Remembered>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice::<Remembered>(&bytes).ok()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Persists the repository's non-secret retirement settings beside its flow
 /// records when they have not been saved yet or have changed.
 pub(crate) fn remember(data: &Data, settings: &super::Settings) -> Result<()> {
-    let snapshot = Settings::from_flow(settings);
     let path = data.dir().join(SETTINGS_FILE);
-    if let Ok(bytes) = std::fs::read(&path)
-        && serde_json::from_slice::<Settings>(&bytes).ok().as_ref() == Some(&snapshot)
-    {
+    let existing = read_existing(&path)?;
+    let snapshot = Remembered {
+        flow: Some(FlowSettings::from_flow(settings)),
+        anchor_repo: existing.as_ref().and_then(|s| s.anchor_repo.clone()),
+    };
+    if existing.as_ref() == Some(&snapshot) {
         return Ok(());
     }
     persist::save(&path, &snapshot)
 }
 
-/// Loads previously remembered non-secret retirement settings for `repo`, if
-/// any live pass recorded them.
-pub(crate) fn remembered(root: &Path, repo: &Repo) -> Result<Option<Settings>> {
+/// Persists the ledger's anchor repository beside `repo`'s flow records when it
+/// has not been saved yet or has changed, preserving any remembered settings.
+pub fn remember_anchor(root: &Path, repo: &Repo, anchor_repo: &str) -> Result<()> {
+    let data = Data::open(root, repo)?;
+    let path = data.dir().join(SETTINGS_FILE);
+    let existing = read_existing(&path)?;
+    let snapshot = Remembered {
+        flow: existing.as_ref().and_then(|s| s.flow.clone()),
+        anchor_repo: Some(anchor_repo.to_owned()),
+    };
+    if existing.as_ref() == Some(&snapshot) {
+        return Ok(());
+    }
+    persist::save(&path, &snapshot)
+}
+
+/// Loads previously remembered non-secret retirement state for `repo`, if any
+/// live pass recorded it.
+pub(crate) fn remembered(root: &Path, repo: &Repo) -> Result<Option<Remembered>> {
     let path = persist::dir(root, repo).join(SETTINGS_FILE);
     match std::fs::read(&path) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),

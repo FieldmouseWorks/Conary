@@ -680,7 +680,6 @@ fn an_unlisted_repo_with_per_repo_flow_config_reconciles_pending_landing() {
             &fixture.case.hub,
             &fixture.ledger,
             &Work { repo: REPO.into() },
-            None,
         )
         .unwrap();
     assert!(reports.is_empty(), "{reports:?}");
@@ -720,6 +719,132 @@ fn an_unlisted_repo_with_per_repo_flow_config_falls_back_to_started_config() {
     );
     let live = Live::open(&events_path).unwrap();
     write_events(json!(["o/keep"]), json!({"o/keep": fixture.keep_flow}));
+
+    let reports = live
+        .retire_with_github(
+            &fixture.case.hub,
+            &fixture.ledger,
+            &Work { repo: REPO.into() },
+        )
+        .unwrap();
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_retired_landed(&fixture);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn queue_open_fails_closed_when_machine_pause_watch_cannot_start() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let flow = root.join("flow");
+    std::fs::create_dir(&flow).unwrap();
+    std::fs::set_permissions(&flow, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let privileged = std::fs::read_dir(&flow).is_ok();
+    let opened = Queue::open(root);
+    std::fs::set_permissions(&flow, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    if !privileged {
+        let err = match opened {
+            Ok(_) => panic!("Queue::open succeeded without machine-pause watch"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("machine's pause"), "{err}");
+    } else {
+        drop(opened.unwrap());
+    }
+
+    drop(Queue::open(root).unwrap());
+}
+
+#[test]
+fn an_unlisted_repo_reconciles_pending_landing_when_anchor_repo_is_cleared_live() {
+    use super::flow_pass_case::REPO;
+    use crate::events::{Live, Work};
+    use serde_json::json;
+
+    let fixture = each_retire_fixture();
+    let root = fixture.case.dir.path();
+    let events_path = root.join("events.json");
+    let write_events =
+        |repos: serde_json::Value, flow_config: serde_json::Value, anchor_repo: Option<&str>| {
+            let doc = json!({
+                "listen": "127.0.0.1:8090",
+                "secret_path": fixture.secret_path,
+                "repos": repos,
+                "data": root,
+                "flow_config": flow_config,
+                "policy": fixture.policy_path,
+                "token_command": "true",
+                "anchor_repo": anchor_repo,
+                "worker": "/nonexistent",
+                "api": "http://127.0.0.1:1",
+            });
+            std::fs::write(&events_path, doc.to_string()).unwrap();
+        };
+    write_events(
+        json!([REPO, "o/keep"]),
+        json!(fixture.retired_flow),
+        Some(EACH_ANCHOR),
+    );
+    let live = Live::open(&events_path).unwrap();
+    write_events(json!(["o/keep"]), json!(fixture.keep_flow), None);
+
+    let reports = live
+        .retire_with_github(
+            &fixture.case.hub,
+            &fixture.ledger,
+            &Work { repo: REPO.into() },
+        )
+        .unwrap();
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_retired_landed(&fixture);
+}
+
+#[test]
+fn an_unlisted_repo_reconciles_pending_landing_using_remembered_anchor_after_restart() {
+    use super::flow_pass_case::REPO;
+    use crate::events::{Live, Work};
+    use serde_json::json;
+
+    let fixture = each_retire_fixture();
+    let root = fixture.case.dir.path();
+    let repo: conary_core::op::Repo = REPO.parse().unwrap();
+    std::fs::remove_file(crate::flow::persist::dir(root, &repo).join("retire.json")).unwrap();
+
+    crate::flow::remember_anchor(root, &repo, EACH_ANCHOR).unwrap();
+    let after_anchor = crate::flow::retire::remembered(root, &repo)
+        .unwrap()
+        .unwrap();
+    assert!(after_anchor.flow.is_none());
+    assert_eq!(after_anchor.anchor_repo.as_deref(), Some(EACH_ANCHOR));
+
+    {
+        let data = Data::open(root, &repo).unwrap();
+        crate::flow::retire::remember(&data, &fixture.case.config.settings).unwrap();
+    }
+    let after_flow = crate::flow::retire::remembered(root, &repo)
+        .unwrap()
+        .unwrap();
+    assert!(after_flow.flow.is_some());
+    assert_eq!(after_flow.anchor_repo.as_deref(), Some(EACH_ANCHOR));
+
+    let events_path = root.join("events.json");
+    let doc = json!({
+        "listen": "127.0.0.1:8090",
+        "secret_path": fixture.secret_path,
+        "repos": ["o/keep"],
+        "data": root,
+        "flow_config": {"o/keep": fixture.keep_flow},
+        "policy": fixture.policy_path,
+        "token_command": "true",
+        "anchor_repo": null,
+        "worker": "/nonexistent",
+        "api": "http://127.0.0.1:1",
+    });
+    std::fs::write(&events_path, doc.to_string()).unwrap();
+    let live = Live::open(&events_path).unwrap();
 
     let reports = live
         .retire_with_github(

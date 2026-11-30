@@ -133,11 +133,27 @@ pub(crate) fn repo_names<S: serde::Serializer>(
     s.collect_seq(repos.iter().map(ToString::to_string))
 }
 
+#[derive(Clone, Copy, Default)]
+struct RetireFallback<'a> {
+    flow_config: Option<&'a Path>,
+    anchor_repo: Option<&'a str>,
+}
+
 /// The events configuration as a running daemon reads it: again at each
 /// delivery and pass, but for the options the schema declares
 /// `x-live: false` ([`flow::schema::Live`]).
 pub type Live = flow::schema::Live<Runtime>;
 impl Live {
+    fn retire_fallback(&self, repo: &str) -> RetireFallback<'_> {
+        RetireFallback {
+            flow_config: repo
+                .parse::<Repo>()
+                .ok()
+                .and_then(|repo| self.started().flow_config.of(&repo).ok()),
+            anchor_repo: self.started().anchor_repo.as_deref(),
+        }
+    }
+
     /// The repositories listed now, as the receiver takes them.
     pub fn repos(&self) -> Result<Vec<String>> {
         Ok(self.read()?.repos.iter().map(ToString::to_string).collect())
@@ -158,12 +174,13 @@ impl Live {
             .iter()
             .any(|r| r.to_string().eq_ignore_ascii_case(&work.repo))
         {
-            let fallback = work
-                .repo
-                .parse::<Repo>()
-                .ok()
-                .and_then(|repo| self.started().flow_config.of(&repo).ok());
-            return runtime.retire_with_fallback(ledger, work, queue, etags, fallback);
+            return runtime.retire_with_fallback(
+                ledger,
+                work,
+                queue,
+                etags,
+                self.retire_fallback(&work.repo),
+            );
         }
         runtime.pass(ledger, work, queue, etags)
     }
@@ -178,12 +195,7 @@ impl Live {
         work: &Work,
     ) -> Result<Vec<flow::Report>> {
         let runtime = self.read()?;
-        let fallback = work
-            .repo
-            .parse::<Repo>()
-            .ok()
-            .and_then(|repo| self.started().flow_config.of(&repo).ok());
-        runtime.retire_with_github(github, ledger, work, fallback)
+        runtime.retire_with_github_fallback(github, ledger, work, self.retire_fallback(&work.repo))
     }
 }
 
@@ -290,14 +302,18 @@ impl Runtime {
         let needs_ledger =
             config.settings.train || config.evidence.is_some() || self.anchor_repo.is_some();
         let mut anchored = if needs_ledger {
-            Some(anchor::open(
+            let anchor_repo = self
+                .anchor_repo
+                .as_deref()
+                .ok_or("flow evidence and train operations require anchor_repo")?;
+            let anchored = anchor::open(
                 ledger,
                 log::load_signing_key(&log::key_path(ledger))?,
                 api,
-                self.anchor_repo
-                    .as_deref()
-                    .ok_or("flow evidence and train operations require anchor_repo")?,
-            )?)
+                anchor_repo,
+            )?;
+            flow::retire::remember_anchor(&self.data, repo, anchor_repo)?;
+            Some(anchored)
         } else {
             None
         };
@@ -347,7 +363,7 @@ impl Runtime {
         queue: &std::sync::Arc<Queue>,
         etags: Option<&Etags>,
     ) -> Result<Vec<flow::Report>> {
-        self.retire_with_fallback(ledger, work, queue, etags, None)
+        self.retire_with_fallback(ledger, work, queue, etags, RetireFallback::default())
     }
 
     fn retire_with_fallback(
@@ -356,7 +372,7 @@ impl Runtime {
         work: &Work,
         queue: &std::sync::Arc<Queue>,
         etags: Option<&Etags>,
-        fallback: Option<&Path>,
+        fallback: RetireFallback<'_>,
     ) -> Result<Vec<flow::Report>> {
         let now = flow::jobs::now();
         let Ok(repo) = work.repo.parse::<Repo>() else {
@@ -397,7 +413,15 @@ impl Runtime {
         if !local.needs_remote {
             return Ok(flow::retire::local_reports(&repo, &local.errors));
         }
-        self.retire_remote(api, ledger, &repo, queue, &local, now, None)
+        self.retire_remote(
+            api,
+            ledger,
+            &repo,
+            queue,
+            &local,
+            now,
+            RetireFallback::default(),
+        )
     }
 
     #[cfg(test)]
@@ -406,7 +430,17 @@ impl Runtime {
         github: &G,
         ledger: &std::path::Path,
         work: &Work,
-        fallback: Option<&Path>,
+    ) -> Result<Vec<flow::Report>> {
+        self.retire_with_github_fallback(github, ledger, work, RetireFallback::default())
+    }
+
+    #[cfg(test)]
+    fn retire_with_github_fallback<G: flow::Write + anchor::Anchors>(
+        &self,
+        github: &G,
+        ledger: &std::path::Path,
+        work: &Work,
+        fallback: RetireFallback<'_>,
     ) -> Result<Vec<flow::Report>> {
         let now = flow::jobs::now();
         let Ok(repo) = work.repo.parse::<Repo>() else {
@@ -422,28 +456,41 @@ impl Runtime {
         self.retire_remote_with(github, ledger, &repo, &local, now, fallback)
     }
 
-    fn retire_settings(&self, repo: &Repo, fallback: Option<&Path>) -> Result<flow::Settings> {
-        match &self.flow_config {
-            FlowConfig::One(path) => Ok(flow::Config::load(path)?.settings),
-            FlowConfig::Each(_) => {
-                if let Some(saved) = flow::retire::remembered(&self.data, repo)? {
-                    return Ok(saved.into_flow());
-                }
-                if let Some(path) = fallback {
-                    match std::fs::read(path) {
-                        Ok(bytes) => {
-                            let config: flow::Config = flow::schema::load(&bytes)?.0;
-                            return Ok(
-                                flow::retire::Settings::from_flow(&config.settings).into_flow()
-                            );
+    fn retire_plan(
+        &self,
+        repo: &Repo,
+        fallback: RetireFallback<'_>,
+    ) -> Result<(flow::Settings, Option<String>)> {
+        let saved = flow::retire::remembered(&self.data, repo)?;
+        let anchor_repo = self
+            .anchor_repo
+            .clone()
+            .or_else(|| saved.as_ref().and_then(|s| s.anchor_repo.clone()))
+            .or_else(|| fallback.anchor_repo.map(ToOwned::to_owned));
+        let settings = if let Some(flow) = saved.and_then(|s| s.flow) {
+            flow.into_flow()
+        } else {
+            match &self.flow_config {
+                FlowConfig::One(path) => flow::Config::load(path)?.settings,
+                FlowConfig::Each(_) => {
+                    if let Some(path) = fallback.flow_config {
+                        match std::fs::read(path) {
+                            Ok(bytes) => {
+                                let config: flow::Config = flow::schema::load(&bytes)?.0;
+                                flow::retire::FlowSettings::from_flow(&config.settings).into_flow()
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                flow::Settings::default()
+                            }
+                            Err(e) => return Err(e.into()),
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e.into()),
+                    } else {
+                        flow::Settings::default()
                     }
                 }
-                Ok(flow::Settings::default())
             }
-        }
+        };
+        Ok((settings, anchor_repo))
     }
 
     fn retire_remote_with<G: flow::Write + anchor::Anchors>(
@@ -453,11 +500,11 @@ impl Runtime {
         repo: &Repo,
         local: &flow::retire::Local,
         now: u64,
-        fallback: Option<&Path>,
+        fallback: RetireFallback<'_>,
     ) -> Result<Vec<flow::Report>> {
-        let settings = self.retire_settings(repo, fallback)?;
+        let (settings, anchor_repo) = self.retire_plan(repo, fallback)?;
         let mut anchored = if local.needs_ledger
-            && let Some(anchor_repo) = self.anchor_repo.as_deref()
+            && let Some(anchor_repo) = anchor_repo.as_deref()
         {
             Some(anchor::open(
                 ledger,
@@ -494,7 +541,7 @@ impl Runtime {
         queue: &std::sync::Arc<Queue>,
         local: &flow::retire::Local,
         now: u64,
-        fallback: Option<&Path>,
+        fallback: RetireFallback<'_>,
     ) -> Result<Vec<flow::Report>> {
         let api = api
             .with_event_queue(std::sync::Arc::clone(queue))

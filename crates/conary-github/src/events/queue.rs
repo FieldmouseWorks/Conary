@@ -160,7 +160,7 @@ pub struct Queue {
     /// The flow's data directory, the passes' root, where the machine's
     /// pause is.
     data: PathBuf,
-    _pause_watch: Option<conary_core::watch::FileWatch>,
+    _pause_watch: conary_core::watch::FileWatch,
     _lock: persist::LocalLock,
 }
 impl Queue {
@@ -185,24 +185,15 @@ impl Queue {
             changed: Condvar::new(),
         });
         let watcher_shared = Arc::clone(&shared);
-        let pause_watch = match conary_core::watch::FileWatch::watch_nested(
-            data,
-            "flow",
-            "machine.pause",
-            move || {
+        let pause_watch =
+            conary_core::watch::FileWatch::watch_nested(data, "flow", "machine.pause", move || {
                 let _state = watcher_shared
                     .state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 watcher_shared.changed.notify_all();
-            },
-        ) {
-            Ok(watch) => Some(watch),
-            Err(e) => {
-                eprintln!("conaryd: can't watch for the machine's pause: {e}");
-                None
-            }
-        };
+            })
+            .map_err(|e| format!("can't watch for the machine's pause: {e}"))?;
         Ok(Self {
             shared,
             path,

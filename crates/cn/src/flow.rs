@@ -230,12 +230,14 @@ pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
             .anchor_repo
             .as_deref()
             .ok_or("flow evidence and train operations require --anchor-repo")?;
-        Some(anchor::open(
+        let anchored = anchor::open(
             &ledger,
             log::load_signing_key(&log::key_path(&ledger))?,
             &api,
             anchor_repo,
-        )?)
+        )?;
+        conary_github::flow::remember_anchor(&data, &args.repo, anchor_repo).map_err(own)?;
+        Some(anchored)
     } else {
         None
     };
