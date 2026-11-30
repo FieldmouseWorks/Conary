@@ -85,3 +85,42 @@ fn plain_cargo_runs_whole_on_what_lands_and_fast_on_a_pr() {
         "{fast}"
     );
 }
+
+/// The flake gate: whole on each train candidate, where it's the one run
+/// conaryd counts for `check / check`, and reused on main's push of the
+/// tree it passed. A PR to main is landed by the train, so its own run
+/// checks only its commits and its negative (burrow's `pr-gate` off). The
+/// retarget workflow runs the same gate, so a PR moved onto main is checked
+/// as one opened there, and one moved onto another branch gets the whole
+/// gate (burrow skips it only for a PR to the default branch).
+#[test]
+fn the_flake_gate_runs_on_each_candidate_and_a_pr_into_main_checks_only_its_commits() {
+    let flake = workflow("flake.yml");
+    let branches = pushed(&flake);
+    for branch in ["main", "conary/train/**"] {
+        assert!(
+            branches.iter().any(|b| b == branch),
+            "no push of {branch} runs the gate: {branches:?}"
+        );
+    }
+    for name in ["flake.yml", "flake-retarget.yml"] {
+        let wf = workflow(name);
+        let with = &wf["jobs"]["check"]["with"];
+        assert_eq!(
+            with["pr-gate"].as_bool(),
+            Some(false),
+            "{name}: a PR into main runs the whole gate"
+        );
+        assert_eq!(with["gate-reuse"].as_bool(), Some(true), "{name}");
+    }
+    // The two run one gate: the same shared workflow, with the same inputs.
+    let (flake, retarget) = (workflow("flake.yml"), workflow("flake-retarget.yml"));
+    assert_eq!(
+        flake["jobs"]["check"]["uses"],
+        retarget["jobs"]["check"]["uses"]
+    );
+    assert_eq!(
+        flake["jobs"]["check"]["with"],
+        retarget["jobs"]["check"]["with"]
+    );
+}

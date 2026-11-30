@@ -266,7 +266,7 @@ impl Pass<'_> {
                     repo,
                     pr,
                     self.policy,
-                    self.config.settings.clone(),
+                    self.config.settings(),
                     &self.config.trusted_authors,
                 );
                 // A read that met the limit is no fact: nothing is decided

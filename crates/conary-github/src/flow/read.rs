@@ -301,6 +301,7 @@ fn gather(
         facts.classified.docs,
         &extra.suites,
         &facts.settings,
+        !super::decide::by_train(&facts),
         reads,
     )?;
     // A fix job's claim can't be read without its branch's pushers; the

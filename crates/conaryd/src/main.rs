@@ -5,9 +5,10 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
+use std::sync::Arc;
+
 use conary_core::log;
-use conary_core::reader::Reader;
-use conaryd::Limits;
+use conaryd::{Limits, Shared};
 
 #[derive(Parser)]
 #[command(
@@ -33,7 +34,14 @@ struct Cli {
 fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let key = log::load_public_key(&log::public_path(&log::key_path(&cli.ledger)))
         .map_err(|e| format!("{e} (has `cn init` set up {}?)", cli.ledger.display()))?;
-    let reader = Reader::open(&cli.ledger, key)?;
+    // One reader for the socket and the gate-reuse lookup. Beside the flow's
+    // worker it's read at the first call: the socket may never be asked, and
+    // the worker's passes read the ledger for their own.
+    let ledger = Arc::new(if cli.events_config.is_some() {
+        Shared::unopened(&cli.ledger, key)
+    } else {
+        Shared::opened(&cli.ledger, key)?
+    });
     let bound = conaryd::bind(&cli.socket)
         .map_err(|e| format!("listening at {}: {e}", cli.socket.display()))?;
     if let Some(path) = &cli.events_config {
@@ -72,31 +80,28 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         })?;
     }
     if let Some(path) = &cli.gate_reuse_config {
-        gate_reuse(path, Reader::open(&cli.ledger, key)?)?;
+        gate_reuse(path, Arc::clone(&ledger))?;
     }
     eprintln!(
         "conaryd: the ledger in {}, at {}",
         cli.ledger.display(),
         cli.socket.display()
     );
-    conaryd::serve(&bound.listener, reader, Limits::default())
+    conaryd::serve(&bound.listener, ledger, Limits::default())
 }
 
 /// Starts the gate-reuse lookup's listener, reading the ledger with
-/// `reader`, its own. The configuration is read again at each lookup, but
-/// for the address it binds here.
-fn gate_reuse(path: &std::path::Path, reader: Reader) -> Result<(), Box<dyn std::error::Error>> {
-    use std::sync::{Mutex, PoisonError};
+/// `ledger`, the socket's. The configuration is read again at each lookup,
+/// but for the address it binds here.
+fn gate_reuse(
+    path: &std::path::Path,
+    ledger: Arc<Shared>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let lookup = conary_github::reuse::Lookup::open(path)?;
-    let reader = Mutex::new(reader);
     let listener = std::net::TcpListener::bind(lookup.started().listen)?;
     std::thread::Builder::new().spawn(move || {
         let served = conaryd::reuse::serve(listener, move |authorization, body| {
-            let ledger = reader
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .refresh()
-                .map_err(|e| e.to_string());
+            let ledger = ledger.refresh().map_err(|e| e.to_string());
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));

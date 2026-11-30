@@ -98,6 +98,26 @@ pub struct CheckRun {
     /// text (`docs/service-attestation.md`).
     #[serde(default)]
     pub output: Option<CheckOutput>,
+    /// The App that made it, as GitHub's REST answer names it: none when
+    /// the answer didn't say.
+    #[serde(default)]
+    pub app: Option<CheckApp>,
+}
+
+impl CheckRun {
+    /// Whether GitHub Actions made it: a job, which only CI's attestation
+    /// can prove.
+    pub fn by_actions(&self) -> bool {
+        self.app
+            .as_ref()
+            .is_some_and(|a| a.slug == "github-actions")
+    }
+}
+
+/// The App that made a check run.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CheckApp {
+    pub slug: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

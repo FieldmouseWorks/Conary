@@ -17,7 +17,7 @@ fn the_gates_results_are_recorded_for_the_candidates_commit_alone() {
     let commit = store.ledger().candidate(id).unwrap().commit.to_string();
     hub.put_checks(&commit.clone(),
         json!([
-            {"id": 2, "name": "check / check", "status": "completed", "conclusion": "success",
+            {"id": 2, "name": "check / check", "app": {"slug": "github-actions"}, "status": "completed", "conclusion": "success",
              "html_url": "https://github.com/FieldmouseWorks/remi/actions/runs/1/job/1"},
             {"id": 3, "name": "slow", "status": "in_progress", "conclusion": null, "html_url": null},
         ]),
@@ -32,7 +32,7 @@ fn the_gates_results_are_recorded_for_the_candidates_commit_alone() {
     // Something else pushed to the train branch counts for nothing.
     let pushed = format!("{:0>40}", "dead");
     hub.put_checks(&pushed.clone(),
-        json!([{"id": 4, "name": "check / check", "status": "completed", "conclusion": "failure", "html_url": null}]),
+        json!([{"id": 4, "name": "check / check", "app": {"slug": "github-actions"}, "status": "completed", "conclusion": "failure", "html_url": null}]),
     );
     hub.change(&pushed, TRUNK, "pushed");
     hub.set_branch(REMI, &train_branch(id), &pushed);
@@ -75,7 +75,7 @@ fn the_gate_is_green_only_once_every_check_passed_and_the_required_ones_reported
     hub.put_checks(
         &commit.clone(),
         json!([
-            {"id": 5, "name": "check / check", "status": "completed", "conclusion": "success",
+            {"id": 5, "name": "check / check", "app": {"slug": "github-actions"}, "status": "completed", "conclusion": "success",
              "html_url": null, "started_at": "2026-10-29T11:00:00Z"},
             {"id": 6, "name": "slow", "status": "in_progress", "conclusion": null,
              "html_url": null, "started_at": "2026-10-29T11:00:00Z"},
@@ -99,17 +99,19 @@ fn the_gate_is_green_only_once_every_check_passed_and_the_required_ones_reported
         json!([{"context": "proof", "state": "pending", "target_url": null}]),
     );
     assert_eq!(waiting(&step_req(&mut store, &hub)), ["proof"]);
-    // A status that passed still isn't attested: no status carries an
-    // attestation, so a required one can't make a candidate green.
-    hub.put_statuses(
-        &commit.clone(),
-        json!([{"context": "proof", "state": "success", "target_url": null},
-               {"context": "proof", "state": "pending", "target_url": null}]),
-    );
-    assert_eq!(
-        waiting(&step_req(&mut store, &hub)),
-        ["proof: a status carries no attestation"]
-    );
+    // A status of a required check is no word on it at all: no status
+    // carries an attestation, so it can't make the candidate green, and
+    // its failure can't make it red. The gate waits on the check.
+    for state in ["success", "failure", "error"] {
+        hub.put_statuses(
+            &commit.clone(),
+            json!([{"context": "proof", "state": state, "target_url": null},
+                   {"context": "proof", "state": "pending", "target_url": null}]),
+        );
+        let stepped = step_req(&mut store, &hub);
+        assert_eq!(stepped.verdicts, [], "{state}");
+        assert_eq!(waiting(&stepped), ["proof"], "{state}");
+    }
     // A required job that passed, attested by its producer, is.
     hub.put_statuses(&commit, json!([]));
     hub.ci(
@@ -137,9 +139,11 @@ fn each_checks_latest_run_is_its_word() {
         hub.put_statuses(&commit, statuses);
         step_once(&mut store, &hub).verdicts.first().map(|v| v.1)
     };
-    // A run of the gate in a suite: done with `conclusion`, else queued.
+    // A run of the gate in a suite, an Actions job: done with
+    // `conclusion`, else queued.
     let run = |id: u64, suite: u64, conclusion: Option<&str>, started: Option<&str>| {
         json!({"id": id, "name": "check / check", "check_suite": {"id": suite}, "html_url": null,
+               "app": {"slug": "github-actions"},
                "status": if conclusion.is_some() { "completed" } else { "queued" },
                "conclusion": conclusion, "started_at": started})
     };
@@ -167,7 +171,7 @@ fn each_checks_latest_run_is_its_word() {
     let failed_then_queued = vec![run(7, 1, Some("failure"), at), run(8, 1, None, None)];
     assert_eq!(gate(failed_then_queued, json!([])), None);
     // Runs of one name in two suites (two workflows, or two Apps) are two
-    // checks, and a status and a run of one name are too.
+    // checks.
     for (a, b) in [("success", "failure"), ("failure", "success")] {
         // The one that failed failed its second try as well.
         let failed_in = if a == "failure" { 1 } else { 2 };
@@ -178,10 +182,21 @@ fn each_checks_latest_run_is_its_word() {
         ];
         assert_eq!(gate(runs, json!([])), Some(Verdict::Red));
     }
-    let failed = json!([{"context": "check / check", "state": "failure", "target_url": null}]);
+    // A status of a check that isn't required is a check of its own: its
+    // failure is red. One of the required gate's name can attest nothing,
+    // so it says nothing: the gate's attested pass is green beside it.
+    let failed =
+        |context: &str| json!([{"context": context, "state": "failure", "target_url": null}]);
     assert_eq!(
-        gate(vec![run(7, 1, Some("success"), at)], failed),
+        gate(vec![run(7, 1, Some("success"), at)], failed("lint")),
         Some(Verdict::Red)
+    );
+    assert_eq!(
+        gate(
+            vec![run(7, 1, Some("success"), at)],
+            failed("check / check")
+        ),
+        Some(Verdict::Green)
     );
 }
 
@@ -193,7 +208,7 @@ fn gating_unattested(store: &mut Store, hub: &Hub) -> (CandidateId, String, u64)
     let commit = commit_of(store, id);
     hub.put_checks(
         &commit.clone(),
-        json!([{"id": 9, "name": "check / check", "status": "completed", "conclusion": "success",
+        json!([{"id": 9, "name": "check / check", "app": {"slug": "github-actions"}, "status": "completed", "conclusion": "success",
                 "html_url": "https://github.com/FieldmouseWorks/remi/actions/runs/90/job/9",
                 "started_at": "2026-10-29T11:00:00Z"}]),
     );
@@ -271,7 +286,8 @@ fn an_attestation_already_checked_isnt_read_again() {
     };
     assert_eq!(attested(&store), 1);
     // The proof job passes: the gate job's attestation isn't its own.
-    let proof = json!({"id": 19, "name": "proof", "status": "completed", "conclusion": "success",
+    let proof = json!({"id": 19, "name": "proof", "app": {"slug": "github-actions"},
+                       "status": "completed", "conclusion": "success",
                        "html_url": "https://github.com/FieldmouseWorks/remi/actions/runs/190/job/19",
                        "started_at": "2026-10-29T11:05:00Z"});
     hub.add_check(&commit, proof);
@@ -585,4 +601,33 @@ fn a_green_on_passes_nobody_attested_has_a_merge_it_made_recorded_and_makes_no_m
     let stepped = step_once(&mut store, &hub);
     assert_eq!((stepped.landed, stepped.finished), (vec![5], vec![new]));
     assert_eq!(hub.held(REMI, "main"), [3, 5].map(head));
+}
+
+#[test]
+fn another_apps_run_of_a_required_check_says_nothing_of_the_candidate() {
+    // Beside the gate's attested Actions pass, another App's unsigned run
+    // of the gate's name, failed, passed or still going, neither turns the
+    // candidate red nor keeps it waiting, on a pass nothing can attest
+    // included.
+    for (conclusion, status) in [
+        (Some("failure"), "completed"),
+        (Some("success"), "completed"),
+        (None, "in_progress"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let hub = github(&[3]);
+        join_all(&mut store, &hub, &[3]);
+        let (id, _) = gating(&step_once(&mut store, &hub));
+        let commit = commit_of(&store, id);
+        hub.ci(&commit, &[("check / check", "success")]);
+        hub.add_check(
+            &commit,
+            json!({"id": 9001, "name": "check / check", "status": status,
+                   "conclusion": conclusion, "app": {"slug": "another-app"}}),
+        );
+        let stepped = step_once(&mut store, &hub);
+        assert_eq!(stepped.verdicts, [(id, Verdict::Green)], "{conclusion:?}");
+        assert_eq!(stepped.landed, [3], "{conclusion:?}");
+    }
 }

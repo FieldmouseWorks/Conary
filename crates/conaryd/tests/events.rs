@@ -202,3 +202,70 @@ fn the_socket_answers_while_github_is_unavailable_and_the_pass_is_booked() {
         assert!(!err.contains(kept), "the log holds {kept:?}:\n{err}");
     }
 }
+
+/// Beside the flow's worker conaryd reads the ledger for its socket at the
+/// first call, not as it starts: one whose log doesn't verify starts all the
+/// same, and a call says why it can't be answered.
+#[test]
+fn beside_the_flow_the_socket_reads_the_ledger_at_its_first_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let ledger_dir = root.join("ledger");
+    ledger(&ledger_dir);
+    // A line that isn't an op: the log no longer verifies.
+    let mut log = std::fs::File::options()
+        .append(true)
+        .open(log::log_path(&ledger_dir))
+        .unwrap();
+    log.write_all(b"not an op\n").unwrap();
+    let data = root.join("data");
+    std::fs::write(root.join("secret"), SECRET).unwrap();
+    std::fs::write(root.join("flow.json"), "{}").unwrap();
+    std::fs::write(root.join("policy.json"), "{}").unwrap();
+    let config = json!({
+        "listen": free().to_string(),
+        "secret_path": root.join("secret"),
+        "repos": ["o/r"],
+        "data": data,
+        "flow_config": root.join("flow.json"),
+        "policy": root.join("policy.json"),
+        "token_command": "echo token",
+        "worker": root.join("cn"),
+        "api": format!("http://{}", free()),
+    });
+    std::fs::write(root.join("events.json"), config.to_string()).unwrap();
+    let socket = root.join("run/conaryd.sock");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_conaryd"));
+    command
+        .arg("--ledger")
+        .arg(&ledger_dir)
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--events-config")
+        .arg(root.join("events.json"))
+        .stderr(Stdio::piped());
+    for proxy in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        command.env_remove(proxy).env_remove(proxy.to_lowercase());
+    }
+    let mut daemon = Daemon(command.spawn().unwrap());
+    let started = Instant::now();
+    while !socket.exists() {
+        if let Some(status) = daemon.0.try_wait().unwrap() {
+            let mut err = String::new();
+            daemon
+                .0
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut err)
+                .unwrap();
+            panic!("conaryd didn't start ({status}):\n{err}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "no socket");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let mut client = conaryd::Client::new(&socket);
+    let refused = client.call("change.list", &json!({}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(daemon.0.try_wait().unwrap().is_none(), "conaryd stopped");
+}

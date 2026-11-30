@@ -30,6 +30,7 @@ fn run(conclusion: &str) -> CheckRun {
         started_at: None,
         check_suite: None,
         output: None,
+        app: None,
     }
 }
 

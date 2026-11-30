@@ -395,23 +395,40 @@ fn a_kept_service_pass_cannot_stand_for_another_run_of_its_name_and_link() {
         ["slow"]
     );
     // Another publisher's run of the same name, in a suite of its own, with
-    // the same link: what the first one's statement said isn't its word.
+    // the same link and an altered statement: what the first one's
+    // statement said isn't its word, and it may attest nothing, so beside
+    // the producer's run it says nothing at all. The candidate lands on the
+    // producer's pass, and only that pass is kept as the proof's evidence.
+    let altered = signed.replacen(&"c".repeat(64), &"d".repeat(64), 1);
     let mut both = runs(Some(&signed), true);
     both.as_array_mut().unwrap().push(json!(
         {"id": 33, "name": PROOF, "status": "completed", "conclusion": "success",
          "html_url": "https://remi.example/proof/31", "check_suite": {"id": 8},
          "started_at": "2026-11-05T05:01:00Z",
-         "output": {"text": signed.replacen(&"c".repeat(64), &"d".repeat(64), 1)}}
+         "output": {"text": altered}}
     ));
     hub.put_checks(&commit, both);
     let stepped = step(&mut store, &hub, &hub, &config(), &repo(), &trusting()).unwrap();
-    assert_eq!(gating(&stepped).0, id);
-    let waiting = waiting(&stepped);
+    assert_eq!(stepped.verdicts, [(id, Verdict::Green)]);
+    assert_eq!(stepped.landed, [3]);
+    let kept: Vec<_> = store
+        .ledger()
+        .candidate(id)
+        .unwrap()
+        .evidence
+        .iter()
+        .filter(|e| e.check == PROOF)
+        .filter_map(|e| match &e.attest {
+            Some(Attest::Service { statement, .. }) => Some(statement.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(!kept.is_empty());
     assert!(
-        waiting.len() == 1 && waiting[0].contains("doesn't verify"),
-        "{waiting:?}"
+        kept.iter()
+            .all(|st| signed.starts_with(st.as_str()) && !altered.starts_with(st.as_str())),
+        "{kept:?}"
     );
-    assert!(stepped.landed.is_empty());
 }
 
 #[test]
@@ -420,8 +437,12 @@ fn a_kept_ci_pass_gives_way_to_a_service_statement_its_run_publishes_later() {
     let mut store = store(&dir);
     let hub = github(&[3]);
     let (id, commit, _) = gating_r2(&mut store, &hub);
-    // CI's attested pass, kept while the slow check runs.
-    hub.put_checks(&commit, runs(None, false));
+    // CI's attested pass, an Actions job's, kept while the slow check runs.
+    let actions = |mut runs: serde_json::Value| {
+        runs[0]["app"] = json!({"slug": "github-actions"});
+        runs
+    };
+    hub.put_checks(&commit, actions(runs(None, false)));
     hub.attest_passes(&commit);
     assert_eq!(
         waiting(&step(&mut store, &hub, &hub, &config(), &repo(), &trusting()).unwrap()),
@@ -436,7 +457,7 @@ fn a_kept_ci_pass_gives_way_to_a_service_statement_its_run_publishes_later() {
     // The run now carries a service statement, and an untrusted one: it
     // counts in CI's place, and doesn't hold.
     let forged = sign(&statement(&commit, "7".repeat(40).as_str()), &author_key());
-    hub.put_checks(&commit, runs(Some(&forged), true));
+    hub.put_checks(&commit, actions(runs(Some(&forged), true)));
     let stepped = step(&mut store, &hub, &hub, &config(), &repo(), &trusting()).unwrap();
     assert_eq!(gating(&stepped).0, id);
     let waiting = waiting(&stepped);

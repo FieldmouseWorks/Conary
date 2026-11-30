@@ -21,6 +21,9 @@ jobs:
       id-token: write
       attestations: write
     with:
-      # flake.yml's gate exactly, so a push can reuse this run's pass too.
+      # flake.yml's gate exactly: a PR moved onto main checks only its
+      # commits, as one opened there does, and one moved onto another branch
+      # gets the whole gate, whose pass a push can reuse too.
+      pr-gate: false
       gate-reuse: true
       gate-reuse-lookup: https://remi.fieldmouseworks.com/conary/gate-reuse

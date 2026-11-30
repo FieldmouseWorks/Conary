@@ -26,7 +26,7 @@ fn stopped(app: &str, run: Option<u64>, conclusion: &str) -> Case {
     c.hub.put_checks(
         &head(3),
         json!([{"id":701,"name":"check","status":"completed","conclusion":conclusion,
-            "check_suite":{"id":SUITE}}]),
+            "check_suite":{"id":SUITE},"app":{"slug":app}}]),
     );
     c.hub.edit_flow(REPO, 3, |s| {
         s.suites.insert(
@@ -99,8 +99,8 @@ fn a_cancelled_run_nothing_replaced_is_run_again_once() {
     c.hub.put_checks(
         &head(3),
         json!([
-            {"id":701,"name":"check","status":"completed","conclusion":"cancelled","check_suite":{"id":SUITE}},
-            {"id":rerun.id,"name":"check","status":"completed","conclusion":"cancelled","check_suite":{"id":SUITE}},
+            {"id":701,"name":"check","status":"completed","conclusion":"cancelled","check_suite":{"id":SUITE},"app":{"slug":"github-actions"}},
+            {"id":rerun.id,"name":"check","status":"completed","conclusion":"cancelled","check_suite":{"id":SUITE},"app":{"slug":"github-actions"}},
         ]),
     );
     let stalled = next(&c, START + STALL + 120);
@@ -189,7 +189,10 @@ fn a_rerun_github_didnt_answer_is_never_asked_again() {
 
 #[test]
 fn another_apps_check_suite_is_rerequested() {
-    let c = cancelled("external-ci", None);
+    // Another App's check is ordinary CI: one the machine required attested
+    // it could never attest, and its runs would say nothing of it.
+    let mut c = cancelled("external-ci", None);
+    c.config.evidence.as_mut().unwrap().require.clear();
     next(&c, START);
     let n = next(&c, START + STALL);
     assert_eq!(n.step, Step::Recover(Recovery::Rerequest(SUITE)));
@@ -284,8 +287,8 @@ fn a_timed_out_run_no_fix_can_take_is_run_again_once() {
     c.hub.put_checks(
         &head(3),
         json!([
-            {"id":701,"name":"check","status":"completed","conclusion":"timed_out","check_suite":{"id":SUITE}},
-            {"id":rerun.id,"name":"check","status":"completed","conclusion":"timed_out","check_suite":{"id":SUITE}},
+            {"id":701,"name":"check","status":"completed","conclusion":"timed_out","check_suite":{"id":SUITE},"app":{"slug":"github-actions"}},
+            {"id":rerun.id,"name":"check","status":"completed","conclusion":"timed_out","check_suite":{"id":SUITE},"app":{"slug":"github-actions"}},
         ]),
     );
     next(&c, due + 120);

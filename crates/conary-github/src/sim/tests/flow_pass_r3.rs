@@ -66,7 +66,7 @@ fn suite(c: &Case, id: u64, target: &str) {
 }
 fn check(c: &Case, suite: u64, name: &str, conclusion: &str, receipt: Option<&[u8]>) {
     let id = c.hub.run_id();
-    c.hub.add_check(&head(3),json!({"id":id,"name":name,"status":"completed","conclusion":conclusion,"check_suite":{"id":suite}}));
+    c.hub.add_check(&head(3),json!({"id":id,"name":name,"status":"completed","conclusion":conclusion,"check_suite":{"id":suite},"app":{"slug":"github-actions"}}));
     if conclusion == "success" {
         c.attest_run(&head(3), id, receipt);
     }

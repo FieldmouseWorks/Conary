@@ -321,6 +321,7 @@ pub(super) fn checks(
     documentation: bool,
     suites: &BTreeMap<u64, Suite>,
     settings: &Settings,
+    lands_itself: bool,
     reads: &mut Reads,
 ) -> std::result::Result<Result, ReadError> {
     let proofs = &settings.machine();
@@ -364,6 +365,16 @@ pub(super) fn checks(
                 )
                 .is_some()
             })
+    });
+    // A run of a required check is its word only when it may attest it: a
+    // GitHub Actions job, or a producer's signed statement that holds. A
+    // stand-in, another App's unsigned run, neither passes, fails nor runs
+    // it, and is dropped as a proof's is.
+    let raw_runs = raw_runs.filter(|r| {
+        !settings.required.contains(&r.name)
+            || named
+                .as_ref()
+                .is_some_and(|named| crate::attest::may_attest(r, keys, named, head))
     });
     for run in raw_runs {
         let Some(id) = suite_id(&run) else {
@@ -573,7 +584,15 @@ pub(super) fn checks(
         // of its name, whatever it says and whoever posted it, is no proof
         // passing, failing or running. A deferred check is read through its
         // owned workflow runs alone.
-        if settings.deferred.checks.contains_key(&status.context) || proofs.contains(&name) {
+        // Nor is a status of a check the machine requires attested: it can
+        // attest nothing, so it says nothing of that check.
+        if settings.deferred.checks.contains_key(&status.context)
+            || proofs.contains(&name)
+            || settings
+                .required
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(&status.context))
+        {
             continue;
         }
         let train = name == crate::train::CONTEXT.to_ascii_lowercase();
@@ -616,6 +635,26 @@ pub(super) fn checks(
                     name: name.clone(),
                     state: Ci::Pending,
                     run: Place::Behind,
+                });
+            }
+        }
+    }
+    // A required check a PR landing itself has no run of that may attest it
+    // is pending, as the landing gate would find no attested run of it: the
+    // PR waits on CI, not on a refusal every pass. One landing through the
+    // train has them asked of its candidate instead, and a deferred check is
+    // proven by its own dispatch's record, as the gate takes it, never by a
+    // run read here.
+    if lands_itself {
+        for name in &settings.required {
+            if !settings.deferred.checks.contains_key(name)
+                && !effective.values().any(|r| r.name == *name)
+                && !checks.iter().any(|c| c.name == *name)
+            {
+                checks.push(Check {
+                    name: name.clone(),
+                    state: Ci::Pending,
+                    run: Place::Unplaced,
                 });
             }
         }
