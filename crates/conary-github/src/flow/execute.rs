@@ -84,7 +84,7 @@ pub(crate) fn act<G: Write>(
                     && let Some(store) = store.as_deref_mut()
                 {
                     let config = super::ledger::config(&f.settings);
-                    let left = crate::train::leave(
+                    let left = crate::train::leave_checked(
                         store,
                         github,
                         github,
@@ -92,6 +92,7 @@ pub(crate) fn act<G: Write>(
                         &f.repo,
                         f.number,
                         conary_core::op::Left::Unready,
+                        &mut |pr, head| is_train_capped(data, f.number, record, pr, head),
                     )
                     .map_err(|e| (Failure::Merge, Box::new(e) as Error))?;
                     if left == crate::train::Leaving::LeftCapped {
@@ -597,7 +598,7 @@ pub(crate) fn act<G: Write>(
             }
             Step::LeaveTrain => {
                 let config = super::ledger::config(&f.settings);
-                let left = crate::train::leave(
+                let left = crate::train::leave_checked(
                     store
                         .as_deref_mut()
                         .ok_or("train needs an anchored ledger")?,
@@ -607,6 +608,7 @@ pub(crate) fn act<G: Write>(
                     &f.repo,
                     f.number,
                     conary_core::op::Left::Unready,
+                    &mut |pr, head| is_train_capped(data, f.number, record, pr, head),
                 )?;
                 if left == crate::train::Leaving::LeftCapped {
                     super::status::record_cap(
@@ -774,4 +776,13 @@ pub(super) fn permission<G: Write>(
         )?;
     }
     result
+}
+
+fn is_train_capped(data: &Data, current_pr: u64, current: &Record, pr: u64, head: &str) -> bool {
+    if pr == current_pr {
+        current.is_capped(head, crate::train::CONTEXT)
+    } else {
+        data.load(pr)
+            .is_ok_and(|record| record.is_capped(head, crate::train::CONTEXT))
+    }
 }

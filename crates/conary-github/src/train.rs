@@ -36,11 +36,13 @@ use gate::{Gate, gate};
 #[cfg(test)]
 pub(crate) use held::lock_path;
 pub use held::{drop_candidate, join, leave, step};
-pub(crate) use held::{holding_repo, step_before_land};
-pub(crate) use land::Look;
-use land::{decided_out, land_next, open_landing, stopped_landing};
+pub(crate) use held::{holding_repo, leave_checked, step_before_land};
+pub(crate) use land::{Look, open_landing};
+use land::{decided_out, land_next, open_landing_checked, stopped_landing};
 pub use leave::Leaving;
-use leave::{Marked, dropped, held_drop_candidate, held_leave, mark_if_changed, put_mark, reseat};
+use leave::{
+    Marked, dropped, held_drop_candidate, held_leave_with, mark_if_changed, put_mark, reseat,
+};
 pub use message::{Message, messages};
 pub use negative::{Negatives, verify as verify_negative};
 pub use release::Unread;
@@ -307,7 +309,7 @@ fn held_join(
         .expect("ingest recorded it")
         .raised();
     if raised != conary_core::policy::raises(settled.iter().map(String::as_str)) {
-        reseat(store, forge, source, config, repo)?;
+        reseat(store, forge, source, config, repo, &mut |_, _| false)?;
         return Ok(Joined::Raised);
     }
     let body = Body::Join {
@@ -319,7 +321,7 @@ fn held_join(
     match store.ledger().admit(&body) {
         Ok(()) => {}
         Err(Invalid::Duplicate) => {
-            reseat(store, forge, source, config, repo)?;
+            reseat(store, forge, source, config, repo, &mut |_, _| false)?;
             return Ok(Joined::Already);
         }
         Err(Invalid::Held(why)) => return Ok(Joined::Held(why)),
@@ -539,8 +541,8 @@ fn held_step(
         // alone.
         stepped
             .unready
-            .extend(decided_out(store, forge, source, config, repo, look.out)?);
-        let (unready, reseated) = reseat(store, forge, source, config, repo)?;
+            .extend(decided_out(store, forge, source, config, repo, look)?);
+        let (unready, reseated) = reseat(store, forge, source, config, repo, look.is_capped)?;
         stepped.unready.extend(unready);
         stepped.reseated.extend(reseated);
         let Some(id) = in_flight_or_built(store, forge, repo, &trunk, settings, &mut stepped)?

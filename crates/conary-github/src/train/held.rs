@@ -138,8 +138,28 @@ pub fn leave(
     pr: u64,
     why: Left,
 ) -> Result<Leaving, TrainError> {
+    leave_checked(store, forge, source, config, repo, pr, why, &mut |_, _| {
+        false
+    })
+}
+
+/// [`leave`], treating heads where `is_capped(pr, head)` returns `true` as
+/// already capped for `conary/train`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn leave_checked(
+    store: &mut Store,
+    forge: &dyn Forge,
+    source: &dyn Source,
+    config: &Config,
+    repo: &Repo,
+    pr: u64,
+    why: Left,
+    is_capped: &mut dyn FnMut(u64, &str) -> bool,
+) -> Result<Leaving, TrainError> {
     holding_repo(store, repo, |store| {
-        store.holding(|store| held_leave(store, forge, source, config, repo, pr, why))
+        store.holding(|store| {
+            held_leave_with(store, forge, source, config, repo, pr, why, is_capped)
+        })
     })
     .map_err(TrainError::Lock)??
 }

@@ -43,10 +43,10 @@ pub(super) fn decided_out(
     source: &dyn Source,
     config: &Config,
     repo: &Repo,
-    out: &[u64],
+    look: &mut Look<'_>,
 ) -> Result<Vec<u64>, TrainError> {
     let mut left = Vec::new();
-    for &pr in out {
+    for &pr in look.out {
         let ledger = store.ledger();
         let landing = ledger
             .train(repo)
@@ -58,7 +58,19 @@ pub(super) fn decided_out(
                     .iter()
                     .any(|m| ledger.change(m.change).is_some_and(|c| c.pr == pr))
             });
-        if !landing && held_leave(store, forge, source, config, repo, pr, Left::Unready)?.left() {
+        if !landing
+            && held_leave_with(
+                store,
+                forge,
+                source,
+                config,
+                repo,
+                pr,
+                Left::Unready,
+                look.is_capped,
+            )?
+            .left()
+        {
             left.push(pr);
         }
     }
@@ -463,16 +475,38 @@ fn landing_candidate(store: &Store, repo: &Repo) -> Option<Candidate> {
 /// head says it's landing with the candidate. Its merge may be on trunk,
 /// not yet shown, so nothing but a step may take it out meanwhile, nor stop a
 /// candidate in flight.
-pub(super) fn open_landing(
+pub(crate) fn open_landing(
     store: &Store,
     source: &dyn Source,
     repo: &Repo,
+) -> Result<Option<(Candidate, u64)>, TrainError> {
+    open_landing_checked(store, source, repo, &mut |_, _| false)
+}
+
+/// [`open_landing`], treating heads where `is_capped(pr, head)` returns
+/// `true` (already hit GitHub's 422 status cap for `conary/train`) as settled,
+/// and ignoring old revisions that already left the train.
+pub(super) fn open_landing_checked(
+    store: &Store,
+    source: &dyn Source,
+    repo: &Repo,
+    is_capped: &mut dyn FnMut(u64, &str) -> bool,
 ) -> Result<Option<(Candidate, u64)>, TrainError> {
     let Some(c) = landing_candidate(store, repo) else {
         return Ok(None);
     };
     let next = &c.changes[c.landed.len()];
+    let seated_at_next = store
+        .ledger()
+        .train(repo)
+        .is_some_and(|t| t.joined().contains(next));
+    if !seated_at_next {
+        return Ok(None);
+    }
     let (head, pr) = (head_of(store, next), pr_of(store, next.change));
+    if is_capped(pr, head.as_str()) {
+        return Ok(None);
+    }
     let open = landing_marked(source, &repo.to_string(), head.as_str(), c.id)?;
     Ok(open.then_some((c, pr)))
 }

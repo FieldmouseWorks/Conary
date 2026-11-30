@@ -687,3 +687,173 @@ fn stopped_landing_records_422_cap_and_stops_retrying() {
     assert_eq!(train_mark_writes(&c, &head(3)), marks_before + 1);
     assert_eq!(cap_comments(&c, 3).len(), 1);
 }
+
+/// When `Mark::Landing` succeeds on `head(3)`, `Call::Land` is refused, and
+/// resetting the mark via `Mark::Refused` hits the 422 cap, the old `success`
+/// status lingers on `head(3)`. After the PR pushes a new commit and rejoins
+/// while the broken-green candidate is still the latest candidate, `open_landing`
+/// does not mistake the stale old-head marker for an active landing (Codex on
+/// Conary#712).
+#[test]
+fn capped_refused_landing_does_not_block_leaving_after_new_head() {
+    let c = train_repo();
+    let (id, commit) = seated_and_gating(&c);
+    let now = jobs::now();
+    c.pass(now + 1, false);
+    gate(&c, &commit, "success");
+
+    // `Mark::Landing` succeeds, then the head hits GitHub's permanent 422 cap
+    // right as `Call::Land` is refused so both `Mark::Refused` and
+    // `stopped_landing`'s reset fail with 422 and `Mark::Landing` stays up.
+    c.hub.refuse(REPO, 3, "blocked");
+    let capped_sha = head(3);
+    c.hub.race(Call::Land, move |h| {
+        h.refuse_status(On::from(Call::Mark).with(&capped_sha), 422, CAP_MESSAGE);
+    });
+    let r = c.pass(now + 2, false);
+    assert_eq!(r[0].error, None, "{r:?}");
+    assert_eq!(joined(&c), 0);
+    assert!(c.record().is_capped(&head(3), CONTEXT));
+    assert!(matches!(
+        super::flow_pass_train::state(&c, id),
+        conary_core::ledger::State::Broken { green: true, .. }
+    ));
+    assert_eq!(
+        c.hub
+            .statuses(REPO, &head(3))
+            .unwrap()
+            .into_iter()
+            .find(|s| s.context == CONTEXT)
+            .map(|s| s.state),
+        Some("success".into())
+    );
+
+    // Push a new head, review cleanly, and seat PR 3 via a single-PR pass (no step)
+    // so `id` remains `landing_candidate`.
+    c.hub.push(REPO, 3, &head(4));
+    c.hub.refresh_flow(REPO, 3);
+    c.good_ci(&head(4));
+    c.clean_review();
+    c.hub.new_pass();
+    {
+        let mut store = c.store.borrow_mut();
+        let pass = Pass {
+            config: &c.config,
+            policy: &c.policy,
+            root: c.dir.path(),
+            launcher: &c.deferred,
+            now: now + 3,
+            dry_run: false,
+            ledger: None,
+        };
+        let reports = pass
+            .run(&c.hub, &REPO.parse().unwrap(), Some(3), Some(&mut store))
+            .unwrap();
+        drop(store);
+        assert_eq!(joined(&c), 1, "{reports:?}");
+    }
+
+    // Even plain `crate::train::leave` (with `is_capped = false`) must vacate
+    // cleanly rather than returning `Leaving::Landing(3)`.
+    {
+        let mut store = c.store.borrow_mut();
+        let config = crate::flow::ledger::config(&c.config.settings);
+        let left = crate::train::leave(
+            &mut store,
+            &c.hub,
+            &c.hub,
+            &config,
+            &REPO.parse().unwrap(),
+            3,
+            conary_core::op::Left::Unready,
+        )
+        .unwrap();
+        assert_eq!(left, crate::train::Leaving::Left);
+    }
+    assert_eq!(joined(&c), 0);
+}
+
+/// When `stopped_landing` hit 422 resetting a still-seated PR's `Mark::Landing`,
+/// `leave_checked` consults the recorded cap so `open_landing_checked` treats
+/// the capped marker as settled and vacates the PR cleanly without extra writes
+/// (Codex on Conary#712).
+#[test]
+fn stopped_landing_cap_does_not_block_vacating_the_seated_pr() {
+    let c = train_repo();
+    super::flow_pass_slots::another(&c, 5);
+    c.hub
+        .post_status(&head(5), json!({"context": "machine", "state": "success"}));
+    let now = jobs::now();
+    c.pass(now, false);
+    assert_eq!(joined(&c), 2);
+    let (id, commit) = super::flow_pass_train::in_flight(&c).unwrap();
+    gate(&c, &commit, "success");
+
+    // `Mark::Landing` succeeds on `head(3)`, then `Call::Land` fails.
+    c.hub.fail(Call::Land);
+    c.pass(now + 1, false);
+    c.hub.heal(Call::Land);
+    assert_eq!(
+        super::flow_pass_train::state(&c, id),
+        conary_core::ledger::State::Green
+    );
+
+    // PR 5 pushes a new head so candidate `id` breaks (`Broken { green: true }`)
+    // while PR 3 stays seated at `head(3)`; `head(3)` hits 422 on status writes.
+    c.hub.push(REPO, 5, &head(55));
+    {
+        let mut store = c.store.borrow_mut();
+        let config = crate::flow::ledger::config(&c.config.settings);
+        crate::ingest::pull(&mut store, &c.hub, &config, &REPO.parse().unwrap(), 5).unwrap();
+    }
+    assert!(matches!(
+        super::flow_pass_train::state(&c, id),
+        conary_core::ledger::State::Broken { green: true, .. }
+    ));
+
+    let marks_before = train_mark_writes(&c, &head(3));
+    c.hub
+        .refuse_status(On::from(Call::Mark).with(&head(3)), 422, CAP_MESSAGE);
+    // Record the 422 cap on `head(3)` (e.g. from a prior `stopped_landing`
+    // pass) while `id` (`Broken { green: true }`) is still `landing_candidate`
+    // and PR 3 is still seated at `head(3)` with `Mark::Landing` on GitHub.
+    {
+        let data = Data::open(c.dir.path(), &REPO.parse().unwrap()).unwrap();
+        let mut rec = data.load(3).unwrap();
+        crate::flow::status::record_cap(
+            &c.hub,
+            REPO,
+            3,
+            &head(3),
+            CONTEXT,
+            &c.config.settings.flow_authors,
+            &data,
+            &mut rec,
+        )
+        .unwrap();
+    }
+    assert!(c.record().is_capped(&head(3), CONTEXT));
+    assert_eq!(cap_comments(&c, 3).len(), 1);
+    // Without cap awareness, plain `open_landing` would still consider
+    // `head(3)` an open landing blocking PR 3 from leaving.
+    assert!(
+        crate::train::open_landing(&c.store.borrow(), &c.hub, &REPO.parse().unwrap())
+            .unwrap()
+            .is_some()
+    );
+
+    // Putting PR 3 on hold forces `execute::act` (`Step::LeaveTrain`) ->
+    // `leave_checked` to vacate PR 3 before `train::step` runs. It must vacate
+    // cleanly with 0 `Call::Mark` writes and leave `id` free of seated PRs.
+    c.hub.label(REPO, 3, &["hold"]);
+    let r = c.pass(now + 2, false);
+    assert_eq!(r[0].error, None, "{r:?}");
+    assert_eq!(joined(&c), 0);
+    assert_eq!(train_mark_writes(&c, &head(3)), marks_before);
+    assert_eq!(cap_comments(&c, 3).len(), 1);
+
+    let r2 = c.pass(now + 3, false);
+    assert_eq!(r2[0].error, None, "{r2:?}");
+    assert_eq!(joined(&c), 0);
+    assert_eq!(train_mark_writes(&c, &head(3)), marks_before);
+}

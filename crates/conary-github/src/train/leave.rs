@@ -95,8 +95,9 @@ impl Leaving {
     }
 }
 
-/// [`leave`], under the ledger's lock.
-pub(super) fn held_leave(
+/// [`leave_checked`], under the ledger's lock.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn held_leave_with(
     store: &mut Store,
     forge: &dyn Forge,
     source: &dyn Source,
@@ -104,13 +105,14 @@ pub(super) fn held_leave(
     repo: &Repo,
     pr: u64,
     why: Left,
+    is_capped: &mut dyn FnMut(u64, &str) -> bool,
 ) -> Result<Leaving, TrainError> {
     let said = if why == Left::Below {
         land::BELOW
     } else {
         "out of the train"
     };
-    out(store, forge, source, config, repo, pr, why, said)
+    out(store, forge, source, config, repo, pr, why, said, is_capped)
 }
 
 /// [`leave`], its head's train status saying `said`.
@@ -124,6 +126,7 @@ pub(super) fn out(
     pr: u64,
     why: Left,
     said: &str,
+    is_capped: &mut dyn FnMut(u64, &str) -> bool,
 ) -> Result<Leaving, TrainError> {
     let change = change_of(store, repo, pr)?;
     let body = Body::Leave {
@@ -138,7 +141,7 @@ pub(super) fn out(
     }
     // In flight, every change the candidate has left to land stays in, as
     // its leaving would stop the candidate; stopped, the one landing.
-    if let Some((c, landing)) = open_landing(store, source, repo)?
+    if let Some((c, landing)) = open_landing_checked(store, source, repo, is_capped)?
         && let left = if c.state == State::Green {
             &c.changes[c.landed.len()..]
         } else {
@@ -157,16 +160,17 @@ pub(super) fn out(
     let head = head_of(store, &member);
     // A capped status doesn't trap a PR in the train, stalling the PRs
     // behind it (Conary#689).
-    let capped = mark_if_changed(
-        forge,
-        source,
-        config,
-        &repo.to_string(),
-        head.as_str(),
-        Mark::Waiting,
-        said,
-        None,
-    )? == Marked::Capped;
+    let capped = is_capped(pr, head.as_str())
+        || mark_if_changed(
+            forge,
+            source,
+            config,
+            &repo.to_string(),
+            head.as_str(),
+            Mark::Waiting,
+            said,
+            None,
+        )? == Marked::Capped;
     store.reading()?;
     match store.record(body) {
         Ok(_) => Ok(if capped {
@@ -195,6 +199,7 @@ pub(super) fn reseat(
     source: &dyn Source,
     config: &Config,
     repo: &Repo,
+    is_capped: &mut dyn FnMut(u64, &str) -> bool,
 ) -> Result<(Vec<u64>, Vec<u64>), TrainError> {
     store.refresh()?;
     let mut unready = Vec::new();
@@ -209,6 +214,7 @@ pub(super) fn reseat(
             pr,
             Left::Unready,
             land::RAISED,
+            is_capped,
         )?
         .left()
         {
@@ -218,7 +224,18 @@ pub(super) fn reseat(
     let mut reseated = Vec::new();
     for m in store.ledger().below_class(repo) {
         let pr = pr_of(store, m.change);
-        if held_leave(store, forge, source, config, repo, pr, Left::Below)?.left() {
+        if held_leave_with(
+            store,
+            forge,
+            source,
+            config,
+            repo,
+            pr,
+            Left::Below,
+            is_capped,
+        )?
+        .left()
+        {
             reseated.push(pr);
         }
     }
