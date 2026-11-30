@@ -20,8 +20,10 @@ use serde_json::value::RawValue;
 use crate::id::OpId;
 use crate::op::{Body, Op, Unsigned};
 
+mod follow;
 mod open;
 mod verified;
+pub use follow::{Follow, Next, Step};
 pub use open::{Opening, Prepared};
 use verified::Mark;
 

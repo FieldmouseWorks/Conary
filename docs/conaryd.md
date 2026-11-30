@@ -4,7 +4,15 @@ The ledger's calls over a Unix socket ([DESIGN section 7](DESIGN.md#7-interfaces
 for anything on the ledger's box: [the MCP server](mcp.md), Claude jobs, scripts. One
 per host. Its socket reads the ledger: `cn` and the steward record ops, and
 conaryd reads the log again whenever it or its anchor copy has moved, so an
-answer is never older than the last op written before it was asked.
+answer is never older than the last op written before it was asked. It
+reads it forward ([`follow.rs`](../crates/conary-core/src/log/follow.rs)):
+once the bytes it read before are proved still the log's (the same file,
+no shorter, its first bytes hashing as they did), only what was appended is
+read, every line of it verified, chain and signature, and the anchor copy
+checked against it; a line still being written waits for the next read. A
+log replaced, cut short or edited is read whole again, and that read
+decides. The socket and the [gate-reuse](gate-reuse.md) lookup read one
+reader.
 
     conaryd --ledger ~/.local/state/conary --socket "$XDG_RUNTIME_DIR/conary/conaryd.sock"
 
@@ -12,7 +20,9 @@ Both default as `cn` does: `CONARY_LEDGER`, or `conary` in the XDG state
 directory, and `CONARY_SOCKET`, or `conary/conaryd.sock` in
 `$XDG_RUNTIME_DIR` (`/run` when that's unset, for a system service). It
 needs the ledger set up (`cn init`) and verifies the log against its key and
-anchor before it listens. It holds a lock beside the socket
+anchor before it listens; beside the flow's worker (`--events-config`), whose
+passes read the ledger for their own, it verifies it before it first answers
+a call, at that call, and holds none until one comes. It holds a lock beside the socket
 (`conaryd.sock.lock`) for as long as it runs, so of two started at once
 one listens and the other is refused, and a socket left by a conaryd
 that's gone is taken over.

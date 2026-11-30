@@ -27,7 +27,11 @@ use super::{Anchor, LOG_FILE, Lock, LogError, OpLog, Tail, mend, sync_dir, verif
 
 /// Whether the first `len` bytes of `file` hash to `expected` under BLAKE3.
 /// Leaves `file` positioned at `len` when it returns `Ok(true)`.
-fn prefix_matches(file: &mut File, len: u64, expected: &blake3::Hash) -> io::Result<bool> {
+pub(super) fn prefix_matches(
+    file: &mut File,
+    len: u64,
+    expected: &blake3::Hash,
+) -> io::Result<bool> {
     file.seek(SeekFrom::Start(0))?;
     let mut hasher = blake3::Hasher::new();
     let mut remaining = len;
@@ -49,7 +53,11 @@ fn prefix_matches(file: &mut File, len: u64, expected: &blake3::Hash) -> io::Res
 /// Hashes `whole` once with BLAKE3, checking `mark` at `mark.len()` along the
 /// way so the returned hasher covers all of `whole` and `marked` is how many
 /// leading bytes `mark` vouches for under `key`.
-fn hash_prefix(whole: &[u8], key: &VerifyingKey, mark: Option<&Mark>) -> (usize, blake3::Hasher) {
+pub(super) fn hash_prefix(
+    whole: &[u8],
+    key: &VerifyingKey,
+    mark: Option<&Mark>,
+) -> (usize, blake3::Hasher) {
     let mut hasher = blake3::Hasher::new();
     if let Some(m) = mark
         && m.len() <= whole.len()

@@ -19,8 +19,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use conary_core::reader::{self, Reader};
+use conary_core::reader::{self, ReadError, Reader};
 use conary_core::rpc;
+use ed25519_dalek::VerifyingKey;
 use serde_json::{Value, json};
 
 /// The longest request line conaryd reads. A longer one is refused, and the
@@ -47,6 +48,68 @@ impl Default for Limits {
             idle: Duration::from_secs(60),
             write: Duration::from_secs(10),
         }
+    }
+}
+
+/// The ledger conaryd's calls read: one [`Reader`] for the socket and the
+/// gate-reuse lookup alike, opened as conaryd starts, or at the first call
+/// that reads it.
+pub struct Shared {
+    dir: PathBuf,
+    key: VerifyingKey,
+    reader: Mutex<Option<Reader>>,
+}
+
+impl Shared {
+    /// The ledger at `dir`, read and verified now, so conaryd verifies it
+    /// before it listens.
+    pub fn opened(dir: &Path, key: VerifyingKey) -> Result<Self, ReadError> {
+        let reader = Reader::open(dir, key)?;
+        Ok(Self {
+            dir: dir.to_owned(),
+            key,
+            reader: Mutex::new(Some(reader)),
+        })
+    }
+
+    /// The ledger at `dir`, read and verified at the first call that reads
+    /// it: one conaryd that may never be asked holds none.
+    pub fn unopened(dir: &Path, key: VerifyingKey) -> Self {
+        Self {
+            dir: dir.to_owned(),
+            key,
+            reader: Mutex::new(None),
+        }
+    }
+
+    /// The ledger as the log now holds it ([`Reader::refresh`]), opened
+    /// first if no call has read it yet. An open that fails keeps nothing:
+    /// the next call tries again.
+    pub fn refresh(&self) -> Result<Arc<conary_core::Ledger>, ReadError> {
+        let mut reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
+        match &mut *reader {
+            Some(reader) => reader.refresh(),
+            None => {
+                let opened = Reader::open(&self.dir, self.key)?;
+                let ledger = opened.ledger();
+                *reader = Some(opened);
+                Ok(ledger)
+            }
+        }
+    }
+
+    /// Where it reads the ledger from, and the key it checks it with, for a
+    /// read of a call's own ([`reader::read_at`]).
+    pub fn source(&self) -> (PathBuf, VerifyingKey) {
+        (self.dir.clone(), self.key)
+    }
+
+    /// Whether it has read the ledger yet.
+    pub fn is_open(&self) -> bool {
+        self.reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 }
 
@@ -137,11 +200,11 @@ impl Drop for Slot {
     }
 }
 
-/// Answers every connection to `listener` from `reader`, for as long as
+/// Answers every connection to `listener` from `ledger`, for as long as
 /// conaryd runs. A connection it can't take on (one over the limit, or one
 /// it can't start a thread for) is closed, and the rest go on being served.
-pub fn serve(listener: &UnixListener, reader: Reader, limits: Limits) -> ! {
-    let reader = Arc::new(Mutex::new(reader));
+pub fn serve(listener: &UnixListener, ledger: Arc<Shared>, limits: Limits) -> ! {
+    let reader = ledger;
     let open = Arc::new(AtomicUsize::new(0));
     loop {
         let stream = match listener.accept() {
@@ -177,7 +240,7 @@ fn refuse(stream: &UnixStream, limits: Limits, message: &str) -> io::Result<()> 
 }
 
 /// Answers one connection's requests, a line each, in order.
-fn connection(stream: &UnixStream, reader: &Mutex<Reader>, limits: Limits) -> io::Result<()> {
+fn connection(stream: &UnixStream, reader: &Shared, limits: Limits) -> io::Result<()> {
     stream.set_read_timeout(Some(limits.idle))?;
     stream.set_write_timeout(Some(limits.write))?;
     let mut lines = BufReader::new(stream);
@@ -203,12 +266,10 @@ fn connection(stream: &UnixStream, reader: &Mutex<Reader>, limits: Limits) -> io
         // call reads its own snapshot, beside every other call.
         // A call at a time reads the log on its own, holding no one up.
         let ledger = |at: Option<i64>| {
-            let mut reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
             match at {
                 None => reader.refresh(),
                 Some(t) => {
                     let (dir, key) = reader.source();
-                    drop(reader);
                     reader::read_at(&dir, &key, t).map(Arc::new)
                 }
             }

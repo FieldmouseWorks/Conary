@@ -13,7 +13,6 @@ use conary_core::Store;
 use conary_core::id::{ChangeId, CommitId, RevisionId};
 use conary_core::log;
 use conary_core::op::{Actor, ActorKind, Authority, Body};
-use conary_core::reader::Reader;
 use conaryd::Limits;
 
 /// Git in `dir`, as a person with no config of their own would run it.
@@ -84,9 +83,9 @@ fn daemon(root: &Path, socket: &Path) -> (PathBuf, Store) {
     ] {
         store.record(body).unwrap();
     }
-    let reader = Reader::open(&ledger, public).unwrap();
+    let ledger = std::sync::Arc::new(conaryd::Shared::opened(&ledger, public).unwrap());
     let bound = conaryd::bind(socket).unwrap();
-    thread::spawn(move || conaryd::serve(&bound.listener, reader, Limits::default()));
+    thread::spawn(move || conaryd::serve(&bound.listener, ledger, Limits::default()));
     (work, store)
 }
 
