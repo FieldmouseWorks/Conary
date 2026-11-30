@@ -233,12 +233,12 @@ pub struct Commit {
 
 impl Commit {
     /// Whether GitHub itself made this commit, merging a PR from the web or
-    /// the API: committed as `web-flow` and signed with GitHub's key. A merge
-    /// made locally and pushed can't be.
+    /// the API: committed as its `web-flow` account, by id, and signed with
+    /// GitHub's key. A merge made locally and pushed can't be.
     pub fn made_by_github(&self) -> bool {
-        self.committer
-            .as_ref()
-            .is_some_and(|c| c.login == "web-flow")
+        /// GitHub's `web-flow` account's id.
+        const WEB_FLOW: u64 = 19_864_447;
+        self.committer.as_ref().is_some_and(|c| c.id == WEB_FLOW)
             && self
                 .commit
                 .as_ref()
@@ -250,6 +250,7 @@ impl Commit {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Login {
     pub login: String,
+    pub id: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]

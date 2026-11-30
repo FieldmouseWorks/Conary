@@ -44,6 +44,18 @@ fn configuration_never_takes_a_login_without_its_id() {
 }
 
 #[test]
+fn an_environment_list_of_accounts_may_be_empty_but_never_a_bare_login() {
+    assert_eq!("".parse::<Accounts>(), Ok(Accounts::default()));
+    assert_eq!(
+        "steward[bot]:42,".parse::<Accounts>(),
+        Ok(Accounts::from([steward()]))
+    );
+    let two: Accounts = "steward[bot]:42, other[bot]:7".parse().unwrap();
+    assert_eq!(two.iter().count(), 2);
+    assert!("steward[bot]:42,steward[bot]".parse::<Accounts>().is_err());
+}
+
+#[test]
 fn the_command_line_spells_an_account_login_colon_id() {
     assert_eq!("steward[bot]:42".parse::<Account>(), Ok(steward()));
     assert_eq!(steward().to_string().parse::<Account>(), Ok(steward()));

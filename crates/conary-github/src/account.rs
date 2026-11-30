@@ -95,6 +95,25 @@ impl Accounts {
     }
 }
 
+/// A list of accounts on the command line or in an environment variable,
+/// `LOGIN:ID,LOGIN:ID`. An empty item, as an empty list renders (`""`) or a
+/// trailing comma leaves, names no account; any other item is an account,
+/// or the list is refused.
+impl std::str::FromStr for Accounts {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        (s.split(',').filter(|item| !item.trim().is_empty()))
+            .map(|item| item.trim().parse::<Account>())
+            .collect()
+    }
+}
+
+impl<'a> FromIterator<&'a Accounts> for Accounts {
+    fn from_iter<I: IntoIterator<Item = &'a Accounts>>(iter: I) -> Self {
+        Self(iter.into_iter().flat_map(|a| a.0.iter().cloned()).collect())
+    }
+}
+
 impl FromIterator<Account> for Accounts {
     fn from_iter<I: IntoIterator<Item = Account>>(iter: I) -> Self {
         Self(iter.into_iter().collect())
