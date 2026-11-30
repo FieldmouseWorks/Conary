@@ -155,6 +155,9 @@ fn a_reseat_github_wont_mark_leaves_the_pr_in_for_the_next_step() {
         Vec::new(),
     )
     .unwrap();
+    // Reseat writes `Waiting` when the head is not already pending by steward.
+    hub.mark(REMI, &head(4), Mark::Red, "prior failure", None)
+        .unwrap();
     hub.fail(unmarked(Mark::Waiting));
     assert!(step(&mut store, &hub, &hub, &config(), &repo(), &settings()).is_err());
     assert_eq!(joined(&store), [3, 4]);

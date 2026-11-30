@@ -164,6 +164,36 @@ pub struct Status {
     pub creator: Option<User>,
 }
 
+/// The `state` of `statuses`'s newest entry for `context` when written by one
+/// of `authors`; `None` if `context` is absent or its newest entry is by
+/// another account.
+pub(crate) fn own_status_state(
+    statuses: &[Status],
+    context: &str,
+    mut authors: impl FnMut(&str) -> bool,
+) -> Option<String> {
+    statuses
+        .iter()
+        .find(|s| s.context == context)
+        .filter(|s| s.creator.as_ref().is_some_and(|u| authors(&u.login)))
+        .map(|s| s.state.clone())
+}
+
+/// Whether `statuses` (newest first, as GitHub lists them) already has `state`
+/// as the newest status of `context` written by one of `authors`.
+///
+/// Checking the newest status of `context` first ensures a status written by
+/// another account never counts as the flow's own, and a newer status from
+/// another account does not hide behind an older one from the flow.
+pub(crate) fn status_state_matches(
+    statuses: &[Status],
+    context: &str,
+    state: &str,
+    authors: impl FnMut(&str) -> bool,
+) -> bool {
+    own_status_state(statuses, context, authors).as_deref() == Some(state)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Review {
     pub id: Option<u64>,

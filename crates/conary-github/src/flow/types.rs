@@ -398,6 +398,9 @@ pub struct Facts {
     /// same way.
     pub timed_out: BTreeMap<super::Recovery, Vec<String>>,
     pub has_ci: bool,
+    /// The `state` of the head's newest `review-settled` status on GitHub when
+    /// written by one of `settings.flow_authors`, read with its checks.
+    pub settled_state: Option<String>,
     pub open_threads: u32,
     pub changes_requested: bool,
     pub owner_approved: bool,

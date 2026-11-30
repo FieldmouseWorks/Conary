@@ -4,97 +4,9 @@ use super::persist::{self, Result};
 use super::*;
 use conary_core::op::Repo;
 use conary_core::{Policy, Store};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use serde::Serialize;
+use std::path::Path;
 
-/// The executables the flow starts its work with. An omitted one leaves its
-/// step waiting.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(default, deny_unknown_fields)]
-pub struct Plugins {
-    /// The fix plugin's executable.
-    #[schemars(extend("x-spender" = true))]
-    pub fix: Option<PathBuf>,
-    /// The judge plugin's executable.
-    #[schemars(extend("x-spender" = true))]
-    pub judge: Option<PathBuf>,
-    /// The proof plugin's executable.
-    #[schemars(extend("x-spender" = true))]
-    pub proof: Option<PathBuf>,
-    /// The `job` plugin's executable, which serves the stuck role. Unset, no
-    /// review loop or stall is handed to it, and the round limit sends
-    /// what's left to a fix and a judge.
-    #[schemars(extend("x-spender" = true))]
-    pub job: Option<PathBuf>,
-}
-/// The flow's configuration file, reread at each pass.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(default, deny_unknown_fields)]
-pub struct Config {
-    /// The machine's settings.
-    #[schemars(extend("x-spender" = false))]
-    pub settings: Settings,
-    /// The authors whose PRs the flow works; anyone else's goes to the
-    /// owner as an outside contribution.
-    #[schemars(extend("x-spender" = false))]
-    pub trusted_authors: Vec<String>,
-    /// The plugins the flow starts its work with.
-    #[schemars(extend("x-spender" = false))]
-    pub plugins: Plugins,
-    /// The engine, model and effort each plugin kind is asked to run with.
-    #[schemars(extend("x-spender" = false), transform = kinds)]
-    pub execution: BTreeMap<conary_core::plugin::Kind, conary_core::plugin::Choice>,
-    /// The verifier of producers' evidence. Unset, permission to land waits.
-    #[schemars(extend("x-spender" = false))]
-    pub evidence: Option<Evidence>,
-    /// The door that asks the reviewer for a late review where it takes no
-    /// App's ask. Unset, the flow asks with its own comment everywhere.
-    #[schemars(extend("x-spender" = false))]
-    pub review_ask: Option<super::ask::ReviewAsk>,
-}
-/// Keys of `execution` are plugin kinds, as the plugin contract names them.
-fn kinds(schema: &mut schemars::Schema) {
-    let mut kind = schemars::schema_for!(conary_core::plugin::Kind);
-    kind.remove("$schema");
-    kind.remove("title");
-    schema.insert("propertyNames".into(), kind.to_value());
-}
-impl Config {
-    /// The one loader of a flow configuration file, for every reader of it:
-    /// what it names as files is read here, at each load ([`Self::read_files`]).
-    pub fn load(path: &Path) -> Result<Self> {
-        let mut config: Self = super::schema::load(&std::fs::read(path)?)?.0;
-        config.read_files()?;
-        Ok(config)
-    }
-    /// The settings a read of a PR goes by: the configuration's own, with
-    /// the checks its evidence requires attested ([`Settings::required`]),
-    /// taken from `evidence.require`, their one home, at each read.
-    pub fn settings(&self) -> Settings {
-        Settings {
-            required: self
-                .evidence
-                .as_ref()
-                .map_or_else(Vec::new, |e| e.require.clone()),
-            ..self.settings.clone()
-        }
-    }
-    /// Reads what the configuration names as files into what they hold:
-    /// its seal keys, and its producer keys into [`Settings::producers`],
-    /// so every reader in a pass trusts the same producers. A seal key file
-    /// that doesn't read refuses the configuration, as every PR's verdicts
-    /// are read with it. A producer keys file that doesn't read is kept as
-    /// why ([`super::ProducerKeys::Unread`]): it stops only what needs it.
-    pub(crate) fn read_files(&mut self) -> Result<()> {
-        self.settings.read_key_files()?;
-        self.settings.producers = match self.evidence.as_ref().and_then(|e| e.producers.as_ref()) {
-            Some(path) => super::ProducerKeys::read(path),
-            None => Default::default(),
-        };
-        Ok(())
-    }
-}
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub repo: Repo,
@@ -220,7 +132,14 @@ impl Pass<'_> {
                         }
                         _ => Ok(()),
                     };
-                    let cleaned = super::ledger::cleanup(github, repo, pr, data, &mut record);
+                    let cleaned = super::ledger::cleanup(
+                        github,
+                        repo,
+                        pr,
+                        data,
+                        &mut record,
+                        &self.config.settings.flow_authors,
+                    );
                     // A cancellation/read error must not preserve a live
                     // permission: revocation and cleanup still run above.
                     cancelled.and(reconciled).and(recorded).and(cleaned)
@@ -606,6 +525,25 @@ impl Pass<'_> {
                     report.owner_approval =
                         Some(super::approval::owner_approval(repo, pr, &facts.revision));
                 }
+                // A head that already hit GitHub's permanent 1,000-status cap
+                // cannot be granted landing or train permission, and when
+                // `review-settled` is capped an older `success` status can
+                // remain visible: block non-cleanup steps until a new commit
+                // arrives, or vacate its train seat so it does not stall other
+                // PRs.
+                if (grants(&next, &facts) && super::status::blocked_by_cap(&record, &facts, &next))
+                    || (record.is_capped(&facts.revision.head, SETTLED)
+                        && !super::status::cap_allows_cleanup(&next.step))
+                {
+                    next.stage = Stage::None;
+                    next.step = if facts.train.seat.is_some() {
+                        Step::LeaveTrain
+                    } else {
+                        Step::Wait { until: None }
+                    };
+                    next.description = super::status::CAP_WAIT.into();
+                    next.wait_until = None;
+                }
                 // The seat's grant given again unchanged stands: nothing is
                 // withdrawn or published, so nothing acts, and the train's
                 // step looks again before it steps and before each landing
@@ -620,7 +558,14 @@ impl Pass<'_> {
                         if let Some(data) = &data {
                             withdrawal = super::ledger::withdraw_live(pr, data, &mut record)
                                 .and_then(|()| {
-                                    super::ledger::cleanup(github, repo, pr, data, &mut record)
+                                    super::ledger::cleanup(
+                                        github,
+                                        repo,
+                                        pr,
+                                        data,
+                                        &mut record,
+                                        &self.config.settings.flow_authors,
+                                    )
                                 });
                         }
                         false
@@ -653,11 +598,15 @@ impl Pass<'_> {
                             self,
                             github,
                             &facts,
-                            &next,
+                            &mut next,
                             &mut record,
                             data,
                             store.as_deref_mut(),
                         );
+                        // A revoke GitHub won't take sends a seat out.
+                        if next.step == Step::LeaveTrain && !decided.out.contains(&pr) {
+                            decided.out.push(pr);
+                        }
                         match withdrawal {
                             Err(e) if acted.is_ok() => Err((Failure::Status, e)),
                             _ => acted,
@@ -774,7 +723,14 @@ impl Pass<'_> {
             for pr in held_over {
                 let withdrawn = data.load(pr).and_then(|mut record| {
                     super::ledger::withdraw_live(pr, data, &mut record)?;
-                    super::ledger::cleanup(github, repo, pr, data, &mut record)
+                    super::ledger::cleanup(
+                        github,
+                        repo,
+                        pr,
+                        data,
+                        &mut record,
+                        &self.config.settings.flow_authors,
+                    )
                 });
                 if let Err(e) = withdrawn {
                     let said = format!("withdrawing its grant: {e}");
@@ -998,19 +954,20 @@ fn seat_granted(record: &Record) -> bool {
 }
 
 /// Whether `next`, decided on this pass's read of `f`, gives the seat's
-/// grant `record` holds again unchanged: the same head, the same wait in
-/// its train, granted, and the same status text. Only then is there nothing
-/// to withdraw or publish.
+/// grant `record` holds again with unchanged state: the same head, the same
+/// wait in its train, granted, and `review-settled` still `success` by one of
+/// the flow's own authors on GitHub (`f.settled_state`). Description changes
+/// alone never trigger a withdraw/republish cycle (Conary#689).
 fn renews(record: &Record, f: &Facts, next: &Next) -> bool {
     record.live.contains(&f.revision.head)
         && grants(next, f)
         && next.stage == Stage::Train
         && matches!(next.step, Step::Wait { .. })
-        && record.decision.as_ref().is_some_and(|d| {
-            d.stage == Stage::Train
-                && matches!(d.step, Step::Wait { .. })
-                && d.description == next.description
-        })
+        && f.settled_state.as_deref() == Some("success")
+        && record
+            .decision
+            .as_ref()
+            .is_some_and(|d| d.stage == Stage::Train && matches!(d.step, Step::Wait { .. }))
 }
 
 /// Stops a pass that met GitHub's rate limit, failing it with that limit:

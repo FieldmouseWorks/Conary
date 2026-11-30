@@ -422,7 +422,9 @@ fn a_failed_read_leaves_a_pr_in_its_gating_candidate_and_it_still_lands() {
         ),
         (
             "scope Statuses",
-            |c, _| fail_nth(&c.hub, Call::Statuses, 5),
+            // #1 cleanup, #2 occupancy, #3 read(), #4 classify, #5 evidence::authorize,
+            // #6 execute::act status check, #7 scope::current.
+            |c, _| fail_nth(&c.hub, Call::Statuses, 7),
             |c| c.hub.heal(Call::Statuses),
             2,
         ),

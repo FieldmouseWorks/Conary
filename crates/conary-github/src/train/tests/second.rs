@@ -156,7 +156,7 @@ fn a_gate_that_ends_twice_with_no_verdict_is_never_red_and_can_be_dropped() {
         );
     }
     assert_eq!(hub.count(Call::FlowRerun), 1);
-    drop_candidate(&mut store, &hub, &hub, &repo(), id).unwrap();
+    drop_candidate(&mut store, &hub, &hub, &config(), &repo(), id).unwrap();
     assert_eq!(joined(&store), [3]);
 }
 

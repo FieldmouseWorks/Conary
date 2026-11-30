@@ -777,6 +777,30 @@ fn the_trains_status_is_its_own_context() {
 }
 
 #[test]
+fn a_422_status_cap_error_is_recognized_distinctly_from_other_422s() {
+    use crate::flow::Write;
+    let cap_body = r#"{"message":"Validation Failed","errors":[{"resource":"Status","code":"custom","message":"This SHA and context has reached the maximum number of statuses."}]}"#;
+    let other_422 = r#"{"message":"No commit found for SHA: deadbeef"}"#;
+    let answers: Vec<&'static str> = vec![
+        whole("422 Unprocessable Entity", cap_body).leak(),
+        whole("422 Unprocessable Entity", other_422).leak(),
+        whole("403 Forbidden", cap_body).leak(),
+    ];
+    let (base, _heads) = github(answers);
+    let api = Api::new(&base, Tokens::given("t"));
+
+    let cap = api.status("o/r", "h", false, "pending").unwrap_err();
+    assert!(cap.status_cap(), "{cap:?}");
+    assert!(!cap.unavailable);
+
+    let other = api.status("o/r", "h", false, "pending").unwrap_err();
+    assert!(!other.status_cap(), "{other:?}");
+
+    let forbidden = api.status("o/r", "h", false, "pending").unwrap_err();
+    assert!(!forbidden.status_cap(), "{forbidden:?}");
+}
+
+#[test]
 fn an_undo_makes_its_revert_opens_its_pr_and_finds_every_one_from_its_branch() {
     use crate::undo::Reverts;
     let answers: Vec<&'static str> = vec![

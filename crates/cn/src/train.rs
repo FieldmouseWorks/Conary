@@ -272,27 +272,35 @@ pub fn run(cli: &Cli, command: &TrainCommand) -> Result<()> {
                     json!({"pr": pr, "joined": false, "unproven": why}),
                     format!("{repo}#{pr}: not in the train yet: {why}"),
                 ),
-            })
-            .map_err(Into::into)
-        }
-        TrainCommand::Leave { pr, why, .. } => train::leave(store, &api, &api, repo, *pr, *why)
-            .map(|left| match left {
-                Leaving::Left | Leaving::NotIn => {
-                    let gone = left == Leaving::Left;
-                    let said = if gone { "left" } else { "wasn't in" };
-                    (
-                        json!({"pr": pr, "left": gone}),
-                        format!("{repo}#{pr}: {said} the train"),
-                    )
-                }
-                Leaving::Landing(landing) => (
-                    json!({"pr": pr, "left": false, "landing": landing}),
+                Joined::Capped => (
+                    json!({"pr": pr, "joined": false, "capped": head}),
                     format!(
-                        "{repo}#{pr}: still in the train: #{landing} is landing, and a step settles that first"
+                        "{repo}#{pr}: not in the train: {head} reached GitHub's 1,000-status cap for the train's status; push a new commit"
                     ),
                 ),
             })
-            .map_err(Into::into),
+            .map_err(Into::into)
+        }
+        TrainCommand::Leave { pr, why, .. } => {
+            train::leave(store, &api, &api, &config, repo, *pr, *why)
+                .map(|left| match left {
+                    Leaving::Left | Leaving::LeftCapped | Leaving::NotIn => {
+                        let gone = left.left();
+                        let said = if gone { "left" } else { "wasn't in" };
+                        (
+                            json!({"pr": pr, "left": gone}),
+                            format!("{repo}#{pr}: {said} the train"),
+                        )
+                    }
+                    Leaving::Landing(landing) => (
+                        json!({"pr": pr, "left": false, "landing": landing}),
+                        format!(
+                            "{repo}#{pr}: still in the train: #{landing} is landing, and a step settles that first"
+                        ),
+                    ),
+                })
+                .map_err(Into::into)
+        }
         TrainCommand::Step {
             size,
             require,
@@ -311,7 +319,7 @@ pub fn run(cli: &Cli, command: &TrainCommand) -> Result<()> {
                 .map_err(Into::into)
         }
         TrainCommand::Drop { candidate, .. } => {
-            train::drop_candidate(store, &api, &api, repo, *candidate)
+            train::drop_candidate(store, &api, &api, &config, repo, *candidate)
                 .map(|()| {
                     (
                         json!({"candidate": candidate.to_string(), "verdict": "dropped"}),
