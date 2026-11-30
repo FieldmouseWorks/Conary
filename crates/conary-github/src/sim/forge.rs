@@ -91,7 +91,7 @@ impl Source for Hub {
             {
                 p["merge_commit_sha"] = json!(sha);
             }
-            Ok(parse(&p))
+            Ok(parse(&w.shown(&p)))
         })
     }
 
@@ -111,7 +111,7 @@ impl Source for Hub {
                 Ok(all
                     .filter(|p| p["state"] == "closed")
                     .rev()
-                    .map(parse)
+                    .map(|p| parse(&w.shown(p)))
                     .collect())
             }),
         }
@@ -520,10 +520,11 @@ impl crate::flow::Read for Hub {
         branch: &str,
     ) -> Result<std::collections::BTreeMap<String, crate::api::User>, ApiError> {
         self.read(Asked::new(Call::Pushes, repo), &[repo, branch], |w| {
-            Ok(w.pushes
-                .get(&(RepoKey::new(repo), branch.into()))
-                .cloned()
-                .unwrap_or_default())
+            Ok((w.pushes.get(&(RepoKey::new(repo), branch.into())))
+                .into_iter()
+                .flatten()
+                .map(|(head, by)| (head.clone(), w.shown_user(by)))
+                .collect())
         })
     }
 
@@ -591,7 +592,7 @@ impl crate::flow::Read for Hub {
                             .ok_or_else(|| not_found(format!("flow #{number}")))?;
                         for thread in snapshot.threads.values_mut() {
                             for comment in &mut thread.comments {
-                                *comment = super::flow::read_back(comment);
+                                *comment = super::flow::read_back(w, comment);
                             }
                         }
                         if snapshot.default_branch.is_none() {

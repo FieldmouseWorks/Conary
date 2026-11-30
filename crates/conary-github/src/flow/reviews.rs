@@ -76,7 +76,7 @@ pub(crate) trait ReviewerAdapter<'a> {
         head: &str,
         records: &'b [GithubReview],
         comments: &'b [Comment],
-        authors: &dyn Fn(&str) -> bool,
+        authors: &crate::account::Accounts,
     ) -> Result<Said<'b>, ApiError>;
     fn severity(&self, body: &str) -> Severity;
 }
@@ -223,9 +223,9 @@ impl ReviewAdapter {
         head: &str,
         records: &'a [GithubReview],
         comments: &'a [Comment],
-        authors: impl Fn(&str) -> bool,
+        authors: &crate::account::Accounts,
     ) -> Result<Said<'a>, ApiError> {
-        self.with_adapter(|a| a.words(head, records, comments, &authors))
+        self.with_adapter(|a| a.words(head, records, comments, authors))
     }
 }
 
@@ -268,9 +268,7 @@ pub(super) fn read(
         unparsed,
     } = settings
         .review_adapter
-        .words(head, records, comments, |l| {
-            settings.review_authors.contains(l)
-        })?;
+        .words(head, records, comments, &settings.review_authors)?;
     reads.mark(super::Mark::Review, unparsed);
     let mut said = Reviewer {
         changed: since.changed(),
@@ -302,7 +300,7 @@ pub(super) fn changes_requested(records: &[GithubReview]) -> bool {
                 "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"
             )
         {
-            verdicts.insert(&who.login, state);
+            verdicts.insert(who.id, state);
         }
     }
     verdicts.values().any(|s| s.as_str() == "CHANGES_REQUESTED")

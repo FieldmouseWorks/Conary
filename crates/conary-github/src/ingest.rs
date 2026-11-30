@@ -15,6 +15,7 @@ use conary_core::op::{Actor, ActorKind, Authority, Body, CheckKind, Outcome, Rep
 use conary_core::store::StoreError;
 use conary_core::{ChangeId, CommitId, RevisionId, Store};
 
+use crate::account::Accounts;
 use crate::api::{
     ApiError, CheckRun, Comment, Commit, Event, PullRequest, Pulls, Review, Source,
     Status as CommitStatus,
@@ -26,15 +27,16 @@ use crate::undo::Marker as Undo;
 /// without them no merge could be told from a bypass.
 #[derive(Debug, Clone, Default)]
 pub struct Config {
-    /// The steward's logins, as REST spells them: its GitHub App's bot,
-    /// `SLUG[bot]`, which no user's login can be. The review markers it put
-    /// on the reviews it posted, before the reviewer posted its own, are
-    /// recorded as reviews, and only its own statuses are its word. Anyone
-    /// else's marker is text in a comment.
-    pub reviewers: Vec<String>,
-    /// The reviewer's logins: what they say of a head is recorded as a review,
-    /// never attested (burrow's `docs/CANON.md`). None records no reviewer's word.
-    pub review_authors: Vec<String>,
+    /// The steward's accounts: its GitHub App's bot, `SLUG[bot]`, by its id
+    /// ([`crate::account`]). The review markers it put on the reviews it
+    /// posted, before the reviewer posted its own, are recorded as reviews,
+    /// and only its own statuses are its word. Anyone else's marker is text
+    /// in a comment.
+    pub reviewers: Accounts,
+    /// The reviewer's accounts, by id: what they say of a head is recorded
+    /// as a review, never attested (burrow's `docs/CANON.md`). None records
+    /// no reviewer's word.
+    pub review_authors: Accounts,
     /// The reviewer protocol adapter used to parse `review_authors`'s posts
     /// and name their review check in the ledger.
     pub review_adapter: crate::flow::ReviewAdapter,
@@ -54,8 +56,9 @@ impl Config {
     }
 
     /// Whether `status` is the steward's word on whether its commit may land:
-    /// in one of its own contexts and posted by one of its logins. Anyone who
-    /// can push can post its context; only the steward's own logins say it.
+    /// in one of its own contexts and posted by one of its accounts. Anyone
+    /// who can push can post its context; only the steward's own accounts
+    /// say it, by id, whatever their logins are now.
     /// The train's status never is, listed or not: it says where the train
     /// is, not whether the steward settled the head, and its pending, newer
     /// than the success a PR joined on, would unsettle every PR in the train.
@@ -63,12 +66,12 @@ impl Config {
     pub(crate) fn settles(&self, status: &CommitStatus) -> bool {
         status.context != crate::train::CONTEXT
             && self.own_contexts.contains(&status.context)
-            && (status.creator.as_ref()).is_some_and(|u| self.reviewers.contains(&u.login))
+            && self.reviewers.has(status.creator.as_ref())
     }
 
     pub(crate) fn check(&self) -> Result<(), IngestError> {
         if self.reviewers.is_empty() {
-            return Err(IngestError::Config("no reviewer logins: the steward's"));
+            return Err(IngestError::Config("no reviewer accounts: the steward's"));
         }
         if !(self.own_contexts.iter()).any(|c| c != crate::train::CONTEXT) {
             return Err(IngestError::Config(
@@ -616,6 +619,7 @@ fn record_with_submission(
         .and_then(|s| s.creator.as_ref())
         .map(|u| Authority::Status {
             login: u.login.clone(),
+            id: Some(u.id),
         });
     if settled.is_none() {
         settled = submission::authority(
@@ -843,6 +847,7 @@ fn actor(pr: &PullRequest, body: &str) -> Actor {
     Actor {
         kind,
         login: pr.user.login.clone(),
+        id: Some(pr.user.id),
         session,
     }
 }

@@ -109,7 +109,7 @@ fn cancelled_timeout_is_red_and_annotations_are_read_lazily() {
             3,
             &conary_core::Policy::parse(b"{}").unwrap(),
             crate::sim::settings(),
-            &["owner".into()]
+            &[crate::sim::account("owner")].into()
         )
         .unwrap_err()
         .error
@@ -847,7 +847,7 @@ fn reader_rejects_a_retarget_or_redescription_between_endpoints() {
             3,
             &conary_core::Policy::parse(b"{}").unwrap(),
             crate::sim::settings(),
-            &["owner".into()],
+            &[crate::sim::account("owner")].into(),
         );
         assert!(result.unwrap_err().to_string().contains("moved"));
     }

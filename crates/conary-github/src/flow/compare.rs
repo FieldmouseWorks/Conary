@@ -3,7 +3,7 @@
 //! `review-settled` status. Read-only, for running the flow in the shadow
 //! of the steward it replaces before any repository switches over.
 
-use std::collections::BTreeSet;
+use crate::account::Accounts;
 
 use serde::Serialize;
 
@@ -71,7 +71,7 @@ pub struct Tally {
 pub fn beside<G: Source>(
     github: &G,
     reports: Vec<Report>,
-    authors: &BTreeSet<String>,
+    authors: &Accounts,
     labels: &StageLabels,
 ) -> (Vec<Beside>, Tally) {
     let mut tally = Tally::default();
@@ -144,7 +144,7 @@ fn said<G: Source>(
     github: &G,
     repo: &str,
     pr: u64,
-    authors: &BTreeSet<String>,
+    authors: &Accounts,
     labels: &StageLabels,
 ) -> Result<(Revision, Said), String> {
     let pull = github
@@ -159,13 +159,9 @@ fn said<G: Source>(
         .statuses(repo, &pull.head.sha)
         .map_err(|e| format!("reading the steward's status: {e}"))?;
     // GitHub lists a commit's statuses newest first.
-    let settled = statuses.into_iter().find(|s| {
-        s.context == SETTLED
-            && (authors.is_empty()
-                || s.creator
-                    .as_ref()
-                    .is_some_and(|c| authors.contains(&c.login)))
-    });
+    let settled = statuses
+        .into_iter()
+        .find(|s| s.context == SETTLED && (authors.is_empty() || authors.has(s.creator.as_ref())));
     Ok((
         Revision::from(&pull),
         Said {

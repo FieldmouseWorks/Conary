@@ -1,7 +1,7 @@
 //! Writing `review-settled` without repeating an unchanged state, and
 //! handling GitHub's permanent 422 cap of 1,000 statuses per commit/context.
 
-use std::collections::BTreeSet;
+use crate::account::Accounts;
 
 use super::persist::Result;
 use super::*;
@@ -69,7 +69,7 @@ pub(crate) fn record_cap<G: Write>(
     pr: u64,
     head: &str,
     context: &str,
-    authors: &BTreeSet<String>,
+    authors: &Accounts,
     data: &Data,
     record: &mut Record,
 ) -> Result<()> {
@@ -94,7 +94,7 @@ pub(crate) fn notify_capped<G: Write>(
     pr: u64,
     head: &str,
     context: &str,
-    authors: &BTreeSet<String>,
+    authors: &Accounts,
     data: &Data,
     record: &mut Record,
 ) -> Result<()> {
@@ -103,8 +103,7 @@ pub(crate) fn notify_capped<G: Write>(
     }
     let marker = cap_marker(head);
     let already = github.comments(repo, pr)?.iter().any(|c| {
-        c.user.as_ref().is_some_and(|u| authors.contains(&u.login))
-            && c.body.as_deref().is_some_and(|b| b.contains(&marker))
+        authors.has(c.user.as_ref()) && c.body.as_deref().is_some_and(|b| b.contains(&marker))
     });
     if !already {
         github.comment(repo, pr, &cap_comment(head, context))?;
@@ -129,7 +128,7 @@ pub(crate) fn write<G: Write>(
     head: &str,
     settled: bool,
     text: &str,
-    authors: &BTreeSet<String>,
+    authors: &Accounts,
     data: &Data,
     record: &mut Record,
 ) -> Result<Outcome> {
@@ -139,8 +138,7 @@ pub(crate) fn write<G: Write>(
     }
     let state = if settled { "success" } else { "pending" };
     let statuses = github.statuses(repo, head)?;
-    if crate::api::status_state_matches(&statuses, SETTLED, state, |login| authors.contains(login))
-    {
+    if crate::api::status_state_matches(&statuses, SETTLED, state, authors) {
         return Ok(Outcome::Skipped);
     }
     match github.status(repo, head, settled, text) {

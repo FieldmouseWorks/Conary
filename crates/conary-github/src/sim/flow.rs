@@ -52,7 +52,7 @@ impl World {
             v["committer"] = fixtures::user("TusanHomichi", "User");
             v["commit"]["verification"]["verified"] = json!(false);
         }
-        Ok(parse(&v))
+        Ok(parse(&self.shown(&v)))
     }
 }
 impl Hub {
@@ -275,6 +275,7 @@ impl Hub {
                 head.into(),
                 crate::api::User {
                     login: who.into(),
+                    id: crate::sim::id(who),
                     kind: kind.into(),
                 },
             );
@@ -303,7 +304,7 @@ impl Hub {
                     path: path.into(),
                     line: Some(line),
                     comments: vec![crate::flow::ThreadComment {
-                        author: Some(author.into()),
+                        author: Some(super::user(author)),
                         body: body.into(),
                     }],
                 },
@@ -324,7 +325,7 @@ impl Hub {
             s.threads.entry(id.into()).or_default().comments = comments
                 .iter()
                 .map(|(author, body)| crate::flow::ThreadComment {
-                    author: Some((*author).into()),
+                    author: Some(super::user(author)),
                     body: (*body).into(),
                 })
                 .collect();
@@ -414,20 +415,22 @@ impl Hub {
             .entry(pr)
             .or_default()
             .push(
-                serde_json::json!({"user":{"login":who,"type":"User"},"state":"CHANGES_REQUESTED"}),
+                serde_json::json!({"user":fixtures::user(who,"User"),"state":"CHANGES_REQUESTED"}),
             );
     }
 }
 
-/// `comment`, whose author the world keeps by REST's login, as a snapshot
-/// reads it: answered in GraphQL's form (an App by its slug alone, typed a
-/// `Bot`) and read by the API's own reader.
-pub(super) fn read_back(comment: &crate::flow::ThreadComment) -> crate::flow::ThreadComment {
-    let author = comment.author.as_deref().map(|login| {
-        let (kind, login) = login
-            .strip_suffix("[bot]")
-            .map_or(("User", login), |slug| ("Bot", slug));
-        json!({"__typename": kind, "login": login})
+/// `comment`, whose author the world keeps as REST shows it, as a snapshot
+/// reads it now: answered in GraphQL's form (an App by its slug alone, typed
+/// a `Bot`, its id its `databaseId`) and read by the API's own reader.
+pub(super) fn read_back(
+    w: &World,
+    comment: &crate::flow::ThreadComment,
+) -> crate::flow::ThreadComment {
+    let author = comment.author.as_ref().map(|u| {
+        let u = w.shown_user(u);
+        let login = u.login.strip_suffix("[bot]").unwrap_or(&u.login);
+        json!({"__typename": u.kind, "login": login, "databaseId": u.id})
     });
     let node: crate::api::ThreadNode = parse(&json!({
         "author": author,

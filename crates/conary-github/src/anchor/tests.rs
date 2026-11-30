@@ -95,6 +95,7 @@ fn observe(store: &mut Store, pr: u64) {
             author: Actor {
                 kind: ActorKind::Person,
                 login: "TusanHomichi".into(),
+                id: None,
                 session: None,
             },
         })

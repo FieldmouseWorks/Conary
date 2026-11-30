@@ -193,7 +193,7 @@ fn another_accounts_status_never_counts_as_the_flows_own() {
             "context": SETTLED,
             "state": "pending",
             "description": "spoofed pending",
-            "creator": {"login": "outsider", "type": "User"}
+            "creator": {"login": "outsider", "id": crate::sim::id("outsider"), "type": "User"}
         }),
     );
     let now = jobs::now();
@@ -212,7 +212,7 @@ fn another_accounts_status_never_counts_as_the_flows_own() {
             "context": SETTLED,
             "state": "success",
             "description": "spoofed success",
-            "creator": {"login": "outsider", "type": "User"}
+            "creator": {"login": "outsider", "id": crate::sim::id("outsider"), "type": "User"}
         }),
     );
     c.pass(now + 1, false);
@@ -230,7 +230,7 @@ fn another_accounts_status_never_counts_as_the_flows_own() {
             "context": CONTEXT,
             "state": "pending",
             "description": "outsider train pending",
-            "creator": {"login": "outsider", "type": "User"}
+            "creator": {"login": "outsider", "id": crate::sim::id("outsider"), "type": "User"}
         }),
     );
     seated_and_gating(&tc);
@@ -246,7 +246,7 @@ fn another_accounts_status_never_counts_as_the_flows_own() {
             "context": SETTLED,
             "state": "success",
             "description": "outsider success",
-            "creator": {"login": "outsider", "type": "User"}
+            "creator": {"login": "outsider", "id": crate::sim::id("outsider"), "type": "User"}
         }),
     );
     tc.pass(now + 2, false);
@@ -376,7 +376,7 @@ fn status_cap_422_on_grant_blocks_landing_without_retrying() {
             "context": SETTLED,
             "state": "pending",
             "description": "waiting",
-            "creator": {"login": STEWARD, "type": "Bot"}
+            "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "Bot"}
         }),
     );
     c.hub
@@ -442,7 +442,7 @@ fn seated_pr_leaves_train_cleanly_when_train_status_is_422_capped() {
             "context": CONTEXT,
             "state": "pending",
             "description": "outsider train status",
-            "creator": {"login": "outsider", "type": "User"}
+            "creator": {"login": "outsider", "id": crate::sim::id("outsider"), "type": "User"}
         }),
     );
     let marks_before = train_mark_writes(&c, &head(3));
@@ -573,7 +573,7 @@ fn seated_pr_whose_revoke_is_422_capped_leaves_and_never_lands() {
             "context": SETTLED,
             "state": "success",
             "description": "outsider settled status",
-            "creator": {"login": "outsider", "type": "User"}
+            "creator": {"login": "outsider", "id": crate::sim::id("outsider"), "type": "User"}
         }),
     );
     c.hub
@@ -873,7 +873,7 @@ fn unseated_pr_whose_revoke_is_422_capped_waits_for_cap() {
             "context": SETTLED,
             "state": "success",
             "description": "prior settled grant",
-            "creator": {"login": STEWARD, "type": "Bot"}
+            "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "Bot"}
         }),
     );
     c.hub

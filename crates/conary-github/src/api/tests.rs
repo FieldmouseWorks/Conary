@@ -44,7 +44,7 @@ fn github(answers: Vec<&'static str>) -> (String, mpsc::Receiver<String>) {
     (base, rx)
 }
 
-const PULL: &str = r#"{"number":7,"state":"open","title":"t","body":null,"user":{"login":"a","type":"User"},"merged":false,"merged_at":null,"merge_commit_sha":null,"base":{"sha":"b","ref":"main","repo":null},"head":{"sha":"h","ref":"x","repo":null}}"#;
+const PULL: &str = r#"{"number":7,"state":"open","title":"t","body":null,"user":{"login":"a","id":1,"type":"User"},"merged":false,"merged_at":null,"merge_commit_sha":null,"base":{"sha":"b","ref":"main","repo":null},"head":{"sha":"h","ref":"x","repo":null}}"#;
 
 fn ok(etag: &str) -> &'static str {
     format!(

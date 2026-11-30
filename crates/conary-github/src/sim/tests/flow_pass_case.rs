@@ -90,7 +90,7 @@ impl Case {
         let hub = Hub::new(REPO, TRUNK);
         hub.pr(REPO, 3, &head(3));
         hub.edit_pull(REPO, 3, |p| {
-            p["user"]["login"] = json!("owner");
+            crate::sim::as_account(&mut p["user"], "owner");
             p["created_at"] = json!("2099-01-01T00:00:00Z");
         });
         hub.ci(&head(3), &[("check", "success")]);
@@ -115,11 +115,14 @@ impl Case {
             },
         );
         let mut config = flow::Config {
-            trusted_authors: vec!["owner".into()],
+            trusted_authors: [crate::sim::account("owner")].into(),
             settings: crate::sim::settings(),
             ..Default::default()
         };
-        config.settings.people.insert("maintainer".into());
+        config
+            .settings
+            .people
+            .insert(crate::sim::account("maintainer"));
         config.settings.settle_delay = 0;
         config.settings.handoff_after = 0;
         config.plugins.fix = Some(example());
@@ -131,7 +134,10 @@ impl Case {
             producers: None,
         });
         config.settings.judge_key = Some(SealKey::from_hex(&"a".repeat(64)).unwrap());
-        config.settings.verdict_authors.insert("producer".into());
+        config
+            .settings
+            .verdict_authors
+            .insert(crate::sim::account("producer"));
         let ledger = tempfile::tempdir().unwrap();
         let store = conary_core::Store::open(
             conary_core::log::Lock::take(ledger.path()).unwrap(),
@@ -458,7 +464,7 @@ impl Case {
     pub(super) fn renovate() -> Self {
         let mut c = Self::new();
         c.config.settings.renovate_email = Some("bot@renovateapp.com".into());
-        c.config.settings.renovate_login = Some("renovate[bot]".into());
+        c.config.settings.renovate_login = Some(crate::sim::account("renovate[bot]"));
         c.hub.edit_pull(REPO, 3, |p| {
             p["head"]["ref"] = json!("renovate/foo");
             p["title"] = json!("Update foo from 1.4 to 1.5");

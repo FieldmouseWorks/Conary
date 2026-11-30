@@ -54,7 +54,7 @@ fn an_owner_request_joins_across_base_merge_heads() {
     assert_eq!(open.as_array().map(Vec::len), Some(1), "{open}");
     // Joining never widens an approval: one on the first head approves
     // no other.
-    c.settings.people.insert("maintainer".into());
+    c.settings.people.insert(crate::sim::account("maintainer"));
     c.hub.person_review(
         REMI,
         3,
@@ -179,15 +179,14 @@ fn a_label_the_flows_account_put_on_lists_nothing_of_its_own() {
 
 #[test]
 fn the_flows_account_is_told_whatever_its_case() {
-    // GitHub's logins are case-insensitive, and so is `flow_authors`.
+    // GitHub's logins are case-insensitive, and `flow_authors` matches the
+    // account by its id, whatever its login is spelled as.
     let c = Case::new();
     let own = c.view(4000);
-    c.hub.label_as(
-        REMI,
-        3,
-        &["needs-peter"],
-        (&crate::sim::STEWARD.to_uppercase(), "Bot"),
-    );
+    c.hub
+        .rename(crate::sim::STEWARD, &crate::sim::STEWARD.to_uppercase());
+    c.hub
+        .label_as(REMI, 3, &["needs-peter"], (crate::sim::STEWARD, "Bot"));
     assert_eq!(c.view(4000).step, own.step);
 }
 
@@ -200,7 +199,7 @@ fn a_label_a_job_put_on_holds_and_lists_the_owner() {
     // holds the PR as a person's label does, listed with the label's door,
     // however clean its review and CI.
     let mut c = Case::new();
-    c.settings.job_login = Some(JOB.into());
+    c.settings.job_login = Some(crate::sim::account(JOB));
     assert_eq!(c.view(4000).step, Step::Merge);
     c.hub.label_as(REMI, 3, &["needs-peter"], (JOB, "Bot"));
     let n = c.pass(4001);
@@ -317,7 +316,6 @@ mod pass {
     use crate::api::Source;
     use crate::flow::*;
     use crate::sim::Call;
-    use serde_json::json;
 
     fn decided(reports: &[Report]) -> &Next {
         reports
@@ -411,8 +409,9 @@ mod pass {
     #[test]
     fn an_outside_contribution_is_listed_once_across_heads() {
         let c = Case::new();
-        c.hub
-            .edit_pull(REPO, 3, |p| p["user"]["login"] = json!("outsider"));
+        c.hub.edit_pull(REPO, 3, |p| {
+            crate::sim::as_account(&mut p["user"], "outsider")
+        });
         let now = jobs::now();
         let first = decided(&c.pass(now, false)).clone();
         assert_eq!(first.step, Step::ListOwner(Door::Outside));

@@ -244,8 +244,8 @@ fn train_settings() -> crate::train::Settings {
 /// The steward who settled PR #8.
 fn steward() -> crate::ingest::Config {
     crate::ingest::Config {
-        reviewers: vec![crate::sim::STEWARD.into()],
-        review_authors: vec![],
+        reviewers: [crate::sim::account(crate::sim::STEWARD)].into(),
+        review_authors: Default::default(),
         review_adapter: Default::default(),
         own_contexts: vec!["review-settled".into()],
     }

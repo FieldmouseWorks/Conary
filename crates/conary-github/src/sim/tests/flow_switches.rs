@@ -18,7 +18,7 @@ fn two() -> Case {
     let c = Case::new();
     c.hub.pr(REPO, 5, &head(5));
     c.hub.edit_pull(REPO, 5, |p| {
-        p["user"]["login"] = json!("owner");
+        crate::sim::as_account(&mut p["user"], "owner");
         p["created_at"] = json!("2099-01-01T00:00:00Z");
     });
     let mut snapshot = c.hub.snapshot(REPO, 3).unwrap();
@@ -275,7 +275,10 @@ fn landing_switches_hold_the_step_they_keep_off() {
         pass(&config, &f, Stage::Merge, Step::Merge),
         ["train_off", "no_people", "no_evidence"]
     );
-    config.settings.people.insert("maintainer".into());
+    config
+        .settings
+        .people
+        .insert(crate::sim::account("maintainer"));
     config.evidence = c.config.evidence.clone().or(Some(Evidence {
         signer: crate::attest::testing::SIGNER.into(),
         fresh: None,
@@ -348,8 +351,9 @@ fn a_hold_stops_its_work_when_its_read_fails() {
 fn status_exports_each_prs_overdue_wait_and_owner_listing() {
     let c = two();
     // PR 5 is an outside contribution: the owner is listed for it.
-    c.hub
-        .edit_pull(REPO, 5, |p| p["user"]["login"] = json!("stranger"));
+    c.hub.edit_pull(REPO, 5, |p| {
+        crate::sim::as_account(&mut p["user"], "stranger")
+    });
     let start = jobs::now();
     c.pass(start, false);
     let due = start + c.config.settings.stall_after.at(Level::Medium);

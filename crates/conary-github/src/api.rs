@@ -13,9 +13,12 @@ use conary_core::policy::{Paths, Touched, raises};
 use crate::etags::Etags;
 use crate::tokens::Tokens;
 
-#[derive(Debug, Clone, Deserialize)]
+/// An account as GitHub names one: its login, a label a rename changes, and
+/// its numeric id, which says whose it is ([`crate::account`]).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct User {
     pub login: String,
+    pub id: u64,
     #[serde(rename = "type")]
     pub kind: String,
 }
@@ -170,12 +173,12 @@ pub struct Status {
 pub(crate) fn own_status_state(
     statuses: &[Status],
     context: &str,
-    mut authors: impl FnMut(&str) -> bool,
+    authors: &crate::account::Accounts,
 ) -> Option<String> {
     statuses
         .iter()
         .find(|s| s.context == context)
-        .filter(|s| s.creator.as_ref().is_some_and(|u| authors(&u.login)))
+        .filter(|s| authors.has(s.creator.as_ref()))
         .map(|s| s.state.clone())
 }
 
@@ -189,7 +192,7 @@ pub(crate) fn status_state_matches(
     statuses: &[Status],
     context: &str,
     state: &str,
-    authors: impl FnMut(&str) -> bool,
+    authors: &crate::account::Accounts,
 ) -> bool {
     own_status_state(statuses, context, authors).as_deref() == Some(state)
 }

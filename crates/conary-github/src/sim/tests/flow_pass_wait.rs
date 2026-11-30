@@ -67,7 +67,7 @@ impl Change {
             Self::Withdrawn => hub.post_status(
                 &head,
                 json!({"context":SETTLED, "state":"pending", "created_at":hub.now(),
-                    "description":"withdrawn", "creator":{"login":crate::sim::STEWARD,"type":"Bot"}}),
+                    "description":"withdrawn", "creator":{"login":crate::sim::STEWARD, "id": crate::sim::id(crate::sim::STEWARD),"type":"Bot"}}),
             ),
             Self::Unreadable => hub.fail(Call::FlowSnapshot),
         }

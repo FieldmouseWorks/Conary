@@ -25,7 +25,9 @@ fn thread(id: &str, t: &ReviewThread, adapter: &ReviewAdapter) -> Result<Problem
         .map(|c| {
             format!(
                 "{}: {}",
-                c.author.as_deref().unwrap_or("(deleted account)"),
+                c.author
+                    .as_ref()
+                    .map_or("(deleted account)", |a| a.login.as_str()),
                 c.body.trim_end()
             )
         })
@@ -114,7 +116,7 @@ mod tests {
             comments: comments
                 .iter()
                 .map(|(a, b)| ThreadComment {
-                    author: Some((*a).into()),
+                    author: Some(crate::sim::user(a)),
                     body: (*b).into(),
                 })
                 .collect(),

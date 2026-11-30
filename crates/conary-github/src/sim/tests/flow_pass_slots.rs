@@ -23,7 +23,7 @@ pub(super) fn two(slots: u32) -> Case {
 pub(super) fn another(c: &Case, n: u64) {
     c.hub.pr(REPO, n, &head(n));
     c.hub.edit_pull(REPO, n, |p| {
-        p["user"]["login"] = json!("owner");
+        crate::sim::as_account(&mut p["user"], "owner");
         p["created_at"] = json!("2099-01-01T00:00:00Z");
     });
     let mut snapshot = c.hub.snapshot(REPO, 3).unwrap();

@@ -263,11 +263,10 @@ pub(super) fn read(
     // issuance that breaks its version's format: a tombstone.
     let mut judges = BTreeMap::<u64, BTreeSet<Option<String>>>::new();
     let mut majors = BTreeMap::<u64, BTreeSet<String>>::new();
-    for c in comments.iter().filter(|c| {
-        c.user
-            .as_ref()
-            .is_some_and(|u| settings.verdict_authors.contains(&u.login))
-    }) {
+    for c in comments
+        .iter()
+        .filter(|c| settings.verdict_authors.has(c.user.as_ref()))
+    {
         let body = c.body.as_deref().unwrap_or("");
         for m in pat.captures_iter(body) {
             let name = &m[1];

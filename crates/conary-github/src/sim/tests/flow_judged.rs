@@ -14,7 +14,7 @@ fn answer(c: &Case, fix: &str) {
             .unwrap()
             .comments
             .push(ThreadComment {
-                author: Some(STEWARD.into()),
+                author: Some(crate::sim::user(STEWARD)),
                 body: format!("not a bug: the caller checks it ({fix})"),
             });
     });

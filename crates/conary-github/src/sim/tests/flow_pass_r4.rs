@@ -144,7 +144,10 @@ fn r2_passing_judgment_joins_train_without_owner_approval() {
 fn self_authored_owner_decision_joins_train_via_commented_review() {
     let mut c = owner_case(true);
     let author = c.hub.pull(REPO, 3).unwrap().user.login;
-    c.config.settings.people.insert(author.clone());
+    c.config
+        .settings
+        .people
+        .insert(crate::sim::account(&author));
     let revision = Revision::from(&c.hub.pull(REPO, 3).unwrap());
     let marker = owner_approval(&REPO.parse().unwrap(), 3, &revision);
     c.hub
@@ -601,7 +604,7 @@ fn r2_approval_requires_a_covering_pass_and_scope_catches_late_judge_asked() {
     let mut c = Case::new();
     let key = SealKey::from_hex(&"a".repeat(64)).unwrap();
     c.config.settings.judge_key = Some(key.clone());
-    c.config.settings.verdict_authors = ["owner".into()].into();
+    c.config.settings.verdict_authors = [crate::sim::account("owner")].into();
     c.clean_review();
 
     let mut f = read(
@@ -704,7 +707,7 @@ fn r2_approval_requires_a_covering_pass_and_scope_catches_late_judge_asked() {
     f.review_bodies.insert(
         99,
         ThreadComment {
-            author: Some("alice".into()),
+            author: Some(crate::sim::user("alice")),
             body: "Check this edge case.".into(),
         },
     );

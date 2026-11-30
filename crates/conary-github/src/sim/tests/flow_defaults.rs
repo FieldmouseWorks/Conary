@@ -145,10 +145,10 @@ fn no_review_author_asks_for_no_review() {
 fn the_train_status_counts_from_the_configured_steward_alone() {
     for author in [STEWARD, "other-steward[bot]"] {
         let mut c = Case::new();
-        c.settings.flow_authors = ["other-steward[bot]".into()].into();
+        c.settings.flow_authors = [crate::sim::account("other-steward[bot]")].into();
         c.hub.put_statuses(
             &c.scope().head,
-            json!([{"context":"conary/train","state":"failure","creator":{"login":author,"type":"Bot"}}]),
+            json!([{"context":"conary/train","state":"failure","creator":{"login":author, "id": crate::sim::id(author),"type":"Bot"}}]),
         );
         let counted = c
             .facts()

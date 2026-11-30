@@ -53,28 +53,30 @@ pub(crate) fn from_reviews(
     pr: u64,
     revision: &Revision,
     records: &[crate::api::Review],
-    people: &std::collections::BTreeSet<String>,
-    opened_by: &str,
+    people: &crate::account::Accounts,
+    opened_by: &crate::api::User,
 ) -> bool {
+    // Each person's latest review, by their account's id: a rename between
+    // two reviews leaves them one person.
     let mut latest = BTreeMap::new();
     for review in records {
         let Some(user) = &review.user else {
             continue;
         };
-        if user.kind != "User" || !people.contains(&user.login) {
+        if user.kind != "User" || !people.holds(user) {
             continue;
         }
         let Some(id) = review.id else {
             continue;
         };
-        if latest.get(&user.login).is_none_or(|(old, _)| *old < id) {
-            latest.insert(user.login.clone(), (id, review));
+        if latest.get(&user.id).is_none_or(|(old, _)| *old < id) {
+            latest.insert(user.id, (id, review));
         }
     }
     let marker = owner_approval(repo, pr, revision);
-    latest.iter().any(|(login, (_, r))| {
+    latest.iter().any(|(account, (_, r))| {
         let state_ok = r.state.as_deref() == Some("APPROVED")
-            || (login == opened_by && r.state.as_deref() == Some("COMMENTED"));
+            || (*account == opened_by.id && r.state.as_deref() == Some("COMMENTED"));
         state_ok
             && r.commit_id.as_deref() == Some(&revision.head)
             && r.body
@@ -254,11 +256,7 @@ pub(crate) fn labeller<S: crate::api::Source + ?Sized>(source: &S, f: &mut Facts
         })
         .and_then(|e| e.actor);
     f.labelled_by = actor.map(|a| {
-        if f.settings
-            .flow_authors
-            .iter()
-            .any(|s| a.login.eq_ignore_ascii_case(s))
-        {
+        if f.settings.flow_authors.holds(&a) {
             Labeller::Flow
         } else {
             Labeller::Other

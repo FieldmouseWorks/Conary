@@ -38,6 +38,7 @@ impl Book {
             author: Actor {
                 kind: ActorKind::Agent,
                 login: "TusanHomichi".into(),
+                id: None,
                 session: None,
             },
         })

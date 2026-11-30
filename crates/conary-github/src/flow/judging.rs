@@ -39,20 +39,37 @@ pub fn judging_context(
     #[derive(serde::Serialize)]
     struct Thread<'a> {
         id: &'a str,
-        comments: &'a [ThreadComment],
+        comments: Vec<Comment<'a>>,
+    }
+    // A comment's author as its login: the digest is of the discussion a
+    // judge reads, and its bytes stay what they were before accounts had ids.
+    #[derive(serde::Serialize)]
+    struct Comment<'a> {
+        author: Option<&'a str>,
+        body: &'a str,
+    }
+    fn login(c: &ThreadComment) -> Option<&str> {
+        c.author.as_ref().map(|a| a.login.as_str())
     }
     let threads = threads
         .iter()
         .map(|(id, t)| Thread {
             id,
-            comments: &t.comments,
+            comments: t
+                .comments
+                .iter()
+                .map(|c| Comment {
+                    author: login(c),
+                    body: &c.body,
+                })
+                .collect(),
         })
         .collect();
     let reviews = reviews
         .iter()
         .map(|(id, r)| Body {
             id: *id,
-            author: r.author.as_deref(),
+            author: login(r),
             body: &r.body,
         })
         .collect();
@@ -95,7 +112,7 @@ pub fn review_bodies(records: &[crate::api::Review]) -> BTreeMap<u64, ThreadComm
             Some((
                 r.id?,
                 ThreadComment {
-                    author: r.user.as_ref().map(|u| u.login.clone()),
+                    author: r.user.clone(),
                     body: r.body.clone()?,
                 },
             ))
@@ -225,7 +242,7 @@ mod tests {
                 engine: "e".into(),
                 session: None,
             },
-            reviewers: vec![],
+            reviewers: Default::default(),
             why: asked,
             context: "a".repeat(64),
         };
@@ -277,7 +294,7 @@ mod tests {
                 line: Some(3),
                 comments: vec![
                     ThreadComment {
-                        author: Some("someone".into()),
+                        author: Some(crate::sim::user("someone")),
                         body: "b".into(),
                     },
                     ThreadComment {
@@ -290,7 +307,7 @@ mod tests {
         let reviews = BTreeMap::from([(
             7,
             ThreadComment {
-                author: Some("reviewer".into()),
+                author: Some(crate::sim::user("reviewer")),
                 body: "a finding".into(),
             },
         )]);
@@ -316,6 +333,7 @@ mod tests {
             state: Some(state.into()),
             user: Some(crate::api::User {
                 login: "someone".into(),
+                id: crate::sim::id("someone"),
                 kind: "User".into(),
             }),
             body: Some(body.into()),
@@ -332,7 +350,10 @@ mod tests {
             review(6, "COMMENTED", "  \n"),
         ]);
         assert_eq!(kept.keys().copied().collect::<Vec<_>>(), [1, 2, 3]);
-        assert_eq!(kept[&1].author.as_deref(), Some("someone"));
+        assert_eq!(
+            kept[&1].author.as_ref().map(|a| a.login.as_str()),
+            Some("someone")
+        );
         assert_eq!(kept[&1].body, "a finding");
     }
 
@@ -350,6 +371,7 @@ mod tests {
             state: Some("COMMENTED".into()),
             user: Some(crate::api::User {
                 login: "owner".into(),
+                id: crate::sim::id("owner"),
                 kind: kind.into(),
             }),
             body: Some(body),
@@ -409,7 +431,7 @@ mod tests {
     #[test]
     fn a_thread_counts_by_its_comments_never_by_whether_it_is_resolved() {
         let comment = |body: &str| ThreadComment {
-            author: Some("someone".into()),
+            author: Some(crate::sim::user("someone")),
             body: body.into(),
         };
         let threads = |resolved, comments: Vec<ThreadComment>| {
@@ -435,7 +457,7 @@ mod tests {
             threads(
                 false,
                 vec![ThreadComment {
-                    author: Some("another".into()),
+                    author: Some(crate::sim::user("another")),
                     body: "a finding".into(),
                 }],
             ),

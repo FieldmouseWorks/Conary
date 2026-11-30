@@ -90,7 +90,7 @@ pub fn read(
     pr: u64,
     policy: &Policy,
     settings: Settings,
-    trusted_authors: &[String],
+    trusted_authors: &crate::account::Accounts,
 ) -> Result<Facts, ReadError> {
     let reads = &mut Reads::default();
     match gather(source, repo, pr, policy, settings, trusted_authors, reads) {
@@ -113,7 +113,7 @@ fn gather(
     pr: u64,
     policy: &Policy,
     settings: Settings,
-    trusted_authors: &[String],
+    trusted_authors: &crate::account::Accounts,
     reads: &mut Reads,
 ) -> Result<Facts, ReadError> {
     let repository = repo.to_string();
@@ -159,8 +159,8 @@ fn gather(
             .map_or_else(String::new, |r| r.default_branch.clone()),
         open: pull.state == "open",
         draft: extra.draft,
-        opened_by: pull.user.login.clone(),
-        trusted: trusted_authors.contains(&pull.user.login),
+        opened_by: pull.user.clone(),
+        trusted: trusted_authors.holds(&pull.user),
         // Until the head's pusher is read, the PR's opener says.
         head_by_app: super::review::by_app(&pull.user, None),
         complete: extra.complete,

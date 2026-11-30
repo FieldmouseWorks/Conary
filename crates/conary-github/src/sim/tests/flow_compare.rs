@@ -1,15 +1,15 @@
 //! A dry pass beside the steward's labels and status, for shadowing it.
 use super::flow_pass_case::{Case, REPO};
 use super::head;
+use crate::account::Accounts;
 use crate::flow::{self, *};
 use crate::sim::Call;
 use serde_json::json;
-use std::collections::BTreeSet;
 
 const STEWARD: &str = "steward[bot]";
 
-fn authors() -> BTreeSet<String> {
-    [STEWARD.to_string()].into()
+fn authors() -> Accounts {
+    [crate::sim::account(STEWARD)].into()
 }
 
 fn steward_says(c: &Case, stage: Stage, state: &str, by: &str) {
@@ -18,7 +18,7 @@ fn steward_says(c: &Case, stage: Stage, state: &str, by: &str) {
     c.hub.post_status(
         &head(3),
         json!({"context": SETTLED, "state": state, "description": "the steward's word",
-               "creator": {"login": by, "type": "Bot"}}),
+               "creator": {"login": by, "id": crate::sim::id(by), "type": "Bot"}}),
     );
 }
 
@@ -84,7 +84,7 @@ fn compare_counts_only_the_stewards_own_status() {
     let (lines, _) = beside(
         &c.hub,
         dry(&c),
-        &BTreeSet::new(),
+        &Accounts::default(),
         &c.config.settings.stage_labels,
     );
     assert_eq!(
@@ -144,8 +144,9 @@ fn compare_maps_every_label_back_to_its_stage() {
 fn compare_reads_configured_stage_labels() {
     let mut c = Case::new();
     c.config.settings.stage_labels.owner = "waiting: Alice".into();
-    c.hub
-        .edit_pull(REPO, 3, |p| p["user"]["login"] = json!("outsider"));
+    c.hub.edit_pull(REPO, 3, |p| {
+        crate::sim::as_account(&mut p["user"], "outsider")
+    });
     let reports = dry(&c);
     assert_eq!(reports[0].next.as_ref().unwrap().stage, Stage::Owner);
 

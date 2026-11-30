@@ -344,9 +344,9 @@ pub struct ReviewThread {
 
 /// One comment on a review thread, or a review's body: who wrote it (`None`
 /// for a deleted account) and what it says now, edits included.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadComment {
-    pub author: Option<String>,
+    pub author: Option<crate::api::User>,
     pub body: String,
 }
 
@@ -364,8 +364,8 @@ pub struct Facts {
     pub base_tip: Option<String>,
     pub open: bool,
     pub draft: bool,
-    /// Login of the GitHub account that opened the PR.
-    pub opened_by: String,
+    /// The GitHub account that opened the PR.
+    pub opened_by: crate::api::User,
     pub trusted: bool,
     /// Its head was put there by an App ([`super::review::by_app`]): the
     /// review connector reviews no such head unasked, so the flow asks at

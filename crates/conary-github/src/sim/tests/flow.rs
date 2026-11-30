@@ -11,7 +11,7 @@ use serde_json::json;
 pub(super) fn setup() -> (Hub, Facts, Memory) {
     let hub = hub();
     hub.pr(REMI, 3, &head(3));
-    hub.edit_pull(REMI, 3, |p| p["user"]["login"] = json!("owner"));
+    hub.edit_pull(REMI, 3, |p| crate::sim::as_account(&mut p["user"], "owner"));
     hub.ci(&head(3), &[("check", "success")]);
     hub.flow_snapshot(
         REMI,
@@ -41,7 +41,7 @@ pub(super) fn setup() -> (Hub, Facts, Memory) {
         &conary_core::Policy::parse(br#"{"r2":["^secrets/","CODEOWNERS"],"docs":["^docs/"]}"#)
             .unwrap(),
         crate::sim::settings(),
-        &["owner".into()],
+        &[crate::sim::account("owner")].into(),
     )
     .unwrap();
     let m = Memory {
@@ -60,8 +60,9 @@ fn draft_precedes_outside_and_incomplete() {
         s.draft = true;
         s.complete = false;
     });
-    c.hub
-        .edit_pull(REMI, 3, |p| p["user"]["login"] = json!("outside"));
+    c.hub.edit_pull(REMI, 3, |p| {
+        crate::sim::as_account(&mut p["user"], "outside")
+    });
     let n = c.view(4000);
     assert_eq!(n.stage, Stage::None);
     assert_eq!(n.overdue_at, None);
@@ -79,8 +80,9 @@ fn outside_is_the_owners_and_unreadable_is_the_flows() {
     assert_eq!((n.stage, n.step), (Stage::None, Step::Wait { until: None }));
     assert!(n.overdue_at.is_some());
     c.hub.edit_flow(REMI, 3, |s| s.complete = true);
-    c.hub
-        .edit_pull(REMI, 3, |p| p["user"]["login"] = json!("outside"));
+    c.hub.edit_pull(REMI, 3, |p| {
+        crate::sim::as_account(&mut p["user"], "outside")
+    });
     assert_eq!(c.view(4000).step, Step::ListOwner(Door::Outside));
 }
 
@@ -126,7 +128,7 @@ fn current_changes_requested_prevents_merge() {
     c.hub.put_reviews(
         REMI,
         3,
-        json!([{"user":{"login":"human","type":"User"},"state":"CHANGES_REQUESTED"}]),
+        json!([{"user":{"login":"human", "id": crate::sim::id("human"),"type":"User"},"state":"CHANGES_REQUESTED"}]),
     );
     assert_eq!(c.view(4000).step, Step::HandFix(Kind::Findings));
 }
@@ -182,8 +184,8 @@ fn self_authored_pr_accepts_commented_review_with_scoped_marker_only() {
     // PR's author, a COMMENTED review on the exact head carrying the exact
     // owner_approval marker counts (and a later review supersedes it).
     let mut c = Case::new();
-    c.settings.people.insert("owner".into());
-    c.settings.people.insert("maintainer".into());
+    c.settings.people.insert(crate::sim::account("owner"));
+    c.settings.people.insert(crate::sim::account("maintainer"));
     c.secret();
     c.judge("owner");
     let scope = c.scope();
@@ -205,7 +207,10 @@ fn self_authored_pr_accepts_commented_review_with_scoped_marker_only() {
     // Author COMMENTED review on a mismatched commit_id does not approve and
     // stays in discussion context (never excluded as a valid marker).
     let mut wrong_head = Case::new();
-    wrong_head.settings.people.insert("owner".into());
+    wrong_head
+        .settings
+        .people
+        .insert(crate::sim::account("owner"));
     wrong_head.secret();
     wrong_head.judge("owner");
     let wrong_scope = wrong_head.scope();
@@ -567,7 +572,7 @@ fn dependency_held_and_release_age() {
     // The sweep names no door, so its hold is no listing.
     assert_eq!(c.view(4000).step, Step::Wait { until: None });
     c.settings.major_key = None;
-    c.settings.renovate_login = Some("renovate[bot]".into());
+    c.settings.renovate_login = Some(crate::sim::account("renovate[bot]"));
     c.hub.put_checks(&head(3), json!([]));
     c.hub.post_status(
         &head(3),
@@ -608,7 +613,7 @@ fn reader_refuses_a_push_between_endpoints() {
         3,
         &conary_core::Policy::parse(b"{}").unwrap(),
         crate::sim::settings(),
-        &["owner".into()],
+        &[crate::sim::account("owner")].into(),
     );
     assert!(result.unwrap_err().to_string().contains("moved"));
 }
@@ -624,7 +629,7 @@ fn reader_failure_is_not_a_clean_snapshot() {
             3,
             &conary_core::Policy::parse(b"{}").unwrap(),
             crate::sim::settings(),
-            &["owner".into()]
+            &[crate::sim::account("owner")].into()
         )
         .is_err()
     );
@@ -641,7 +646,7 @@ fn reader_uses_latest_run_and_ignores_own_status() {
         3,
         &conary_core::Policy::parse(b"{}").unwrap(),
         crate::sim::settings(),
-        &["owner".into()],
+        &[crate::sim::account("owner")].into(),
     )
     .unwrap();
     assert_eq!(
@@ -665,7 +670,7 @@ fn read_checks(hub: &Hub) -> Vec<Check> {
         3,
         &conary_core::Policy::parse(b"{}").unwrap(),
         crate::sim::settings(),
-        &["owner".into()],
+        &[crate::sim::account("owner")].into(),
     )
     .unwrap()
     .checks

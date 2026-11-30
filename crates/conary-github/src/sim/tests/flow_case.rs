@@ -165,7 +165,9 @@ impl Case {
     fn issue(&mut self, seal: impl FnOnce(&SealKey, &Revision, u64) -> String) {
         let key = SealKey::from_hex(&"a".repeat(64)).unwrap();
         self.settings.judge_key = Some(key.clone());
-        self.settings.verdict_authors.insert("owner".into());
+        self.settings
+            .verdict_authors
+            .insert(crate::sim::account("owner"));
         let generation = self.issued() + 1;
         let marker = seal(&key, &self.scope(), generation);
         self.hub.flow_comment(REMI, 3, "owner", &marker);
@@ -173,13 +175,17 @@ impl Case {
     pub fn sweep(&mut self, verdict: &str) {
         let key = SealKey::from_hex(&"b".repeat(64)).unwrap();
         self.settings.major_key = Some(key.clone());
-        self.settings.verdict_authors.insert("owner".into());
+        self.settings
+            .verdict_authors
+            .insert(crate::sim::account("owner"));
         let generation = self.issued() + 1;
         let marker = key.decision(REMI, 3, "major-verdict", verdict, &self.scope(), generation);
         self.hub.flow_comment(REMI, 3, "owner", &marker);
     }
     pub fn approve(&mut self) {
-        self.settings.people.insert("maintainer".into());
+        self.settings
+            .people
+            .insert(crate::sim::account("maintainer"));
         let scope = self.scope();
         self.hub.person_review(
             REMI,
@@ -206,7 +212,7 @@ impl Case {
     pub fn facts(&self) -> Facts {
         let mut f=read(&self.hub,&REMI.parse().unwrap(),3,
             &conary_core::Policy::parse(br#"{"r2":["^secrets/","(^|/)CODEOWNERS$"],"docs":["^docs/","^README.md$"],"notDocs":["^docs/DESIGN.md$"]}"#).unwrap(),
-            self.settings.clone(),&["owner".into()]).unwrap();
+            self.settings.clone(),&[crate::sim::account("owner")].into()).unwrap();
         labeller(&self.hub, &mut f, &self.memory);
         f.judge_requests = self.judge_requests.clone();
         f.judge_reason = self.judge_reason.clone();

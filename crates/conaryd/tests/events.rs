@@ -33,6 +33,7 @@ fn ledger(dir: &Path) {
             author: Actor {
                 kind: ActorKind::Person,
                 login: "someone".into(),
+                id: None,
                 session: None,
             },
         })

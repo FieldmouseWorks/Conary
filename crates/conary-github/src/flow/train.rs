@@ -262,10 +262,7 @@ fn held<G: Write>(
                     .iter()
                     .find(|s| s.context == SETTLED)
                     .is_some_and(|s| {
-                        s.state == "success"
-                            && s.creator
-                                .as_ref()
-                                .is_some_and(|u| facts.settings.flow_authors.contains(&u.login))
+                        s.state == "success" && facts.settings.flow_authors.has(s.creator.as_ref())
                     });
                 if !settled {
                     return Err("review-settled permission was not observed".into());

@@ -21,6 +21,7 @@ fn observe(store: &mut Store) -> ChangeId {
             author: Actor {
                 kind: ActorKind::Agent,
                 login: "author".into(),
+                id: None,
                 session: None,
             },
         })

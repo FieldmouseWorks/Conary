@@ -6,8 +6,8 @@ use conary_core::{Ledger, Store};
 
 pub(crate) fn config(settings: &Settings) -> crate::Config {
     crate::Config {
-        reviewers: settings.flow_authors.iter().cloned().collect(),
-        review_authors: settings.review_authors.iter().cloned().collect(),
+        reviewers: settings.flow_authors.clone(),
+        review_authors: settings.review_authors.clone(),
         review_adapter: settings.review_adapter.clone(),
         own_contexts: vec![SETTLED.into()],
     }
@@ -147,7 +147,7 @@ pub(crate) fn cleanup<G: Write>(
     pr: u64,
     data: &Data,
     record: &mut Record,
-    authors: &std::collections::BTreeSet<String>,
+    authors: &crate::account::Accounts,
 ) -> Result<()> {
     let full = repo.to_string();
     for head in record.cleanup.clone() {

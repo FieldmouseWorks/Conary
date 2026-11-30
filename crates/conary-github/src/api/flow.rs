@@ -12,7 +12,7 @@ const QUERY: &str = r#"query($owner:String!,$name:String!,$number:Int!) {
  repository(owner:$owner,name:$name) { defaultBranchRef { name target { ... on Commit { oid statusCheckRollup { state } } } } pullRequest(number:$number) {
   headRefOid baseRefName title body isDraft mergeStateStatus updatedAt lastEditedAt additions deletions
   labels(first:100) { pageInfo { hasNextPage } }
-  reviewThreads(first:100) { pageInfo { hasNextPage } nodes { id isResolved path line originalLine comments(first:100) { pageInfo { hasNextPage } nodes { author { __typename login } body pullRequestReview { databaseId } } } } }
+  reviewThreads(first:100) { pageInfo { hasNextPage } nodes { id isResolved path line originalLine comments(first:100) { pageInfo { hasNextPage } nodes { author { __typename login ... on User { databaseId } ... on Bot { databaseId } ... on Mannequin { databaseId } ... on Organization { databaseId } } body pullRequestReview { databaseId } } } } }
   reviews { totalCount } comments { totalCount }
   timelineItems(last:50,itemTypes:[UNLABELED_EVENT,RENAMED_TITLE_EVENT]) { pageInfo { hasPreviousPage } nodes { ... on UnlabeledEvent { createdAt label { name } } ... on RenamedTitleEvent { createdAt previousTitle } } }
   retargets: timelineItems(last:1,itemTypes:[BASE_REF_CHANGED_EVENT]) { nodes { ... on BaseRefChangedEvent { createdAt } } }
@@ -172,29 +172,41 @@ pub(crate) struct ThreadNode {
 impl From<ThreadNode> for ThreadComment {
     fn from(node: ThreadNode) -> Self {
         Self {
-            author: node.author.map(Account::into_login),
+            author: node.author.and_then(Account::into_user),
             body: node.body,
         }
     }
 }
 /// An account as GraphQL answers one. It names an App by its slug alone,
 /// which a user's login can be too, so the login says whose it is only
-/// beside the type: one without the type doesn't parse.
+/// beside the type: one without the type doesn't parse. Its `databaseId` is
+/// REST's `user.id` (an App's bot's is its bot user's), which is what says
+/// whose it is ([`crate::account`]).
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Account {
     #[serde(rename = "__typename")]
     kind: String,
     login: String,
+    #[serde(default)]
+    database_id: Option<u64>,
 }
 impl Account {
-    /// The account's login as REST spells it, which is the one the settings
-    /// name and everything past this reader compares.
-    fn into_login(self) -> String {
-        if self.kind == "Bot" {
+    /// The account as REST names it: its login as REST spells it, and its
+    /// id. One GraphQL gives no id for is no one's: it matches no account,
+    /// as a deleted one doesn't.
+    fn into_user(self) -> Option<User> {
+        let id = self.database_id?;
+        let login = if self.kind == "Bot" {
             format!("{}[bot]", self.login)
         } else {
             self.login
-        }
+        };
+        Some(User {
+            login,
+            id,
+            kind: self.kind,
+        })
     }
 }
 #[derive(Deserialize)]

@@ -36,10 +36,11 @@ pub struct Config {
     /// The machine's settings.
     #[schemars(extend("x-spender" = false))]
     pub settings: Settings,
-    /// The authors whose PRs the flow works; anyone else's goes to the
-    /// owner as an outside contribution.
+    /// The authors whose PRs the flow works, each a `{login, id}` matched
+    /// by its id; anyone else's goes to the owner as an outside
+    /// contribution.
     #[schemars(extend("x-spender" = false))]
-    pub trusted_authors: Vec<String>,
+    pub trusted_authors: crate::account::Accounts,
     /// The plugins the flow starts its work with.
     #[schemars(extend("x-spender" = false))]
     pub plugins: Plugins,

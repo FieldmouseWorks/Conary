@@ -453,10 +453,7 @@ pub(crate) fn act<G: Write>(
                         .iter()
                         .find(|s| s.context == SETTLED)
                         .filter(|s| {
-                            s.state == "success"
-                                && s.creator
-                                    .as_ref()
-                                    .is_some_and(|u| f.settings.flow_authors.contains(&u.login))
+                            s.state == "success" && f.settings.flow_authors.has(s.creator.as_ref())
                         })
                         .ok_or("review-settled permission was not observed")?;
                     // The last look before the merge's intent is saved.
@@ -470,14 +467,11 @@ pub(crate) fn act<G: Write>(
                         &mut Some(&mut *ledger),
                     )?;
                     super::ledger::begin(f, record)?;
+                    let creator = status.creator.as_ref().expect("authenticated above");
                     record.landing.as_mut().expect("saved intent").permission =
                         Some(crate::ingest::Permission {
-                            login: status
-                                .creator
-                                .as_ref()
-                                .expect("authenticated above")
-                                .login
-                                .clone(),
+                            login: creator.login.clone(),
+                            id: Some(creator.id),
                             at: status
                                 .created_at
                                 .clone()

@@ -57,7 +57,7 @@ fn a_foreign_push_stops_a_live_fix_but_an_apps_push_does_not() {
     // unpushed.py:160 / 171: GitHub's push actor distinguishes somebody else's head.
     for (who, kind, stop) in [("person", "User", true), ("workers[bot]", "Bot", false)] {
         let mut c = claim();
-        c.settings.job_login = Some("workers[bot]".into());
+        c.settings.job_login = Some(crate::sim::account("workers[bot]"));
         c.claims[0].job.state = JobState::Running;
         c.push(PUSHED);
         let branch = c.hub.pull_json(REMI, 3)["head"]["ref"]
@@ -75,7 +75,7 @@ fn a_foreign_push_stops_a_live_fix_but_an_apps_push_does_not() {
 fn an_unknown_pusher_is_looked_for_only_three_times_without_stopping_work() {
     // unpushed.py:171: activity may lag the push; look in two minutes, at most three times.
     let mut c = claim();
-    c.settings.job_login = Some("workers[bot]".into());
+    c.settings.job_login = Some(crate::sim::account("workers[bot]"));
     c.claims[0].job.state = JobState::Running;
     c.push(PUSHED);
     assert_eq!(c.pass(2100).step, Step::Wait { until: Some(2220) });

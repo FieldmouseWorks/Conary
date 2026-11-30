@@ -3,7 +3,6 @@
 use super::flow_pass_case::{Case, REPO};
 use crate::api::Source;
 use crate::flow::{self, Stage, StageLabels};
-use serde_json::json;
 
 fn labels_on(c: &Case) -> Vec<String> {
     c.hub
@@ -21,8 +20,9 @@ fn configured_owner_stage_label_is_put_on_and_taken_off() {
     c.config.settings.stage_labels.owner = "waiting: Alice".into();
     c.config.settings.stage_labels.review = "stage/review".into();
     // An outside contributor's PR enters Stage::Owner (untrusted door).
-    c.hub
-        .edit_pull(REPO, 3, |p| p["user"]["login"] = json!("outsider"));
+    c.hub.edit_pull(REPO, 3, |p| {
+        crate::sim::as_account(&mut p["user"], "outsider")
+    });
 
     let now = flow::jobs::now();
     let report = c.pass(now, false);
@@ -42,7 +42,9 @@ fn configured_owner_stage_label_is_put_on_and_taken_off() {
 
     // Moving to another stage takes the configured owner label off and puts
     // the new stage's configured label on.
-    c.config.trusted_authors.push("outsider".into());
+    c.config
+        .trusted_authors
+        .insert(crate::sim::account("outsider"));
     // Clear the owner_label so the PR moves on to Stage::Review.
     c.hub.label(REPO, 3, &["waiting: Alice"]);
     let report = c.pass(now + 1, false);
@@ -61,7 +63,9 @@ fn configured_owner_stage_label_is_put_on_and_taken_off() {
 
     // Moving back to Stage::Owner puts the configured owner label back on,
     // and moving to Stage::None (hold) takes it off without leaving any stage label.
-    c.config.trusted_authors.retain(|a| a != "outsider");
+    c.config
+        .trusted_authors
+        .remove(&crate::sim::account("outsider"));
     let report = c.pass(now + 2, false);
     assert_eq!(report[0].next.as_ref().unwrap().stage, Stage::Owner);
     assert!(labels_on(&c).iter().any(|l| l == "waiting: Alice"));
@@ -84,8 +88,9 @@ fn configured_owner_stage_label_is_put_on_and_taken_off() {
 #[test]
 fn default_owner_stage_label_names_no_person() {
     let c = Case::new();
-    c.hub
-        .edit_pull(REPO, 3, |p| p["user"]["login"] = json!("outsider"));
+    c.hub.edit_pull(REPO, 3, |p| {
+        crate::sim::as_account(&mut p["user"], "outsider")
+    });
 
     let report = c.pass(flow::jobs::now(), false);
     assert_eq!(report[0].error, None);

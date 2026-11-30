@@ -28,6 +28,7 @@ fn other_writer(dir: &Path, hub: &crate::sim::Hub, pr: u64) -> conary_core::OpId
             author: Actor {
                 kind: ActorKind::Person,
                 login: "someone".into(),
+                id: None,
                 session: None,
             },
         })
@@ -610,6 +611,7 @@ fn a_pass_never_records_outside_where_another_writer_recorded_a_land() {
                         after: sha.parse().unwrap(),
                         by: conary_core::op::Authority::Status {
                             login: "another-steward[bot]".into(),
+                            id: None,
                         },
                     };
                     other.store.record(body).unwrap();

@@ -72,6 +72,7 @@ fn at_asks_any_query_and_only_a_query_as_the_ledger_stood_then() {
         let author = Actor {
             kind: ActorKind::Person,
             login: "someone".into(),
+            id: None,
             session: None,
         };
         let change = ChangeId::new().unwrap();
@@ -203,6 +204,7 @@ fn notes_are_written_only_for_repos_the_ledger_keeps() {
             author: Actor {
                 kind: ActorKind::Agent,
                 login: "a".into(),
+                id: None,
                 session: None,
             },
         })

@@ -62,9 +62,7 @@ pub(super) fn mark_if_changed(
         .find(|s| s.context == CONTEXT)
         .is_some_and(|s| {
             s.state == state
-                && s.creator
-                    .as_ref()
-                    .is_some_and(|u| config.reviewers.iter().any(|r| r == &u.login))
+                && config.reviewers.has(s.creator.as_ref())
                 && (mark != Mark::Landing || s.description.as_deref() == Some(description))
         });
     if matches {

@@ -41,6 +41,7 @@ fn a_line_is_found_by_the_landing_that_brought_its_commit_onto_trunk() {
                 author: Actor {
                     kind: ActorKind::Person,
                     login: "TusanHomichi".into(),
+                    id: None,
                     session: None,
                 },
             },
@@ -56,6 +57,7 @@ fn a_line_is_found_by_the_landing_that_brought_its_commit_onto_trunk() {
                 after: c(after),
                 by: Authority::Status {
                     login: "steward".into(),
+                    id: None,
                 },
             },
         ] {
@@ -145,6 +147,7 @@ fn note(before: &str, after: &str) -> Note {
         author: Actor {
             kind: ActorKind::Agent,
             login: "TusanHomichi".into(),
+            id: None,
             session: None,
         },
         class: None,
@@ -154,6 +157,7 @@ fn note(before: &str, after: &str) -> Note {
             after: after.parse().unwrap(),
             by: Authority::Status {
                 login: "steward".into(),
+                id: None,
             },
             at: 1,
         },

@@ -38,7 +38,9 @@ fn an_older_landers_v1_judgment_marker_counts_for_nothing() {
             let mut c = Case::new();
             let key = SealKey::from_hex(&"a".repeat(64)).unwrap();
             c.settings.judge_key = Some(key.clone());
-            c.settings.verdict_authors.insert("owner".into());
+            c.settings
+                .verdict_authors
+                .insert(crate::sim::account("owner"));
             let scope = c.scope();
             let tag = key.seal(REMI, 3, "autoland-judgment", verdict, &scope.head, &on);
             c.hub.flow_comment(
@@ -373,7 +375,7 @@ fn a_review_with_an_invalid_time_stops_the_reader() {
     let c = Case::new();
     let head = c.scope().head;
     let body = format!("**Reviewed commit:** `{}`", &head[..10]);
-    c.hub.put_reviews(REMI,3,json!([{"id":1,"user":{"login":crate::sim::CONNECTOR,"type":"Bot"},"body":body,"commit_id":head,"state":"COMMENTED","submitted_at":"yesterday"}]));
+    c.hub.put_reviews(REMI,3,json!([{"id":1,"user":{"login":crate::sim::CONNECTOR, "id": crate::sim::id(crate::sim::CONNECTOR),"type":"Bot"},"body":body,"commit_id":head,"state":"COMMENTED","submitted_at":"yesterday"}]));
     assert!(
         read(
             &c.hub,
@@ -381,7 +383,7 @@ fn a_review_with_an_invalid_time_stops_the_reader() {
             3,
             &conary_core::Policy::parse(b"{}").unwrap(),
             c.settings.clone(),
-            &["owner".into()]
+            &[crate::sim::account("owner")].into()
         )
         .is_err()
     );

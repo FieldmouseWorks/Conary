@@ -525,6 +525,8 @@ mod flow_pass_r3;
 mod flow_pass_r4;
 
 mod flow_pass_r5;
+// The machine's own accounts, matched by id across a rename (Conary#656).
+mod flow_accounts;
 
 mod flow_pass_v4;
 

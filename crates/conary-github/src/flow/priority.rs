@@ -115,7 +115,11 @@ impl Settings {
 /// (the read's base hold). Draft or not: a draft never waits for a slot or
 /// joins the train, so its place in line orders nothing, and the base hold
 /// leaves drafts out itself.
-pub fn red_fix(settings: &Settings, trusted_authors: &[String], pull: &PullRequest) -> bool {
+pub fn red_fix(
+    settings: &Settings,
+    trusted_authors: &crate::account::Accounts,
+    pull: &PullRequest,
+) -> bool {
     if settings.red_fix_branch.is_empty() {
         return false;
     }
@@ -129,7 +133,7 @@ pub fn red_fix(settings: &Settings, trusted_authors: &[String], pull: &PullReque
     pull.head.name.starts_with(&settings.red_fix_branch)
         && own_branch
         && pull.targets_trunk()
-        && trusted_authors.contains(&pull.user.login)
+        && trusted_authors.holds(&pull.user)
 }
 
 /// Where a PR stands in line: by level, then age (the oldest first), then
@@ -161,7 +165,11 @@ impl Rank {
         }
     }
     /// An open PR's place in line, as GitHub lists it.
-    pub fn of(settings: &Settings, trusted_authors: &[String], pull: &PullRequest) -> Self {
+    pub fn of(
+        settings: &Settings,
+        trusted_authors: &crate::account::Accounts,
+        pull: &PullRequest,
+    ) -> Self {
         Self::new(
             settings,
             pull.labels.iter().map(|l| l.name.as_str()),

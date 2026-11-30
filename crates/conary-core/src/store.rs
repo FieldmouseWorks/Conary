@@ -322,6 +322,7 @@ mod tests {
                 author: Actor {
                     kind: ActorKind::Agent,
                     login: "TusanHomichi".into(),
+                    id: None,
                     session: Some("https://claude.ai/code/session_x".into()),
                 },
             })
@@ -403,6 +404,7 @@ mod tests {
             after: commit(after),
             by: Authority::Status {
                 login: "steward".into(),
+                id: None,
             },
         };
         // GitHub ignores case in a repository's name.
@@ -534,6 +536,7 @@ mod tests {
                 after: commit('c'),
                 by: Authority::Status {
                     login: "steward".into(),
+                    id: None,
                 },
             })
             .unwrap();
@@ -750,6 +753,7 @@ mod tests {
                 after: commit('c'),
                 by: Authority::Status {
                     login: "steward".into(),
+                    id: None,
                 },
             },
             Body::Reopen { change },
@@ -782,6 +786,7 @@ mod tests {
             after: commit('c'),
             by: Authority::Status {
                 login: "steward".into(),
+                id: None,
             },
         };
         assert!(matches!(
@@ -826,6 +831,7 @@ mod tests {
                 after: commit('c'),
                 by: Authority::Status {
                     login: "steward".into(),
+                    id: None,
                 },
             })
             .unwrap();
@@ -881,6 +887,7 @@ mod tests {
                 after: commit('c'),
                 by: Authority::Status {
                     login: "steward".into(),
+                    id: None,
                 },
             });
             assert_eq!(land.is_ok(), pr == 1);
@@ -909,6 +916,7 @@ mod tests {
                 after: commit('d'),
                 by: Authority::Status {
                     login: "steward".into(),
+                    id: None,
                 },
             })
             .unwrap();

@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use conary_core::plugin::Severity;
 
 use super::{ReviewerAdapter, Said, Word, timestamp};
-use crate::api::{ApiError, Comment, Review as GithubReview};
+use crate::api::{ApiError, Comment, Review as GithubReview, User};
 use crate::flow::Verdict;
 
 /// The check name recorded in the ledger for this adapter's verdicts.
@@ -52,9 +52,9 @@ impl<'a> ReviewerAdapter<'a> for CodexAdapter {
         head: &str,
         records: &'b [GithubReview],
         comments: &'b [Comment],
-        authors: &dyn Fn(&str) -> bool,
+        authors: &crate::account::Accounts,
     ) -> Result<Said<'b>, ApiError> {
-        let theirs = |login: Option<&str>| login.is_some_and(authors);
+        let theirs = |user: Option<&User>| authors.has(user);
         let when = |t: Option<&str>| match t {
             None | Some("") => Ok(0),
             Some(t) => timestamp(t),
@@ -62,7 +62,7 @@ impl<'a> ReviewerAdapter<'a> for CodexAdapter {
         let mut said = Vec::new();
         let mut unparsed = None;
         for c in comments {
-            if !theirs(c.user.as_ref().map(|u| u.login.as_str())) {
+            if !theirs(c.user.as_ref()) {
                 continue;
             }
             let Some(body) = c.body.as_deref() else {
@@ -106,7 +106,7 @@ impl<'a> ReviewerAdapter<'a> for CodexAdapter {
         }
         let mut rounds = 0u32;
         for r in records {
-            if !theirs(r.user.as_ref().map(|u| u.login.as_str())) {
+            if !theirs(r.user.as_ref()) {
                 continue;
             }
             let Some(body) = r.body.as_deref() else {
@@ -152,7 +152,7 @@ impl<'a> ReviewerAdapter<'a> for CodexAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::User;
+
     use crate::flow::Settings;
     use crate::flow::reviews::{ReviewAdapter, Since, read};
 
@@ -163,13 +163,14 @@ mod tests {
     fn settings() -> Settings {
         Settings {
             review_adapter: ReviewAdapter::Codex,
-            review_authors: [CONNECTOR.into()].into(),
+            review_authors: [crate::sim::account(CONNECTOR)].into(),
             ..Settings::default()
         }
     }
     fn by(login: &str) -> Option<User> {
         Some(User {
             login: login.into(),
+            id: crate::sim::id(login),
             kind: "Bot".into(),
         })
     }

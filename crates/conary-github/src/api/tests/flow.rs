@@ -19,7 +19,7 @@ fn snapshot() -> Value {
         "labels":{"pageInfo":{"hasNextPage":false}},
         "reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[
             {"id":"open","isResolved":false,"path":"src/lib.rs","line":186,"originalLine":153,"comments":{"pageInfo":{"hasNextPage":false},"nodes":[
-                {"author":{"__typename":"User","login":"person"},"body":"a finding","pullRequestReview":{"databaseId":5}},
+                {"author":{"__typename":"User","login":"person","databaseId":7},"body":"a finding","pullRequestReview":{"databaseId":5}},
                 {"author":null,"body":"an answer","pullRequestReview":null}]}},
             {"id":"resolved","isResolved":true,"path":"src/old.rs","line":null,"originalLine":266,"comments":{"pageInfo":{"hasNextPage":false},"nodes":[]}},
             {"id":"file","isResolved":false,"path":"src/gone.rs","line":null,"originalLine":null,"comments":{"pageInfo":{"hasNextPage":false},"nodes":[]}}]},
@@ -96,7 +96,11 @@ fn reads_mergeability_threads_and_suite_identity_without_writes() {
         open.comments,
         [
             crate::flow::ThreadComment {
-                author: Some("person".into()),
+                author: Some(crate::api::User {
+                    login: "person".into(),
+                    id: 7,
+                    kind: "User".into(),
+                }),
                 body: "a finding".into(),
             },
             crate::flow::ThreadComment {
@@ -140,7 +144,7 @@ fn a_bots_login_is_the_one_rest_gives_and_a_user_of_its_name_keeps_theirs() {
         .as_array_mut()
         .unwrap()
         .push(json!({
-            "author": {"__typename": "User", "login": "fieldmouseworks-steward"},
+            "author": {"__typename": "User", "login": "fieldmouseworks-steward", "databaseId": 41281403},
             "body": "by a user of the App's name",
             "pullRequestReview": null,
         }));
@@ -154,14 +158,15 @@ fn a_bots_login_is_the_one_rest_gives_and_a_user_of_its_name_keeps_theirs() {
     let authors: Vec<_> = s.threads[&id]
         .comments
         .iter()
-        .map(|c| c.author.as_deref().unwrap())
+        .map(|c| c.author.as_ref().map(|a| (a.login.as_str(), a.id)).unwrap())
         .collect();
+    // Each with the id GitHub gave it, which is what says whose it is.
     assert_eq!(
         authors,
         [
-            "chatgpt-codex-connector[bot]",
-            "fieldmouseworks-steward[bot]",
-            "fieldmouseworks-steward",
+            ("chatgpt-codex-connector[bot]", 199175422),
+            ("fieldmouseworks-steward[bot]", 349526397),
+            ("fieldmouseworks-steward", 41281403),
         ]
     );
     // A login says whose it is only beside its type, so none is asked for alone.
@@ -172,6 +177,20 @@ fn a_bots_login_is_the_one_rest_gives_and_a_user_of_its_name_keeps_theirs() {
         query.matches("login").count(),
         query.matches("__typename login").count()
     );
+}
+/// An account GraphQL gives no id for, as it gives none for an enterprise's
+/// own account, is no one's: it reads as a deleted one does, matching no
+/// account, and the rest of the PR still reads.
+#[test]
+fn an_author_without_an_id_is_no_ones() {
+    let mut v = snapshot();
+    v["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]["comments"]["nodes"][0]["author"] =
+        json!({"__typename": "EnterpriseUserAccount", "login": "fieldmouseworks-steward"});
+    let (base, _requests) = github(vec![answer(v)]);
+    let s = Api::new(&base, Tokens::given("t"))
+        .snapshot("o/r", 7)
+        .unwrap();
+    assert_eq!(s.threads["open"].comments[0].author, None);
 }
 /// An account whose type GitHub didn't give is nobody's to guess.
 #[test]

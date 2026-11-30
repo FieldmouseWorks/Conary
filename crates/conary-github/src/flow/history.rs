@@ -130,8 +130,38 @@ pub(super) fn provenance(
     }
 }
 
+/// Whether `email` is one of the machine's own bots' ([`Settings::bot_emails`],
+/// [`Settings::renovate_email`]), as [`same_address`] reads two addresses.
 fn bot(settings: &Settings, email: &str) -> bool {
-    settings.bot_emails.contains(email) || settings.renovate_email.as_deref() == Some(email)
+    (settings.bot_emails.iter())
+        .chain(&settings.renovate_email)
+        .any(|own| same_address(own, email))
+}
+
+/// Whether two commit addresses are one account's. Two of GitHub's noreply
+/// addresses, `ID+LOGIN@users.noreply.github.com`, are by their id alone: a
+/// rename changes the login part, and commits made before it keep the old
+/// one. Any other address is itself, exactly.
+fn same_address(own: &str, email: &str) -> bool {
+    match (noreply_id(own), noreply_id(email)) {
+        (Some(own), Some(theirs)) => own == theirs,
+        _ => own == email,
+    }
+}
+
+/// The account id a GitHub noreply address, `ID+LOGIN@users.noreply.github.com`,
+/// names; `None` for any other address, the old `LOGIN@users.noreply…` form
+/// included, which names no id.
+fn noreply_id(email: &str) -> Option<u64> {
+    let (local, domain) = email.rsplit_once('@')?;
+    if !domain.eq_ignore_ascii_case("users.noreply.github.com") {
+        return None;
+    }
+    let (id, login) = local.split_once('+')?;
+    if login.is_empty() || id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    id.parse().ok().filter(|&id| id != 0)
 }
 
 /// Who wrote the head, as a judge request names it: the one engine its
@@ -161,4 +191,46 @@ pub(super) fn author(
         engine,
         session: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_address;
+
+    const RENOVATE: &str = "29139614+renovate[bot]@users.noreply.github.com";
+
+    #[test]
+    fn a_noreply_address_is_its_account_id() {
+        assert!(same_address(RENOVATE, RENOVATE));
+        // The same account, renamed: its commits since carry the new login,
+        // and its earlier ones the old.
+        assert!(same_address(
+            RENOVATE,
+            "29139614+renamed-renovate[bot]@users.noreply.github.com"
+        ));
+        assert!(same_address(
+            RENOVATE,
+            "29139614+renovate[bot]@USERS.noreply.github.com"
+        ));
+        // The old login under another account's id: a stranger.
+        assert!(!same_address(
+            RENOVATE,
+            "41281403+renovate[bot]@users.noreply.github.com"
+        ));
+        // An address naming no id matches only itself.
+        assert!(!same_address(
+            RENOVATE,
+            "renovate[bot]@users.noreply.github.com"
+        ));
+        assert!(same_address("bot@example.org", "bot@example.org"));
+        assert!(!same_address("bot@example.org", "29139614+bot@example.org"));
+        assert!(!same_address(
+            "0+a@users.noreply.github.com",
+            "0+b@users.noreply.github.com"
+        ));
+        assert!(!same_address(
+            "+a@users.noreply.github.com",
+            "+b@users.noreply.github.com"
+        ));
+    }
 }

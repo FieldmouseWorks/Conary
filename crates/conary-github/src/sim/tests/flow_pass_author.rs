@@ -14,7 +14,7 @@ const APP: &str = "workers[bot]";
 fn opened_by_the_app(message: &str) -> Case {
     let mut c = Case::new();
     c.config.plugins.judge = Some(example());
-    c.config.trusted_authors.push(APP.into());
+    c.config.trusted_authors.insert(crate::sim::account(APP));
     c.policy = conary_core::Policy::parse(br#"{"r2":["^src/"]}"#).unwrap();
     c.hub.edit_pull(REPO, 3, |p| {
         p["user"] = crate::sim::fixtures::user(APP, "Bot");

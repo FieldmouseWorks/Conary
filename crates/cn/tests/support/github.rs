@@ -183,7 +183,7 @@ pub fn cn(ledger: &Path, url: &str, args: &[&str]) -> Output {
         .env("CONARY_LEDGER", ledger)
         .env("GITHUB_API_URL", url)
         .env("CONARY_ANCHOR_REPO", ANCHOR)
-        .env("CONARY_REVIEWERS", "fieldmouse-steward")
+        .env("CONARY_REVIEWERS", "fieldmouse-steward:1")
         .env("CONARY_OWN_CONTEXTS", "review-settled")
         .env("GH_TOKEN", "a token")
         .output()

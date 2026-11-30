@@ -47,10 +47,12 @@ pub(super) fn compare() -> Value {
 }
 
 /// A user as the recorded answers show one, as `login`, of `kind`
-/// (`User` or `Bot`).
+/// (`User` or `Bot`): the account made with `login`, by its id
+/// ([`super::id`]).
 pub(super) fn user(login: &str, kind: &str) -> Value {
     let mut u = load(include_str!("fixtures/pull.json"))["user"].clone();
     u["login"] = json!(login);
+    u["id"] = json!(super::id(login));
     u["type"] = json!(kind);
     u
 }

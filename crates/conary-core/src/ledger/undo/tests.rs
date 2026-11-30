@@ -50,6 +50,7 @@ impl Book {
             author: Actor {
                 kind: ActorKind::Agent,
                 login: "TusanHomichi".into(),
+                id: None,
                 session: session.map(str::to_owned),
             },
         });
@@ -75,6 +76,7 @@ impl Book {
             after: commit(1000 + self.n),
             by: Authority::Status {
                 login: "fieldmouseworks-steward[bot]".into(),
+                id: None,
             },
         });
     }

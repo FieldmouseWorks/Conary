@@ -74,7 +74,7 @@ impl GitHub {
         let (method, path) = (words.next().unwrap(), words.next().unwrap());
         let pull = json!({
             "number": 7, "state": "open", "title": "t", "body": null,
-            "user": {"login": "a", "type": "User"}, "labels": [], "draft": false,
+            "user": {"login": "a", "id": crate::sim::id("a"), "type": "User"}, "labels": [], "draft": false,
             "merged": false, "merged_at": null, "merge_commit_sha": null,
             "base": {"sha": "b", "ref": "main", "repo": null},
             "head": {"sha": "h", "ref": "x", "repo": null},
