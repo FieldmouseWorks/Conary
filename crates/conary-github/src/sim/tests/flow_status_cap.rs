@@ -1,0 +1,422 @@
+//! An unchanged commit status state is not written again, and a head that
+//! reaches GitHub's permanent 1,000-status cap (HTTP 422) stops retrying
+//! status writes and gets one comment explaining it needs a new commit
+//! (Conary#689).
+
+use super::flow_pass_case::{Case, REPO};
+use super::flow_pass_train::{gate, seated_and_gating, train_repo};
+use super::head;
+use crate::api::Source;
+use crate::flow::*;
+use crate::sim::{Call, On, STEWARD};
+use crate::train::CONTEXT;
+use serde_json::json;
+
+const CAP_MESSAGE: &str = r#"Validation Failed [{"resource":"Status","code":"custom","message":"This SHA and context has reached the maximum number of statuses."}]"#;
+
+fn flow_status_writes(c: &Case, sha: &str) -> usize {
+    c.hub
+        .asked(Call::FlowStatus)
+        .iter()
+        .filter(|a| a.iter().any(|x| x == sha))
+        .count()
+}
+
+fn train_mark_writes(c: &Case, sha: &str) -> usize {
+    c.hub
+        .asked(Call::Mark)
+        .iter()
+        .filter(|a| a.iter().any(|x| x == sha))
+        .count()
+}
+
+fn latest_settled(c: &Case, sha: &str) -> Option<(String, Option<String>)> {
+    c.hub
+        .statuses(REPO, sha)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.context == SETTLED)
+        .map(|s| (s.state, s.creator.map(|u| u.login)))
+}
+
+fn cap_comments(c: &Case, pr: u64) -> Vec<String> {
+    c.hub
+        .comments(REPO, pr)
+        .unwrap()
+        .into_iter()
+        .filter_map(|c| c.body)
+        .filter(|b| b.contains("1,000-status cap"))
+        .collect()
+}
+
+/// A PR on hold through ten passes with nothing changed writes one
+/// `review-settled` status, not ten.
+#[test]
+fn a_held_pr_through_ten_passes_writes_one_status() {
+    let c = Case::new();
+    c.hub.label(REPO, 3, &["hold"]);
+    let now = jobs::now();
+    for i in 0..10 {
+        let reports = c.pass(now + i, false);
+        assert_eq!(reports[0].error, None, "pass {i}: {reports:?}");
+    }
+    assert_eq!(flow_status_writes(&c, &head(3)), 1);
+    assert_eq!(
+        latest_settled(&c, &head(3)),
+        Some(("pending".into(), Some(STEWARD.into())))
+    );
+}
+
+/// Alternating pending descriptions/texts with unchanged `pending` state must
+/// never write another `review-settled` status.
+#[test]
+fn alternating_pending_descriptions_write_no_extra_status() {
+    let c = Case::new();
+    let now = jobs::now();
+    let mut descriptions = std::collections::BTreeSet::new();
+    for i in 0..10 {
+        // Alternate between held (excluded, "On hold (the hold label)") and
+        // draft ("Draft PR; waiting until ready for review"): two distinct
+        // pending texts with the same `pending` state.
+        if i % 2 == 0 {
+            c.hub.label(REPO, 3, &["hold"]);
+            c.hub.edit_flow(REPO, 3, |s| s.draft = false);
+        } else {
+            c.hub.label(REPO, 3, &[]);
+            c.hub.edit_flow(REPO, 3, |s| s.draft = true);
+        }
+        let reports = c.pass(now + i, false);
+        assert_eq!(reports[0].error, None, "pass {i}: {reports:?}");
+        descriptions.insert(reports[0].next.as_ref().unwrap().description.clone());
+    }
+    assert!(
+        descriptions.len() >= 2,
+        "test must exercise distinct pending texts: {descriptions:?}"
+    );
+    assert_eq!(flow_status_writes(&c, &head(3)), 1);
+}
+
+/// A PR seated and gating through ten passes with nothing changed writes no
+/// `review-settled` or `conary/train` status after the first seated pass.
+#[test]
+fn a_seated_and_gating_pr_through_ten_passes_writes_none_after_the_first() {
+    let c = train_repo();
+    seated_and_gating(&c);
+    let now = jobs::now();
+    // First pass while seated settles the seated wait decision.
+    c.pass(now + 1, false);
+    let settled_before = flow_status_writes(&c, &head(3));
+    let train_before = train_mark_writes(&c, &head(3));
+    for i in 2..12 {
+        let reports = c.pass(now + i, false);
+        assert_eq!(reports[0].error, None, "pass {i}: {reports:?}");
+    }
+    assert_eq!(flow_status_writes(&c, &head(3)), settled_before);
+    assert_eq!(train_mark_writes(&c, &head(3)), train_before);
+    assert_eq!(
+        latest_settled(&c, &head(3)),
+        Some(("success".into(), Some(STEWARD.into())))
+    );
+}
+
+/// A decision changing back and forth between `pending` and `success` is
+/// written each time its state changes.
+#[test]
+fn a_decision_changing_back_and_forth_is_written_each_time() {
+    let c = train_repo();
+    let now = jobs::now();
+
+    // Pending (held) -> writes pending.
+    c.hub.label(REPO, 3, &["hold"]);
+    c.pass(now, false);
+    assert_eq!(
+        latest_settled(&c, &head(3)),
+        Some(("pending".into(), Some(STEWARD.into())))
+    );
+    let after_hold_1 = flow_status_writes(&c, &head(3));
+    assert_eq!(after_hold_1, 1);
+
+    // Released -> joins train (success), written.
+    c.hub.label(REPO, 3, &[]);
+    c.pass(now + 1, false);
+    assert_eq!(
+        latest_settled(&c, &head(3)),
+        Some(("success".into(), Some(STEWARD.into())))
+    );
+    let after_join_1 = flow_status_writes(&c, &head(3));
+    assert!(after_join_1 > after_hold_1);
+
+    // Held again -> leaves train (pending), written.
+    c.hub.label(REPO, 3, &["hold"]);
+    c.pass(now + 2, false);
+    assert_eq!(
+        latest_settled(&c, &head(3)),
+        Some(("pending".into(), Some(STEWARD.into())))
+    );
+    let after_hold_2 = flow_status_writes(&c, &head(3));
+    assert!(after_hold_2 > after_join_1);
+
+    // Released again -> joins train again (success), written.
+    c.hub.label(REPO, 3, &[]);
+    c.pass(now + 3, false);
+    assert_eq!(
+        latest_settled(&c, &head(3)),
+        Some(("success".into(), Some(STEWARD.into())))
+    );
+    let after_join_2 = flow_status_writes(&c, &head(3));
+    assert!(after_join_2 > after_hold_2);
+
+    // Held a third time -> pending again, written.
+    c.hub.label(REPO, 3, &["hold"]);
+    c.pass(now + 4, false);
+    assert_eq!(
+        latest_settled(&c, &head(3)),
+        Some(("pending".into(), Some(STEWARD.into())))
+    );
+    assert!(flow_status_writes(&c, &head(3)) > after_join_2);
+
+    // Meanwhile `conary/train` stayed pending through join/leave/join/leave,
+    // so it was only written once on the very first join.
+    assert_eq!(train_mark_writes(&c, &head(3)), 1);
+}
+
+/// A status written by another account under `review-settled` or `conary/train`
+/// never counts as the flow's own.
+#[test]
+fn another_accounts_status_never_counts_as_the_flows_own() {
+    // 1. Another account posts `review-settled = pending`: flow still writes its own.
+    let c = Case::new();
+    c.hub.label(REPO, 3, &["hold"]);
+    c.hub.post_status(
+        &head(3),
+        json!({
+            "context": SETTLED,
+            "state": "pending",
+            "description": "spoofed pending",
+            "creator": {"login": "outsider", "type": "User"}
+        }),
+    );
+    let now = jobs::now();
+    c.pass(now, false);
+    assert_eq!(flow_status_writes(&c, &head(3)), 1);
+    assert_eq!(
+        latest_settled(&c, &head(3)),
+        Some(("pending".into(), Some(STEWARD.into())))
+    );
+
+    // 2. Another account posts a newer `review-settled = success` on top of the
+    // flow's `pending`: flow writes `pending` again to cover it.
+    c.hub.post_status(
+        &head(3),
+        json!({
+            "context": SETTLED,
+            "state": "success",
+            "description": "spoofed success",
+            "creator": {"login": "outsider", "type": "User"}
+        }),
+    );
+    c.pass(now + 1, false);
+    assert_eq!(flow_status_writes(&c, &head(3)), 2);
+    assert_eq!(
+        latest_settled(&c, &head(3)),
+        Some(("pending".into(), Some(STEWARD.into())))
+    );
+
+    // 3. Another account posts `conary/train = pending`: train still writes its own.
+    let tc = train_repo();
+    tc.hub.post_status(
+        &head(3),
+        json!({
+            "context": CONTEXT,
+            "state": "pending",
+            "description": "outsider train pending",
+            "creator": {"login": "outsider", "type": "User"}
+        }),
+    );
+    seated_and_gating(&tc);
+    assert_eq!(train_mark_writes(&tc, &head(3)), 1);
+
+    // 4. Another account overwrites `review-settled` on a seated PR: `renews`
+    // does not trust stale local memory and republishes `success`.
+    tc.pass(now + 1, false);
+    let before = flow_status_writes(&tc, &head(3));
+    tc.hub.post_status(
+        &head(3),
+        json!({
+            "context": SETTLED,
+            "state": "success",
+            "description": "outsider success",
+            "creator": {"login": "outsider", "type": "User"}
+        }),
+    );
+    tc.pass(now + 2, false);
+    assert!(flow_status_writes(&tc, &head(3)) > before);
+    assert_eq!(
+        latest_settled(&tc, &head(3)),
+        Some(("success".into(), Some(STEWARD.into())))
+    );
+}
+
+/// Landing still reads `review-settled` from GitHub rather than trusting what
+/// the flow remembers writing.
+#[test]
+fn landing_still_reads_settled_status_from_github() {
+    let c = train_repo();
+    let (_, commit) = seated_and_gating(&c);
+    let now = jobs::now();
+    c.pass(now + 1, false);
+    gate(&c, &commit, "success");
+    // Strip the flow's settled status on GitHub after the decision renewed
+    // its standing grant and right as the train step starts, so GitHub no
+    // longer shows `review-settled = success` when landing checks GitHub.
+    c.hub.race(On::from(Call::DefaultBranch), |h| {
+        let mut statuses = h.statuses_json(&head(3));
+        statuses
+            .as_array_mut()
+            .unwrap()
+            .retain(|s| s["context"] != SETTLED);
+        h.put_statuses(&head(3), statuses);
+    });
+    c.pass(now + 2, false);
+    assert!(c.hub.merged(REPO, 3).is_none());
+}
+
+/// A 422 status-cap response stops retrying status writes on subsequent passes
+/// and posts one comment per capped head, with no new label or second context.
+/// Pushing a new commit resumes normal status writes.
+#[test]
+fn status_cap_422_stops_retrying_and_posts_one_comment_per_capped_head() {
+    let c = Case::new();
+    c.clean_review();
+    c.hub.label(REPO, 3, &["hold"]);
+    c.hub
+        .refuse_status(On::from(Call::FlowStatus).with(&head(3)), 422, CAP_MESSAGE);
+    let now = jobs::now();
+
+    // Pass 1 hits the 422 cap once, posts one comment, and does not enter error/retry.
+    let r1 = c.pass(now, false);
+    assert_eq!(r1[0].error, None, "{r1:?}");
+    assert_eq!(flow_status_writes(&c, &head(3)), 1);
+    assert_eq!(cap_comments(&c, 3).len(), 1);
+    assert!(cap_comments(&c, 3)[0].contains("new commit"));
+
+    // Subsequent passes on the same head do not retry the status write and do
+    // not post additional comments.
+    for i in 1..6 {
+        let r = c.pass(now + i, false);
+        assert_eq!(r[0].error, None, "pass {i}: {r:?}");
+    }
+    assert_eq!(flow_status_writes(&c, &head(3)), 1);
+    assert_eq!(cap_comments(&c, 3).len(), 1);
+
+    // Removing the hold on the same capped head must not merge or retry status.
+    c.hub.label(REPO, 3, &[]);
+    let released = c.pass(now + 10, false);
+    assert_eq!(released[0].error, None, "{released:?}");
+    assert!(c.hub.merged(REPO, 3).is_none());
+    assert_eq!(
+        released[0].next.as_ref().unwrap().step,
+        Step::Wait { until: None }
+    );
+    assert!(
+        released[0]
+            .next
+            .as_ref()
+            .unwrap()
+            .description
+            .contains("1,000-status cap")
+    );
+    assert_eq!(flow_status_writes(&c, &head(3)), 1);
+    assert_eq!(cap_comments(&c, 3).len(), 1);
+
+    // No second status context and no new label were invented.
+    let contexts: Vec<String> = c
+        .hub
+        .statuses(REPO, &head(3))
+        .unwrap()
+        .into_iter()
+        .map(|s| s.context)
+        .collect();
+    assert!(
+        contexts
+            .iter()
+            .all(|ctx| ctx == SETTLED || !ctx.contains("settled")),
+        "{contexts:?}"
+    );
+    assert!(
+        c.hub.pull(REPO, 3).unwrap().labels.is_empty(),
+        "no new label should be added for a capped head"
+    );
+
+    // Pushing a new commit starts fresh and writes `review-settled` normally.
+    c.hub.push(REPO, 3, &head(4));
+    c.hub.refresh_flow(REPO, 3);
+    c.hub.label(REPO, 3, &["hold"]);
+    let r_new = c.pass(now + 20, false);
+    assert_eq!(r_new[0].error, None, "{r_new:?}");
+    assert_eq!(flow_status_writes(&c, &head(4)), 1);
+    assert_eq!(
+        latest_settled(&c, &head(4)),
+        Some(("pending".into(), Some(STEWARD.into())))
+    );
+    assert_eq!(cap_comments(&c, 3).len(), 1);
+}
+
+/// When a PR ready to land hits the 422 status cap while granting
+/// `review-settled = success`, it does not merge, posts one comment, and does
+/// not retry on subsequent passes.
+#[test]
+fn status_cap_422_on_grant_blocks_landing_without_retrying() {
+    let c = Case::new();
+    c.clean_review();
+    // Seed an existing `pending` status so `act` skips revoke and hits 422 on grant.
+    c.hub.post_status(
+        &head(3),
+        json!({
+            "context": SETTLED,
+            "state": "pending",
+            "description": "waiting",
+            "creator": {"login": STEWARD, "type": "Bot"}
+        }),
+    );
+    c.hub
+        .refuse_status(On::from(Call::FlowStatus).with(&head(3)), 422, CAP_MESSAGE);
+    let now = jobs::now();
+    for i in 0..5 {
+        let r = c.pass(now + i, false);
+        assert_eq!(r[0].error, None, "pass {i}: {r:?}");
+        assert!(c.hub.merged(REPO, 3).is_none());
+        assert_eq!(r[0].next.as_ref().unwrap().step, Step::Wait { until: None });
+    }
+    assert_eq!(flow_status_writes(&c, &head(3)), 1);
+    assert_eq!(cap_comments(&c, 3).len(), 1);
+}
+
+/// If posting the cap comment fails transiently, the next pass retries the
+/// comment once without retrying the permanently capped status write.
+#[test]
+fn status_cap_retries_comment_without_retrying_status_write() {
+    let c = Case::new();
+    c.hub.label(REPO, 3, &["hold"]);
+    c.hub
+        .refuse_status(On::from(Call::FlowStatus).with(&head(3)), 422, CAP_MESSAGE);
+    c.hub.fail(Call::FlowComment);
+    let now = jobs::now();
+
+    let r1 = c.pass(now, false);
+    assert!(r1[0].error.is_some(), "{r1:?}");
+    assert_eq!(flow_status_writes(&c, &head(3)), 1);
+    assert_eq!(cap_comments(&c, 3).len(), 0);
+
+    c.hub.heal(Call::FlowComment);
+    let r2 = c.pass(now + 100, false);
+    assert_eq!(r2[0].error, None, "{r2:?}");
+    // Still only 1 status write attempt total; comment now posted once.
+    assert_eq!(flow_status_writes(&c, &head(3)), 1);
+    assert_eq!(cap_comments(&c, 3).len(), 1);
+
+    let r3 = c.pass(now + 200, false);
+    assert_eq!(r3[0].error, None, "{r3:?}");
+    assert_eq!(flow_status_writes(&c, &head(3)), 1);
+    assert_eq!(cap_comments(&c, 3).len(), 1);
+}

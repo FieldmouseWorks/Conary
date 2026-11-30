@@ -120,10 +120,11 @@ fn another_decision_withdraws_the_grant_and_acts() {
     assert_eq!(ops(&c, "leave").len(), 1);
 }
 
-/// The same wait with another text takes the full path, and publishes the
-/// text it says; the pass after gives it again unchanged.
+/// The same wait with another text still renews its standing `success` grant
+/// without rewriting `review-settled` (Conary#689): the saved decision updates
+/// to the new text while GitHub keeps `success` with no extra status write.
 #[test]
-fn a_wait_whose_text_changed_is_published_again() {
+fn a_wait_whose_text_changed_renews_without_rewriting_status() {
     let c = train_repo();
     let (_, commit) = seated_and_gating(&c);
     super::flow_pass_slots::another(&c, 5);
@@ -135,7 +136,8 @@ fn a_wait_whose_text_changed_is_published_again() {
     assert_eq!(joined(&c), 2);
     let behind = settled(&c, &head(5)).unwrap();
     assert_eq!(behind.0, "success");
-    // PR 3 lands: PR 5's wait, now in a candidate of its own, says so.
+    // PR 3 lands: PR 5's wait, now in a candidate of its own, updates its
+    // decision text without spending extra status writes on unchanged state.
     gate(&c, &commit, "success");
     c.pass(now + 3, false);
     assert!(c.hub.merged(REPO, 3).is_some());
@@ -143,11 +145,10 @@ fn a_wait_whose_text_changed_is_published_again() {
     let reports = c.pass(now + 4, false);
     let five = reports.iter().find(|r| r.pr == 5).unwrap();
     let said = &five.next.as_ref().unwrap().description;
-    assert!(written(&c, &head(5)) > before, "{five:?}");
+    assert_ne!(said, &behind.1);
+    assert_eq!(written(&c, &head(5)), before, "{five:?}");
     let now_said = settled(&c, &head(5)).unwrap();
-    assert_ne!(now_said.1, behind.1);
-    assert_eq!(now_said, ("success".into(), said.clone()));
-    let before = written(&c, &head(5));
+    assert_eq!(now_said.0, "success");
     c.pass(now + 5, false);
     assert_eq!(written(&c, &head(5)), before);
 }

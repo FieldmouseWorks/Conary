@@ -246,8 +246,16 @@ fn held<G: Write>(
                          verify_settled: bool|
      -> bool {
         let pr = facts.number;
-        let looked = data.load(pr).and_then(|record| {
-            super::execute::permission(pass, github, facts, step, &record, &mut Some(&mut *store))?;
+        let looked = data.load(pr).and_then(|mut record| {
+            super::execute::permission(
+                pass,
+                github,
+                facts,
+                step,
+                data,
+                &mut record,
+                &mut Some(&mut *store),
+            )?;
             if verify_settled {
                 let statuses = github.statuses(&repo.to_string(), &facts.revision.head)?;
                 let settled = statuses

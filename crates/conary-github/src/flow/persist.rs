@@ -60,9 +60,31 @@ pub struct Record {
     /// Deferred dispatches this controller sent, until they are forgotten.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dispatches: Vec<super::deferred::Dispatch>,
+    /// Heads whose commit statuses reached GitHub's permanent 1,000-status cap,
+    /// keyed by head SHA.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub capped: std::collections::BTreeMap<String, CappedHead>,
+}
+
+/// Permanent 1,000-status cap state for one head commit of a PR.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CappedHead {
+    /// Status contexts on this head that GitHub permanently refused (HTTP 422).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub contexts: std::collections::BTreeSet<String>,
+    /// Whether the flow has posted its one comment on the PR for this head.
+    #[serde(default)]
+    pub commented: bool,
 }
 
 impl Record {
+    /// Whether `(head, context)` already hit GitHub's permanent 1,000-status cap.
+    pub fn is_capped(&self, head: &str, context: &str) -> bool {
+        self.capped
+            .get(head)
+            .is_some_and(|c| c.contexts.contains(context))
+    }
+
     /// Older occupancy snapshots could book cancellation of synthetic IDs.
     /// Only retire that reserved namespace when no real owned work has it.
     fn recover_capacity(&mut self) {

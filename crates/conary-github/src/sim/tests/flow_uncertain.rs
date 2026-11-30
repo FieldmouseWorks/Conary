@@ -361,12 +361,13 @@ fn single_attempt_attested_repos_are_structurally_prevented_from_partial_rerun_f
         }),
         owner: None,
     };
+    let mut forbidden = forbidden;
     let mut store = c.store.borrow_mut();
     let err = crate::flow::execute_for_test(
         &pass,
         &c.hub,
         &facts,
-        &forbidden,
+        &mut forbidden,
         &mut record,
         &data,
         Some(&mut store),

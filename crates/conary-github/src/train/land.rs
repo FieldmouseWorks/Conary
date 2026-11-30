@@ -38,6 +38,7 @@ pub(super) fn decided_out(
     store: &mut Store,
     forge: &dyn Forge,
     source: &dyn Source,
+    config: &Config,
     repo: &Repo,
     out: &[u64],
 ) -> Result<Vec<u64>, TrainError> {
@@ -54,7 +55,9 @@ pub(super) fn decided_out(
                     .iter()
                     .any(|m| ledger.change(m.change).is_some_and(|c| c.pr == pr))
             });
-        if !landing && held_leave(store, forge, source, repo, pr, Left::Unready)? == Leaving::Left {
+        if !landing
+            && held_leave(store, forge, source, config, repo, pr, Left::Unready)? == Leaving::Left
+        {
             left.push(pr);
         }
     }
@@ -88,7 +91,7 @@ pub(super) fn land_next(
     look: &mut Look<'_>,
 ) -> Result<Option<Now>, TrainError> {
     let repo = &c.repo;
-    retired(store, forge, source, c)?;
+    retired(store, forge, source, config, c)?;
     let next = &c.changes[c.landed.len()];
     let pr = pr_of(store, next.change);
     let head = head_of(store, next);
@@ -121,7 +124,17 @@ pub(super) fn land_next(
     // before anything below drops, reseats or reads for it, as one the
     // steward no longer says is settled does.
     if look.out.contains(&pr) {
-        unsettled(store, forge, &full, &head, next.change, pr, stepped)?;
+        unsettled(
+            store,
+            forge,
+            source,
+            config,
+            &full,
+            &head,
+            next.change,
+            pr,
+            stepped,
+        )?;
         return Ok(None);
     }
     let drop = if c.green_unattested() {
@@ -132,7 +145,7 @@ pub(super) fn land_next(
         None
     };
     if let Some(why) = drop {
-        dropped(store, forge, c, why)?;
+        dropped(store, forge, source, config, c, why)?;
         stepped.verdicts.push((c.id, Verdict::Dropped));
         return Ok(None);
     }
@@ -141,13 +154,34 @@ pub(super) fn land_next(
     // whatever the branch's rules, as its merge would be no landing of the
     // steward's but an outside op (DESIGN 4.5).
     if !got.settled {
-        unsettled(store, forge, &full, &head, next.change, pr, stepped)?;
+        unsettled(
+            store,
+            forge,
+            source,
+            config,
+            &full,
+            &head,
+            next.change,
+            pr,
+            stepped,
+        )?;
         return Ok(None);
     }
     // Classed R2 since it joined: its landing here would be on a tree no
     // gate ran, with changes after it in the candidate. It goes back in
     // alone instead, and the rest wait again.
-    if reseat_if_below(store, forge, repo, &full, next.change, pr, &head, stepped)? {
+    if reseat_if_below(
+        store,
+        forge,
+        source,
+        config,
+        repo,
+        &full,
+        next.change,
+        pr,
+        &head,
+        stepped,
+    )? {
         return Ok(None);
     }
     let elsewhere = if c.trunk != trunk {
@@ -175,16 +209,41 @@ pub(super) fn land_next(
             // with no further lock wait) so an R2 class upgrade recorded
             // meanwhile reseats the PR instead of landing it in a mixed batch.
             store.refresh()?;
-            if reseat_if_below(store, forge, repo, &full, next.change, pr, &head, stepped)? {
+            if reseat_if_below(
+                store,
+                forge,
+                source,
+                config,
+                repo,
+                &full,
+                next.change,
+                pr,
+                &head,
+                stepped,
+            )? {
                 return Ok(None);
             }
             if !(look.before_land)(store, pr)? {
                 return Ok(Some(landing(store, c)));
             }
-            if reseat_if_below(store, forge, repo, &full, next.change, pr, &head, stepped)? {
+            if reseat_if_below(
+                store,
+                forge,
+                source,
+                config,
+                repo,
+                &full,
+                next.change,
+                pr,
+                &head,
+                stepped,
+            )? {
                 return Ok(None);
             }
-            forge.mark(
+            mark_if_changed(
+                forge,
+                source,
+                config,
                 &full,
                 head.as_str(),
                 Mark::Landing,
@@ -201,7 +260,16 @@ pub(super) fn land_next(
             // again.
             let last = source.pull(&full, pr)?;
             if raised_since_join(store, repo, next.change, &last) {
-                forge.mark(&full, head.as_str(), Mark::Waiting, RAISED, None)?;
+                mark_if_changed(
+                    forge,
+                    source,
+                    config,
+                    &full,
+                    head.as_str(),
+                    Mark::Waiting,
+                    RAISED,
+                    None,
+                )?;
                 store.reading()?;
                 store.record(Body::Leave {
                     change: next.change,
@@ -236,7 +304,16 @@ pub(super) fn land_next(
         }
     };
     // Its head may say it's landing; it isn't, and nothing else may.
-    forge.mark(&full, head.as_str(), Mark::Refused, &description, None)?;
+    mark_if_changed(
+        forge,
+        source,
+        config,
+        &full,
+        head.as_str(),
+        Mark::Refused,
+        &description,
+        None,
+    )?;
     store.reading()?;
     store.record(Body::Leave {
         change: next.change,
@@ -249,16 +326,28 @@ pub(super) fn land_next(
 
 /// Takes a PR the train was landing out, unsettled: its head's train status
 /// says so first, then the ledger.
+#[allow(clippy::too_many_arguments)]
 fn unsettled(
     store: &mut Store,
     forge: &dyn Forge,
+    source: &dyn Source,
+    config: &Config,
     full: &str,
     head: &CommitId,
     change: ChangeId,
     pr: u64,
     stepped: &mut Stepped,
 ) -> Result<(), TrainError> {
-    forge.mark(full, head.as_str(), Mark::Waiting, UNSETTLED, None)?;
+    mark_if_changed(
+        forge,
+        source,
+        config,
+        full,
+        head.as_str(),
+        Mark::Waiting,
+        UNSETTLED,
+        None,
+    )?;
     store.reading()?;
     store.record(Body::Leave {
         change,
@@ -275,6 +364,8 @@ fn unsettled(
 fn reseat_if_below(
     store: &mut Store,
     forge: &dyn Forge,
+    source: &dyn Source,
+    config: &Config,
     repo: &Repo,
     full: &str,
     change: ChangeId,
@@ -290,7 +381,16 @@ fn reseat_if_below(
     {
         return Ok(false);
     }
-    forge.mark(full, head.as_str(), Mark::Waiting, BELOW, None)?;
+    mark_if_changed(
+        forge,
+        source,
+        config,
+        full,
+        head.as_str(),
+        Mark::Waiting,
+        BELOW,
+        None,
+    )?;
     store.reading()?;
     store.record(Body::Leave {
         change,
@@ -408,7 +508,16 @@ pub(super) fn stopped_landing(
             }
         };
         if let Some(description) = description {
-            forge.mark(&full, head.as_str(), Mark::Waiting, &description, None)?;
+            mark_if_changed(
+                forge,
+                source,
+                config,
+                &full,
+                head.as_str(),
+                Mark::Waiting,
+                &description,
+                None,
+            )?;
         }
     }
     let c = store
@@ -416,7 +525,7 @@ pub(super) fn stopped_landing(
         .candidate(c.id)
         .expect("the train's candidate")
         .clone();
-    retired(store, forge, source, &c)?;
+    retired(store, forge, source, config, &c)?;
     Ok(None)
 }
 
@@ -451,6 +560,7 @@ pub(super) fn retired(
     store: &Store,
     forge: &dyn Forge,
     source: &dyn Source,
+    config: &Config,
     c: &Candidate,
 ) -> Result<(), TrainError> {
     let Some(last) = c.landed.len().checked_sub(1) else {
@@ -460,7 +570,16 @@ pub(super) fn retired(
     let head = head_of(store, &c.changes[last]);
     if landing_marked(source, &full, head.as_str(), c.id)? {
         let description = format!("landed with candidate {}", c.id);
-        forge.mark(&full, head.as_str(), Mark::Waiting, &description, None)?;
+        mark_if_changed(
+            forge,
+            source,
+            config,
+            &full,
+            head.as_str(),
+            Mark::Waiting,
+            &description,
+            None,
+        )?;
     }
     Ok(())
 }

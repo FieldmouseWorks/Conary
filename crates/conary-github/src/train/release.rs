@@ -66,7 +66,10 @@ fn release_one(
     let Gate::Green = gate(store, forge, source, config, settings, &c)? else {
         return Ok(false);
     };
-    forge.mark(
+    super::mark_if_changed(
+        forge,
+        source,
+        config,
         &c.repo.to_string(),
         head_of(store, &c.changes[0]).as_str(),
         Mark::Waiting,

@@ -147,9 +147,21 @@ pub(crate) fn cleanup<G: Write>(
     pr: u64,
     data: &Data,
     record: &mut Record,
+    authors: &std::collections::BTreeSet<String>,
 ) -> Result<()> {
+    let full = repo.to_string();
     for head in record.cleanup.clone() {
-        github.status(&repo.to_string(), &head, false, crate::ingest::CLEANUP)?;
+        super::status::write(
+            github,
+            &full,
+            pr,
+            &head,
+            false,
+            crate::ingest::CLEANUP,
+            authors,
+            data,
+            record,
+        )?;
         record.cleanup.remove(&head);
         data.save(pr, record)?;
     }

@@ -159,8 +159,11 @@ fn every_train_operation_holds_the_ledgers_lock_throughout() {
     join_all(&mut store, &hub, &[3, 4]);
     assert_eq!(joined.get(), Some(true));
     gating(&step_once(&mut store, &hub));
+    // Give head(4) a non-pending mark so `leave` must write `Call::Mark`.
+    hub.mark(REMI, &head(4), Mark::Red, "prior failure", None)
+        .unwrap();
     let left = watch(Call::Mark);
-    leave(&mut store, &hub, &hub, &repo(), 4, Left::Unready).unwrap();
+    leave(&mut store, &hub, &hub, &config(), &repo(), 4, Left::Unready).unwrap();
     assert_eq!(left.get(), Some(true));
 }
 
@@ -473,18 +476,21 @@ fn a_heads_landing_success_never_outlives_its_landing() {
     assert_eq!(hub.latest(&head(4)), Some(Mark::Waiting));
     assert!(stepped.landed.is_empty() && hub.landed(REMI).is_empty());
 
-    // The watchdog dropping a green candidate does the same.
+    // The watchdog dropping a green candidate does the same when the head's
+    // train status is not already pending.
     let (again, _) = gating(&stepped);
     hub.ci(&commit_of(&store, again), &[("check / check", "success")]);
     hub.fail(unmarked(Mark::Landing));
     assert!(step(&mut store, &hub, &hub, &config(), &repo(), &settings()).is_err());
     let state = |store: &Store, id| store.ledger().candidate(id).unwrap().state.clone();
     assert_eq!(state(&store, again), State::Green);
+    hub.mark(REMI, &head(4), Mark::Red, "prior failure", None)
+        .unwrap();
     hub.fail(unmarked(Mark::Waiting));
-    assert!(drop_candidate(&mut store, &hub, &hub, &repo(), again).is_err());
+    assert!(drop_candidate(&mut store, &hub, &hub, &config(), &repo(), again).is_err());
     assert_eq!(state(&store, again), State::Green);
     hub.heal(Call::Mark);
-    drop_candidate(&mut store, &hub, &hub, &repo(), again).unwrap();
+    drop_candidate(&mut store, &hub, &hub, &config(), &repo(), again).unwrap();
     assert_eq!(state(&store, again), State::Dropped);
     assert_eq!(hub.latest(&head(4)), Some(Mark::Waiting));
 
@@ -496,28 +502,30 @@ fn a_heads_landing_success_never_outlives_its_landing() {
     hub.fail(Call::Land);
     assert!(step(&mut store, &hub, &hub, &config(), &repo(), &settings()).is_err());
     assert!(matches!(
-        drop_candidate(&mut store, &hub, &hub, &repo(), third),
+        drop_candidate(&mut store, &hub, &hub, &config(), &repo(), third),
         Err(TrainError::Landing(4))
     ));
     assert_eq!(
-        leave(&mut store, &hub, &hub, &repo(), 4, Left::Unready).unwrap(),
+        leave(&mut store, &hub, &hub, &config(), &repo(), 4, Left::Unready).unwrap(),
         Leaving::Landing(4)
     );
     assert_eq!(state(&store, third), State::Green);
     hub.heal(Call::Land);
     assert_eq!(step_once(&mut store, &hub).landed, [4]);
 
-    // Leaving otherwise puts the head to pending first too.
+    // Leaving otherwise puts a non-pending head to pending first too.
     assert_eq!(
         try_join(&mut store, &hub, 3, &head(3)).unwrap(),
         Joined::Joined
     );
+    hub.mark(REMI, &head(3), Mark::Red, "prior failure", None)
+        .unwrap();
     hub.fail(unmarked(Mark::Waiting));
-    assert!(leave(&mut store, &hub, &hub, &repo(), 3, Left::Unready).is_err());
+    assert!(leave(&mut store, &hub, &hub, &config(), &repo(), 3, Left::Unready).is_err());
     assert_eq!(joined(&store), [3]);
     hub.heal(Call::Mark);
     assert_eq!(
-        leave(&mut store, &hub, &hub, &repo(), 3, Left::Unready).unwrap(),
+        leave(&mut store, &hub, &hub, &config(), &repo(), 3, Left::Unready).unwrap(),
         Leaving::Left
     );
     assert_eq!(
@@ -544,7 +552,7 @@ fn a_candidate_stopped_while_landing_leaves_no_head_saying_its_landing() {
     assert_eq!(hub.latest(&head(3)), Some(Mark::Landing));
     // Nothing in it leaves meanwhile, the second no more than the first.
     assert_eq!(
-        leave(&mut store, &hub, &hub, &repo(), 5, Left::Unready).unwrap(),
+        leave(&mut store, &hub, &hub, &config(), &repo(), 5, Left::Unready).unwrap(),
         Leaving::Landing(3)
     );
     hub.push(REMI, 5, &head(55));
@@ -742,11 +750,11 @@ fn a_merge_not_yet_shown_when_its_candidate_stopped_is_waited_for_and_lands_thro
     );
     // Only the one landing stays in: the rest may leave.
     assert_eq!(
-        leave(&mut store, &hub, &hub, &repo(), 3, Left::Unready).unwrap(),
+        leave(&mut store, &hub, &hub, &config(), &repo(), 3, Left::Unready).unwrap(),
         Leaving::Landing(3)
     );
     assert_eq!(
-        leave(&mut store, &hub, &hub, &repo(), 7, Left::Unready).unwrap(),
+        leave(&mut store, &hub, &hub, &config(), &repo(), 7, Left::Unready).unwrap(),
         Leaving::Left
     );
     let stepped = step_once(&mut store, &hub);

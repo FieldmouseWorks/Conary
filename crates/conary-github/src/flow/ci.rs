@@ -38,6 +38,9 @@ pub(super) struct Result {
     pub checks: Vec<Check>,
     pub docs: bool,
     pub has_ci: bool,
+    /// Whether the head's newest `review-settled` status is `success` by one
+    /// of the flow's own authors.
+    pub settled_ok: bool,
     /// Effective producer runs, selected by the same scope/replacement rules.
     pub runs: Vec<CheckRun>,
     /// Cancelled runs nothing replaced, by the way GitHub runs each again.
@@ -560,7 +563,11 @@ pub(super) fn checks(
         });
     }
     let mut seen = BTreeSet::new();
-    for status in reads.ask(Reading::Checks, source.statuses(repo, head))? {
+    let statuses = reads.ask(Reading::Checks, source.statuses(repo, head))?;
+    let settled_ok = crate::api::status_state_matches(&statuses, super::SETTLED, "success", |u| {
+        settings.flow_authors.iter().any(|a| a == u)
+    });
+    for status in statuses {
         let name = status.context.to_lowercase();
         // A proof is its producer's attested check run, read above; a status
         // of its name, whatever it says and whoever posted it, is no proof
@@ -619,6 +626,7 @@ pub(super) fn checks(
         checks,
         docs,
         has_ci,
+        settled_ok,
         runs: effective.into_values().collect(),
         stopped,
         timed_out,

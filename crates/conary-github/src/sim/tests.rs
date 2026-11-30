@@ -517,6 +517,7 @@ mod flow_train_leaving_sweep;
 mod flow_train_seats;
 
 mod flow_seat_reads;
+mod flow_status_cap;
 
 mod flow_pass_r3;
 

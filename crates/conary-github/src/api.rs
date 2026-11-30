@@ -144,6 +144,24 @@ pub struct Status {
     pub creator: Option<User>,
 }
 
+/// Whether `statuses` (newest first, as GitHub lists them) already has `state`
+/// as the newest status of `context` written by one of `authors`.
+///
+/// Checking the newest status of `context` first ensures a status written by
+/// another account never counts as the flow's own, and a newer status from
+/// another account does not hide behind an older one from the flow.
+pub(crate) fn status_state_matches(
+    statuses: &[Status],
+    context: &str,
+    state: &str,
+    mut authors: impl FnMut(&str) -> bool,
+) -> bool {
+    statuses
+        .iter()
+        .find(|s| s.context == context)
+        .is_some_and(|s| s.state == state && s.creator.as_ref().is_some_and(|u| authors(&u.login)))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Review {
     pub id: Option<u64>,

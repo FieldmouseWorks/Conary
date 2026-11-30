@@ -133,12 +133,13 @@ pub fn leave(
     store: &mut Store,
     forge: &dyn Forge,
     source: &dyn Source,
+    config: &Config,
     repo: &Repo,
     pr: u64,
     why: Left,
 ) -> Result<Leaving, TrainError> {
     holding_repo(store, repo, |store| {
-        store.holding(|store| held_leave(store, forge, source, repo, pr, why))
+        store.holding(|store| held_leave(store, forge, source, config, repo, pr, why))
     })
     .map_err(TrainError::Lock)??
 }
@@ -151,11 +152,12 @@ pub fn drop_candidate(
     store: &mut Store,
     forge: &dyn Forge,
     source: &dyn Source,
+    config: &Config,
     repo: &Repo,
     candidate: CandidateId,
 ) -> Result<(), TrainError> {
     holding_repo(store, repo, |store| {
-        store.holding(|store| held_drop_candidate(store, forge, source, repo, candidate))
+        store.holding(|store| held_drop_candidate(store, forge, source, config, repo, candidate))
     })
     .map_err(TrainError::Lock)??
 }

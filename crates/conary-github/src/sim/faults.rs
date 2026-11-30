@@ -167,8 +167,8 @@ type Watch = Box<dyn Fn(&Hub)>;
 pub(super) struct Faults {
     /// Calls that fail before doing anything, until healed.
     failing: RefCell<Vec<On>>,
-    /// Calls GitHub refuses, doing nothing, in the words given, until healed.
-    refusing: RefCell<Vec<(On, String)>>,
+    /// Calls GitHub refuses, doing nothing, with their HTTP status and words, until healed.
+    refusing: RefCell<Vec<(On, u16, String)>>,
     /// Calls that meet GitHub's secondary rate limit, with the wait it gives
     /// if any, until healed.
     limiting: RefCell<Vec<(On, Option<u64>)>>,
@@ -196,10 +196,16 @@ impl Hub {
     /// Calls `on` covers are refused, doing nothing, GitHub saying `said`,
     /// until [`Hub::heal`]ed.
     pub(crate) fn refuse_with(&self, on: impl Into<On>, said: &str) {
+        self.refuse_status(on, 403, said);
+    }
+
+    /// Calls `on` covers are refused with HTTP `status`, doing nothing,
+    /// GitHub saying `said`, until [`Hub::heal`]ed.
+    pub(crate) fn refuse_status(&self, on: impl Into<On>, status: u16, said: &str) {
         self.faults
             .refusing
             .borrow_mut()
-            .push((on.into(), said.into()));
+            .push((on.into(), status, said.into()));
     }
 
     /// Calls `on` covers meet GitHub's secondary rate limit, doing nothing,
@@ -243,7 +249,7 @@ impl Hub {
         self.faults
             .refusing
             .borrow_mut()
-            .retain(|(f, _)| f.call != call);
+            .retain(|(f, _, _)| f.call != call);
         self.faults.losing.borrow_mut().retain(|f| f.call != call);
         self.faults
             .limiting
@@ -344,15 +350,17 @@ impl Hub {
                 format!("{:?}: Server Error", asked.call),
             ));
         }
-        if let Some((_, said)) = self
+        if let Some((_, status, said)) = self
             .faults
             .refusing
             .borrow()
             .iter()
-            .find(|(f, _)| f.covers(asked, args))
+            .find(|(f, _, _)| f.covers(asked, args))
         {
             return Err(
-                ApiError::new(format!("{:?}: http status: 403: {said}", asked.call)).saying(said),
+                ApiError::new(format!("{:?}: http status: {status}: {said}", asked.call))
+                    .with_cause(ApiCause::HttpStatus(*status))
+                    .saying(said),
             );
         }
         Ok(())

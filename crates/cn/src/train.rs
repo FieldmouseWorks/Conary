@@ -275,24 +275,26 @@ pub fn run(cli: &Cli, command: &TrainCommand) -> Result<()> {
             })
             .map_err(Into::into)
         }
-        TrainCommand::Leave { pr, why, .. } => train::leave(store, &api, &api, repo, *pr, *why)
-            .map(|left| match left {
-                Leaving::Left | Leaving::NotIn => {
-                    let gone = left == Leaving::Left;
-                    let said = if gone { "left" } else { "wasn't in" };
-                    (
-                        json!({"pr": pr, "left": gone}),
-                        format!("{repo}#{pr}: {said} the train"),
-                    )
-                }
-                Leaving::Landing(landing) => (
-                    json!({"pr": pr, "left": false, "landing": landing}),
-                    format!(
-                        "{repo}#{pr}: still in the train: #{landing} is landing, and a step settles that first"
+        TrainCommand::Leave { pr, why, .. } => {
+            train::leave(store, &api, &api, &config, repo, *pr, *why)
+                .map(|left| match left {
+                    Leaving::Left | Leaving::NotIn => {
+                        let gone = left == Leaving::Left;
+                        let said = if gone { "left" } else { "wasn't in" };
+                        (
+                            json!({"pr": pr, "left": gone}),
+                            format!("{repo}#{pr}: {said} the train"),
+                        )
+                    }
+                    Leaving::Landing(landing) => (
+                        json!({"pr": pr, "left": false, "landing": landing}),
+                        format!(
+                            "{repo}#{pr}: still in the train: #{landing} is landing, and a step settles that first"
+                        ),
                     ),
-                ),
-            })
-            .map_err(Into::into),
+                })
+                .map_err(Into::into)
+        }
         TrainCommand::Step {
             size,
             require,
@@ -311,7 +313,7 @@ pub fn run(cli: &Cli, command: &TrainCommand) -> Result<()> {
                 .map_err(Into::into)
         }
         TrainCommand::Drop { candidate, .. } => {
-            train::drop_candidate(store, &api, &api, repo, *candidate)
+            train::drop_candidate(store, &api, &api, &config, repo, *candidate)
                 .map(|()| {
                     (
                         json!({"candidate": candidate.to_string(), "verdict": "dropped"}),

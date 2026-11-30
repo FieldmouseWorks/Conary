@@ -168,6 +168,16 @@ impl ApiError {
     pub fn passes(&self) -> bool {
         self.unavailable && !matches!(self.cause, Some(ApiCause::PagedTimeout { .. }))
     }
+
+    /// Whether GitHub refused a commit status write because the commit and
+    /// context reached GitHub's permanent cap of 1,000 statuses (HTTP 422).
+    pub fn status_cap(&self) -> bool {
+        matches!(self.cause, Some(ApiCause::HttpStatus(422)))
+            && self.said().is_some_and(|s| {
+                s.to_ascii_lowercase()
+                    .contains("maximum number of statuses")
+            })
+    }
 }
 
 impl std::fmt::Display for ApiError {
