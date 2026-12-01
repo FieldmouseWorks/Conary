@@ -6,7 +6,7 @@ use serde_json::json;
 fn renovate() -> Case {
     let mut c = Case::new();
     c.settings.renovate_email = Some("bot@example.org".into());
-    c.settings.renovate_login = Some("renovate[bot]".into());
+    c.settings.renovate_login = Some(crate::sim::account("renovate[bot]"));
     c.hub.edit_pull(REMI, 3, |p| {
         p["head"]["ref"] = json!("renovate/foo-3");
         p["title"] = json!("Update foo from 1.4 to 1.5");

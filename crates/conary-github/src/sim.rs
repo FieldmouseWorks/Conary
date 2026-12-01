@@ -42,6 +42,7 @@ use crate::attest::testing;
 use crate::train::Mark;
 use repos::{Repo, RepoKey, Repos};
 
+mod accounts;
 mod anchors;
 mod ci;
 mod faults;
@@ -52,6 +53,7 @@ mod forge;
 mod notes;
 mod repos;
 
+pub(crate) use accounts::{account, as_account, id, user};
 pub(crate) use faults::{Call, On};
 
 /// The steward's App, whose `review-settled` statuses settle a head.
@@ -65,8 +67,8 @@ pub(crate) fn settings() -> crate::flow::Settings {
         proof_slots: None,
         judge_engines: ["codex".into()].into(),
         review_adapter: crate::flow::ReviewAdapter::Codex,
-        review_authors: [CONNECTOR.into()].into(),
-        flow_authors: [STEWARD.into()].into(),
+        review_authors: [account(CONNECTOR)].into(),
+        flow_authors: [account(STEWARD)].into(),
         bot_emails: ["49699333+dependabot[bot]@users.noreply.github.com".into()].into(),
         red_fix_branch: "autoland/red-".into(),
         owner_label: Some("needs-peter".into()),
@@ -146,6 +148,8 @@ pub(crate) struct World {
     ref_commits: HashMap<String, crate::anchor::Kept>,
     /// Each repo's notes refs, by repo and name.
     notes: HashMap<(RepoKey, String), crate::notes::Kept>,
+    /// The login each renamed account has now, by its id ([`Hub::rename`]).
+    renamed: HashMap<u64, String>,
 }
 
 #[derive(Clone, Debug)]

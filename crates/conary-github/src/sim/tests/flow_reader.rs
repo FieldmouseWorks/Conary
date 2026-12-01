@@ -16,7 +16,7 @@ fn facts(hub: &Hub, settings: Settings) -> Facts {
         3,
         &conary_core::Policy::parse(br#"{"r2":["^secrets/"],"docs":["^docs/"]}"#).unwrap(),
         settings,
-        &["owner".into()],
+        &[crate::sim::account("owner")].into(),
     )
     .unwrap()
 }

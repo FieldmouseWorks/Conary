@@ -406,6 +406,7 @@ fn a_prepared_open_refuses_a_modified_prefix_even_when_the_log_also_grew() {
                 author: crate::op::Actor {
                     kind: crate::op::ActorKind::Person,
                     login: "TusanHomichi".into(),
+                    id: None,
                     session: None,
                 },
             })
@@ -548,6 +549,7 @@ fn a_prepared_store_replays_only_appended_tail_ops_under_the_lock() {
                 author: Actor {
                     kind: ActorKind::Person,
                     login: "TusanHomichi".into(),
+                    id: None,
                     session: None,
                 },
             })

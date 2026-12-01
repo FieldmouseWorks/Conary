@@ -84,7 +84,7 @@ fn edit_thread(c: &Case, id: &str, index: usize, body: &str) {
     let mut comments: Vec<(String, String)> = thread
         .comments
         .into_iter()
-        .map(|c| (c.author.unwrap(), c.body))
+        .map(|c| (c.author.unwrap().login, c.body))
         .collect();
     comments[index].1 = body.into();
     let comments: Vec<(&str, &str)> = comments

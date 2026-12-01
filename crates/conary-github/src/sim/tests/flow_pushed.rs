@@ -32,7 +32,7 @@ fn asked(step: &Step) -> bool {
 #[test]
 fn an_apps_push_to_a_persons_pr_is_asked_for_on_the_pass_that_first_sees_it() {
     // With a fix job's account set, and without: the pusher is read either way.
-    for job_login in [None, Some(APP.to_owned())] {
+    for job_login in [None, Some(crate::sim::account(APP))] {
         let mut c = unreviewed();
         c.settings.job_login = job_login.clone();
         pushed_by(&c, APP, "Bot");
@@ -130,7 +130,7 @@ fn a_fork_the_token_cant_read_holds_up_nothing() {
     // Outside the App's installation, the fork's activity read fails; with
     // a fix job's account set, the pass still goes on, by the PR's opener.
     let mut c = unreviewed();
-    c.settings.job_login = Some(APP.to_owned());
+    c.settings.job_login = Some(crate::sim::account(APP));
     c.hub.edit_pull(REMI, 3, |p| {
         p["head"]["repo"] = json!({"full_name": "someone/fork", "default_branch": "main"})
     });
@@ -146,7 +146,7 @@ fn a_fork_the_token_cant_read_holds_up_nothing() {
     // The base repository's own branch still needs its pushers read: the
     // read fails, and the facts with it.
     let mut c = unreviewed();
-    c.settings.job_login = Some(APP.to_owned());
+    c.settings.job_login = Some(crate::sim::account(APP));
     c.hub.fail(Call::Pushes);
     let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.facts()));
     assert!(read.is_err());

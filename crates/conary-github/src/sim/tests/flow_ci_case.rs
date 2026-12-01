@@ -166,7 +166,7 @@ impl Scenario {
             3,
             policy,
             settings,
-            &["owner".into()],
+            &[crate::sim::account("owner")].into(),
         )
         .unwrap()
     }

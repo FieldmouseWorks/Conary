@@ -48,7 +48,7 @@ fn post_marker_receipt(c: &Case, author: &str, marker: &str, commit: &str) {
 fn neutral_conary_reviewer_adapter_asks_reads_hands_findings_and_lands() {
     let mut c = Case::new();
     c.config.settings.review_adapter = ReviewAdapter::Conary;
-    c.config.settings.review_authors = [ACME_BOT.into()].into();
+    c.config.settings.review_authors = [crate::sim::account(ACME_BOT)].into();
 
     let now = flow::jobs::now();
     // 1. Codex-formatted summary from the configured review author is IGNORED under Conary adapter.
@@ -145,7 +145,7 @@ fn neutral_conary_reviewer_adapter_asks_reads_hands_findings_and_lands() {
     // Use a fresh Case with clean neutral review so no in-flight job blocks landing.
     let mut clean = Case::new();
     clean.config.settings.review_adapter = ReviewAdapter::Conary;
-    clean.config.settings.review_authors = [ACME_BOT.into()].into();
+    clean.config.settings.review_authors = [crate::sim::account(ACME_BOT)].into();
     post_marker_summary(
         &clean,
         ACME_BOT,
@@ -180,7 +180,7 @@ fn custom_reviewer_adapter_uses_its_own_trigger_markers_and_check_name() {
         state_marker: "acme-review-state:v1".into(),
         receipt_marker: "acme-review-receipt:v1".into(),
     });
-    c.config.settings.review_authors = [ACME_BOT.into()].into();
+    c.config.settings.review_authors = [crate::sim::account(ACME_BOT)].into();
 
     let now = flow::jobs::now();
     // Neither Codex nor default Conary markers count for this custom adapter.
@@ -281,7 +281,7 @@ fn custom_adapter_without_ask_comment_uses_review_ask_door_or_fails_closed() {
         state_marker: "door-state:v1".into(),
         receipt_marker: "door-receipt:v1".into(),
     });
-    c.config.settings.review_authors = [ACME_BOT.into()].into();
+    c.config.settings.review_authors = [crate::sim::account(ACME_BOT)].into();
     let now = flow::jobs::now();
     c.pass(now, false);
     let r = c.pass(now + flow::QUIET, false);
@@ -319,7 +319,7 @@ fn custom_adapter_without_ask_comment_uses_review_ask_door_or_fails_closed() {
 fn disputed_p2_uses_configured_review_adapters_severity_parser() {
     let mut c = Case::new();
     c.config.settings.review_adapter = ReviewAdapter::Conary;
-    c.config.settings.review_authors = [ACME_BOT.into()].into();
+    c.config.settings.review_authors = [crate::sim::account(ACME_BOT)].into();
     c.config.settings.disputed_p2 = Disputed::Judge;
     post_marker_receipt(&c, ACME_BOT, "conary-review-receipt:v1", &head(3));
     let body = "[P2] Rename helper for clarity.";
@@ -342,7 +342,7 @@ fn disputed_p2_uses_configured_review_adapters_severity_parser() {
     // A Codex badge repeated finding is NOT treated as P2 under Conary (defaults to P1, so HandFix).
     let mut c2 = Case::new();
     c2.config.settings.review_adapter = ReviewAdapter::Conary;
-    c2.config.settings.review_authors = [ACME_BOT.into()].into();
+    c2.config.settings.review_authors = [crate::sim::account(ACME_BOT)].into();
     c2.config.settings.disputed_p2 = Disputed::Judge;
     post_marker_receipt(&c2, ACME_BOT, "conary-review-receipt:v1", &head(3));
     let codex_body = "![P2 Badge](https://img.shields.io/badge/P2-yellow) Nit.";
@@ -378,7 +378,7 @@ fn red_fix_branch_defaults_to_neutral_conary_prefix_and_rejects_old_hardcoded_pr
         p["head"]["ref"] = json!("conary/red-cccccccccccc");
         p["head"]["repo"]["full_name"] = json!(REPO);
         p["base"]["ref"] = json!("main");
-        p["user"]["login"] = json!("owner");
+        crate::sim::as_account(&mut p["user"], "owner");
     });
     let pull = c.hub.pull(REPO, 3).unwrap();
     assert!(flow::red_fix(&c.config.settings, trusted, &pull));

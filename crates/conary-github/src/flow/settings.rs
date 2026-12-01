@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Level, Recipe, SealKey, StallAfter};
+use crate::account::{Account, Accounts};
 use serde::{Deserialize, Serialize};
 
 /// Machine settings, never selected by the PR's author. The defaults name no
@@ -19,10 +20,10 @@ pub struct Settings {
     /// The most changes one of the train's candidates holds.
     #[schemars(extend("x-spender" = false))]
     pub train_size: std::num::NonZeroUsize,
-    /// The account a fix job pushes as. Set, a push to the branch by anyone
-    /// else stops that PR's fix job.
+    /// The account a fix job pushes as, a `{login, id}` matched by its id.
+    /// Set, a push to the branch by anyone else stops that PR's fix job.
     #[schemars(extend("x-spender" = false))]
-    pub job_login: Option<String>,
+    pub job_login: Option<Account>,
     /// How many proofs may hold a slot at once. Zero, the default, runs
     /// none; `null` sets no limit.
     #[schemars(extend("x-spender" = true))]
@@ -48,18 +49,20 @@ pub struct Settings {
     /// Defaults to Conary's vendor-neutral `conary` marker protocol.
     #[schemars(extend("x-spender" = false))]
     pub review_adapter: super::ReviewAdapter,
-    /// The accounts the reviewer posts as: its summary comment and its
-    /// reviews are read only from these. None set, no review counts.
+    /// The accounts the reviewer posts as, each a `{login, id}` matched by
+    /// its id: its summary comment and its reviews are read only from these.
+    /// None set, no review counts.
     #[schemars(extend("x-spender" = false))]
-    pub review_authors: BTreeSet<String>,
-    /// The accounts the flow posts as: `review-settled`, the train's status
-    /// and its answers to findings are read only from these. None set, none
-    /// of them counts.
+    pub review_authors: Accounts,
+    /// The accounts the flow posts as, each a `{login, id}` matched by its
+    /// id: `review-settled`, the train's status and its answers to findings
+    /// are read only from these. None set, none of them counts.
     #[schemars(extend("x-spender" = false))]
-    pub flow_authors: BTreeSet<String>,
-    /// The accounts whose sealed judge and dependency verdicts are read.
+    pub flow_authors: Accounts,
+    /// The accounts whose sealed judge and dependency verdicts are read, each
+    /// a `{login, id}` matched by its id.
     #[schemars(extend("x-spender" = false))]
-    pub verdict_authors: BTreeSet<String>,
+    pub verdict_authors: Accounts,
     /// The key that seals a judge's verdict, as 64 lowercase hex digits.
     #[schemars(extend("x-spender" = false, "x-secret" = true))]
     pub judge_key: Option<SealKey>,
@@ -77,16 +80,18 @@ pub struct Settings {
     #[schemars(extend("x-spender" = false))]
     pub major_key_file: Option<std::path::PathBuf>,
     /// Commit emails of the machine's own bots: a commit from one isn't a
-    /// person's edit.
+    /// person's edit. A GitHub noreply address, `ID+LOGIN@users.noreply.github.com`,
+    /// matches by its id, so a renamed bot's commits still do.
     #[schemars(extend("x-spender" = false))]
     pub bot_emails: BTreeSet<String>,
-    /// Renovate's commit email. Unset, whether a person edited a Renovate PR
-    /// is unknown.
+    /// Renovate's commit email, matched as `bot_emails` are. Unset, whether
+    /// a person edited a Renovate PR is unknown.
     #[schemars(extend("x-spender" = false))]
     pub renovate_email: Option<String>,
-    /// Renovate's login, whose comments say when a refresh may land.
+    /// Renovate's account, a `{login, id}` matched by its id, whose comments
+    /// say when a refresh may land.
     #[schemars(extend("x-spender" = false))]
-    pub renovate_login: Option<String>,
+    pub renovate_login: Option<Account>,
     /// The label that holds a PR.
     #[schemars(extend("x-spender" = false))]
     pub hold_label: String,
@@ -109,10 +114,11 @@ pub struct Settings {
     /// when the stage changes. The defaults name no person.
     #[schemars(extend("x-spender" = false))]
     pub stage_labels: super::StageLabels,
-    /// The people whose approving review is the owner's permission. None
-    /// set, what the owner decides waits.
+    /// The people whose approving review is the owner's permission, each a
+    /// `{login, id}` matched by its id. None set, what the owner decides
+    /// waits.
     #[schemars(extend("x-spender" = false))]
-    pub people: BTreeSet<String>,
+    pub people: Accounts,
     /// Whether a PR needs green CI to land outside the train.
     #[schemars(extend("x-spender" = false))]
     pub require_ci: bool,
@@ -231,9 +237,9 @@ impl Default for Settings {
             judge_engines: BTreeSet::new(),
             reviewers: BTreeSet::from(["reviewer".into()]),
             review_adapter: super::ReviewAdapter::default(),
-            review_authors: BTreeSet::new(),
-            flow_authors: BTreeSet::new(),
-            verdict_authors: BTreeSet::new(),
+            review_authors: Accounts::default(),
+            flow_authors: Accounts::default(),
+            verdict_authors: Accounts::default(),
             judge_key: None,
             judge_key_file: None,
             major_key: None,
@@ -251,7 +257,7 @@ impl Default for Settings {
             red_fix_branch: super::DEFAULT_RED_FIX_BRANCH.into(),
             owner_label: None,
             stage_labels: super::StageLabels::default(),
-            people: BTreeSet::new(),
+            people: Accounts::default(),
             require_ci: true,
             proofs: BTreeMap::new(),
             producers: Default::default(),

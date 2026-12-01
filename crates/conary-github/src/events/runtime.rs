@@ -456,6 +456,25 @@ impl Runtime {
         self.retire_remote_with(github, ledger, &repo, &local, now, fallback)
     }
 
+    fn retire_fallback_settings(&self, fallback: RetireFallback<'_>) -> Result<flow::Settings> {
+        match &self.flow_config {
+            FlowConfig::One(path) => Ok(flow::Config::load(path)?.settings),
+            FlowConfig::Each(_) => match fallback.flow_config {
+                Some(path) => match std::fs::read(path) {
+                    Ok(bytes) => {
+                        let config: flow::Config = flow::schema::load(&bytes)?.0;
+                        Ok(flow::retire::FlowSettings::from_flow(&config.settings).into_flow())
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        Ok(flow::Settings::default())
+                    }
+                    Err(e) => Err(e.into()),
+                },
+                None => Ok(flow::Settings::default()),
+            },
+        }
+    }
+
     fn retire_plan(
         &self,
         repo: &Repo,
@@ -467,28 +486,27 @@ impl Runtime {
             .clone()
             .or_else(|| saved.as_ref().and_then(|s| s.anchor_repo.clone()))
             .or_else(|| fallback.anchor_repo.map(ToOwned::to_owned));
-        let settings = if let Some(flow) = saved.and_then(|s| s.flow) {
-            flow.into_flow()
-        } else {
-            match &self.flow_config {
-                FlowConfig::One(path) => flow::Config::load(path)?.settings,
-                FlowConfig::Each(_) => {
-                    if let Some(path) = fallback.flow_config {
-                        match std::fs::read(path) {
-                            Ok(bytes) => {
-                                let config: flow::Config = flow::schema::load(&bytes)?.0;
-                                flow::retire::FlowSettings::from_flow(&config.settings).into_flow()
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                                flow::Settings::default()
-                            }
-                            Err(e) => return Err(e.into()),
+        let settings = match saved.and_then(|s| s.flow) {
+            Some(flow) => {
+                let legacy_flow = flow.flow_authors.has_legacy();
+                let legacy_review = flow.review_authors.has_legacy();
+                let mut settings = flow.into_flow();
+                if legacy_flow || legacy_review {
+                    let fallback_settings = self.retire_fallback_settings(fallback)?;
+                    if legacy_flow {
+                        for account in fallback_settings.flow_authors.iter() {
+                            settings.flow_authors.insert(account.clone());
                         }
-                    } else {
-                        flow::Settings::default()
+                    }
+                    if legacy_review {
+                        for account in fallback_settings.review_authors.iter() {
+                            settings.review_authors.insert(account.clone());
+                        }
                     }
                 }
+                settings
             }
+            None => self.retire_fallback_settings(fallback)?,
         };
         Ok((settings, anchor_repo))
     }

@@ -322,6 +322,7 @@ mod tests {
                 author: Actor {
                     kind: ActorKind::Agent,
                     login: "TusanHomichi".into(),
+                    id: None,
                     session: Some("https://claude.ai/code/session_x".into()),
                 },
             })
@@ -403,6 +404,7 @@ mod tests {
             after: commit(after),
             by: Authority::Status {
                 login: "steward".into(),
+                id: None,
             },
             landed_at: None,
         };
@@ -535,6 +537,7 @@ mod tests {
                 after: commit('c'),
                 by: Authority::Status {
                     login: "steward".into(),
+                    id: None,
                 },
                 landed_at: None,
             })
@@ -752,6 +755,7 @@ mod tests {
                 after: commit('c'),
                 by: Authority::Status {
                     login: "steward".into(),
+                    id: None,
                 },
                 landed_at: None,
             },
@@ -785,6 +789,7 @@ mod tests {
             after: commit('c'),
             by: Authority::Status {
                 login: "steward".into(),
+                id: None,
             },
             landed_at: None,
         };
@@ -830,6 +835,7 @@ mod tests {
                 after: commit('c'),
                 by: Authority::Status {
                     login: "steward".into(),
+                    id: None,
                 },
                 landed_at: None,
             })
@@ -886,6 +892,7 @@ mod tests {
                 after: commit('c'),
                 by: Authority::Status {
                     login: "steward".into(),
+                    id: None,
                 },
                 landed_at: None,
             });
@@ -915,6 +922,7 @@ mod tests {
                 after: commit('d'),
                 by: Authority::Status {
                     login: "steward".into(),
+                    id: None,
                 },
                 landed_at: None,
             })

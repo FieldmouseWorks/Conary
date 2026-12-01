@@ -27,7 +27,7 @@ fn release_age_and_refresh_recovery_have_the_sweeps_full_allowance() {
     let mut c = Case::new();
     assert_eq!(c.settings.renovate_run, 7200);
     c.settings.renovate_sweep = true;
-    c.settings.renovate_login = Some("renovate[bot]".into());
+    c.settings.renovate_login = Some(crate::sim::account("renovate[bot]"));
     c.settings.renovate_email = Some("bot@example.org".into());
     c.hub.edit_pull(REMI, 3, |p| {
         p["head"]["ref"] = json!("renovate/cargo-lock-file-maintenance");

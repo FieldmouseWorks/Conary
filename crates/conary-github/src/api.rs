@@ -13,9 +13,12 @@ use conary_core::policy::{Paths, Touched, raises};
 use crate::etags::Etags;
 use crate::tokens::Tokens;
 
-#[derive(Debug, Clone, Deserialize)]
+/// An account as GitHub names one: its login, a label a rename changes, and
+/// its numeric id, which says whose it is ([`crate::account`]).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct User {
     pub login: String,
+    pub id: u64,
     #[serde(rename = "type")]
     pub kind: String,
 }
@@ -170,12 +173,12 @@ pub struct Status {
 pub(crate) fn own_status_state(
     statuses: &[Status],
     context: &str,
-    mut authors: impl FnMut(&str) -> bool,
+    authors: &crate::account::Accounts,
 ) -> Option<String> {
     statuses
         .iter()
         .find(|s| s.context == context)
-        .filter(|s| s.creator.as_ref().is_some_and(|u| authors(&u.login)))
+        .filter(|s| authors.has(s.creator.as_ref()))
         .map(|s| s.state.clone())
 }
 
@@ -189,7 +192,7 @@ pub(crate) fn status_state_matches(
     statuses: &[Status],
     context: &str,
     state: &str,
-    authors: impl FnMut(&str) -> bool,
+    authors: &crate::account::Accounts,
 ) -> bool {
     own_status_state(statuses, context, authors).as_deref() == Some(state)
 }
@@ -230,12 +233,12 @@ pub struct Commit {
 
 impl Commit {
     /// Whether GitHub itself made this commit, merging a PR from the web or
-    /// the API: committed as `web-flow` and signed with GitHub's key. A merge
-    /// made locally and pushed can't be.
+    /// the API: committed as its `web-flow` account, by id, and signed with
+    /// GitHub's key. A merge made locally and pushed can't be.
     pub fn made_by_github(&self) -> bool {
-        self.committer
-            .as_ref()
-            .is_some_and(|c| c.login == "web-flow")
+        /// GitHub's `web-flow` account's id.
+        const WEB_FLOW: u64 = 19_864_447;
+        self.committer.as_ref().is_some_and(|c| c.id == WEB_FLOW)
             && self
                 .commit
                 .as_ref()
@@ -247,6 +250,7 @@ impl Commit {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Login {
     pub login: String,
+    pub id: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]

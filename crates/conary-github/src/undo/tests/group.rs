@@ -50,6 +50,7 @@ fn chain_doing(
                 author: Actor {
                     kind: ActorKind::Agent,
                     login: "TusanHomichi".into(),
+                    id: None,
                     session: session.map(String::from),
                 },
             })

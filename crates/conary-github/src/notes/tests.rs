@@ -93,6 +93,7 @@ fn store(dir: &std::path::Path) -> (Store, ChangeId) {
                 author: Actor {
                     kind: ActorKind::Agent,
                     login: "TusanHomichi".into(),
+                    id: None,
                     session: Some("https://claude.ai/code/session_x".into()),
                 },
             },
@@ -110,6 +111,7 @@ fn store(dir: &std::path::Path) -> (Store, ChangeId) {
                 after: c(after),
                 by: Authority::Status {
                     login: "steward".into(),
+                    id: None,
                 },
                 landed_at: None,
             });

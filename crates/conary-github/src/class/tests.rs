@@ -45,8 +45,8 @@ fn repo() -> Repo {
 
 fn config() -> Config {
     Config {
-        reviewers: vec!["steward".into()],
-        review_authors: vec![],
+        reviewers: [crate::sim::account("steward")].into(),
+        review_authors: Default::default(),
         review_adapter: Default::default(),
         own_contexts: vec!["review-settled".into()],
     }

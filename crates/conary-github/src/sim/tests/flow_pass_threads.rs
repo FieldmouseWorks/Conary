@@ -218,7 +218,10 @@ fn a_fix_answers_each_of_the_connectors_findings_on_exactly_its_own_thread() {
         assert!(thread.resolved);
         assert_eq!(thread.comments.len(), 2, "one reply on thread {i}");
         assert_eq!(thread.comments[1].body, format!("kept because {i}"));
-        assert_eq!(thread.comments[1].author.as_deref(), Some(STEWARD));
+        assert_eq!(
+            thread.comments[1].author.as_ref().map(|a| a.login.as_str()),
+            Some(STEWARD)
+        );
     }
     assert_eq!(answers(&c).len(), 2);
     assert_eq!(c.hub.pull(REPO, 3).unwrap().head.sha, head(3));
@@ -279,7 +282,7 @@ fn a_fixs_reply_read_back_as_graphql_gives_it_completes_the_step() {
                 for (i, thread) in ids.iter().enumerate() {
                     let comments = &mut s.threads.get_mut(thread).unwrap().comments;
                     comments.push(ThreadComment {
-                        author: Some(slug.into()),
+                        author: Some(crate::sim::user(slug)),
                         body: format!("kept because {i}"),
                     });
                 }
@@ -299,7 +302,10 @@ fn a_fixs_reply_read_back_as_graphql_gives_it_completes_the_step() {
         let read = threads(&c);
         for thread in &ids {
             let last = read[thread].comments.last().unwrap();
-            assert_eq!(last.author.as_deref(), Some(STEWARD));
+            assert_eq!(
+                last.author.as_ref().map(|a| a.login.as_str()),
+                Some(STEWARD)
+            );
         }
     }
 }

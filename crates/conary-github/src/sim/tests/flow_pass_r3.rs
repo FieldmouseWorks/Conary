@@ -23,7 +23,7 @@ fn run(c: &Case, only: Option<u64>, dry: bool) -> Vec<Report> {
 fn another(c: &Case) {
     c.hub.pr(REPO, 5, &head(5));
     c.hub
-        .edit_pull(REPO, 5, |p| p["user"]["login"] = json!("owner"));
+        .edit_pull(REPO, 5, |p| crate::sim::as_account(&mut p["user"], "owner"));
     let mut snapshot = c.hub.snapshot(REPO, 3).unwrap();
     snapshot.revision = Revision::from(&c.hub.pull(REPO, 5).unwrap());
     c.hub.flow_snapshot(REPO, 5, snapshot);
@@ -135,9 +135,9 @@ fn excluded_prs_keep_read_classification_and_can_act_on_exclusion() {
     for excluded in ["untrusted", "draft", "hold", "incomplete", "stacked"] {
         let c = Case::new();
         match excluded {
-            "untrusted" => c
-                .hub
-                .edit_pull(REPO, 3, |p| p["user"]["login"] = json!("outsider")),
+            "untrusted" => c.hub.edit_pull(REPO, 3, |p| {
+                crate::sim::as_account(&mut p["user"], "outsider")
+            }),
             "draft" => c.hub.edit_flow(REPO, 3, |s| s.draft = true),
             "hold" => c.hub.label(REPO, 3, &["hold"]),
             "incomplete" => c.hub.edit_flow(REPO, 3, |s| s.complete = false),

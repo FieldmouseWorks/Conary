@@ -10,11 +10,30 @@ pub(crate) struct Submission {
     pub description: String,
     pub permission: Permission,
 }
+/// The steward's settled status the flow saw before it asked to merge.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Permission {
+    /// The login its creator had then: a label.
     pub login: String,
+    /// Its creator's numeric id, which says whose it was. `None` only on a
+    /// receipt saved before ids were, which names its creator by `login`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
     pub at: String,
     pub text: Option<String>,
+}
+
+impl Permission {
+    /// Whether `creator`, of a status already known to be the steward's
+    /// ([`Config::settles`], by id), is the account this receipt saw: by id,
+    /// whatever its login is now. A receipt saved before ids were has only
+    /// the login it saw, so a rename since leaves it unmatched.
+    fn by(&self, creator: &crate::api::User) -> bool {
+        match self.id {
+            Some(id) => creator.id == id,
+            None => creator.login == self.login,
+        }
+    }
 }
 pub(crate) const CLEANUP: &str = "Revoke unconfirmed landing permission";
 
@@ -48,18 +67,17 @@ pub(super) fn authority(
                         pr.title,
                         pr.body.as_deref().unwrap_or_default()
                     ))
-                || !config.reviewers.contains(&receipt.permission.login)
             {
                 continue;
             }
+            // Only the steward's own statuses, by its accounts' ids: the
+            // receipt then says which of them it saw.
             let relevant: Vec<_> = statuses.iter().filter(|s| config.settles(s)).collect();
             let observed = relevant.iter().position(|s| {
                 s.state == "success"
                     && s.created_at.as_deref() == Some(receipt.permission.at.as_str())
                     && s.description == receipt.permission.text
-                    && s.creator
-                        .as_ref()
-                        .is_some_and(|u| u.login == receipt.permission.login)
+                    && s.creator.as_ref().is_some_and(|u| receipt.permission.by(u))
             });
             let Some(index) = observed else { continue };
             if !before_merge(Some(&receipt.permission.at))
@@ -75,8 +93,11 @@ pub(super) fn authority(
             };
             let landed = source.commit(&full, sha)?;
             if trunk_before(source, &full, pr.number, &landed)?.as_str() == receipt.before {
+                // As GitHub shows the status now: its creator's login and id.
+                let creator = relevant[index].creator.as_ref().expect("settled above");
                 return Ok(Some(Authority::Status {
-                    login: receipt.permission.login.clone(),
+                    login: creator.login.clone(),
+                    id: Some(creator.id),
                 }));
             }
         }

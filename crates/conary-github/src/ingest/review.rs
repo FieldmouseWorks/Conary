@@ -34,10 +34,11 @@ pub(super) fn review_marker(
     revision: RevisionId,
     review: &Review,
 ) -> Option<Body> {
-    let login = &review.user.as_ref()?.login;
-    if !config.reviewers.contains(login) {
+    let user = review.user.as_ref()?;
+    if !config.reviewers.holds(user) {
         return None;
     }
+    let login = &user.login;
     let body = review
         .body
         .as_deref()?
@@ -88,11 +89,10 @@ pub(super) fn reviewer(
     let since = since.map(reviews::timestamp).transpose()?;
     // A summary whose mark didn't parse said nothing to record: the flow's
     // decision is what counts it failed.
-    let said = config
-        .review_adapter
-        .words(&pr.head.sha, reviews, comments, |login| {
-            config.review_authors.iter().any(|a| a == login)
-        })?;
+    let said =
+        config
+            .review_adapter
+            .words(&pr.head.sha, reviews, comments, &config.review_authors)?;
     let check_name = config.review_adapter.check_name();
     let mut words: Vec<_> = said
         .words
@@ -155,6 +155,7 @@ mod tests {
             body: None,
             user: User {
                 login: "owner".into(),
+                id: crate::sim::id("owner"),
                 kind: "User".into(),
             },
             created_at: None,
@@ -184,6 +185,7 @@ mod tests {
         let bot = || {
             Some(User {
                 login: BOT.into(),
+                id: crate::sim::id(BOT),
                 kind: "Bot".into(),
             })
         };
@@ -220,8 +222,8 @@ mod tests {
             },
         ];
         let cfg = Config {
-            reviewers: vec!["steward[bot]".into()],
-            review_authors: vec![BOT.into()],
+            reviewers: [crate::sim::account("steward[bot]")].into(),
+            review_authors: [crate::sim::account(BOT)].into(),
             review_adapter: ReviewAdapter::Custom(CustomReviewAdapter {
                 check_name: "acme-review".into(),
                 ask_comment: Some("@acme review".into()),

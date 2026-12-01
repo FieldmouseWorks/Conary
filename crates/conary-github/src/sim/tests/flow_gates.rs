@@ -23,7 +23,7 @@ fn decision(diff: Option<&str>, path: &str) -> (Next, Facts) {
         3,
         &conary_core::Policy::parse(b"{}").unwrap(),
         crate::sim::settings(),
-        &["owner".into()],
+        &[crate::sim::account("owner")].into(),
     )
     .unwrap();
     (next(&f, &m, 4000).0, f)
@@ -148,7 +148,7 @@ fn a_commit_without_its_message_is_a_degraded_read() {
         3,
         &conary_core::Policy::parse(b"{}").unwrap(),
         crate::sim::settings(),
-        &["owner".into()],
+        &[crate::sim::account("owner")].into(),
     )
     .unwrap();
     assert!(!f.authorship_known);

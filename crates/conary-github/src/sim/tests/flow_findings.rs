@@ -11,10 +11,11 @@ fn untrusted_train_statuses_cannot_hide_the_latest_owned_result() {
         for who in [None, Some("outsider"), Some("fieldmouseworks-steward[bot]")] {
             for state in ["success", "pending", "failure", "error"] {
                 let c = Case::new();
-                let creator = who.map(|login| json!({"login":login,"type":"Bot"}));
+                let creator = who
+                    .map(|login| json!({"login":login, "id": crate::sim::id(login),"type":"Bot"}));
                 c.hub.put_statuses(&c.scope().head,json!([
                     {"context":context,"state":state,"creator":creator},
-                    {"context":"conary/train","state":"failure","creator":{"login":"fieldmouseworks-steward[bot]","type":"Bot"}}
+                    {"context":"conary/train","state":"failure","creator":{"login":"fieldmouseworks-steward[bot]", "id": crate::sim::id("fieldmouseworks-steward[bot]"),"type":"Bot"}}
                 ]));
                 let owned = who == Some("fieldmouseworks-steward[bot]");
                 let red = !owned || state == "failure";
@@ -271,7 +272,9 @@ fn issuance_metadata_is_authenticated_and_conflicting_generations_fail_closed() 
     let mut c = Case::new();
     let key = SealKey::from_hex(&"a".repeat(64)).unwrap();
     c.settings.judge_key = Some(key.clone());
-    c.settings.verdict_authors.insert("owner".into());
+    c.settings
+        .verdict_authors
+        .insert(crate::sim::account("owner"));
     // A producer's v3 pass; v2 issuances share its generations.
     let scope = c.scope();
     let basis = super::judged_for_everything(&c.hub, REMI);

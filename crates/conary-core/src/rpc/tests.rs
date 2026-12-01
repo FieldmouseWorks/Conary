@@ -36,6 +36,7 @@ fn ledger_then(
         author: Actor {
             kind,
             login: "someone".into(),
+            id: None,
             session: session.map(Into::into),
         },
     };
@@ -69,6 +70,7 @@ fn ledger_then(
             after: c("d"),
             by: Authority::Status {
                 login: "steward".into(),
+                id: None,
             },
             landed_at: None,
         },
@@ -343,6 +345,7 @@ fn an_undo_and_what_it_reverts_name_each_other() {
                 after: c("f"),
                 by: Authority::Status {
                     login: "steward".into(),
+                    id: None,
                 },
                 landed_at: None,
             },

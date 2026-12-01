@@ -141,7 +141,7 @@ fn an_answered_finding_raised_again_unchanged_hands_over_and_a_changed_one_doesn
         let mut c = raised("other-reviewer[bot]", FINDING);
         c.settings
             .review_authors
-            .insert("other-reviewer[bot]".into());
+            .insert(crate::sim::account("other-reviewer[bot]"));
         c.settings.disputed_p2 = disputed;
         assert_eq!(
             c.view(4000).step,
@@ -632,7 +632,7 @@ fn a_stall_on_a_pr_the_flow_doesnt_work_goes_to_no_one() {
         c.stuck_role = true;
         if !trusted {
             c.hub.edit_pull(REMI, 3, |p| {
-                p["user"]["login"] = serde_json::json!("stranger");
+                crate::sim::as_account(&mut p["user"], "stranger");
             });
         }
         c.failed = Some(Failure::Status);
@@ -688,7 +688,7 @@ fn a_conceded_thread_is_resolved_only_once_its_answer_shows() {
         let answered = t2
             .comments
             .iter()
-            .any(|c| c.author.as_deref() == Some(STEWARD));
+            .any(|c| c.author.as_ref().map(|a| a.login.as_str()) == Some(STEWARD));
         assert!(answered || !t2.resolved, "resolved unanswered at +{t}");
     }
     let t2 = &pass_threads(&c)["T2"];

@@ -234,6 +234,7 @@ mod tests {
                 author: Actor {
                     kind: ActorKind::Agent,
                     login: "agent".into(),
+                    id: None,
                     session: Some("https://claude.ai/code/session_x".into()),
                 },
             },
@@ -265,6 +266,7 @@ mod tests {
                 after: c("d"),
                 by: Authority::Status {
                     login: "steward".into(),
+                    id: None,
                 },
                 landed_at: None,
             },

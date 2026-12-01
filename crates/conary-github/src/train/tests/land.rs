@@ -102,6 +102,7 @@ fn a_step_excludes_its_own_repositorys_steps_while_other_writers_record_freely()
                         author: conary_core::op::Actor {
                             kind: conary_core::op::ActorKind::Person,
                             login: "someone".into(),
+                            id: None,
                             session: None,
                         },
                     })
@@ -827,9 +828,9 @@ fn a_head_its_stopped_candidate_was_landing_says_so_no_longer_once_its_pr_is_mer
 fn then_said(hub: &Hub, pr: u64, state: &str, by: &str) {
     hub.put_statuses(&head(pr),
         json!([{"context": "review-settled", "state": state, "target_url": null,
-                "created_at": "2026-10-29T12:00:00Z", "creator": {"login": by, "type": "Bot"}},
+                "created_at": "2026-10-29T12:00:00Z", "creator": {"login": by, "id": crate::sim::id(by), "type": "Bot"}},
                {"context": "review-settled", "state": "success", "target_url": null,
-                "created_at": "2026-10-29T10:00:00Z", "creator": {"login": STEWARD, "type": "Bot"}}]),
+                "created_at": "2026-10-29T10:00:00Z", "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "Bot"}}]),
     );
 }
 

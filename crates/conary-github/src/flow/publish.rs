@@ -16,8 +16,8 @@ use super::*;
 use crate::api::ApiError;
 use conary_core::plugin;
 
-pub(super) fn ours(f: &Facts, login: Option<&str>) -> bool {
-    login.is_some_and(|l| f.settings.flow_authors.contains(l))
+pub(super) fn ours(f: &Facts, author: Option<&crate::api::User>) -> bool {
+    f.settings.flow_authors.has(author)
 }
 
 fn lagging(what: &str) -> Box<dyn std::error::Error + Send + Sync> {
@@ -168,7 +168,7 @@ pub(super) fn answers<G: Write>(
                 let shown = thread
                     .comments
                     .iter()
-                    .any(|c| ours(f, c.author.as_deref()) && &c.body == body);
+                    .any(|c| ours(f, c.author.as_ref()) && &c.body == body);
                 Ok((shown, thread.resolved))
             })
             .collect()

@@ -76,6 +76,7 @@ impl Book {
             author: Actor {
                 kind: ActorKind::Agent,
                 login: "TusanHomichi".into(),
+                id: None,
                 session: None,
             },
         });
@@ -188,6 +189,7 @@ impl Book {
             after: commit(after),
             by: Authority::Status {
                 login: "fieldmouseworks-steward[bot]".into(),
+                id: None,
             },
             landed_at: None,
         })

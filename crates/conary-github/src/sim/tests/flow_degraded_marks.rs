@@ -41,7 +41,7 @@ fn mark(name: &str) -> Value {
 /// artifact comment saying `wait`.
 fn renovate(c: &mut Case, wait: &str) {
     c.as_bot();
-    c.config.settings.renovate_login = Some("renovate[bot]".into());
+    c.config.settings.renovate_login = Some(crate::sim::account("renovate[bot]"));
     c.hub.post_status(
         &head(3),
         json!({"context": "renovate/artifacts", "state": "failure"}),

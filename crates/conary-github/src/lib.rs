@@ -3,6 +3,7 @@
 //! anchor, each repository's notes, the train's candidates on their own
 //! branches, and undo's reverts, each on its own branch and PR.
 
+pub mod account;
 pub mod anchor;
 pub mod api;
 pub mod attest;

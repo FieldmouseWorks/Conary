@@ -63,6 +63,7 @@ fn record_legacy_landing(
                 author: Actor {
                     kind: ActorKind::Agent,
                     login: "TusanHomichi".into(),
+                    id: None,
                     session: session.map(String::from),
                 },
             },
@@ -480,6 +481,7 @@ fn delayed_sync_and_backfill_use_real_merge_time_and_order() {
                 author: Actor {
                     kind: ActorKind::Bot,
                     login: STEWARD.into(),
+                    id: None,
                     session: None,
                 },
             })

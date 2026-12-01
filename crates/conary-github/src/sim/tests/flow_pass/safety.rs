@@ -111,7 +111,7 @@ fn pass_proof_slots_include_workers_started_in_this_pass_and_targeted_kicks() {
         c.hub.pr(REPO, 5, &head(5));
         // Opened with PR 3, so its number breaks the tie.
         c.hub.edit_pull(REPO, 5, |p| {
-            p["user"]["login"] = json!("owner");
+            crate::sim::as_account(&mut p["user"], "owner");
             p["created_at"] = json!("2099-01-01T00:00:00Z");
         });
         let snapshot = flow::Read::snapshot(&c.hub, REPO, 3).unwrap();
@@ -159,7 +159,7 @@ fn pass_local_judgment_preserves_newer_and_conflicting_authenticated_issuances()
         c.config.plugins.judge = Some(example());
         c.config.settings.judge_engines = ["fixture-author".into()].into();
         c.config.settings.judge_key = Some(SealKey::from_hex(&"a".repeat(64)).unwrap());
-        c.config.settings.verdict_authors = ["owner".into()].into();
+        c.config.settings.verdict_authors = [crate::sim::account("owner")].into();
         c.clean_review();
         c.hub.commit_details(
             &head(3),
@@ -208,7 +208,7 @@ fn pass_direct_r2_by_a_person_or_renovate_requires_the_candidate_train_after_own
             Case::new()
         };
         c.config.settings.judge_key = Some(SealKey::from_hex(&"a".repeat(64)).unwrap());
-        c.config.settings.verdict_authors = ["owner".into()].into();
+        c.config.settings.verdict_authors = [crate::sim::account("owner")].into();
         c.clean_review();
         c.hub
             .edit_pull(REPO, 3, |p| p["labels"] = json!([{"name":"r2"}]));

@@ -209,6 +209,7 @@ mod tests {
                 author: Actor {
                     kind: ActorKind::Person,
                     login: "someone".into(),
+                    id: None,
                     session: None,
                 },
             })
@@ -225,6 +226,7 @@ mod tests {
                     author: Actor {
                         kind: ActorKind::Person,
                         login: "someone".into(),
+                        id: None,
                         session: None,
                     },
                 },

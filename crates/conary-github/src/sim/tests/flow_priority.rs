@@ -206,7 +206,7 @@ fn only_a_trusted_fix_from_the_red_branch_into_trunk_is_ranked_high() {
             p["head"]["ref"] = json!("autoland/red-cccccccccccc");
             p["head"]["repo"]["full_name"] = json!(REPO);
             p["base"]["ref"] = json!("main");
-            p["user"]["login"] = json!("owner");
+            crate::sim::as_account(&mut p["user"], "owner");
             edit(p);
         });
         let pull = c.hub.pull(REPO, 3).unwrap();
@@ -220,7 +220,9 @@ fn only_a_trusted_fix_from_the_red_branch_into_trunk_is_ranked_high() {
         ("a fork", &|p| {
             p["head"]["repo"]["full_name"] = json!("someone/fork")
         }),
-        ("untrusted", &|p| p["user"]["login"] = json!("someone")),
+        ("untrusted", &|p| {
+            crate::sim::as_account(&mut p["user"], "someone")
+        }),
         ("not into trunk", &|p| p["base"]["ref"] = json!("dev")),
         ("another branch", &|p| p["head"]["ref"] = json!("fix-red")),
     ];

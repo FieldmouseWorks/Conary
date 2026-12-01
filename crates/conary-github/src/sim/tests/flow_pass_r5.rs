@@ -97,7 +97,11 @@ fn cleanup_cannot_invent_authorization_or_override_a_real_withdrawal() {
         let at = permission.as_ref().unwrap().at.clone();
         match invalid {
             "missing" => *permission = None,
-            "actor" => permission.as_mut().unwrap().login = "intruder".into(),
+            "actor" => {
+                let permission = permission.as_mut().unwrap();
+                permission.login = "intruder".into();
+                permission.id = Some(crate::sim::id("intruder"));
+            }
             "scope" => landing.revision.as_mut().unwrap().description = "other".into(),
             "base" => landing.base = head(99),
             "head" => landing.head = head(99),
@@ -106,7 +110,7 @@ fn cleanup_cannot_invent_authorization_or_override_a_real_withdrawal() {
                 let mut statuses = c.hub.statuses_json(&head(3));
                 for status in statuses.as_array_mut().unwrap() {
                     if status["context"] == SETTLED && status["state"] == "success" {
-                        status["creator"]["login"] = json!("intruder");
+                        crate::sim::as_account(&mut status["creator"], "intruder");
                     }
                 }
                 c.hub.put_statuses(&head(3), statuses);
@@ -115,7 +119,7 @@ fn cleanup_cannot_invent_authorization_or_override_a_real_withdrawal() {
                 &head(3),
                 json!({"context":SETTLED,"state":"pending",
                 "description":"withdrawn before merge", "created_at":at,
-                "creator":{"login":STEWARD,"type":"Bot"}}),
+                "creator":{"login":STEWARD, "id": crate::sim::id(STEWARD),"type":"Bot"}}),
             ),
         }
         data.save(3, &record).unwrap();

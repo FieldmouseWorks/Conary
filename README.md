@@ -89,13 +89,19 @@ is anchored at a ref in the repository `CONARY_ANCHOR_REPO` names (the token
 writes it): `cn init` sets it up once, and every write moves it on, so a log
 that loses ops is refused. It prints JSON; add `--human` for people.
 
+An account the machine trusts, on the command line (`LOGIN:ID`) or in the
+flow's configuration (`{"login": …, "id": …}`), is matched by its numeric id
+alone: the login is a label, so renaming an App changes only that label. An
+account's id is `gh api users/LOGIN --jq .id` (an App's bot is
+`users/SLUG%5Bbot%5D`, whose id is the App's `accountId`, not its App id).
+
     cn init
-    cn backfill FieldmouseWorks/burrow --reviewer <landing-app>[bot] \
-      --review-author chatgpt-codex-connector[bot]
-    cn ingest FieldmouseWorks/burrow 61 --reviewer <landing-app>[bot] \
-      --review-author chatgpt-codex-connector[bot]
-    cn sync FieldmouseWorks/burrow owner/repo --reviewer <landing-app>[bot] \
-      --review-author chatgpt-codex-connector[bot]    # a line per repository; `cn sync --help`
+    cn backfill FieldmouseWorks/burrow --reviewer <landing-app>[bot]:<id> \
+      --review-author chatgpt-codex-connector[bot]:199175422
+    cn ingest FieldmouseWorks/burrow 61 --reviewer <landing-app>[bot]:<id> \
+      --review-author chatgpt-codex-connector[bot]:199175422
+    cn sync FieldmouseWorks/burrow owner/repo --reviewer <landing-app>[bot]:<id> \
+      --review-author chatgpt-codex-connector[bot]:199175422    # a line per repository; `cn sync --help`
     cn log --human
     cn why -C ~/src/burrow flake.nix:1 --human
     cn at 1762300800000 log --human    # as the ledger stood then (ms since the epoch)

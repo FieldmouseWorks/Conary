@@ -397,7 +397,9 @@ impl Hub {
                 let from = ((n - 1) * PER_PAGE).min(all.len());
                 let to = (n * PER_PAGE).min(all.len());
                 Ok(Page {
-                    items: all[from..to].iter().map(|v| super::parse(v)).collect(),
+                    items: (all[from..to].iter())
+                        .map(|v| super::parse(&w.shown(v)))
+                        .collect(),
                     more: to < all.len(),
                 })
             })

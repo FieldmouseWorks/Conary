@@ -9,7 +9,7 @@ fn settings() -> Settings {
     Settings {
         judge_key: Some(SealKey::from_hex(&"a".repeat(64)).unwrap()),
         major_key: Some(SealKey::from_hex(&"b".repeat(64)).unwrap()),
-        verdict_authors: ["owner".into()].into(),
+        verdict_authors: [crate::sim::account("owner")].into(),
         ..crate::sim::settings()
     }
 }
@@ -24,7 +24,7 @@ fn read_f(h: &Hub, s: Settings) -> Facts {
         3,
         &conary_core::Policy::parse(br#"{"r2":["^secrets/"]}"#).unwrap(),
         s,
-        &["owner".into()],
+        &[crate::sim::account("owner")].into(),
     )
     .unwrap()
 }
@@ -300,7 +300,7 @@ fn owner_release_requires_an_authenticated_review_for_this_revision() {
     // handle.py / gates.py: requesting the label is not the owner's answer.
     let (h, m) = setup();
     let mut s = settings();
-    s.people.insert("maintainer".into());
+    s.people.insert(crate::sim::account("maintainer"));
     h.touch(&head(3), &["secrets/app"]);
     h.flow_comment(
         REMI,

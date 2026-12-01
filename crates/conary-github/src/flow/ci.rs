@@ -575,9 +575,8 @@ pub(super) fn checks(
     }
     let mut seen = BTreeSet::new();
     let statuses = reads.ask(Reading::Checks, source.statuses(repo, head))?;
-    let settled_state = crate::api::own_status_state(&statuses, super::SETTLED, |u| {
-        settings.flow_authors.iter().any(|a| a == u)
-    });
+    let settled_state =
+        crate::api::own_status_state(&statuses, super::SETTLED, &settings.flow_authors);
     for status in statuses {
         let name = status.context.to_lowercase();
         // A proof is its producer's attested check run, read above; a status
@@ -598,14 +597,7 @@ pub(super) fn checks(
         let train = name == crate::train::CONTEXT.to_ascii_lowercase();
         // Authenticate reserved train results before choosing the newest one.
         // A forged newer result must not hide the steward's blocking word.
-        if train
-            && !status.creator.as_ref().is_some_and(|u| {
-                settings
-                    .flow_authors
-                    .iter()
-                    .any(|s| u.login.eq_ignore_ascii_case(s))
-            })
-        {
+        if train && !settings.flow_authors.has(status.creator.as_ref()) {
             continue;
         }
         has_ci |= name != "review-settled" && !train;

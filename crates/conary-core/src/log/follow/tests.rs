@@ -30,6 +30,7 @@ fn observe(store: &mut Store, pr: u64) {
             author: Actor {
                 kind: ActorKind::Person,
                 login: "someone".into(),
+                id: None,
                 session: None,
             },
         })
@@ -290,6 +291,7 @@ fn write_ops(
                 author: Actor {
                     kind: ActorKind::Person,
                     login: "x".repeat(size.saturating_sub(330)),
+                    id: None,
                     session: None,
                 },
             },

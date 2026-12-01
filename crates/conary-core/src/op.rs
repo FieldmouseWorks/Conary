@@ -97,12 +97,18 @@ pub enum ActorKind {
     Bot,
 }
 
-/// Who made a change: a login, and the agent session behind it when there
-/// is one.
+/// Who made a change: a login, the account's numeric id, and the agent
+/// session behind it when there is one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Actor {
     pub kind: ActorKind,
+    /// The account's login when the change was recorded: a label, which a
+    /// rename changes.
     pub login: String,
+    /// The account's numeric id, which no rename changes: what says whose
+    /// the change is. `None` only on ops recorded before ids were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
     pub session: Option<String>,
 }
 
@@ -134,8 +140,14 @@ pub enum Outcome {
 pub enum Authority {
     /// The steward's settled status, as GitHub shows it from `login` before
     /// the merge. Unattested: anyone holding that login's token can post one,
-    /// so it says what GitHub shows, never that the steward decided it.
-    Status { login: String },
+    /// so it says what GitHub shows, never that the steward decided it. `id`
+    /// is the account's numeric id, `None` only on ops recorded before ids
+    /// were.
+    Status {
+        login: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+    },
 }
 
 /// One change in a train candidate, at the revision it joined at.
@@ -615,3 +627,6 @@ pub struct Op {
     pub id: OpId,
     pub op: Unsigned,
 }
+
+#[cfg(test)]
+mod tests;

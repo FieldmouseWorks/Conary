@@ -63,6 +63,7 @@ fn daemon(root: &Path, socket: &Path) -> (PathBuf, Store) {
             author: Actor {
                 kind: ActorKind::Agent,
                 login: "someone".into(),
+                id: None,
                 session: None,
             },
         },
@@ -78,6 +79,7 @@ fn daemon(root: &Path, socket: &Path) -> (PathBuf, Store) {
             after: b,
             by: Authority::Status {
                 login: "steward".into(),
+                id: None,
             },
             landed_at: None,
         },

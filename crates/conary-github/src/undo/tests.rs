@@ -17,8 +17,8 @@ fn repo() -> Repo {
 
 fn config() -> Config {
     Config {
-        reviewers: vec![STEWARD.into()],
-        review_authors: vec![],
+        reviewers: [crate::sim::account(STEWARD)].into(),
+        review_authors: Default::default(),
         review_adapter: Default::default(),
         own_contexts: vec!["review-settled".into()],
     }
@@ -73,6 +73,7 @@ fn landed(store: &mut Store, title: Option<&str>) -> ChangeId {
             author: Actor {
                 kind: ActorKind::Agent,
                 login: "TusanHomichi".into(),
+                id: None,
                 session: None,
             },
         })
@@ -110,6 +111,7 @@ fn land(store: &mut Store, change: ChangeId, before: &str, after: &str) {
             after: after.parse().unwrap(),
             by: Authority::Status {
                 login: STEWARD.into(),
+                id: None,
             },
             landed_at: None,
         })
@@ -398,6 +400,7 @@ fn only_a_landed_change_not_yet_reverted_is_undone() {
             author: Actor {
                 kind: ActorKind::Person,
                 login: "TusanHomichi".into(),
+                id: None,
                 session: None,
             },
         })

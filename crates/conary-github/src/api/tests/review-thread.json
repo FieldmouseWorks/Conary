@@ -12,7 +12,8 @@
       {
         "author": {
           "__typename": "Bot",
-          "login": "chatgpt-codex-connector"
+          "login": "chatgpt-codex-connector",
+          "databaseId": 199175422
         },
         "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Preserve refused recovery details while a fix remains unavailable**",
         "pullRequestReview": {
@@ -22,7 +23,8 @@
       {
         "author": {
           "__typename": "Bot",
-          "login": "fieldmouseworks-steward"
+          "login": "fieldmouseworks-steward",
+          "databaseId": 349526397
         },
         "body": "**Claude job** · fixed in 7dc70179fb370c64af9f84e956c3e86f6560a038",
         "pullRequestReview": {

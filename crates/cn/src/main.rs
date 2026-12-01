@@ -15,6 +15,7 @@ use conary_core::op::{Authority, Repo};
 use conary_core::why::{self, Why};
 use conary_core::{ChangeId, Ledger, Policy};
 use conary_core::{reader, rpc};
+use conary_github::account::Accounts;
 use conary_github::anchor::{self, Anchored};
 use conary_github::class;
 use conary_github::flow::pause;
@@ -77,16 +78,15 @@ struct Remote {
 struct GithubArgs {
     #[command(flatten)]
     remote: Remote,
-    /// Logins whose review markers are reviews: the steward's App's bot, SLUG[bot].
-    #[arg(long = "reviewer", env = "CONARY_REVIEWERS", value_delimiter = ',')]
-    reviewers: Vec<String>,
-    /// Logins whose posts are the reviewer's word, recorded unattested.
-    #[arg(
-        long = "review-author",
-        env = "CONARY_REVIEW_AUTHORS",
-        value_delimiter = ','
-    )]
-    review_authors: Vec<String>,
+    /// Accounts whose review markers are reviews, as LOGIN:ID (a list
+    /// comma-separated), matched by the numeric id: the steward's App's bot,
+    /// SLUG[bot]:ACCOUNT_ID.
+    #[arg(long = "reviewer", env = "CONARY_REVIEWERS")]
+    reviewers: Vec<Accounts>,
+    /// Accounts whose posts are the reviewer's word, recorded unattested, as
+    /// LOGIN:ID (a list comma-separated), matched by the numeric id.
+    #[arg(long = "review-author", env = "CONARY_REVIEW_AUTHORS")]
+    review_authors: Vec<Accounts>,
     /// Reviewer protocol spoken by `review-author` accounts (`conary`, `codex`,
     /// or a JSON adapter object). Defaults to `conary`.
     #[arg(long = "review-adapter", env = "CONARY_REVIEW_ADAPTER")]
@@ -740,8 +740,8 @@ fn writer(cli: &Cli, github: &GithubArgs) -> Result<(Api, Config)> {
         None => conary_github::flow::ReviewAdapter::default(),
     };
     let config = Config {
-        reviewers: github.reviewers.clone(),
-        review_authors: github.review_authors.clone(),
+        reviewers: github.reviewers.iter().collect(),
+        review_authors: github.review_authors.iter().collect(),
         review_adapter,
         own_contexts: github.own_contexts.clone(),
     };
@@ -960,7 +960,7 @@ fn print_why(cli: &Cli, why: &Why) {
     let session = n.author.session.as_deref().unwrap_or("no session");
     println!("  by {} ({session})", n.author.login);
     match &n.landing.by {
-        Authority::Status { login } => {
+        Authority::Status { login, .. } => {
             println!("  landed on {login}'s settled status (unattested)");
         }
     }

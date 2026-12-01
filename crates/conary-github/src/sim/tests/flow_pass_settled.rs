@@ -32,7 +32,12 @@ fn a_merge_the_train_was_pending_on_is_one_verdict_for_every_writer() {
         // The train's pending is the steward's own login's, so a list that
         // holds its context would read it.
         assert_eq!(c.hub.latest(&head), Some(Mark::Waiting));
-        assert!(c.config.settings.flow_authors.contains(STEWARD));
+        assert!(
+            c.config
+                .settings
+                .flow_authors
+                .holds(&crate::sim::user(STEWARD))
+        );
 
         // The steward's word stays the settled success: its write to withdraw
         // it fails.

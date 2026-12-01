@@ -73,7 +73,7 @@ fn docs_waiver_rejects_gate_edits_renames_cut_files_and_another_app() {
             3,
             &docs_policy(),
             crate::sim::settings(),
-            &["owner".into()]
+            &[crate::sim::account("owner")].into()
         )
         .is_err()
     );

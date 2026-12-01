@@ -50,6 +50,7 @@ impl Book {
             author: Actor {
                 kind: ActorKind::Agent,
                 login: "TusanHomichi".into(),
+                id: None,
                 session: session.map(str::to_owned),
             },
         });
@@ -75,6 +76,7 @@ impl Book {
             after: commit(1000 + self.n),
             by: Authority::Status {
                 login: "fieldmouseworks-steward[bot]".into(),
+                id: None,
             },
             landed_at: None,
         });
@@ -407,6 +409,7 @@ fn admit_refuses_since_and_actor_undo_of_a_finished_rollback() {
         after: commit(2),
         by: Authority::Status {
             login: "steward".into(),
+            id: None,
         },
         landed_at: Some(50),
     });
@@ -419,6 +422,7 @@ fn admit_refuses_since_and_actor_undo_of_a_finished_rollback() {
         after: commit(3),
         by: Authority::Status {
             login: "steward".into(),
+            id: None,
         },
         landed_at: Some(150),
     });
@@ -432,6 +436,7 @@ fn admit_refuses_since_and_actor_undo_of_a_finished_rollback() {
         after: commit(4),
         by: Authority::Status {
             login: "steward".into(),
+            id: None,
         },
         landed_at: Some(160),
     });
@@ -444,6 +449,7 @@ fn admit_refuses_since_and_actor_undo_of_a_finished_rollback() {
         after: commit(5),
         by: Authority::Status {
             login: "steward".into(),
+            id: None,
         },
         landed_at: Some(170),
     });
@@ -509,6 +515,7 @@ fn land_uses_recorded_merge_time_and_trunk_order_for_since_validation() {
         after: commit(11),
         by: Authority::Status {
             login: "steward".into(),
+            id: None,
         },
         landed_at: None,
     };
@@ -529,6 +536,7 @@ fn land_uses_recorded_merge_time_and_trunk_order_for_since_validation() {
         after: commit(12),
         by: Authority::Status {
             login: "steward".into(),
+            id: None,
         },
         landed_at: Some(1500),
     });

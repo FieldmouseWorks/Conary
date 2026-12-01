@@ -23,8 +23,8 @@ fn repo() -> Repo {
 
 fn config() -> Config {
     Config {
-        reviewers: vec![STEWARD.into()],
-        review_authors: vec![CONNECTOR.into()],
+        reviewers: [crate::sim::account(STEWARD)].into(),
+        review_authors: [crate::sim::account(CONNECTOR)].into(),
         review_adapter: crate::flow::ReviewAdapter::Codex,
         own_contexts: vec!["review-settled".into()],
     }
@@ -36,7 +36,7 @@ fn pr(number: u64, head: &str, state: &str, merged: bool) -> Value {
         "state": state,
         "title": "autoland: merge only the head that was checked",
         "body": "Refs #61\n\nhttps://claude.ai/code/session_01Abc",
-        "user": {"login": "TusanHomichi", "type": "User"},
+        "user": {"login": "TusanHomichi", "id": crate::sim::id("TusanHomichi"), "type": "User"},
         "updated_at": "2026-10-27T11:00:00Z",
         "merged_at": if merged { json!("2026-10-27T12:00:00Z") } else { Value::Null },
         "merge_commit_sha": if merged { json!(MERGE) } else { Value::Null },
@@ -53,7 +53,7 @@ fn marker(reviewer: &str, head: &str, base: &str, findings: u64) -> String {
 
 fn review(id: u64, login: &str, head: &str, body: String) -> Value {
     json!({
-        "user": {"login": login, "type": "User"},
+        "user": {"login": login, "id": crate::sim::id(login), "type": "User"},
         "body": body,
         "commit_id": head,
         "html_url": format!("https://github.com/x/y/pull/9#pullrequestreview-{id}"),
@@ -91,10 +91,10 @@ fn fake() -> Hub {
         json!([
             // The train's word that it's landing this head: not a check.
             {"context": "conary/train", "state": "success", "target_url": null,
-             "creator": {"login": STEWARD, "type": "User"}, "created_at": "2026-10-27T11:59:30Z"},
+             "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "User"}, "created_at": "2026-10-27T11:59:30Z"},
             {"context": "gate", "state": "success", "target_url": "https://remi/gate/2"},
             {"context": "review-settled", "state": "success", "target_url": null,
-             "creator": {"login": STEWARD, "type": "User"}, "created_at": "2026-10-27T11:59:00Z"},
+             "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "User"}, "created_at": "2026-10-27T11:59:00Z"},
             {"context": "gate", "state": "failure", "target_url": "https://remi/gate/1"},
             {"context": "gate", "state": "pending", "target_url": null},
         ]),
@@ -255,7 +255,8 @@ fn a_merged_pr_lands_on_the_commit_it_made() {
     assert_eq!(
         landing.by,
         Authority::Status {
-            login: STEWARD.into()
+            login: STEWARD.into(),
+            id: Some(crate::sim::id(STEWARD)),
         }
     );
     assert_eq!(
@@ -298,7 +299,8 @@ fn backfill_takes_every_pr_and_who_made_it() {
     let (_dir, mut store) = open();
     let f = fake();
     let mut bot = pr(10, HEAD2, "open", false);
-    bot["user"] = json!({"login": "renovate[bot]", "type": "Bot"});
+    bot["user"] =
+        json!({"login": "renovate[bot]", "id": crate::sim::id("renovate[bot]"), "type": "Bot"});
     let mut person = pr(11, HEAD2, "open", false);
     person["body"] = Value::Null;
     f.put_pull(REPO, bot);
@@ -459,14 +461,14 @@ fn a_merge_the_steward_didnt_settle_is_outside_not_a_landing() {
         f.put_statuses(
             HEAD,
             json!([{"context": "review-settled", "state": "success", "target_url": null,
-                 "creator": {"login": "TusanHomichi", "type": "User"}}]),
+                 "creator": {"login": "TusanHomichi", "id": crate::sim::id("TusanHomichi"), "type": "User"}}]),
         );
     };
     let stale = |f: &Hub| {
         f.put_statuses(
             HEAD,
             json!([{"context": "review-settled", "state": "success", "target_url": null,
-                 "creator": {"login": STEWARD, "type": "User"},
+                 "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "User"},
                  "created_at": "2026-10-27T11:00:00Z"}]),
         );
         f.put_event(REPO, 9, "base_ref_changed", "2026-10-27T11:30:00Z");
@@ -477,10 +479,10 @@ fn a_merge_the_steward_didnt_settle_is_outside_not_a_landing() {
         f.put_statuses(
             HEAD,
             json!([{"context": "review-settled", "state": "success", "target_url": null,
-                 "creator": {"login": STEWARD, "type": "User"},
+                 "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "User"},
                  "created_at": "2026-10-27T12:05:00Z"},
                 {"context": "review-settled", "state": "pending", "target_url": null,
-                 "creator": {"login": STEWARD, "type": "User"},
+                 "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "User"},
                  "created_at": "2026-10-27T11:50:00Z"}]),
         );
     };
@@ -488,7 +490,7 @@ fn a_merge_the_steward_didnt_settle_is_outside_not_a_landing() {
         f.put_statuses(
             HEAD,
             json!([{"context": "review-settled", "state": "success", "target_url": null,
-                 "creator": {"login": STEWARD, "type": "User"}}]),
+                 "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "User"}}]),
         );
     };
     // Merged locally and pushed: a merge commit of another head, or of this
@@ -574,7 +576,7 @@ fn ingest_refuses_to_run_without_the_steward_configured() {
     let f = fake();
     for config in [
         Config {
-            reviewers: vec![],
+            reviewers: Default::default(),
             ..config()
         },
         Config {
@@ -694,7 +696,7 @@ fn sync_reads_a_closed_pr_again_when_it_changed_since() {
     f.put_statuses(
         HEAD2,
         json!([{"context": "review-settled", "state": "success", "target_url": null,
-             "creator": {"login": STEWARD, "type": "User"}, "created_at": "2026-10-27T11:59:00Z"}]),
+             "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "User"}, "created_at": "2026-10-27T11:59:00Z"}]),
     );
     f.put_pulls(REPO, [pr(9, HEAD2, "closed", true)]);
     assert_eq!(synced(&mut store, &f).unwrap().len(), 1);
@@ -776,7 +778,7 @@ fn summary(
         "security_review": {"commit_sha": null, "has_any_findings": null, "status": null},
     });
     json!({
-        "user": {"login": login, "type": "Bot"},
+        "user": {"login": login, "id": crate::sim::id(login), "type": "Bot"},
         "body": format!("<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {state} -->\n\n## Codex Review Summary"),
         "created_at": at,
         "updated_at": at,
@@ -887,7 +889,7 @@ fn the_reviewers_word_on_the_head_is_recorded_as_a_review_never_attested() {
     // With no reviewer configured, nothing it says is recorded.
     let (_dir, mut store) = open();
     let none = Config {
-        review_authors: vec![],
+        review_authors: Default::default(),
         ..config()
     };
     let got = pull(&mut store, &f, &none, &repo(), 9).unwrap();

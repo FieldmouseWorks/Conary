@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use conary_core::plugin::Severity;
 
 use super::{ReviewerAdapter, Said, Word, timestamp};
-use crate::api::{ApiError, Comment, Review as GithubReview};
+use crate::api::{ApiError, Comment, Review as GithubReview, User};
 use crate::flow::Verdict;
 
 /// Default vendor-neutral check name recorded in the ledger.
@@ -82,9 +82,9 @@ impl<'a> ReviewerAdapter<'a> for MarkerAdapter<'a> {
         head: &str,
         records: &'b [GithubReview],
         comments: &'b [Comment],
-        authors: &dyn Fn(&str) -> bool,
+        authors: &crate::account::Accounts,
     ) -> Result<Said<'b>, ApiError> {
-        let theirs = |login: Option<&str>| login.is_some_and(authors);
+        let theirs = |user: Option<&User>| authors.has(user);
         let when = |t: Option<&str>| match t {
             None | Some("") => Ok(0),
             Some(t) => timestamp(t),
@@ -92,7 +92,7 @@ impl<'a> ReviewerAdapter<'a> for MarkerAdapter<'a> {
         let mut said = Vec::new();
         let mut unparsed = None;
         for c in comments {
-            if !theirs(c.user.as_ref().map(|u| u.login.as_str())) {
+            if !theirs(c.user.as_ref()) {
                 continue;
             }
             let Some(body) = c.body.as_deref() else {
@@ -129,7 +129,7 @@ impl<'a> ReviewerAdapter<'a> for MarkerAdapter<'a> {
         }
         let mut rounds = 0u32;
         for r in records {
-            if !theirs(r.user.as_ref().map(|u| u.login.as_str())) {
+            if !theirs(r.user.as_ref()) {
                 continue;
             }
             let Some(body) = r.body.as_deref() else {
@@ -176,7 +176,7 @@ impl<'a> ReviewerAdapter<'a> for MarkerAdapter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::User;
+
     use crate::flow::Settings;
     use crate::flow::reviews::{CustomReviewAdapter, ReviewAdapter, Since, read};
 
@@ -187,6 +187,7 @@ mod tests {
     fn by(login: &str) -> Option<User> {
         Some(User {
             login: login.into(),
+            id: crate::sim::id(login),
             kind: "Bot".into(),
         })
     }
@@ -221,7 +222,7 @@ mod tests {
     fn conary_adapter_reads_neutral_marks_and_ignores_codex_marks() {
         const T: &str = "2026-11-18T00:00:00Z";
         let settings = Settings {
-            review_authors: [BOT.into()].into(),
+            review_authors: [crate::sim::account(BOT)].into(),
             ..Settings::default()
         };
         assert_eq!(settings.review_adapter, ReviewAdapter::Conary);
@@ -311,7 +312,7 @@ mod tests {
                 state_marker: "acme-review-state:v1".into(),
                 receipt_marker: "acme-review-receipt:v1".into(),
             }),
-            review_authors: [BOT.into()].into(),
+            review_authors: [crate::sim::account(BOT)].into(),
             ..Settings::default()
         };
         // Conary's own default markers do not satisfy a custom adapter.

@@ -130,6 +130,7 @@ fn two_steps_of_one_repository_never_overlap_while_another_records_and_steps_fre
             author: conary_core::op::Actor {
                 kind: conary_core::op::ActorKind::Person,
                 login: "someone".into(),
+                id: None,
                 session: None,
             },
         })

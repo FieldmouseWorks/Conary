@@ -65,7 +65,7 @@ impl Write for Hub {
                 0,
                 json!({
                     "context":crate::flow::SETTLED, "state":if settled {"success"} else {"pending"},
-                    "created_at":self.now(),"description":text,"creator":{"login":STEWARD,"type":"Bot"}
+                    "created_at":self.now(),"description":text,"creator":super::fixtures::user(STEWARD,"Bot")
                 }),
             );
                 Ok(())
@@ -122,7 +122,7 @@ impl Write for Hub {
                     .get_mut(thread)
                     .ok_or_else(|| ApiError::new("Could not resolve to a review thread"))?;
                 thread.comments.push(crate::flow::ThreadComment {
-                    author: Some(STEWARD.into()),
+                    author: Some(super::user(STEWARD)),
                     body: body.into(),
                 });
                 Ok(())

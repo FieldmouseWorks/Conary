@@ -139,12 +139,12 @@ pub(super) fn release(
     settings: &super::Settings,
 ) -> Result<Option<u64>, super::degraded::Unparsed> {
     const WAIT: &str = "lock-age: nothing in the refresh is old enough until ";
-    let Some(login) = settings.renovate_login.as_deref() else {
+    let Some(renovate) = settings.renovate_login.as_ref() else {
         return Ok(None);
     };
     let Some(body) = comments
         .iter()
-        .filter(|c| c.user.as_ref().is_some_and(|u| u.login == login))
+        .filter(|c| c.user.as_ref().is_some_and(|u| renovate.is(u)))
         .filter_map(|c| c.body.as_deref())
         .rfind(|b| b.contains("Artifact update problem"))
     else {

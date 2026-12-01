@@ -123,9 +123,8 @@ pub(super) fn settle(f: &Facts, m: &mut Memory) {
     });
 }
 
-fn by(c: Option<&ThreadComment>, accounts: &BTreeSet<String>) -> bool {
-    c.and_then(|c| c.author.as_deref())
-        .is_some_and(|a| accounts.contains(a))
+fn by(c: Option<&ThreadComment>, accounts: &crate::account::Accounts) -> bool {
+    accounts.has(c.and_then(|c| c.author.as_ref()))
 }
 
 /// Each open thread a review author opened that raises again, unchanged, a
@@ -136,8 +135,12 @@ fn by(c: Option<&ThreadComment>, accounts: &BTreeSet<String>) -> bool {
 fn repeats(f: &Facts) -> Vec<(&str, Severity)> {
     let opened = |t: &ReviewThread| {
         let first = t.comments.first()?;
-        by(Some(first), &f.settings.review_authors)
-            .then(|| (first.author.clone(), super::fingerprint(&first.body)))
+        by(Some(first), &f.settings.review_authors).then(|| {
+            (
+                first.author.as_ref().map(|a| a.id),
+                super::fingerprint(&first.body),
+            )
+        })
     };
     let answered: Vec<_> = f
         .threads
@@ -377,7 +380,7 @@ pub(super) fn concede<G: Write>(
                 let shown = thread
                     .comments
                     .iter()
-                    .any(|c| super::publish::ours(f, c.author.as_deref()) && &c.body == body);
+                    .any(|c| super::publish::ours(f, c.author.as_ref()) && &c.body == body);
                 Ok((shown, thread.resolved))
             })
             .collect()

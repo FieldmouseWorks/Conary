@@ -168,6 +168,7 @@ fn an_actor_undo_is_refused_when_its_repo_is_paused() {
             author: Actor {
                 kind: ActorKind::Agent,
                 login: "agent".into(),
+                id: None,
                 session: Some("s".into()),
             },
         })
