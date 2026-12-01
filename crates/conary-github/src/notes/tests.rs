@@ -113,6 +113,7 @@ fn store(dir: &std::path::Path) -> (Store, ChangeId) {
                     login: "steward".into(),
                     id: None,
                 },
+                landed_at: None,
             });
         }
         for body in bodies {

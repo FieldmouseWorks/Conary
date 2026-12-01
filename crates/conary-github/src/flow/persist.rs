@@ -160,6 +160,28 @@ impl Drop for LocalLock {
 pub fn dir(root: &Path, repo: &conary_core::op::Repo) -> PathBuf {
     root.join("flow").join(repo.canonical())
 }
+/// The PRs with a record in a repository's flow directory `dir`, read
+/// without its lock: none when it isn't there yet.
+pub(crate) fn records(dir: &Path) -> Result<Vec<u64>> {
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut numbers = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "json")
+            && let Some(number) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse().ok())
+        {
+            numbers.push(number);
+        }
+    }
+    numbers.sort_unstable();
+    Ok(numbers)
+}
 pub struct Data {
     dir: PathBuf,
     _lock: LocalLock,
@@ -183,20 +205,7 @@ impl Data {
         Ok(Self { dir, _lock: lock })
     }
     pub(crate) fn records(&self) -> Result<Vec<u64>> {
-        let mut numbers = Vec::new();
-        for entry in fs::read_dir(&self.dir)? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|e| e == "json")
-                && let Some(number) = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .and_then(|s| s.parse().ok())
-            {
-                numbers.push(number);
-            }
-        }
-        numbers.sort_unstable();
-        Ok(numbers)
+        records(&self.dir)
     }
     /// The repository's flow directory, which this holds the lock of.
     pub(crate) fn dir(&self) -> &Path {

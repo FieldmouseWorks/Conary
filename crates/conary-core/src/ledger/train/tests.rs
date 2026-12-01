@@ -191,6 +191,7 @@ impl Book {
                 login: "fieldmouseworks-steward[bot]".into(),
                 id: None,
             },
+            landed_at: None,
         })
     }
 

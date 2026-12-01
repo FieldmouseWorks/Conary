@@ -35,7 +35,7 @@ mod retry;
 use gate::{Gate, gate};
 #[cfg(test)]
 pub(crate) use held::lock_path;
-pub use held::{drop_candidate, join, leave, step};
+pub use held::{drop_candidate, drop_candidate_if, join, leave, step};
 pub(crate) use held::{holding_repo, leave_checked, step_before_land};
 pub(crate) use land::{Look, open_landing};
 use land::{decided_out, land_next, open_landing_checked, stopped_landing};
@@ -154,6 +154,8 @@ pub enum TrainError {
     /// A step with no check required: nothing attested would say a
     /// candidate is green.
     NothingRequired,
+    /// Refused by the caller's check after taking the locks.
+    Refused(String),
 }
 
 impl std::fmt::Display for TrainError {
@@ -177,6 +179,7 @@ impl std::fmt::Display for TrainError {
                 f,
                 "no check is required, so no attested pass could make a candidate green"
             ),
+            Self::Refused(why) => f.write_str(why),
         }
     }
 }

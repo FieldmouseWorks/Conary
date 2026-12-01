@@ -613,6 +613,7 @@ fn a_pass_never_records_outside_where_another_writer_recorded_a_land() {
                             login: "another-steward[bot]".into(),
                             id: None,
                         },
+                        landed_at: None,
                     };
                     other.store.record(body).unwrap();
                     other.publish(hub).unwrap();

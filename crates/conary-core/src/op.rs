@@ -222,7 +222,7 @@ pub enum Asked {
     /// Every change one agent session landed, in its repo.
     Actor { session: String },
     /// Everything that landed on its repo's trunk after `since`
-    /// (milliseconds since the Unix epoch, as the landings' ops say it).
+    /// (milliseconds since the Unix epoch, by the landings' merge times).
     Since { since: i64 },
 }
 
@@ -454,7 +454,17 @@ pub enum Body {
         after: CommitId,
         /// What says it landed through `land`.
         by: Authority,
+        /// When the landing merged onto trunk (milliseconds since the Unix
+        /// epoch), as the forge reports it. Absent in historical landings so
+        /// their bytes, ids and signatures stay unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        landed_at: Option<i64>,
     },
+    /// Records when an already-recorded landing actually merged onto trunk
+    /// (milliseconds since the Unix epoch), for historical `Land` ops recorded
+    /// before merge times were stored. Write-once: once a landing's merge time
+    /// is recorded it cannot be replaced.
+    LandedAt { change: ChangeId, at: i64 },
     /// Trunk moved some other way. A violation, listed for the owner.
     Outside {
         repo: Repo,
@@ -580,6 +590,7 @@ impl Body {
             | Self::Evidence { change, .. }
             | Self::Classify { change, .. }
             | Self::Land { change, .. }
+            | Self::LandedAt { change, .. }
             | Self::Close { change }
             | Self::Reopen { change }
             | Self::Join { change, .. }

@@ -454,3 +454,115 @@ fn a_candidate_is_dropped_only_in_its_own_repo_and_only_once() {
     assert!(drop_candidate(&mut store, &hub, &hub, &config(), &repo(), id).is_err());
     assert_eq!(joined(&store), [3]);
 }
+
+#[test]
+fn drop_candidate_if_rechecks_pause_after_locks_and_before_mutations() {
+    #[cfg(target_arch = "x86_64")]
+    const FLOCK: &str = "73";
+    #[cfg(target_arch = "aarch64")]
+    const FLOCK: &str = "32";
+
+    fn awaited(path: &std::path::Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(lock), Ok(tasks)) = (
+            std::fs::metadata(path),
+            std::fs::read_dir("/proc/self/task"),
+        ) else {
+            return false;
+        };
+        tasks.flatten().any(|task| {
+            std::fs::read_to_string(task.path().join("syscall")).is_ok_and(|said| {
+                let mut said = said.split_whitespace();
+                let (call, fd, how) = (said.next(), said.next(), said.next());
+                call == Some(FLOCK)
+                    && how == Some("0x2")
+                    && fd
+                        .and_then(|fd| u64::from_str_radix(fd.trim_start_matches("0x"), 16).ok())
+                        .and_then(|fd| std::fs::metadata(format!("/proc/self/fd/{fd}")).ok())
+                        .is_some_and(|file| file.dev() == lock.dev() && file.ino() == lock.ino())
+            })
+        })
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let pause_dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir);
+    let hub = github(&[3]);
+    join_all(&mut store, &hub, &[3]);
+    let (id, _) = gating(&step_once(&mut store, &hub));
+    let before = hub.calls().len();
+
+    // 1. A pause written while drop_candidate_if waits for the repository train
+    //    lock is caught immediately after lock acquisition before any GitHub call.
+    let lock_file = lock_path(store.dir(), &repo());
+    std::fs::create_dir_all(lock_file.parent().unwrap()).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_file)
+        .unwrap();
+    held.lock().unwrap();
+    let pause_root = pause_dir.path().to_path_buf();
+    let waited_path = lock_file.clone();
+    let waiter = std::thread::spawn(move || {
+        let mut seen = false;
+        for _ in 0..5000 {
+            if awaited(&waited_path) {
+                seen = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(
+            seen,
+            "drop_candidate_if never waited on the repo train lock"
+        );
+        crate::flow::pause::pause_machine(
+            &pause_root,
+            &crate::flow::Pause {
+                scope: crate::flow::Scope::Machine,
+                reason: "paused during lock wait".into(),
+                at: 1,
+            },
+        )
+        .unwrap();
+        drop(held);
+    });
+
+    let err = drop_candidate_if(&mut store, &hub, &hub, &config(), &repo(), id, || {
+        crate::flow::pause::refuse(pause_dir.path(), std::slice::from_ref(&repo()))
+            .map_err(|e| e.to_string())
+    })
+    .unwrap_err();
+    waiter.join().unwrap();
+    assert!(matches!(err, TrainError::Refused(_)), "{err}");
+    assert_eq!(hub.calls().len(), before);
+    assert_eq!(store.ledger().candidate(id).unwrap().state, State::Gating);
+
+    // 2. A pause arriving after open_landing reads and before mutations also
+    //    refuses without writing any GitHub status or recording a drop.
+    crate::flow::pause::resume_machine(pause_dir.path()).unwrap();
+    let mut checks = 0usize;
+    let err = drop_candidate_if(&mut store, &hub, &hub, &config(), &repo(), id, || {
+        checks += 1;
+        if checks == 2 {
+            crate::flow::pause::pause_machine(
+                pause_dir.path(),
+                &crate::flow::Pause {
+                    scope: crate::flow::Scope::Machine,
+                    reason: "paused before drop mutation".into(),
+                    at: 2,
+                },
+            )
+            .unwrap();
+        }
+        crate::flow::pause::refuse(pause_dir.path(), std::slice::from_ref(&repo()))
+            .map_err(|e| e.to_string())
+    })
+    .unwrap_err();
+    assert!(matches!(err, TrainError::Refused(_)), "{err}");
+    assert_eq!(checks, 2);
+    assert!(!hub.calls()[before..].contains(&Call::Mark));
+    assert_eq!(store.ledger().candidate(id).unwrap().state, State::Gating);
+}

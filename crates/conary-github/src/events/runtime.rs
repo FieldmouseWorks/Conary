@@ -133,11 +133,27 @@ pub(crate) fn repo_names<S: serde::Serializer>(
     s.collect_seq(repos.iter().map(ToString::to_string))
 }
 
+#[derive(Clone, Copy, Default)]
+struct RetireFallback<'a> {
+    flow_config: Option<&'a Path>,
+    anchor_repo: Option<&'a str>,
+}
+
 /// The events configuration as a running daemon reads it: again at each
 /// delivery and pass, but for the options the schema declares
 /// `x-live: false` ([`flow::schema::Live`]).
 pub type Live = flow::schema::Live<Runtime>;
 impl Live {
+    fn retire_fallback(&self, repo: &str) -> RetireFallback<'_> {
+        RetireFallback {
+            flow_config: repo
+                .parse::<Repo>()
+                .ok()
+                .and_then(|repo| self.started().flow_config.of(&repo).ok()),
+            anchor_repo: self.started().anchor_repo.as_deref(),
+        }
+    }
+
     /// The repositories listed now, as the receiver takes them.
     pub fn repos(&self) -> Result<Vec<String>> {
         Ok(self.read()?.repos.iter().map(ToString::to_string).collect())
@@ -158,14 +174,36 @@ impl Live {
             .iter()
             .any(|r| r.to_string().eq_ignore_ascii_case(&work.repo))
         {
-            return Ok(vec![]);
+            return runtime.retire_with_fallback(
+                ledger,
+                work,
+                queue,
+                etags,
+                self.retire_fallback(&work.repo),
+            );
         }
         runtime.pass(ledger, work, queue, etags)
     }
+}
+
+#[cfg(test)]
+impl Live {
+    pub(crate) fn retire_with_github<G: flow::Write + anchor::Anchors>(
+        &self,
+        github: &G,
+        ledger: &Path,
+        work: &Work,
+    ) -> Result<Vec<flow::Report>> {
+        let runtime = self.read()?;
+        runtime.retire_with_github_fallback(github, ledger, work, self.retire_fallback(&work.repo))
+    }
+}
+
+impl Live {
     /// The worker: each repository's pass runs as it comes due, beside the
     /// other repositories' and never beside another of its own. A failed
     /// pass books its repository's recovery and the rest go on. Only the
-    /// mailbox's own errors stop it. Every pass reads GitHub on condition
+    /// mailbox's own errors, or a panic past a pass, stop it. Every pass reads GitHub on condition
     /// from the flow's one store of its answers, opened here, once, in the
     /// data directory (which takes effect only at a restart). The log names
     /// the repository and its retry, never an error's text, which no
@@ -264,14 +302,18 @@ impl Runtime {
         let needs_ledger =
             config.settings.train || config.evidence.is_some() || self.anchor_repo.is_some();
         let mut anchored = if needs_ledger {
-            Some(anchor::open(
+            let anchor_repo = self
+                .anchor_repo
+                .as_deref()
+                .ok_or("flow evidence and train operations require anchor_repo")?;
+            let anchored = anchor::open(
                 ledger,
                 log::load_signing_key(&log::key_path(ledger))?,
                 api,
-                self.anchor_repo
-                    .as_deref()
-                    .ok_or("flow evidence and train operations require anchor_repo")?,
-            )?)
+                anchor_repo,
+            )?;
+            flow::retire::remember_anchor(&self.data, repo, anchor_repo)?;
+            Some(anchored)
         } else {
             None
         };
@@ -312,6 +354,215 @@ impl Runtime {
         }
         reports
     }
+    /// Drain local and remote vacating work for a repository removed from
+    /// live configuration instead of dropping pending work silently.
+    pub fn retire(
+        &self,
+        ledger: &Path,
+        work: &Work,
+        queue: &std::sync::Arc<Queue>,
+        etags: Option<&Etags>,
+    ) -> Result<Vec<flow::Report>> {
+        self.retire_with_fallback(ledger, work, queue, etags, RetireFallback::default())
+    }
+
+    fn retire_with_fallback(
+        &self,
+        ledger: &Path,
+        work: &Work,
+        queue: &std::sync::Arc<Queue>,
+        etags: Option<&Etags>,
+        fallback: RetireFallback<'_>,
+    ) -> Result<Vec<flow::Report>> {
+        let now = flow::jobs::now();
+        let Ok(repo) = work.repo.parse::<Repo>() else {
+            return Ok(vec![]);
+        };
+        if !flow::pause::vacating(&self.data, &repo, now) {
+            return Ok(vec![]);
+        }
+        let local = flow::retire::local(&self.data, &repo)?;
+        if !local.needs_remote {
+            return Ok(flow::retire::local_reports(&repo, &local.errors));
+        }
+        if let Some(etags) = etags {
+            // Only upkeep of a cache: what can't be swept stays.
+            etags.sweep();
+        }
+        let api =
+            Api::new(&self.api, Tokens::command(&self.token_command)?).with_store(etags.cloned());
+        self.retire_remote(api, ledger, &repo, queue, &local, now, fallback)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retire_through(
+        &self,
+        api: Api,
+        ledger: &std::path::Path,
+        work: &Work,
+        queue: &std::sync::Arc<Queue>,
+    ) -> Result<Vec<flow::Report>> {
+        let now = flow::jobs::now();
+        let Ok(repo) = work.repo.parse::<Repo>() else {
+            return Ok(vec![]);
+        };
+        if !flow::pause::vacating(&self.data, &repo, now) {
+            return Ok(vec![]);
+        }
+        let local = flow::retire::local(&self.data, &repo)?;
+        if !local.needs_remote {
+            return Ok(flow::retire::local_reports(&repo, &local.errors));
+        }
+        self.retire_remote(
+            api,
+            ledger,
+            &repo,
+            queue,
+            &local,
+            now,
+            RetireFallback::default(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retire_with_github<G: flow::Write + anchor::Anchors>(
+        &self,
+        github: &G,
+        ledger: &std::path::Path,
+        work: &Work,
+    ) -> Result<Vec<flow::Report>> {
+        self.retire_with_github_fallback(github, ledger, work, RetireFallback::default())
+    }
+
+    #[cfg(test)]
+    fn retire_with_github_fallback<G: flow::Write + anchor::Anchors>(
+        &self,
+        github: &G,
+        ledger: &std::path::Path,
+        work: &Work,
+        fallback: RetireFallback<'_>,
+    ) -> Result<Vec<flow::Report>> {
+        let now = flow::jobs::now();
+        let Ok(repo) = work.repo.parse::<Repo>() else {
+            return Ok(vec![]);
+        };
+        if !flow::pause::vacating(&self.data, &repo, now) {
+            return Ok(vec![]);
+        }
+        let local = flow::retire::local(&self.data, &repo)?;
+        if !local.needs_remote {
+            return Ok(flow::retire::local_reports(&repo, &local.errors));
+        }
+        self.retire_remote_with(github, ledger, &repo, &local, now, fallback)
+    }
+
+    fn retire_plan(
+        &self,
+        repo: &Repo,
+        fallback: RetireFallback<'_>,
+    ) -> Result<(flow::Settings, Option<String>)> {
+        let saved = flow::retire::remembered(&self.data, repo)?;
+        let anchor_repo = self
+            .anchor_repo
+            .clone()
+            .or_else(|| saved.as_ref().and_then(|s| s.anchor_repo.clone()))
+            .or_else(|| fallback.anchor_repo.map(ToOwned::to_owned));
+        let settings = if let Some(flow) = saved.and_then(|s| s.flow) {
+            flow.into_flow()
+        } else {
+            match &self.flow_config {
+                FlowConfig::One(path) => flow::Config::load(path)?.settings,
+                FlowConfig::Each(_) => {
+                    if let Some(path) = fallback.flow_config {
+                        match std::fs::read(path) {
+                            Ok(bytes) => {
+                                let config: flow::Config = flow::schema::load(&bytes)?.0;
+                                flow::retire::FlowSettings::from_flow(&config.settings).into_flow()
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                flow::Settings::default()
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    } else {
+                        flow::Settings::default()
+                    }
+                }
+            }
+        };
+        Ok((settings, anchor_repo))
+    }
+
+    fn retire_remote_with<G: flow::Write + anchor::Anchors>(
+        &self,
+        github: &G,
+        ledger: &std::path::Path,
+        repo: &Repo,
+        local: &flow::retire::Local,
+        now: u64,
+        fallback: RetireFallback<'_>,
+    ) -> Result<Vec<flow::Report>> {
+        let (settings, anchor_repo) = self.retire_plan(repo, fallback)?;
+        let mut anchored = if local.needs_ledger
+            && let Some(anchor_repo) = anchor_repo.as_deref()
+        {
+            Some(anchor::open(
+                ledger,
+                log::load_signing_key(&log::key_path(ledger))?,
+                github,
+                anchor_repo,
+            )?)
+        } else {
+            None
+        };
+        let reports = flow::retire::remote(
+            &self.data,
+            repo,
+            &settings,
+            github,
+            anchored.as_mut().map(|a| &mut a.store),
+            now,
+            &local.errors,
+        );
+        if let Some(anchored) = &mut anchored
+            && github.limited().is_none()
+        {
+            anchored.publish(github)?;
+        }
+        reports
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retire_remote(
+        &self,
+        api: Api,
+        ledger: &std::path::Path,
+        repo: &Repo,
+        queue: &std::sync::Arc<Queue>,
+        local: &flow::retire::Local,
+        now: u64,
+        fallback: RetireFallback<'_>,
+    ) -> Result<Vec<flow::Report>> {
+        let api = api
+            .with_event_queue(std::sync::Arc::clone(queue))
+            .stopping_at_limits();
+        let reports = self.retire_remote_with(&api, ledger, repo, local, now, fallback);
+        match api.limited() {
+            Some(limit) => {
+                let cause = limit.cause().map(ToString::to_string).unwrap_or_default();
+                let asked = limit
+                    .retry_after()
+                    .map(|s| format!(", GitHub asking to be left alone {s}s"))
+                    .unwrap_or_default();
+                eprintln!(
+                    "conaryd: retiring {repo} met GitHub's rate limit ({cause}{asked}) and stopped there"
+                );
+                Err(limit.into())
+            }
+            None => reports,
+        }
+    }
+
     /// Launches this repository's workers, and kicks it again as each one
     /// exits, so the next pass reads its answer, its failure or its
     /// cancellation without waiting for GitHub or a deadline.

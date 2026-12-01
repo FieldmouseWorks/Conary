@@ -478,8 +478,6 @@ mod flow_pass_case;
 
 mod flow_pass_ask;
 
-mod flow_compare;
-
 mod flow_pass_review;
 
 mod flow_pass_service;
@@ -546,6 +544,7 @@ mod events_concurrent;
 mod events_etags;
 mod events_leftovers;
 mod events_limit;
+mod events_pause;
 mod events_recovery;
 mod github_http;
 

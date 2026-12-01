@@ -42,10 +42,20 @@ enum Change {
     Withdrawn,
     /// The PR can't be read any more.
     Unreadable,
+    /// The repository, paused.
+    RepoPaused,
+    /// The machine, paused.
+    MachinePaused,
 }
 
 impl Change {
-    fn make(self, hub: &Hub) {
+    /// Made on `hub`, or in the flow's data directory `root`.
+    fn make(self, hub: &Hub, root: &Path) {
+        let paused = |scope| crate::flow::Pause {
+            scope,
+            reason: "paused as the pass waited".into(),
+            at: 0,
+        };
         let head = super::head(3);
         match self {
             Self::R2 => hub.label(REPO, 3, &[conary_core::policy::R2_LABEL]),
@@ -70,7 +80,20 @@ impl Change {
                     "description":"withdrawn", "creator":{"login":crate::sim::STEWARD, "id": crate::sim::id(crate::sim::STEWARD),"type":"Bot"}}),
             ),
             Self::Unreadable => hub.fail(Call::FlowSnapshot),
+            Self::RepoPaused => crate::flow::pause::pause(
+                root,
+                &REPO.parse().unwrap(),
+                &paused(crate::flow::Scope::Repository),
+            )
+            .unwrap(),
+            Self::MachinePaused => {
+                crate::flow::pause::pause_machine(root, &paused(crate::flow::Scope::Machine))
+                    .unwrap();
+            }
         }
+    }
+    fn pauses(self) -> bool {
+        matches!(self, Self::RepoPaused | Self::MachinePaused)
     }
 }
 
@@ -132,19 +155,30 @@ const FLOCK: &str = "73";
 #[cfg(target_arch = "aarch64")]
 const FLOCK: &str = "32";
 
-/// Where `/proc` says what the calling thread is doing.
-fn this_thread() -> PathBuf {
-    Path::new("/proc")
-        .join(std::fs::read_link("/proc/thread-self").unwrap())
-        .join("syscall")
-}
-
-/// Whether the thread `syscall` is of waits for a lock: in `flock`, asked
-/// for it exclusive (`LOCK_EX`), waiting.
-fn awaited(syscall: &Path) -> bool {
-    std::fs::read_to_string(syscall).is_ok_and(|said| {
-        let mut said = said.split_whitespace();
-        said.next() == Some(FLOCK) && said.nth(1) == Some("0x2")
+/// Whether a thread of this process waits for the lock at `path`: in
+/// `flock`, asked for it exclusive (`LOCK_EX`), on a descriptor of that very
+/// file. The ledger's writer waits on a thread of its own
+/// (`conary_core::log`), so any thread's wait is looked at, and only one on
+/// this file counts.
+fn awaited(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(lock), Ok(tasks)) = (
+        std::fs::metadata(path),
+        std::fs::read_dir("/proc/self/task"),
+    ) else {
+        return false;
+    };
+    tasks.flatten().any(|task| {
+        std::fs::read_to_string(task.path().join("syscall")).is_ok_and(|said| {
+            let mut said = said.split_whitespace();
+            let (call, fd, how) = (said.next(), said.next(), said.next());
+            call == Some(FLOCK)
+                && how == Some("0x2")
+                && fd
+                    .and_then(|fd| u64::from_str_radix(fd.trim_start_matches("0x"), 16).ok())
+                    .and_then(|fd| std::fs::metadata(format!("/proc/self/fd/{fd}")).ok())
+                    .is_some_and(|file| file.dev() == lock.dev() && file.ino() == lock.ino())
+        })
     })
 }
 
@@ -227,6 +261,7 @@ fn waited_on(
         Cell::new(0),
     );
     let (ledger, changed) = (dir.clone(), Cell::new(false));
+    let root = c.dir.path().to_path_buf();
     c.hub.watch(move |hub| {
         let call = calls.replace(calls.get() + 1);
         if call == at {
@@ -234,11 +269,11 @@ fn waited_on(
             if lock.try_lock().is_err() {
                 return;
             }
-            let pass = this_thread();
+            let waited_for = lock_path.clone();
             let (wait, ended) = (Arc::clone(&wait), Arc::clone(&ended));
             std::thread::spawn(move || {
                 while !ended.load(SeqCst) {
-                    if awaited(&pass) {
+                    if awaited(&waited_for) {
                         wait.store(true, SeqCst);
                         break;
                     }
@@ -249,7 +284,7 @@ fn waited_on(
         }
         if wait.load(SeqCst) && !changed.replace(true) && !done(effect, hub, &ledger) {
             seen.set(Some((call, settled(hub))));
-            change.make(hub);
+            change.make(hub, &root);
         }
     });
     let reports = c.pass(jobs::now(), false);
@@ -288,8 +323,9 @@ fn refused_on(effect: Effect, changes: &[Change], lock_of: impl Fn(&Path) -> Pat
     for &change in changes {
         let got =
             waited_on(effect, change, last, &lock_of).expect("the pass waited before its effect");
-        // The train itself takes out a PR whose settled status was withdrawn.
-        let left = effect == Effect::Step && change == Change::Withdrawn;
+        // The train itself takes out a PR whose settled status was withdrawn,
+        // and a paused repository's train doesn't step.
+        let left = effect == Effect::Step && (change == Change::Withdrawn || change.pauses());
         if got.acted
             || got.granted
             || got.status.as_deref() != Some("pending")
@@ -320,6 +356,8 @@ fn a_merge_isnt_made_on_what_the_pass_saw_before_it_waited() {
                 Change::EvidenceGone,
                 Change::Withdrawn,
                 Change::Unreadable,
+                Change::RepoPaused,
+                Change::MachinePaused,
             ],
         );
     });
@@ -338,6 +376,8 @@ fn a_join_isnt_made_on_what_the_pass_saw_before_it_waited() {
                 Change::BaseMoved,
                 Change::EvidenceGone,
                 Change::Unreadable,
+                Change::RepoPaused,
+                Change::MachinePaused,
             ],
         );
     });
@@ -355,6 +395,8 @@ fn a_train_isnt_stepped_on_what_the_pass_saw_before_it_waited() {
             Change::EvidenceGone,
             Change::Withdrawn,
             Change::Unreadable,
+            Change::RepoPaused,
+            Change::MachinePaused,
         ];
         // Wait on the repository's train lock (taken before the step).
         let repo: conary_core::op::Repo = REPO.parse().unwrap();
@@ -372,7 +414,7 @@ fn a_train_isnt_stepped_on_what_the_pass_saw_before_it_waited() {
         for &change in &changes {
             let got =
                 waited(Effect::Step, change, last_wait).expect("the pass waited before its effect");
-            let left = change == Change::Withdrawn;
+            let left = change == Change::Withdrawn || change.pauses();
             if got.acted
                 || got.granted
                 || got.status.as_deref() != Some("pending")

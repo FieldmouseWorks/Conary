@@ -23,24 +23,24 @@ RuntimeDirectoryMode=0750
 ConfigurationDirectory=conary
 ConfigurationDirectoryMode=0750
 
-# Optional environment overrides (for example CONARY_EVENTS_CONFIG,
-# CONARY_GATE_REUSE_CONFIG, or proxy variables). Leading '-' makes it optional.
+# Optional environment overrides (proxy variables, for example: not
+# CONARY_EVENTS_CONFIG or CONARY_GATE_REUSE_CONFIG, which turn the socket off,
+# below). Leading '-' makes it optional.
 EnvironmentFile=-/etc/conary/conaryd.env
 
 ExecStart=/usr/local/bin/conaryd \
     --ledger /var/lib/conary \
     --socket /run/conary/conaryd.sock
-# To enable verified webhook ingress and/or gate-reuse lookups, either set
-# CONARY_EVENTS_CONFIG / CONARY_GATE_REUSE_CONFIG in /etc/conary/conaryd.env
-# or override ExecStart via a drop-in (`systemctl edit conaryd.service`),
-# starting with an empty `ExecStart=` line to clear the default above:
+# A conaryd given CONARY_EVENTS_CONFIG or CONARY_GATE_REUSE_CONFIG runs the
+# flow and/or the gate-reuse lookup instead of the socket. Run each in a
+# unit of its own beside this one (a copy of it, say conary-flow.service),
+# with the variable set there or a drop-in override of ExecStart, starting
+# with an empty `ExecStart=` line to clear the default above:
 # [Service]
 # ExecStart=
 # ExecStart=/usr/local/bin/conaryd \
 #     --ledger /var/lib/conary \
-#     --socket /run/conary/conaryd.sock \
-#     --events-config /etc/conary/events.json \
-#     --gate-reuse-config /etc/conary/gate-reuse.json
+#     --events-config /etc/conary/events.json
 
 Restart=on-failure
 RestartSec=5s

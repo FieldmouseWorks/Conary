@@ -176,10 +176,29 @@ pub fn drop_candidate(
     repo: &Repo,
     candidate: CandidateId,
 ) -> Result<(), TrainError> {
+    drop_candidate_if(store, forge, source, config, repo, candidate, || Ok(()))
+}
+
+/// [`drop_candidate`], rechecking `check` under the repository and ledger
+/// locks before reading GitHub and again before mutating GitHub or the
+/// ledger.
+pub fn drop_candidate_if(
+    store: &mut Store,
+    forge: &dyn Forge,
+    source: &dyn Source,
+    config: &Config,
+    repo: &Repo,
+    candidate: CandidateId,
+    mut check: impl FnMut() -> Result<(), String>,
+) -> Result<(), TrainError> {
     holding_repo(store, repo, |store| {
-        store.holding(|store| held_drop_candidate(store, forge, source, config, repo, candidate))
+        store.holding(|store| {
+            check().map_err(TrainError::Refused)?;
+            held_drop_candidate(store, forge, source, config, repo, candidate, &mut check)
+        })
     })
-    .map_err(TrainError::Lock)??
+    .map_err(TrainError::Lock)?
+    .map_err(TrainError::Store)?
 }
 
 /// One step of a repo's train, the whole of what it does on an event. It

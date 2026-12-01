@@ -406,6 +406,7 @@ mod tests {
                 login: "steward".into(),
                 id: None,
             },
+            landed_at: None,
         };
         // GitHub ignores case in a repository's name.
         let outside = |after| Body::Outside {
@@ -538,6 +539,7 @@ mod tests {
                     login: "steward".into(),
                     id: None,
                 },
+                landed_at: None,
             })
             .unwrap();
         drop(store);
@@ -755,6 +757,7 @@ mod tests {
                     login: "steward".into(),
                     id: None,
                 },
+                landed_at: None,
             },
             Body::Reopen { change },
             Body::Observe {
@@ -788,6 +791,7 @@ mod tests {
                 login: "steward".into(),
                 id: None,
             },
+            landed_at: None,
         };
         assert!(matches!(
             store.record(land),
@@ -833,6 +837,7 @@ mod tests {
                     login: "steward".into(),
                     id: None,
                 },
+                landed_at: None,
             })
             .unwrap();
         let u = observe(&mut store, 2);
@@ -889,6 +894,7 @@ mod tests {
                     login: "steward".into(),
                     id: None,
                 },
+                landed_at: None,
             });
             assert_eq!(land.is_ok(), pr == 1);
         }
@@ -918,6 +924,7 @@ mod tests {
                     login: "steward".into(),
                     id: None,
                 },
+                landed_at: None,
             })
             .unwrap();
         for after in ['c', 'e', 'c', 'd'] {

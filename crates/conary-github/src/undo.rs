@@ -15,7 +15,7 @@
 //! on the undo operation, including when ingestion recovers an interrupted
 //! request. Keep secrets, personal data and prompt text out of reasons.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use conary_core::ledger::{Change, Invalid};
 use conary_core::op::{Asked, Body, Repo};
@@ -174,6 +174,8 @@ pub enum UndoError {
     /// The ledger holds no change of the repo, so nothing there is its to
     /// undo.
     Unkept(Repo),
+    /// Refused before opening or moving a revert PR (e.g. a flow pause).
+    Refused(String),
 }
 
 impl UndoError {
@@ -219,6 +221,7 @@ impl std::fmt::Display for UndoError {
                 "#{pr}, from {branch}, has no undo marker in its body: put it back or close #{pr}"
             ),
             Self::Unkept(repo) => write!(f, "the ledger keeps no change of {repo}"),
+            Self::Refused(reason) => f.write_str(reason),
         }
     }
 }
@@ -375,6 +378,22 @@ pub fn undo(
     change: ChangeId,
     reason: &str,
 ) -> Result<Undone, Stopped> {
+    undo_if(store, forge, source, config, change, reason, |_| {
+        Ok::<_, std::convert::Infallible>(())
+    })
+}
+
+/// Like [`undo`], checking `check` before reading GitHub, again right before
+/// creating branches or commits, and once more right before opening the PR.
+pub fn undo_if<E: std::fmt::Display>(
+    store: &mut Store,
+    forge: &dyn Reverts,
+    source: &dyn Source,
+    config: &Config,
+    change: ChangeId,
+    reason: &str,
+    mut check: impl FnMut(&Repo) -> Result<(), E>,
+) -> Result<Undone, Stopped> {
     let reason = conary_core::op::undo_reason(reason).map_err(|_| UndoError::Reason)?;
     let repo = store
         .ledger()
@@ -382,7 +401,11 @@ pub fn undo(
         .ok_or(UndoError::Unknown(change))?
         .repo
         .clone();
-    let recorded = strays(store, source, config, &repo)? + refresh(store, source, config, change)?;
+    if let Err(e) = check(&repo) {
+        return Err(UndoError::Refused(e.to_string()).into());
+    }
+    let (stray_ops, merged_at_by_pr) = strays(store, source, config, &repo)?;
+    let recorded = stray_ops + refresh(store, source, config, change)?;
     let ledger = store.ledger();
     let x = ledger.change(change).expect("in the ledger");
     if x.landing.is_none() {
@@ -394,6 +417,7 @@ pub fn undo(
     if let Some(found) = found(ledger, change, recorded)? {
         return Ok(found);
     }
+    let mut check = |r: &Repo| check(r).map_err(|e| e.to_string());
     let mut got = open(
         store,
         forge,
@@ -403,7 +427,9 @@ pub fn undo(
         &[change],
         &Asked::Change,
         &reason,
+        &merged_at_by_pr,
         &mut Vec::new(),
+        &mut check,
     )?
     .ok_or(UndoError::Nothing(change))?;
     got.recorded += recorded;
@@ -411,8 +437,8 @@ pub fn undo(
 }
 
 /// Opens one PR in each repo that reverts every change `session` landed
-/// there and nothing reverts yet, newest first, and records it as their
-/// undo. Run again, it finds those, and opens one only for what's landed
+/// there with a net effect still on trunk, newest first, and records it as
+/// their undo. Run again, it finds those, and opens one only for what's landed
 /// since or was left out.
 pub fn undo_actor(
     store: &mut Store,
@@ -421,6 +447,22 @@ pub fn undo_actor(
     config: &Config,
     session: &str,
     reason: &str,
+) -> Result<Undid, Stopped> {
+    undo_actor_if(store, forge, source, config, session, reason, |_| {
+        Ok::<_, std::convert::Infallible>(())
+    })
+}
+
+/// Like [`undo_actor`], rechecking `check` for each repository right before
+/// opening or updating its undo PR.
+pub fn undo_actor_if<E: std::fmt::Display>(
+    store: &mut Store,
+    forge: &dyn Reverts,
+    source: &dyn Source,
+    config: &Config,
+    session: &str,
+    reason: &str,
+    mut check: impl FnMut(&Repo) -> Result<(), E>,
 ) -> Result<Undid, Stopped> {
     let reason = conary_core::op::undo_reason(reason).map_err(|_| UndoError::Reason)?;
     let asked = Asked::Actor {
@@ -439,10 +481,14 @@ pub fn undo_actor(
         undos: Vec::new(),
         gone: Vec::new(),
     };
+    let mut check = |r: &Repo| check(r).map_err(|e| e.to_string());
     for repo in repos {
-        match group(store, forge, source, config, &repo, &asked, &reason, &|c| {
-            by(c)
-        }) {
+        if let Err(msg) = check(&repo) {
+            return Err(Stopped::from(UndoError::Refused(msg)).after(got.undos, got.gone));
+        }
+        match group(
+            store, forge, source, config, &repo, &asked, &reason, &mut check,
+        ) {
             Ok(one) => {
                 got.undos.extend(one.undos);
                 got.gone.extend(one.gone);
@@ -457,9 +503,10 @@ pub fn undo_actor(
 }
 
 /// Opens the PR that reverts everything that landed on `repo`'s trunk
-/// after `since` (milliseconds since the Unix epoch) and nothing reverts
-/// yet, newest first, and records it as their undo. Run again, it finds
-/// that, and opens another only for what's landed since or was left out.
+/// after `since` (milliseconds since the Unix epoch, by merge time) with a
+/// net effect since then, newest first in trunk order, and records it as their
+/// undo. Run again, it finds that, and opens another only for what's landed
+/// since or was left out.
 pub fn undo_since(
     store: &mut Store,
     forge: &dyn Reverts,
@@ -469,21 +516,47 @@ pub fn undo_since(
     since: i64,
     reason: &str,
 ) -> Result<Undid, Stopped> {
+    undo_since_if(store, forge, source, config, repo, since, reason, |_| {
+        Ok::<_, std::convert::Infallible>(())
+    })
+}
+
+/// Like [`undo_since`], checking `check` before reading GitHub, again right
+/// before creating branches or commits, and once more right before opening
+/// the PR.
+#[allow(clippy::too_many_arguments)]
+pub fn undo_since_if<E: std::fmt::Display>(
+    store: &mut Store,
+    forge: &dyn Reverts,
+    source: &dyn Source,
+    config: &Config,
+    repo: &Repo,
+    since: i64,
+    reason: &str,
+    mut check: impl FnMut(&Repo) -> Result<(), E>,
+) -> Result<Undid, Stopped> {
     let reason = conary_core::op::undo_reason(reason).map_err(|_| UndoError::Reason)?;
     if !store.ledger().changes().any(|c| &c.repo == repo) {
         return Err(UndoError::Unkept(repo.clone()).into());
     }
+    if let Err(e) = check(repo) {
+        return Err(UndoError::Refused(e.to_string()).into());
+    }
     let asked = Asked::Since { since };
-    let after = |c: &Change| c.landing.as_ref().is_some_and(|l| l.at > since);
-    let got = group(store, forge, source, config, repo, &asked, &reason, &after)?;
+    let mut check = |r: &Repo| check(r).map_err(|e| e.to_string());
+    let got = group(
+        store, forge, source, config, repo, &asked, &reason, &mut check,
+    )?;
     if got.undos.is_empty() && got.gone.is_empty() {
         return Err(UndoError::NoneLanded(asked).into());
     }
     Ok(got)
 }
 
-/// The undos of `repo`'s landed changes that `asked` names (`pick`): the
-/// ones open already, found, and one opened for those that have none.
+/// The undos of `repo`'s landed changes that `asked` names: the ones open
+/// already, found, and one opened for those that have none, ordered newest
+/// first by trunk's real landing order and taking each original change and its
+/// undo chain together.
 #[allow(clippy::too_many_arguments)]
 fn group(
     store: &mut Store,
@@ -493,25 +566,25 @@ fn group(
     repo: &Repo,
     asked: &Asked,
     reason: &str,
-    pick: &dyn Fn(&Change) -> bool,
+    check: &mut dyn FnMut(&Repo) -> Result<(), String>,
 ) -> Result<Undid, Stopped> {
-    let picked = |store: &Store| -> Vec<ChangeId> {
-        let mut picked: Vec<&Change> = store
-            .ledger()
-            .changes()
-            .filter(|c| &c.repo == repo && c.landing.is_some() && c.reverted_by.is_none())
-            .filter(|c| pick(c))
-            .collect();
-        picked.sort_by_key(|c| std::cmp::Reverse((c.landing.as_ref().map(|l| l.at), c.pr)));
-        picked.into_iter().map(|c| c.id).collect()
-    };
-    let mut recorded = strays(store, source, config, repo)?;
-    for id in picked(store) {
-        recorded += refresh(store, source, config, id)?;
+    let (mut recorded, merged_at_by_pr) = strays(store, source, config, repo)?;
+    let initial_times = order::landing_times(store.ledger(), repo, &merged_at_by_pr);
+    let (roots, unlanded_undos) =
+        order::refresh_targets(store.ledger(), repo, asked, &initial_times);
+    let mut seen = BTreeSet::new();
+    for (id, pr) in unlanded_undos {
+        recorded += ingest::pull(store, source, config, repo, pr)?.recorded;
+        recorded += refresh_tree(store, source, config, repo, id, &mut seen)?;
     }
+    for id in roots {
+        recorded += refresh_tree(store, source, config, repo, id, &mut seen)?;
+    }
+    let times = order::landing_times(store.ledger(), repo, &merged_at_by_pr);
+    let picked = order::select_newest_first(store.ledger(), source, repo, asked, &times)?;
     let mut got: Vec<Undone> = Vec::new();
     let mut todo = Vec::new();
-    for id in picked(store) {
+    for id in picked {
         match found(store.ledger(), id, 0) {
             Ok(Some(f)) => {
                 if !got.iter().any(|g| g.change == f.change) {
@@ -527,7 +600,17 @@ fn group(
     let mut gone = Vec::new();
     if !todo.is_empty() {
         match open(
-            store, forge, source, config, repo, &todo, asked, reason, &mut gone,
+            store,
+            forge,
+            source,
+            config,
+            repo,
+            &todo,
+            asked,
+            reason,
+            &merged_at_by_pr,
+            &mut gone,
+            check,
         ) {
             Ok(Some(opened)) => got.push(opened),
             Ok(None) => {}
@@ -592,7 +675,9 @@ fn open(
     changes: &[ChangeId],
     asked: &Asked,
     reason: &str,
+    merged_at_by_pr: &HashMap<u64, i64>,
     gone: &mut Vec<ChangeId>,
+    check: &mut dyn FnMut(&Repo) -> Result<(), String>,
 ) -> Result<Option<Undone>, Stopped> {
     let from = gone.len();
     let full = repo.to_string();
@@ -601,6 +686,9 @@ fn open(
         .branch(&full, &trunk_name)?
         .ok_or_else(|| UndoError::NoTrunk(trunk_name.clone()))?;
     let trunk_tree = forge.tree(&full, &trunk)?;
+    if let Err(msg) = check(repo) {
+        return Err(UndoError::Refused(msg).into());
+    }
     let ledger = store.ledger();
     let revert = |x: &Change| -> Result<String, UndoError> {
         let landing = x.landing.as_ref().expect("picked as landed");
@@ -658,7 +746,17 @@ fn open(
         forge.delete_branch(&full, &branch)?;
         gone.extend(reverts);
         return open(
-            store, forge, source, config, repo, &left, asked, reason, gone,
+            store,
+            forge,
+            source,
+            config,
+            repo,
+            &left,
+            asked,
+            reason,
+            merged_at_by_pr,
+            gone,
+            check,
         );
     }
     let x: Vec<&Change> = reverts
@@ -690,9 +788,13 @@ fn open(
         conflicts,
         &marker,
     );
+    if let Err(msg) = check(repo) {
+        let _ = forge.delete_branch(&full, &branch);
+        return Err(UndoError::Refused(msg).into());
+    }
     let pr = forge.open_pull(&full, &branch, &trunk_name, &title, &body)?;
-    let (undo, recorded) =
-        record(store, source, config, repo, pr, &marker).map_err(|error| Stopped {
+    let (undo, recorded) = record(store, source, config, repo, pr, &marker, merged_at_by_pr)
+        .map_err(|error| Stopped {
             unrecorded: Some(Unrecorded {
                 repo: repo.clone(),
                 pr,
@@ -726,36 +828,6 @@ fn afresh(forge: &dyn Reverts, full: &str, branch: &str) -> Result<(), UndoError
     Ok(forge.delete_branch(full, branch)?)
 }
 
-fn count(n: usize) -> String {
-    if n == 1 {
-        "1 change".into()
-    } else {
-        format!("{n} changes")
-    }
-}
-
-/// Milliseconds since the Unix epoch as a UTC time, to the second.
-fn time(ms: i64) -> String {
-    let secs = ms.div_euclid(1000);
-    let (days, s) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    // Howard Hinnant's days-to-civil.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        s / 3600,
-        s / 60 % 60,
-        s % 60
-    )
-}
-
 /// Brings the ledger up to what GitHub holds of `change`'s undos, so what
 /// `undo` does next is decided on them as they are now. Whether the change
 /// is reverted turns on each of its undos and, an undo of an undo putting
@@ -774,10 +846,20 @@ fn refresh(
         .ok_or(UndoError::Unknown(change))?
         .repo
         .clone();
+    refresh_tree(store, source, config, &repo, change, &mut BTreeSet::new())
+}
+
+fn refresh_tree(
+    store: &mut Store,
+    source: &dyn Source,
+    config: &Config,
+    repo: &Repo,
+    change: ChangeId,
+    seen: &mut BTreeSet<ChangeId>,
+) -> Result<usize, UndoError> {
     let mut recorded = 0;
     let mut todo = vec![change];
     // The ledger refuses a cycle of undos, so this is a tree.
-    let mut seen = BTreeSet::new();
     while let Some(id) = todo.pop() {
         if !seen.insert(id) {
             continue;
@@ -791,7 +873,7 @@ fn refresh(
             .map(|u| ledger.change(*u).expect("in the ledger").pr)
             .collect();
         for pr in held {
-            recorded += ingest::pull(store, source, config, &repo, pr)?.recorded;
+            recorded += ingest::pull(store, source, config, repo, pr)?.recorded;
         }
         todo.extend(
             store
@@ -809,15 +891,25 @@ fn refresh(
 /// `repo`: each PR from one of the repo's own undo branches the ledger
 /// doesn't hold as an undo yet, open, closed or merged, its branch there
 /// still or not. A group's PR is on its newest change's branch, so this is
-/// how each of the others it reverts finds it. Ops written.
+/// how each of the others it reverts finds it. Also returns GitHub's parsed
+/// merge times (`pr -> ms`) from the same PR list so historical landings
+/// without a recorded merge time don't cost extra API calls.
 fn strays(
     store: &mut Store,
     source: &dyn Source,
     config: &Config,
     repo: &Repo,
-) -> Result<usize, UndoError> {
+) -> Result<(usize, HashMap<u64, i64>), UndoError> {
     let mut recorded = 0;
+    let mut merged_at_by_pr = HashMap::new();
     for pr in source.pulls(&repo.to_string(), Pulls::All)? {
+        if let Some(at) = pr
+            .merged_at
+            .as_deref()
+            .and_then(|at| ingest::parse_merge_time(at).ok())
+        {
+            merged_at_by_pr.insert(pr.number, at);
+        }
         let held = store
             .ledger()
             .by_pr(repo, pr.number)
@@ -827,7 +919,7 @@ fn strays(
         }
         recorded += ingest::pull(store, source, config, repo, pr.number)?.recorded;
     }
-    Ok(recorded)
+    Ok((recorded, merged_at_by_pr))
 }
 
 /// Ingests the undo's PR, whose marker says what it reverts, and makes
@@ -839,9 +931,15 @@ fn record(
     repo: &Repo,
     pr: u64,
     marker: &Marker,
+    merged_at_by_pr: &HashMap<u64, i64>,
 ) -> Result<(ChangeId, usize), UndoError> {
+    let mut recorded = if matches!(marker.asked, Asked::Since { .. }) {
+        order::record_legacy_times(store, repo, &marker.reverts, merged_at_by_pr)?
+    } else {
+        0
+    };
     let got = ingest::pull(store, source, config, repo, pr)?;
-    let mut recorded = got.recorded;
+    recorded += got.recorded;
     match store.record(Body::Undo {
         change: got.change,
         reverts: marker.reverts.clone(),
@@ -855,71 +953,10 @@ fn record(
     Ok((got.change, recorded))
 }
 
-/// The undo's title, in the style of what it reverts: `area: sentence`
-/// becomes `area: undo #N, sentence`, the house style its repo's subjects
-/// keep.
-fn title(x: &Change) -> String {
-    let summary = x.intent.as_ref().map(|i| i.summary.as_str());
-    match summary.map(|s| s.split_once(": ")) {
-        Some(Some((area, sentence))) => format!("{area}: undo #{}, {sentence}", x.pr),
-        Some(None) => format!("undo: #{}, {}", x.pr, summary.unwrap_or_default()),
-        None => format!("undo: #{}", x.pr),
-    }
-}
+mod format;
+use format::{body, count, time, title};
 
-fn body(
-    reverts: &[&Change],
-    left: &[&Change],
-    gone: &[&Change],
-    trunk: &str,
-    conflicts: bool,
-    marker: &Marker,
-) -> String {
-    let line = |x: &Change| {
-        let after = x
-            .landing
-            .as_ref()
-            .map(|l| l.after.to_string())
-            .unwrap_or_default();
-        format!(
-            "#{}, which landed as {after} (Conary change `{}`)",
-            x.pr, x.id
-        )
-    };
-    let mut body = match reverts {
-        [x] => format!("Undoes {}, by reverting that landing.", line(x)),
-        _ => {
-            let mut b = "Undoes these, newest first, by reverting each one's landing:\n".to_owned();
-            for x in reverts {
-                b += &format!("\n- {}", line(x));
-            }
-            b
-        }
-    };
-    if !left.is_empty() {
-        body += "\n\nLeft out, since each one's revert conflicts with the ones above: run the \
-                 undo again for one of their own.\n";
-        for x in left {
-            body += &format!("\n- {}", line(x));
-        }
-    }
-    if !gone.is_empty() {
-        body += &format!("\n\nNot reverted, since {trunk} already lacks what each brought:\n");
-        for x in gone {
-            body += &format!("\n- {}", line(x));
-        }
-    }
-    if conflicts {
-        let prs: Vec<String> = reverts.iter().map(|x| format!("#{}", x.pr)).collect();
-        let prs = prs.join(", ");
-        body += &format!(
-            "\n\nWhat came after {prs} on {trunk} builds on it, so this conflicts with {trunk}: \
-             merge {trunk} in and resolve each conflict, keeping what came after and \
-             taking out what {prs} brought."
-        );
-    }
-    format!("{}\n\n{body}\n\n{}", marker.reason, marker.line())
-}
+pub(crate) mod order;
 
 #[cfg(test)]
 mod tests;

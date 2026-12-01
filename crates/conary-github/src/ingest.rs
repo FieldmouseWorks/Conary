@@ -251,6 +251,13 @@ pub(crate) fn commit(sha: &str) -> Result<CommitId, IngestError> {
         .map_err(|_| IngestError::Malformed(format!("{sha:?} as a commit id")))
 }
 
+/// Parses GitHub's RFC 3339 merge timestamp into milliseconds since the Unix epoch.
+pub(crate) fn parse_merge_time(at: &str) -> Result<i64, IngestError> {
+    at.parse::<jiff::Timestamp>()
+        .map(|t| t.as_millisecond())
+        .map_err(|_| IngestError::Malformed(format!("a merge time {at:?} that doesn't parse")))
+}
+
 /// Records what the ledger doesn't already hold.
 struct Writer<'a> {
     store: &'a mut Store,
@@ -281,6 +288,14 @@ impl Writer<'_> {
         let held = self.store.ledger().change(change);
         if held.is_some_and(|c| c.undo.is_some()) {
             return Ok(());
+        }
+        if matches!(marker.asked, conary_core::op::Asked::Since { .. }) {
+            self.recorded += crate::undo::order::fill_legacy_times(
+                self.store,
+                self.source,
+                self.repo,
+                &marker.reverts,
+            )?;
         }
         let undo = || Body::Undo {
             change,
@@ -731,6 +746,18 @@ fn merged(
     settled: Option<Authority>,
 ) -> Result<(), IngestError> {
     if matches!(status, Status::Landed | Status::Reverted) {
+        if w.store
+            .ledger()
+            .change(change)
+            .and_then(|c| c.landing.as_ref())
+            .is_some_and(|l| l.landed_at.is_none())
+            && let Some(at) = pr.merged_at.as_deref()
+        {
+            w.record(Body::LandedAt {
+                change,
+                at: parse_merge_time(at)?,
+            })?;
+        }
         return Ok(());
     }
     let close = |w: &mut Writer| match status {
@@ -778,6 +805,7 @@ fn merged(
             .merged_at
             .as_deref()
             .ok_or_else(|| IngestError::Malformed("a merged PR with no merge time".into()))?;
+        let landed_at = parse_merge_time(at)?;
         if w.make_way(change, Some(at))? {
             return w.record(Body::Land {
                 change,
@@ -785,6 +813,7 @@ fn merged(
                 before,
                 after,
                 by,
+                landed_at: Some(landed_at),
             });
         }
     }

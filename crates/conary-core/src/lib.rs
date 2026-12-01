@@ -17,6 +17,7 @@ pub mod policy;
 pub mod reader;
 pub mod rpc;
 pub mod store;
+pub mod watch;
 pub mod why;
 
 pub use id::{CandidateId, ChangeId, CommitId, OpId, ParseIdError, RevisionId, TreeId};

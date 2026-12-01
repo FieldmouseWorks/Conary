@@ -10,12 +10,19 @@ fn repo() -> conary_core::op::Repo {
     REPO.parse().unwrap()
 }
 fn pause(c: &Case, reason: &str) {
+    paused(c.dir.path(), Scope::Repository, reason);
+}
+/// A pause of `scope` written in the flow's data directory `root`.
+fn paused(root: &std::path::Path, scope: Scope, reason: &str) {
     let paused = Pause {
-        scope: Scope::Repository,
+        scope: scope.clone(),
         reason: reason.into(),
         at: 0,
     };
-    crate::flow::pause::pause(c.dir.path(), &repo(), &paused).unwrap();
+    match scope {
+        Scope::Machine => crate::flow::pause::pause_machine(root, &paused).unwrap(),
+        Scope::Repository => crate::flow::pause::pause(root, &repo(), &paused).unwrap(),
+    }
 }
 fn record(c: &Case, pr: u64) -> Record {
     Data::read(c.dir.path(), &repo(), pr).unwrap()
@@ -229,7 +236,7 @@ fn a_pause_written_after_the_decision_keeps_its_effect_off() {
     no_failure(&c, 3);
 }
 
-fn grant_races(mode: &str) {
+fn grant_races(mode: &str, scope: Scope) {
     use crate::api::Source;
     use crate::sim::{Call, On};
     use crate::train::Mark;
@@ -259,17 +266,9 @@ fn grant_races(mode: &str) {
             .filter(|s| s.context == SETTLED && s.state == "success")
             .count();
         let root = c.dir.path().to_path_buf();
+        let scope = scope.clone();
         let write_pause = move |_: &crate::sim::Hub| {
-            crate::flow::pause::pause(
-                &root,
-                &repo(),
-                &Pause {
-                    scope: Scope::Repository,
-                    reason: "permission race".into(),
-                    at: 0,
-                },
-            )
-            .unwrap();
+            paused(&root, scope.clone(), "permission race");
         };
         if mode == "seated" && on == On::from(Call::FlowStatus).mark(Mark::Waiting) {
             // Recovery already revoked `review-settled` to pending; execute::act
@@ -328,19 +327,161 @@ fn grant_races(mode: &str) {
 }
 #[test]
 fn pause_blocks_direct_permission_races() {
-    grant_races("direct");
+    grant_races("direct", Scope::Repository);
 }
 #[test]
 fn pause_blocks_bot_permission_races() {
-    grant_races("bot");
+    grant_races("bot", Scope::Repository);
 }
 #[test]
 fn pause_blocks_train_admission_permission_races() {
-    grant_races("join");
+    grant_races("join", Scope::Repository);
 }
 #[test]
 fn pause_blocks_seated_permission_renewal_races() {
-    grant_races("seated");
+    grant_races("seated", Scope::Repository);
+}
+// The machine's pause, written as the merge or the join waits for the
+// ledger's lock or reads GitHub under it, is read again under that hold,
+// last before the landing's intent is saved: no merge is asked and no seat
+// taken.
+#[test]
+fn machine_pause_blocks_direct_permission_races() {
+    grant_races("direct", Scope::Machine);
+}
+#[test]
+fn machine_pause_blocks_bot_permission_races() {
+    grant_races("bot", Scope::Machine);
+}
+#[test]
+fn machine_pause_blocks_train_admission_permission_races() {
+    grant_races("join", Scope::Machine);
+}
+#[test]
+fn machine_pause_blocks_seated_permission_renewal_races() {
+    grant_races("seated", Scope::Machine);
+}
+
+/// The machine's pause stops every repository's workers as its own pause
+/// does, and once they're stopped the repository has nothing left to take
+/// off, so a paused machine's conaryd passes it no more.
+#[test]
+fn the_machines_pause_stops_workers_and_leaves_nothing_to_vacate() {
+    let c = two(2);
+    let now = crate::flow::jobs::now();
+    prepared(&c, now, true);
+    c.pass(now + 1, false);
+    let running: Vec<_> = [3, 5].map(|pr| proofs(&c, pr).remove(0)).into();
+    let root = c.dir.path();
+    assert!(crate::flow::pause::vacating(root, &repo(), now + 1));
+
+    paused(root, Scope::Machine, "the machine is moving");
+    let reports = c.pass(now + 2, false);
+    for (at, proof) in running.iter().enumerate() {
+        assert_eq!(
+            step(&reports, at),
+            (Stage::None, Step::StopJob(proof.job.id.clone()))
+        );
+        assert_eq!(marker(proof), b"paused\n");
+    }
+    assert!(!crate::flow::pause::vacating(root, &repo(), now + 2));
+    c.run_worker();
+    for report in c.pass(now + 3, false) {
+        let next = report.next.unwrap();
+        assert_eq!(next.step, Step::Wait { until: None });
+        assert_eq!(next.description, "Paused: the machine is moving");
+    }
+    assert!(!crate::flow::pause::vacating(root, &repo(), now + 3));
+    for pr in [3, 5] {
+        no_failure(&c, pr);
+    }
+    // A repository's own pause stays beneath the machine's.
+    pause(&c, "its own");
+    crate::flow::pause::resume_machine(root).unwrap();
+    let own = crate::flow::pause::read(root, &repo()).unwrap().unwrap();
+    assert_eq!(
+        (own.scope, own.reason.as_str()),
+        (Scope::Repository, "its own")
+    );
+}
+
+/// A seat in the train is a permission granted: it's work to take off
+/// until the machine's pause has the PR leave, and then there's none.
+#[test]
+fn a_seat_is_work_to_vacate_until_the_machines_pause_takes_it_off() {
+    let mut c = Case::new();
+    c.clean_review();
+    c.config.settings.train = true;
+    let now = crate::flow::jobs::now();
+    let reports = c.pass(now, false);
+    assert_eq!(reports[0].error, None, "{reports:?}");
+    assert_eq!(step(&reports, 0).1, Step::JoinTrain);
+    let root = c.dir.path();
+    assert!(crate::flow::pause::vacating(root, &repo(), now));
+
+    paused(root, Scope::Machine, "the machine is moving");
+    let mut passes = 0;
+    while crate::flow::pause::vacating(root, &repo(), now + passes) {
+        passes += 1;
+        assert!(passes < 5, "still vacating: {:?}", record(&c, 3));
+        c.pass(now + passes, false);
+    }
+    assert!(record(&c, 3).live.is_empty());
+    assert!(
+        c.store
+            .borrow()
+            .ledger()
+            .train(&repo())
+            .is_none_or(|t| t.joined().is_empty())
+    );
+    no_failure(&c, 3);
+}
+
+/// The machine's pause file is beside the owners' directories, under a
+/// name none of them can have: an owner named `pause` is a repository like
+/// any other, paused and resumed apart from the machine.
+#[test]
+fn the_machines_pause_is_no_owners_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let owned: conary_core::op::Repo = "pause/machine".parse().unwrap();
+    let theirs = Pause {
+        scope: Scope::Repository,
+        reason: "theirs".into(),
+        at: 0,
+    };
+    crate::flow::pause::pause(root, &owned, &theirs).unwrap();
+    paused(root, Scope::Machine, "everyone's");
+    assert_eq!(
+        crate::flow::pause::read(root, &owned)
+            .unwrap()
+            .unwrap()
+            .reason,
+        "everyone's"
+    );
+    crate::flow::pause::resume_machine(root).unwrap();
+    assert_eq!(
+        crate::flow::pause::read(root, &owned).unwrap(),
+        Some(theirs)
+    );
+    assert_eq!(crate::flow::pause::read_machine(root).unwrap(), None);
+}
+
+/// A machine's pause that doesn't read is no permission to work, for every
+/// repository, and is refused to the commands beside the flow.
+#[test]
+fn an_unreadable_machine_pause_is_no_permission_to_work() {
+    let c = two(2);
+    let flow = c.dir.path().join("flow");
+    std::fs::create_dir_all(&flow).unwrap();
+    std::fs::write(flow.join("machine.pause"), b"{\"scope\":\"everything\"}").unwrap();
+    assert!(crate::flow::pause::read(c.dir.path(), &repo()).is_err());
+    assert!(crate::flow::pause::refuse(c.dir.path(), &[]).is_err());
+    for report in c.pass(crate::flow::jobs::now(), false) {
+        assert!(report.error.is_some(), "{report:?}");
+        assert_eq!(report.next, None);
+    }
+    assert!(c.deferred.0.borrow().is_empty());
 }
 
 /// Own real invocations of every kind, as overlapping workers on successive
@@ -745,5 +886,46 @@ fn permission_still_rechecks_exiting_cancelled_workers() {
                 "pending"
             );
         }
+    }
+}
+
+/// Whatever the machine's pause has a PR clean up as its workers stop (a
+/// seat in the train, GitHub's queued merge, a merge submitted and not yet
+/// seen, or nothing), passes take it off until there's nothing left to
+/// vacate, and a further pass leaves none.
+#[test]
+fn the_machines_pause_leaves_nothing_to_vacate_whatever_it_cleans_up() {
+    for cleanup in ["train", "queued", "pending", "stop"] {
+        let now = crate::flow::jobs::now();
+        let c = cleanup_case(cleanup, false, now);
+        assert_eq!(workers(&c, now + 1).len(), 4, "{cleanup}");
+        let root = c.dir.path();
+        assert!(
+            crate::flow::pause::vacating(root, &repo(), now + 1),
+            "{cleanup}"
+        );
+        paused(root, Scope::Machine, "the machine is moving");
+        // A merge GitHub took is work until the ledger records it, which
+        // waits for GitHub to show it.
+        c.pass(now + 2, false);
+        if cleanup == "pending" {
+            assert!(crate::flow::pause::vacating(root, &repo(), now + 2));
+            c.hub.fresh(crate::sim::Call::Pull);
+            c.hub.fresh(crate::sim::Call::Pulls);
+        }
+        let mut at = now + 3;
+        while crate::flow::pause::vacating(root, &repo(), at) {
+            c.pass(at, false);
+            at += 1;
+            assert!(at < now + 8, "{cleanup}: {:?}", record(&c, 3));
+        }
+        c.run_worker();
+        c.pass(at, false);
+        assert!(
+            !crate::flow::pause::vacating(root, &repo(), at),
+            "{cleanup}: {:?}",
+            record(&c, 3)
+        );
+        no_failure(&c, 3);
     }
 }

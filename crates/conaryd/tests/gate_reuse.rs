@@ -181,6 +181,10 @@ fn conaryd_answers_lookups_from_the_machines_configuration() {
         thread::sleep(Duration::from_millis(50));
     }
 
+    // The socket it was given is the plain conaryd's: the lookup binds
+    // none.
+    assert!(!root.join("run/conaryd.sock").exists());
+
     let tree = "7".repeat(40);
     let gate = json!({"source": "tree", "workflow": {"commit": "5".repeat(40),
         "file": ".github/workflows/gate.yml", "repository": "example/ci", "tree": tree}});

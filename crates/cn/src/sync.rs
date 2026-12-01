@@ -105,7 +105,7 @@ pub(crate) fn run(cli: &Cli, repos: &[Repo], github: &GithubArgs) -> Result<()> 
         println!("{line}");
     };
     let passed = ingest::sync_all(
-        &cli.ledger,
+        &cli.ledger(),
         &github.remote.anchor_repo,
         &api,
         &config,

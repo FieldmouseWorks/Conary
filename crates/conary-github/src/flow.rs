@@ -70,9 +70,6 @@ pub use pass::{Pass, Report};
 mod judging;
 pub use judging::{judging_context, read_judging_context, review_bodies};
 
-mod compare;
-pub use compare::{Beside, Decided, Said, Tally, beside};
-
 pub(crate) mod evidence;
 pub use evidence::{
     Evidence, judgment_receipt, judgment_receipt_by, major_receipt, receipt_digest, recipe_digest,
@@ -100,3 +97,5 @@ mod stuck;
 pub use stuck::{Disputed, ENDED as STUCK_ENDED, Handoff, Stuck, followup as stuck_followup};
 
 pub(crate) mod publish;
+pub(crate) mod retire;
+pub use retire::remember_anchor;

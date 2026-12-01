@@ -268,6 +268,7 @@ mod tests {
                     login: "steward".into(),
                     id: None,
                 },
+                landed_at: None,
             },
         ] {
             store.record(body).unwrap();

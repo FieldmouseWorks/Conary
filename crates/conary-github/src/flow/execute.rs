@@ -512,7 +512,7 @@ pub(crate) fn act<G: Write>(
                     }
                 }
                 super::ledger::reconcile(
-                    pass,
+                    &pass.config.settings,
                     github,
                     &f.repo,
                     data,

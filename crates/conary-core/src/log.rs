@@ -21,9 +21,11 @@ use crate::id::OpId;
 use crate::op::{Body, Op, Unsigned};
 
 mod follow;
+mod lock;
 mod open;
 mod verified;
 pub use follow::{Follow, Next, Step};
+pub use lock::{LOCK_WAIT, Lock};
 pub use open::{Opening, Prepared};
 use verified::Mark;
 
@@ -57,6 +59,9 @@ pub enum LogError {
     /// No signing key: a writer only ever uses the ledger's own, which
     /// `cn init` makes once.
     NoKey(PathBuf),
+    /// Another writer held the lock for all of [`LOCK_WAIT`] (or the wait
+    /// asked): this writer gave up rather than queue behind it for ever.
+    Busy(std::time::Duration),
 }
 
 impl std::fmt::Display for LogError {
@@ -71,6 +76,11 @@ impl std::fmt::Display for LogError {
                 f,
                 "{}: no anchor for the op log; `cn init` sets a ledger up, and `cn verify` checks one against GitHub",
                 path.display()
+            ),
+            Self::Busy(waited) => write!(
+                f,
+                "op log: another writer held the ledger's lock for over {}s; try again once it lets go",
+                waited.as_secs()
             ),
             Self::NoKey(path) => write!(
                 f,
@@ -622,58 +632,6 @@ pub fn has_anchor(dir: &Path) -> bool {
 pub fn read_anchored(dir: &Path, key: &VerifyingKey) -> Result<Vec<Op>, LogError> {
     let anchor = load_anchor(dir)?;
     read_marked(dir, key, anchor)
-}
-
-/// The ledger's writer lock, on the lock file in its directory: one writer
-/// at a time, until it's dropped. A writer takes it before it reads what it
-/// checks the log against, so neither can change under it.
-pub struct Lock {
-    dir: PathBuf,
-    file: File,
-}
-
-impl Drop for Lock {
-    /// Lets the lock go here, not when the file's last copy closes: a child
-    /// another thread forks keeps a copy until it execs, and would hold the
-    /// lock past this writer's end.
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
-    }
-}
-
-impl Lock {
-    /// Makes `dir` if it isn't there yet, and waits for any other writer.
-    /// Then it sweeps the ledger's own temporaries [`replace`] or
-    /// [`create_key`] left in it, stopped before its rename or link
-    /// ([`crate::leftover`]): by age, as the key and its public half are put
-    /// in place without the lock.
-    pub fn take(dir: &Path) -> Result<Self, LogError> {
-        publish_dir(dir)?;
-        let lock = Self::again(dir)?;
-        // Only upkeep: one that can't be swept stays.
-        crate::leftover::sweep(dir, is_replacement, crate::leftover::STALE);
-        Ok(lock)
-    }
-
-    /// Waits for any other writer, in a directory the lock was taken in
-    /// before: each [`OpLog::writer`] takes it this way, without syncing the
-    /// directories on the way down again.
-    fn again(dir: &Path) -> Result<Self, LogError> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join(LOCK_FILE))?;
-        file.lock()?;
-        Ok(Self {
-            dir: dir.to_owned(),
-            file,
-        })
-    }
-
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
 }
 
 /// The log, open for appending. It holds its directory's [`Lock`] only

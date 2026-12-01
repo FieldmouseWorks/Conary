@@ -248,6 +248,7 @@ pub(super) fn held_drop_candidate(
     config: &Config,
     repo: &Repo,
     candidate: CandidateId,
+    check: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<(), TrainError> {
     let Some(c) = store
         .ledger()
@@ -269,6 +270,7 @@ pub(super) fn held_drop_candidate(
     {
         return Err(TrainError::Landing(pr));
     }
+    check().map_err(TrainError::Refused)?;
     dropped(store, forge, source, config, &c, "dropped")
 }
 

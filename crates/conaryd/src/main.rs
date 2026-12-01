@@ -19,101 +19,137 @@ struct Cli {
     /// The ledger's directory.
     #[arg(long, env = "CONARY_LEDGER", default_value_os_t = log::default_dir())]
     ledger: PathBuf,
-    /// Enable verified flow ingress using this machine-owned JSON configuration.
+    /// Run the flow, with verified flow ingress, using this machine-owned
+    /// JSON configuration, instead of serving the socket.
     #[arg(long, env = "CONARY_EVENTS_CONFIG")]
     events_config: Option<PathBuf>,
     /// Answer gate-reuse lookups over HTTP, using this machine-owned JSON
-    /// configuration (burrow's docs/CANON.md).
+    /// configuration (burrow's docs/CANON.md), instead of serving the
+    /// socket.
     #[arg(long, env = "CONARY_GATE_REUSE_CONFIG")]
     gate_reuse_config: Option<PathBuf>,
-    /// The socket to listen on.
+    /// The socket to listen on, when conaryd runs neither the flow nor the
+    /// gate-reuse lookup; ignored when it does.
     #[arg(long, env = "CONARY_SOCKET", default_value_os_t = conaryd::default_socket())]
     socket: PathBuf,
 }
 
+/// One role a conaryd runs: the ledger's socket, or the flow and the
+/// gate-reuse lookup, which have no socket. Whatever stops a role's work
+/// stops the process, so its service manager starts it again: none is left
+/// running with its work gone.
 fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
-    let key = log::load_public_key(&log::public_path(&log::key_path(&cli.ledger)))
-        .map_err(|e| format!("{e} (has `cn init` set up {}?)", cli.ledger.display()))?;
-    // One reader for the socket and the gate-reuse lookup. Beside the flow's
-    // worker it's read at the first call: the socket may never be asked, and
-    // the worker's passes read the ledger for their own.
-    let ledger = Arc::new(if cli.events_config.is_some() {
-        Shared::unopened(&cli.ledger, key)
-    } else {
-        Shared::opened(&cli.ledger, key)?
-    });
-    let bound = conaryd::bind(&cli.socket)
-        .map_err(|e| format!("listening at {}: {e}", cli.socket.display()))?;
+    if cli.events_config.is_none() && cli.gate_reuse_config.is_none() {
+        let key = public_key(cli)?;
+        let ledger = Arc::new(Shared::opened(&cli.ledger, key)?);
+        let bound = conaryd::bind(&cli.socket)
+            .map_err(|e| format!("listening at {}: {e}", cli.socket.display()))?;
+        eprintln!(
+            "conaryd: the ledger in {}, at {}",
+            cli.ledger.display(),
+            cli.socket.display()
+        );
+        conaryd::serve(&bound.listener, ledger, Limits::default());
+    }
+    let reuse = match &cli.gate_reuse_config {
+        Some(path) => {
+            let key = public_key(cli)?;
+            // Beside the flow's worker the lookup reads the ledger at its
+            // first call: the worker's passes read the ledger for their
+            // own.
+            let ledger = Arc::new(if cli.events_config.is_some() {
+                Shared::unopened(&cli.ledger, key)
+            } else {
+                Shared::opened(&cli.ledger, key)?
+            });
+            Some(gate_reuse(path, ledger)?)
+        }
+        None => None,
+    };
     if let Some(path) = &cli.events_config {
-        // Read again at each delivery and pass, but for the options that
-        // take effect only at a restart, which are these.
-        let live = std::sync::Arc::new(
-            conary_github::events::Live::open(path).map_err(|e| e.to_string())?,
-        );
-        let config = live.started();
-        let queue = std::sync::Arc::new(
-            conary_github::events::Queue::open(&config.data).map_err(|e| e.to_string())?,
-        );
-        let listed = std::sync::Arc::clone(&live);
-        let receiver = conary_github::events::Receiver::open(
-            std::fs::read(&config.secret_path)?,
-            Box::new(move || listed.repos()),
-            &config.data,
-        )
-        .map_err(|e| e.to_string())?;
-        let listener = std::net::TcpListener::bind(config.listen)?;
-        let incoming = std::sync::Arc::clone(&queue);
-        std::thread::Builder::new().spawn(move || {
-            if conaryd::webhook::serve(listener, receiver, incoming).is_err() {
-                eprintln!("conaryd: webhook listener stopped");
-                std::process::exit(1);
-            }
-        })?;
-        let ledger = cli.ledger.clone();
-        std::thread::Builder::new().spawn(move || {
-            // A failed pass books its repo's recovery; only a mailbox that
-            // can't be written stops the worker.
-            if live.run(&ledger, &queue).is_err() {
-                eprintln!("conaryd: flow worker stopped: its mailbox can't be written");
-                std::process::exit(1);
-            }
-        })?;
+        return flow(path, &cli.ledger);
     }
-    if let Some(path) = &cli.gate_reuse_config {
-        gate_reuse(path, Arc::clone(&ledger))?;
+    match reuse.map(std::thread::JoinHandle::join) {
+        Some(Ok(())) | None => Err("the gate-reuse listener stopped".into()),
+        Some(Err(_)) => Err("the gate-reuse listener panicked".into()),
     }
-    eprintln!(
-        "conaryd: the ledger in {}, at {}",
-        cli.ledger.display(),
-        cli.socket.display()
-    );
-    conaryd::serve(&bound.listener, ledger, Limits::default())
 }
 
-/// Starts the gate-reuse lookup's listener, reading the ledger with
-/// `ledger`, the socket's. The configuration is read again at each lookup,
-/// but for the address it binds here.
-fn gate_reuse(
+/// The ledger's public key, which every role but the flow's reads with.
+fn public_key(cli: &Cli) -> Result<ed25519_dalek::VerifyingKey, Box<dyn std::error::Error>> {
+    log::load_public_key(&log::public_path(&log::key_path(&cli.ledger)))
+        .map_err(|e| format!("{e} (has `cn init` set up {}?)", cli.ledger.display()).into())
+}
+
+/// Runs the flow: the webhook listener on a thread of its own, the worker
+/// on this one, until either stops, which ends conaryd.
+fn flow(
     path: &std::path::Path,
-    ledger: Arc<Shared>,
+    ledger: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let lookup = conary_github::reuse::Lookup::open(path)?;
-    let listener = std::net::TcpListener::bind(lookup.started().listen)?;
+    // Read again at each delivery and pass, but for the options that
+    // take effect only at a restart, which are these.
+    let live = Arc::new(conary_github::events::Live::open(path).map_err(|e| e.to_string())?);
+    let config = live.started();
+    let queue =
+        Arc::new(conary_github::events::Queue::open(&config.data).map_err(|e| e.to_string())?);
+    let listed = Arc::clone(&live);
+    let receiver = conary_github::events::Receiver::open(
+        std::fs::read(&config.secret_path)?,
+        Box::new(move || listed.repos()),
+        &config.data,
+    )
+    .map_err(|e| e.to_string())?;
+    let listener = std::net::TcpListener::bind(config.listen)?;
+    let incoming = Arc::clone(&queue);
     std::thread::Builder::new().spawn(move || {
-        let served = conaryd::reuse::serve(listener, move |authorization, body| {
-            let ledger = ledger.refresh().map_err(|e| e.to_string());
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-            let ledger = ledger.as_deref().map_err(Clone::clone);
-            lookup.answer(ledger, now, authorization, body)
-        });
-        if served.is_err() {
-            eprintln!("conaryd: gate-reuse listener stopped");
+        let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            conaryd::webhook::serve(listener, receiver, incoming)
+        }));
+        if !matches!(served, Ok(Ok(()))) {
+            eprintln!("conaryd: webhook listener stopped");
             std::process::exit(1);
         }
     })?;
-    Ok(())
+    // A failed pass, or one that panicked, books its repo's recovery; only
+    // a mailbox that can't be written, or a panic past a pass, stops the
+    // worker, and with it conaryd. Not the error's text, which a pass's
+    // panic or a token command's output could carry.
+    match live.run(ledger, &queue) {
+        Ok(never) => match never {},
+        Err(e) if e.is::<conary_github::events::Panicked>() => {
+            Err("flow worker stopped: it panicked past a pass".into())
+        }
+        Err(_) => Err("flow worker stopped: its mailbox can't be written".into()),
+    }
+}
+
+/// Starts the gate-reuse lookup's listener, reading the ledger with
+/// `ledger`. The configuration is read again at each lookup, but for the
+/// address it binds here. Its listener's thread ends only by stopping
+/// conaryd.
+fn gate_reuse(
+    path: &std::path::Path,
+    ledger: Arc<Shared>,
+) -> Result<std::thread::JoinHandle<()>, Box<dyn std::error::Error>> {
+    let lookup = conary_github::reuse::Lookup::open(path)?;
+    let listener = std::net::TcpListener::bind(lookup.started().listen)?;
+    Ok(std::thread::Builder::new().spawn(move || {
+        let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            conaryd::reuse::serve(listener, move |authorization, body| {
+                let ledger = ledger.refresh().map_err(|e| e.to_string());
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+                let ledger = ledger.as_deref().map_err(Clone::clone);
+                lookup.answer(ledger, now, authorization, body)
+            })
+        }));
+        if !matches!(served, Ok(Ok(()))) {
+            eprintln!("conaryd: gate-reuse listener stopped");
+            std::process::exit(1);
+        }
+    })?)
 }
 
 fn main() -> ExitCode {
