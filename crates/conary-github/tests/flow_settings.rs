@@ -224,6 +224,7 @@ fn a_live_option_changed_between_passes_is_acted_on() {
     // Its pass reads the flow's options as they are now.
     let ledger = dir.path().join("ledger");
     conary_core::log::load_or_create_key(&conary_core::log::key_path(&ledger)).unwrap();
+    let ledger = conary_core::Kept::new(&ledger);
     std::fs::write(dir.path().join("policy.json"), b"{}").unwrap();
     std::fs::write(
         dir.path().join("flow.json"),

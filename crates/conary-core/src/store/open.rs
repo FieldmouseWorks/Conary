@@ -6,10 +6,10 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 
 use crate::ledger::Ledger;
-use crate::log::{self, Anchor, Lock, LogError, OpLog};
+use crate::log::{self, Anchor, Follow, Lock, LogError, OpLog};
 
 use super::{Store, StoreError};
 
@@ -18,6 +18,24 @@ use super::{Store, StoreError};
 pub struct Prepared {
     log: log::Prepared,
     ledger: Ledger,
+}
+
+impl Prepared {
+    /// The ledger `follow` verified under `key`, to open a store from without
+    /// reading the log again ([`Store::open_prepared`]). `None` when it
+    /// can't be read forward from.
+    pub(crate) fn following(follow: Follow, ledger: Ledger, key: VerifyingKey) -> Option<Self> {
+        log::Prepared::following(follow, key).map(|log| Self { log, ledger })
+    }
+
+    /// What it verified, under which key, and the ledger it replays to, to
+    /// follow the log forward from.
+    pub(crate) fn into_follow(self) -> Option<(VerifyingKey, Follow, Ledger)> {
+        let ledger = self.ledger;
+        self.log
+            .into_follow()
+            .map(|(key, follow)| (key, follow, ledger))
+    }
 }
 
 /// The ledger verified under its [`Lock`], before the log's mark is updated or
@@ -66,6 +84,24 @@ impl Opening {
 }
 
 impl Store {
+    /// What this store read, verified and wrote, and the ledger it replays
+    /// to, in step, to follow the log forward from; and the key that
+    /// verified it. `None` once they may not be in step: an op another writer
+    /// appended didn't apply, or an append failed partway.
+    pub(crate) fn into_follow(self) -> Option<(VerifyingKey, Follow, Ledger)> {
+        if self.broken.is_some() {
+            return None;
+        }
+        let key = self.log.verifying_key();
+        Follow::from_log(self.log).map(|follow| (key, follow, self.ledger))
+    }
+
+    /// Fails its next append partway, as a full disk would.
+    #[cfg(test)]
+    pub(crate) fn fail_next_write(&mut self) {
+        self.log.fail_next_write();
+    }
+
     /// Reads, verifies and replays every complete line currently in the log at
     /// `dir` without taking the writer lock.
     pub fn prepare(dir: &Path, key: SigningKey) -> Result<Prepared, StoreError> {

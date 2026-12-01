@@ -94,7 +94,7 @@ fn until(ops: &[Op], at: i64) -> &[Op] {
 
 /// The ledger at `dir` read whole, as [`read`] reads it, and what was read
 /// of the log, to follow it forward from.
-fn whole(dir: &Path, key: &VerifyingKey) -> Result<(log::Follow, Ledger), ReadError> {
+pub(crate) fn whole(dir: &Path, key: &VerifyingKey) -> Result<(log::Follow, Ledger), ReadError> {
     // Load the anchor before the log: a writer appends before it replaces the
     // anchor, so an anchor loaded first is already in any log read after.
     let anchor = log::load_anchor(dir)?;
@@ -159,38 +159,58 @@ impl Reader {
         Ok(Arc::clone(&self.ledger))
     }
 
-    /// Reads forward: `false` when what it holds may not be the log's, so it
-    /// starts again from the beginning. An error is a check of the forward
-    /// read that failed, which a whole read then decides.
+    /// Reads forward ([`forward`]), a snapshot a call still holds copied,
+    /// never changed.
     fn forward(&mut self) -> Result<bool, ReadError> {
-        // Load the anchor before the log, as `whole` does: a concurrent append
-        // and anchor update must not look unanchored and force a whole read.
-        let anchor = log::load_anchor(&self.dir)?;
-        let log::Next::Read(step) = self.follow.next(&self.dir, &self.key)? else {
-            return Ok(false);
-        };
-        #[cfg(test)]
-        tests::after_log_read();
-        if let Some(anchor) = anchor {
-            self.follow.holds(&step, anchor)?;
-        }
-        if !step.ops.is_empty() {
-            // A snapshot a call still holds is copied, never changed.
-            let ledger = Arc::make_mut(&mut self.ledger);
-            for op in &step.ops {
-                if let Err(e) = ledger.check(&op.op.body) {
-                    self.follow.forget();
-                    return Err(ReadError::Invalid(format!(
-                        "op {} in the log doesn't apply: {e}",
-                        op.id
-                    )));
-                }
-                ledger.apply(op);
-            }
-        }
-        self.follow.take(&step);
-        Ok(true)
+        let Self {
+            dir,
+            key,
+            ledger,
+            follow,
+            ..
+        } = self;
+        forward(dir, key, follow, || Arc::make_mut(ledger))
     }
+}
+
+/// Reads the log at `dir` forward from `follow`, applying what was appended
+/// to the ledger `ledger` gives, which it asks for only when there's any:
+/// `false` when what `follow` holds may not be the log's, so it starts again
+/// from the beginning. An error is a check of the forward read that failed,
+/// which a whole read then decides; one on an op that doesn't apply leaves
+/// the ledger with the ops before it, and `follow` never read forward again.
+pub(crate) fn forward<'a>(
+    dir: &Path,
+    key: &VerifyingKey,
+    follow: &mut log::Follow,
+    ledger: impl FnOnce() -> &'a mut Ledger,
+) -> Result<bool, ReadError> {
+    // Load the anchor before the log, as `whole` does: a concurrent append
+    // and anchor update must not look unanchored and force a whole read.
+    let anchor = log::load_anchor(dir)?;
+    let log::Next::Read(step) = follow.next(dir, key)? else {
+        return Ok(false);
+    };
+    #[cfg(test)]
+    tests::after_log_read();
+    if let Some(anchor) = anchor {
+        follow.holds(&step, anchor)?;
+    }
+    if !step.ops.is_empty() {
+        let ledger = ledger();
+        for op in &step.ops {
+            if let Err(e) = ledger.check(&op.op.body) {
+                follow.forget();
+                return Err(ReadError::Invalid(format!(
+                    "op {} in the log doesn't apply: {e}",
+                    op.id
+                )));
+            }
+            ledger.apply(op);
+        }
+    }
+    follow.take(&step);
+    Ok(true)
 }
 
 #[cfg(test)]

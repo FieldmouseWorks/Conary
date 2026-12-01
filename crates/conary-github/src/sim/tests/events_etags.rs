@@ -148,10 +148,11 @@ fn a_second_passs_read_of_an_unchanged_pr_sends_if_none_match_and_uses_the_kept_
     // Opened once, as conaryd's worker opens it, for every pass.
     let etags = Etags::flow(&runtime.data).unwrap();
     let work = Work { repo: REPO.into() };
+    let kept = conary_core::Kept::new(&ledger);
     let pr =
         |asked: &Asked| asked.method == "GET" && asked.path == format!("/repos/{REPO}/pulls/7");
 
-    let first = runtime.pass(&ledger, &work, &queue, Some(&etags)).unwrap();
+    let first = runtime.pass(&kept, &work, &queue, Some(&etags)).unwrap();
     assert!(first.iter().any(|r| r.pr == 7), "{first:?}");
     let asked = github.asked();
     let read = asked.iter().find(|a| pr(a)).expect("the PR was read");
@@ -160,7 +161,7 @@ fn a_second_passs_read_of_an_unchanged_pr_sends_if_none_match_and_uses_the_kept_
     // The second pass sends back the ETag the PR came with, GitHub answers
     // that it's current, and the pass reads on from the body it kept: the
     // PR's snapshot is asked for after it.
-    let second = runtime.pass(&ledger, &work, &queue, Some(&etags)).unwrap();
+    let second = runtime.pass(&kept, &work, &queue, Some(&etags)).unwrap();
     assert!(second.iter().any(|r| r.pr == 7), "{second:?}");
     let asked = &github.asked()[asked.len()..];
     let reads: Vec<_> = asked.iter().filter(|a| pr(a)).collect();

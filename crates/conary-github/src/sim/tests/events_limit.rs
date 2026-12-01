@@ -63,6 +63,7 @@ fn holds_every_repository_for(headers: Vec<(&'static str, String)>, wait: u64) {
     };
     let ledger = root.join("ledger");
     anchor::init(&ledger, &log::key_path(&ledger), &api(&base), ANCHOR).unwrap();
+    let ledger = conary_core::Kept::new(&ledger);
     let runtime = runtime(root, &base);
     let queue = Arc::new(Queue::open(&runtime.data).unwrap());
     kick(&queue, LIMITED);
@@ -147,6 +148,7 @@ fn a_limit_met_opening_the_ledger_holds_every_repository() {
     };
     let ledger = root.join("ledger");
     anchor::init(&ledger, &log::key_path(&ledger), &api(&base), ANCHOR).unwrap();
+    let ledger = conary_core::Kept::new(&ledger);
     let runtime = runtime(root, &base);
     let queue = Arc::new(Queue::open(&runtime.data).unwrap());
     kick(&queue, LIMITED);

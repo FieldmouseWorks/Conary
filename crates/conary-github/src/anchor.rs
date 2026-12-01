@@ -21,7 +21,7 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use conary_core::Store;
 use conary_core::log::{self, Anchor, Checked, Lock, LogError};
 use conary_core::op::Op;
-use conary_core::store::StoreError;
+use conary_core::store::{Prepared, StoreError};
 
 use crate::api::ApiError;
 
@@ -330,13 +330,35 @@ pub fn open(
     // lock, so opening under the lock reads only what other writers appended
     // since. A prepare failure is left to the locked open after the anchor is
     // checked, keeping error order and handling a concurrent write cleanly.
-    let prepared = Store::prepare(dir, key.clone()).ok();
+    open_from(
+        &mut Store::prepare(dir, key.clone()).ok(),
+        dir,
+        key,
+        anchors,
+        repo,
+    )
+}
+
+/// [`open`], from the log already verified and replayed as far as
+/// `prepared` goes, such as a daemon's [`conary_core::Kept`]: under the lock
+/// it's reused only when the log is the same file and its first bytes still
+/// hash as verified, and read on from there; anything else reads the log
+/// whole. With none, the log is read whole under the lock. It's taken only
+/// once the anchor on GitHub is checked, so an open that fails before, on
+/// GitHub, leaves it for its caller to keep.
+pub fn open_from(
+    prepared: &mut Option<Prepared>,
+    dir: &Path,
+    key: SigningKey,
+    anchors: &dyn Anchors,
+    repo: &str,
+) -> Result<Anchored, AnchorError> {
     let lock = Lock::take(dir)?;
     let (kept, remote) = fetch(anchors, repo)?.ok_or_else(|| not_set_up(repo))?;
     same_ledger(repo, &remote, &key.verifying_key())?;
     let checked = log::load_checked(dir)?;
     let held = checkpoints(anchors, repo, &kept, &remote, checked.at.as_deref())?;
-    let opening = Store::open_prepared(prepared, lock, key)?;
+    let opening = Store::open_prepared(prepared.take(), lock, key)?;
     for a in &held {
         opening.check(*a)?;
     }

@@ -4,7 +4,7 @@ use crate::{
     Api, Etags, Tokens, anchor,
     flow::{self, persist::Result},
 };
-use conary_core::{Policy, log, op::Repo, reader};
+use conary_core::{Kept, Policy, log, op::Repo};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -163,7 +163,7 @@ impl Live {
     /// a store. A repository no longer listed retires its mailbox.
     pub fn work(
         &self,
-        ledger: &Path,
+        ledger: &Kept,
         work: &Work,
         queue: &std::sync::Arc<Queue>,
         etags: Option<&Etags>,
@@ -191,7 +191,7 @@ impl Live {
     pub(crate) fn retire_with_github<G: flow::Write + anchor::Anchors>(
         &self,
         github: &G,
-        ledger: &Path,
+        ledger: &Kept,
         work: &Work,
     ) -> Result<Vec<flow::Report>> {
         let runtime = self.read()?;
@@ -205,7 +205,8 @@ impl Live {
     /// pass books its repository's recovery and the rest go on. Only the
     /// mailbox's own errors, or a panic past a pass, stop it. Every pass reads GitHub on condition
     /// from the flow's one store of its answers, opened here, once, in the
-    /// data directory (which takes effect only at a restart). The log names
+    /// data directory (which takes effect only at a restart), and reads the
+    /// ledger from one copy kept here for all of them ([`Kept`]). The log names
     /// the repository and its retry, never an error's text, which no
     /// webhook reaches but a token command's output might.
     pub fn run(
@@ -214,6 +215,10 @@ impl Live {
         queue: &std::sync::Arc<Queue>,
     ) -> Result<std::convert::Infallible> {
         self.started().restart(queue)?;
+        // One copy of the ledger for every repository's passes, each read on
+        // from where the last left it (FieldmouseWorks/Conary#699).
+        let ledger = Kept::new(ledger);
+        let ledger = &ledger;
         // A store that can't be made, or made its reader's alone, isn't
         // used: every pass asks in full, and the worker runs all the same.
         let etags = crate::etags::kept(Etags::flow(&self.started().data), "conaryd");
@@ -240,7 +245,7 @@ impl Runtime {
     /// one, and in full when there isn't.
     pub fn pass(
         &self,
-        ledger: &std::path::Path,
+        ledger: &Kept,
         work: &Work,
         queue: &std::sync::Arc<Queue>,
         etags: Option<&Etags>,
@@ -260,7 +265,7 @@ impl Runtime {
     pub(crate) fn pass_through(
         &self,
         api: Api,
-        ledger: &std::path::Path,
+        ledger: &Kept,
         work: &Work,
         queue: &std::sync::Arc<Queue>,
     ) -> Result<Vec<flow::Report>> {
@@ -288,7 +293,7 @@ impl Runtime {
     fn pass_with(
         &self,
         api: &Api,
-        ledger: &std::path::Path,
+        ledger: &Kept,
         work: &Work,
         queue: &std::sync::Arc<Queue>,
     ) -> Result<Vec<flow::Report>> {
@@ -306,22 +311,21 @@ impl Runtime {
                 .anchor_repo
                 .as_deref()
                 .ok_or("flow evidence and train operations require anchor_repo")?;
-            let anchored = anchor::open(
-                ledger,
-                log::load_signing_key(&log::key_path(ledger))?,
-                api,
-                anchor_repo,
-            )?;
-            flow::retire::remember_anchor(&self.data, repo, anchor_repo)?;
+            let anchored = open_anchored(ledger, api, anchor_repo)?;
+            if let Err(e) = flow::retire::remember_anchor(&self.data, repo, anchor_repo) {
+                ledger.keep(anchored.store);
+                return Err(e);
+            }
             Some(anchored)
         } else {
             None
         };
         let observed = if anchored.is_none() {
-            Some(reader::read(
-                ledger,
-                &log::load_public_key(&log::public_path(&log::key_path(ledger)))?,
-            )?)
+            Some(
+                ledger.read(&log::load_public_key(&log::public_path(&log::key_path(
+                    ledger.dir(),
+                )))?)?,
+            )
         } else {
             None
         };
@@ -333,7 +337,7 @@ impl Runtime {
             launcher: &process,
             now: flow::jobs::now(),
             dry_run: false,
-            ledger: observed.as_ref(),
+            ledger: observed.as_deref(),
         };
         let reports = pass.run(api, repo, None, anchored.as_mut().map(|a| &mut a.store));
         if let Ok(reports) = &reports {
@@ -347,18 +351,22 @@ impl Runtime {
         }
         // Once limited, the anchor waits for the next pass's publish, which
         // moves it to the log's head, this pass's ops and all.
-        if let Some(anchored) = &mut anchored
-            && api.limited().is_none()
-        {
-            anchored.publish(api)?;
+        let published = match &mut anchored {
+            Some(anchored) if api.limited().is_none() => anchored.publish(api),
+            _ => Ok(()),
+        };
+        // Kept for the next pass, whatever this one met.
+        if let Some(anchored) = anchored {
+            ledger.keep(anchored.store);
         }
+        published?;
         reports
     }
     /// Drain local and remote vacating work for a repository removed from
     /// live configuration instead of dropping pending work silently.
     pub fn retire(
         &self,
-        ledger: &Path,
+        ledger: &Kept,
         work: &Work,
         queue: &std::sync::Arc<Queue>,
         etags: Option<&Etags>,
@@ -368,7 +376,7 @@ impl Runtime {
 
     fn retire_with_fallback(
         &self,
-        ledger: &Path,
+        ledger: &Kept,
         work: &Work,
         queue: &std::sync::Arc<Queue>,
         etags: Option<&Etags>,
@@ -398,7 +406,7 @@ impl Runtime {
     pub(crate) fn retire_through(
         &self,
         api: Api,
-        ledger: &std::path::Path,
+        ledger: &Kept,
         work: &Work,
         queue: &std::sync::Arc<Queue>,
     ) -> Result<Vec<flow::Report>> {
@@ -428,7 +436,7 @@ impl Runtime {
     pub(crate) fn retire_with_github<G: flow::Write + anchor::Anchors>(
         &self,
         github: &G,
-        ledger: &std::path::Path,
+        ledger: &Kept,
         work: &Work,
     ) -> Result<Vec<flow::Report>> {
         self.retire_with_github_fallback(github, ledger, work, RetireFallback::default())
@@ -438,7 +446,7 @@ impl Runtime {
     fn retire_with_github_fallback<G: flow::Write + anchor::Anchors>(
         &self,
         github: &G,
-        ledger: &std::path::Path,
+        ledger: &Kept,
         work: &Work,
         fallback: RetireFallback<'_>,
     ) -> Result<Vec<flow::Report>> {
@@ -514,7 +522,7 @@ impl Runtime {
     fn retire_remote_with<G: flow::Write + anchor::Anchors>(
         &self,
         github: &G,
-        ledger: &std::path::Path,
+        ledger: &Kept,
         repo: &Repo,
         local: &flow::retire::Local,
         now: u64,
@@ -524,12 +532,7 @@ impl Runtime {
         let mut anchored = if local.needs_ledger
             && let Some(anchor_repo) = anchor_repo.as_deref()
         {
-            Some(anchor::open(
-                ledger,
-                log::load_signing_key(&log::key_path(ledger))?,
-                github,
-                anchor_repo,
-            )?)
+            Some(open_anchored(ledger, github, anchor_repo)?)
         } else {
             None
         };
@@ -542,11 +545,14 @@ impl Runtime {
             now,
             &local.errors,
         );
-        if let Some(anchored) = &mut anchored
-            && github.limited().is_none()
-        {
-            anchored.publish(github)?;
+        let published = match &mut anchored {
+            Some(anchored) if github.limited().is_none() => anchored.publish(github),
+            _ => Ok(()),
+        };
+        if let Some(anchored) = anchored {
+            ledger.keep(anchored.store);
         }
+        published?;
         reports
     }
 
@@ -554,7 +560,7 @@ impl Runtime {
     fn retire_remote(
         &self,
         api: Api,
-        ledger: &std::path::Path,
+        ledger: &Kept,
         repo: &Repo,
         queue: &std::sync::Arc<Queue>,
         local: &flow::retire::Local,
@@ -618,6 +624,23 @@ impl Runtime {
         Ok(())
     }
 }
+/// The ledger open for writing, anchored in `anchor_repo`, opened from what
+/// `ledger` keeps. What it kept goes back to it when the open fails before
+/// using it, on GitHub, so the next pass still reads on from there.
+fn open_anchored(
+    ledger: &Kept,
+    anchors: &dyn anchor::Anchors,
+    anchor_repo: &str,
+) -> Result<anchor::Anchored> {
+    let key = log::load_signing_key(&log::key_path(ledger.dir()))?;
+    let mut prepared = ledger.prepare(&key);
+    let anchored = anchor::open_from(&mut prepared, ledger.dir(), key, anchors, anchor_repo);
+    if let Some(unused) = prepared {
+        ledger.give_back(unused);
+    }
+    Ok(anchored?)
+}
+
 /// Kicks `repo` once a worker of it has exited. The kick is the mailbox's,
 /// durable once made; a worker's deadline stays booked as the backstop for
 /// one whose exit nobody saw.

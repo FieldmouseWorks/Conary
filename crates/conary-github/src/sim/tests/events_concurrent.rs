@@ -79,6 +79,7 @@ fn a_repository_whose_api_hangs_delays_only_its_own_pass() {
     let (github, base) = serve();
     let ledger = root.join("ledger");
     anchor::init(&ledger, &log::key_path(&ledger), &api(&base), ANCHOR).unwrap();
+    let ledger = conary_core::Kept::new(&ledger);
     let runtime = runtime(root, &base);
     let queue = Arc::new(Queue::open(&runtime.data).unwrap());
     kick(&queue, HANGING);

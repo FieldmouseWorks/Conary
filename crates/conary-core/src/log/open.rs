@@ -15,6 +15,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -23,7 +24,9 @@ use crate::id::OpId;
 use crate::op::Op;
 
 use super::verified::{self, Mark};
-use super::{Anchor, LOG_FILE, Lock, LogError, OpLog, Tail, mend, sync_dir, verify, verify_whole};
+use super::{
+    Anchor, Follow, LOG_FILE, Lock, LogError, OpLog, Tail, mend, sync_dir, verify, verify_whole,
+};
 
 /// Whether the first `len` bytes of `file` hash to `expected` under BLAKE3.
 /// Leaves `file` positioned at `len` when it returns `Ok(true)`.
@@ -78,6 +81,8 @@ pub(super) fn hash_prefix(
 /// Complete lines of the log read and verified before taking the writer lock.
 pub struct Prepared {
     key: VerifyingKey,
+    /// The log's file, by its inode; `None` when there was none.
+    ino: Option<u64>,
     ids: Vec<OpId>,
     ops: Vec<Op>,
     /// Byte offset of the end of the last complete `\n`-terminated line verified.
@@ -91,6 +96,36 @@ impl Prepared {
     /// replays them before taking the lock.
     pub(crate) fn take_ops(&mut self) -> Vec<Op> {
         std::mem::take(&mut self.ops)
+    }
+
+    /// What it verified, under which key, to follow the log forward from:
+    /// `None` while it still holds its ops, which it vouches for only with
+    /// them.
+    pub(crate) fn into_follow(self) -> Option<(VerifyingKey, Follow)> {
+        self.ops.is_empty().then_some((
+            self.key,
+            Follow {
+                ino: self.ino,
+                len: self.len,
+                hasher: self.hasher,
+                ids: self.ids,
+                whole: true,
+            },
+        ))
+    }
+
+    /// What `follow` verified under `key`, to open the log from without
+    /// reading it again: its ops already taken, as [`Prepared::take_ops`]
+    /// leaves them. `None` when it can't be read forward from.
+    pub(crate) fn following(follow: Follow, key: VerifyingKey) -> Option<Self> {
+        follow.whole.then_some(Self {
+            key,
+            ino: follow.ino,
+            ids: follow.ids,
+            ops: Vec::new(),
+            len: follow.len,
+            hasher: follow.hasher,
+        })
     }
 }
 
@@ -151,6 +186,13 @@ impl Opening {
             current_mark,
         )?;
         let len = mend(&mut self.file, self.from, &self.tail_bytes, self.tail)?;
+        // The hash goes on over what the file holds now, mended: an
+        // unterminated last line was given its newline.
+        if self.tail == Tail::Unterminated {
+            let whole = self.whole_len - self.from as usize;
+            self.hasher.update(&self.tail_bytes[whole..]);
+            self.hasher.update(b"\n");
+        }
         drop(self.lock);
         Ok((
             OpLog {
@@ -159,6 +201,7 @@ impl Opening {
                 key: self.key,
                 ids: self.ids,
                 len,
+                hasher: self.hasher,
                 held: None,
                 poisoned: false,
                 #[cfg(test)]
@@ -184,6 +227,7 @@ impl OpLog {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Ok(Prepared {
                     key: verifying,
+                    ino: None,
                     ids: Vec::new(),
                     ops: Vec::new(),
                     len: 0,
@@ -192,6 +236,7 @@ impl OpLog {
             }
             Err(e) => return Err(e.into()),
         };
+        let ino = file.metadata()?.ino();
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         // Leave any trailing bytes after the last newline for the locked open:
@@ -204,6 +249,7 @@ impl OpLog {
         let ids = ops.iter().map(|o| o.id).collect();
         Ok(Prepared {
             key: verifying,
+            ino: Some(ino),
             ids,
             ops,
             len: end as u64,
@@ -231,13 +277,18 @@ impl OpLog {
         file.sync_all()?;
         sync_dir(&dir)?;
 
-        let size = file.metadata()?.len();
+        let meta = file.metadata()?;
+        let size = meta.len();
         let verifying = key.verifying_key();
 
+        // Reused only for the very file it was read from, no shorter, its
+        // first bytes hashing as they did: a log replaced, cut short or
+        // edited is read again from its start.
         if let Some(mut p) = prepared
             && p.key == verifying
             && ((p.len == 0 && size == 0)
                 || (p.len > 0
+                    && p.ino == Some(meta.ino())
                     && size >= p.len
                     && prefix_matches(&mut file, p.len, &p.hasher.finalize())?))
         {

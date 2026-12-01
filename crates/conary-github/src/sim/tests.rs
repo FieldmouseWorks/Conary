@@ -542,6 +542,7 @@ mod flow_uncertain;
 mod events;
 mod events_concurrent;
 mod events_etags;
+mod events_kept;
 mod events_leftovers;
 mod events_limit;
 mod events_pause;
