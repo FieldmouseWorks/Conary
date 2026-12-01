@@ -17,8 +17,7 @@ a repository's pipeline. Where the rest lives:
 - [docs/lessons.toml](docs/lessons.toml): the lessons register, compiled into
   `conary-core`'s tests: never move it.
 
-`cn flow pause OWNER/REPO --reason TEXT` stops a repository's landing at once
-and needs no conaryd, GitHub, build or deploy; `cn flow resume` lifts it. A red
+`cn flow pause OWNER/REPO --reason TEXT` (`--all`: the machine; pass `--data` / `--events-config` or `CONARY_DATA` / `CONARY_EVENTS_CONFIG` to target `conaryd`'s `data`) stops landing at once and needs no conaryd, GitHub, build or deploy; `cn flow resume` lifts it. A red
 default branch's repair goes on a branch starting with the flow's
 `red_fix_branch` setting, `conary/red-` unless the machine sets another.
 

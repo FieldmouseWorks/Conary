@@ -58,8 +58,13 @@ Early. `conaryd` lands the repositories its machine configures: it records
 every PR, decides each change's class (which ones need a review round, and
 which a person), asks for reviews, runs proofs and the merge train, lands
 what the evidence allows, and opens undos. `cn flow pause OWNER/REPO --reason
-TEXT` stops a repository's landing at once, with no conaryd, GitHub or
-deploy needed, and `cn flow resume` carries on from each PR's saved state.
+TEXT` (pointed at `conaryd`'s data directory with `--data`/`CONARY_DATA` or
+`--events-config`/`CONARY_EVENTS_CONFIG`) stops a repository's landing at once,
+with no conaryd, GitHub or deploy needed, and `cn flow resume` carries on from
+each PR's saved state. `cn flow pause --all` stops the whole machine's: conaryd
+then passes a repository only while its records show work to take off (workers,
+seats, grants, a submitted merge, a deferred run), and once there's none asks
+GitHub nothing for it until `cn flow resume --all`.
 
 Where it's going, what's done and what's next are in the Canon's roadmap.
 
@@ -113,30 +118,14 @@ policy and labels, so asking again costs no more than reading the PR.
 a key it doesn't know, so a machine that checks its file when it builds it
 can't pair a newer policy with an older cn.
 
-`cn train` runs a repository's train ([the
-train](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)) for the landing flow, as its App: `join` puts
-a settled PR in at its head, classed by the same policy (an R2 one rides
-alone), once `--raised` names every raise label (`cn class`'s `raised`) it
-has, the ones the flow settled it with, and `step`, on each of the repository's events,
-builds the next candidate, reads its gate, and lands a green one's PRs in
-order. `--require` names the checks the gate waits for even before they
-report, and a step needs one: jobs of a shared CI, such as burrow's, whose
-passes count only with the job's own attestation ([CI
-attestations](docs/ci-attestation.md)), signed by the workflow the machine
-names (`CONARY_SIGNER_WORKFLOW`) and made on one of GitHub's runners or on a
-self-hosted one started fresh for that job, whose name starts with
-`--fresh-runners`.
-Services can also attest results with machine-configured public keys;
-[`--producer-keys`](docs/ci-attestation.md#service-producer-attestations) names the trusted keys and
-the checks each can attest. This uses the same verifier as CI and flow.
-`verdict` records one `step` can't tell: `dropped`, for a gate that never
-finished.
+A repository's train ([the
+train](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)) is the landing flow's
+to join, step and land, in conaryd. `cn train show` prints it as the ledger
+holds it, and `cn train drop` drops a candidate whose gate never finished,
+refused while the machine or the repository is paused.
 
-    export CONARY_SIGNER_WORKFLOW=FieldmouseWorks/burrow/.github/workflows/flake-check.yml
-    cn train join owner/repo 174 --head <sha> --raised review
-    cn train step owner/repo --require 'check / check' --fresh-runners fresh-
-    cn train verdict owner/repo <candidate> dropped
     cn train show owner/repo --human
+    cn train drop owner/repo <candidate>
 
 `cn undo` opens the PR that reverts a landed change and records it as the
 change's undo ([undo](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)); by session or time, one PR
@@ -175,8 +164,9 @@ ships ([the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANO
 included.
 
 `conaryd` serves the same ledger over a Unix socket, as JSON-RPC, for
-anything on the box, and `conary-mcp` offers it to agents as MCP tools. It
-can also tell a gate whether CI already attested a pass on the same tree.
+anything on the box, and `conary-mcp` offers it to agents as MCP tools. A
+conaryd of its own can tell a gate whether CI already attested a pass on the
+same tree, and another runs the flow; neither serves the socket.
 Their calls and configuration are in [the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md).
 
 ## Building

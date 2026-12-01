@@ -135,7 +135,7 @@ fn help_never_shows_the_token_command() {
 fn the_fresh_runners_are_a_machine_setting() {
     use clap::CommandFactory;
     let cli = Cli::command();
-    for (group, name) in [("train", "step"), ("attest", "job")] {
+    for (group, name) in [("attest", "job")] {
         let command = cli
             .find_subcommand(group)
             .and_then(|t| t.find_subcommand(name))

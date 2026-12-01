@@ -115,9 +115,11 @@ standard Linux paths managed by systemd:
 
 4. Optional listeners (`--events-config` and `--gate-reuse-config`):
 
-   By default the sample unit serves only the read-only ledger Unix socket at
-   `/run/conary/conaryd.sock`. To enable verified webhook ingress and flow
-   passes, or gate-reuse lookups (both in [the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)):
+   The sample unit serves the read-only ledger Unix socket at
+   `/run/conary/conaryd.sock`. A conaryd given `--events-config` or
+   `--gate-reuse-config` runs verified webhook ingress and flow passes, or
+   gate-reuse lookups (both in [the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)),
+   instead of the socket, so each runs in a unit of its own beside it:
 
    - Place your machine-owned JSON configs and webhook secret in
      `/etc/conary` owned by `conary:conary` with restrictive permissions
@@ -142,11 +144,21 @@ standard Linux paths managed by systemd:
      }
      ```
 
-   - Either set `CONARY_EVENTS_CONFIG=/etc/conary/events.json` and/or
-     `CONARY_GATE_REUSE_CONFIG=/etc/conary/gate-reuse.json` in
-     `/etc/conary/conaryd.env`, or override `ExecStart` with
-     `sudo systemctl edit conaryd.service` as shown in the comments in
+   - Copy the sample unit (to `conary-flow.service`, say) and give the copy
+     `CONARY_EVENTS_CONFIG=/etc/conary/events.json` and/or
+     `CONARY_GATE_REUSE_CONFIG=/etc/conary/gate-reuse.json`, or override its
+     `ExecStart` as shown in the comments in
      [`packaging/systemd/conaryd.service`](../packaging/systemd/conaryd.service).
+     Whatever stops a role's work stops its conaryd, for its unit to start
+     again.
+   - To pause or resume `conaryd` against its configured `data` directory,
+     pass `--events-config /etc/conary/events.json` (or `--data
+     /var/lib/conary/data`) as the `conary` user:
+
+     ```sh
+     sudo -u conary /usr/local/bin/cn flow pause --all --events-config /etc/conary/events.json --reason "maintenance"
+     sudo -u conary /usr/local/bin/cn flow resume --all --events-config /etc/conary/events.json
+     ```
    - If you run custom flow plugins or token helpers that require a JIT
      runtime (such as Node.js), relax `MemoryDenyWriteExecute=no` in a
      drop-in override.

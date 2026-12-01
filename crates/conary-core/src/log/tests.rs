@@ -735,3 +735,96 @@ fn a_writer_never_makes_a_key_in_place_of_a_lost_one() {
     let made = load_or_create_key(&path).unwrap();
     assert_eq!(load_signing_key(&path).unwrap().to_bytes(), made.to_bytes());
 }
+
+/// A writer waits for the ledger's lock no longer than it's given: one held
+/// by another open of the file (another writer, in this process or any)
+/// for all of the wait refuses as busy, and one let go of during the wait
+/// is taken.
+#[test]
+fn a_writer_waits_for_the_lock_no_longer_than_its_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = Lock::take(dir.path()).unwrap();
+    let wait = std::time::Duration::from_millis(200);
+    let started = std::time::Instant::now();
+    let refused = Lock::within(dir.path(), wait);
+    assert!(
+        matches!(refused, Err(LogError::Busy(waited)) if waited >= wait),
+        "{:?}",
+        refused.as_ref().err()
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(LOCK_WAIT > std::time::Duration::from_secs(5 * 60));
+
+    let letting_go = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(held);
+    });
+    let taken = Lock::within(dir.path(), std::time::Duration::from_secs(30)).unwrap();
+    letting_go.join().unwrap();
+    drop(taken);
+    // The waiter the busy writer left behind holds nothing once it's had
+    // its turn: the lock is free.
+    let started = std::time::Instant::now();
+    loop {
+        let lock = std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(LOCK_FILE))
+            .unwrap();
+        if lock.try_lock().is_ok() {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "still held"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn repeated_lock_timeouts_share_one_waiter_and_release_descriptor() {
+    #[cfg(target_os = "linux")]
+    fn open_lock_fds(target: &Path) -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| std::fs::read_link(e.path()).ok())
+            .filter_map(|p| std::fs::canonicalize(p).ok())
+            .filter(|p| *p == target)
+            .count()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let held = Lock::take(dir.path()).unwrap();
+    assert!(matches!(
+        Lock::within(dir.path(), std::time::Duration::ZERO),
+        Err(LogError::Busy(_))
+    ));
+    #[cfg(target_os = "linux")]
+    let target = std::fs::canonicalize(dir.path().join(LOCK_FILE)).unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(open_lock_fds(&target), 1);
+
+    let wait = std::time::Duration::from_millis(5);
+    for _ in 0..20 {
+        assert!(matches!(
+            Lock::within(dir.path(), wait),
+            Err(LogError::Busy(_))
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    assert_eq!(open_lock_fds(&target), 2);
+
+    drop(held);
+    #[cfg(target_os = "linux")]
+    {
+        let started = std::time::Instant::now();
+        while open_lock_fds(&target) > 0 {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "shared lock waiter kept descriptor open"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}

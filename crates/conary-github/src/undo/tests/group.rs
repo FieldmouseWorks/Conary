@@ -668,3 +668,135 @@ fn times_read_as_utc() {
     assert_eq!(time(1_793_750_400_000), "2026-11-04T00:00:00Z");
     assert_eq!(time(951_782_400_000 + 3_723_000), "2000-02-29T01:02:03Z");
 }
+
+#[test]
+fn undo_actor_if_stops_before_the_first_repo_when_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir);
+    let hub = github();
+    let s = Some(SESSION);
+    chain(&mut store, &hub, &burrow(), 1, &[s]);
+    chain(&mut store, &hub, &repo(), 10, &[s]);
+    let err = undo_actor_if(
+        &mut store,
+        &hub,
+        &hub,
+        &config(),
+        SESSION,
+        "The session broke the health check",
+        |r| {
+            if *r == burrow() {
+                Err("FieldmouseWorks/burrow is paused")
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(&*err.error, UndoError::Refused(msg) if msg.contains("paused")));
+    assert!(err.refused());
+    assert!(err.done.undos.is_empty());
+    assert!(err.done.gone.is_empty());
+    assert_eq!(pulls(&hub), 0);
+}
+
+#[test]
+fn undo_actor_if_stops_before_a_later_repo_keeping_earlier_undos() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir);
+    let hub = github();
+    let s = Some(SESSION);
+    chain(&mut store, &hub, &burrow(), 1, &[s]);
+    chain(&mut store, &hub, &repo(), 10, &[s]);
+    let err = undo_actor_if(
+        &mut store,
+        &hub,
+        &hub,
+        &config(),
+        SESSION,
+        "The session broke the health check",
+        |r| {
+            if *r == repo() {
+                Err("FieldmouseWorks/remi is paused")
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(&*err.error, UndoError::Refused(msg) if msg.contains("paused")));
+    assert!(!err.refused());
+    assert_eq!(err.done.undos.len(), 1);
+    assert!(hub.pull_numbers(BURROW).len() == 1);
+    assert!(hub.pull_numbers(REMI).is_empty());
+}
+
+#[test]
+fn undo_if_rechecks_pause_before_branch_creation_and_before_open_pull() {
+    for fail_on in [2usize, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let hub = github();
+        let x = landed(
+            &mut store,
+            Some("autoland: merge only the head that was checked"),
+        );
+        let mut calls = 0usize;
+        let err = undo_if(
+            &mut store,
+            &hub,
+            &hub,
+            &config(),
+            x,
+            "The landed change broke the health check",
+            |_| {
+                calls += 1;
+                if calls >= fail_on {
+                    Err("paused during undo")
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(&*err.error, UndoError::Refused(m) if m.contains("paused")));
+        assert!(err.refused());
+        assert_eq!(calls, fail_on);
+        assert_eq!(pulls(&hub), 0);
+        assert!(hub.branches(REMI, "conary/").unwrap().is_empty());
+    }
+}
+
+#[test]
+fn undo_since_if_rechecks_pause_before_opening_pr() {
+    for fail_on in [2usize, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let hub = github();
+        chain(&mut store, &hub, &repo(), 10, &[Some(SESSION)]);
+        let mut calls = 0usize;
+        let err = undo_since_if(
+            &mut store,
+            &hub,
+            &hub,
+            &config(),
+            &repo(),
+            0,
+            "The landing broke the health check",
+            |_| {
+                calls += 1;
+                if calls >= fail_on {
+                    Err("paused during undo_since")
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(&*err.error, UndoError::Refused(m) if m.contains("paused")));
+        assert!(err.refused());
+        assert_eq!(calls, fail_on);
+        assert_eq!(pulls(&hub), 0);
+        assert!(hub.branches(REMI, "conary/").unwrap().is_empty());
+    }
+}

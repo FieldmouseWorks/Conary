@@ -202,7 +202,7 @@ statement with the job's token as above, under the same audience format.
 Checking one is as for the gate's result, with this subject and predicate,
 and rule 7's conclusion reads `success` for `fail`, `skipped` or `none`.
 
-A train asked for negatives (`cn train join --negative CHECK`, CHECK being
+A train asked for negatives (the flow's `evidence.negative` CHECK, being
 the caller's job and then `negative`) lets a change join only once the
 latest run of that check on its head is attested this way for the revision
 joining, and says `fail` or `none`. What it checked is recorded as that
@@ -259,8 +259,8 @@ ran on. Nothing checks a bundle yet.
    machine running the train names, at a commit on its repo's default
    branch, and the token's repo is the change's repo. The machine names it
    as `owner/repo/.github/workflows/FILE`, the way `gh attestation verify
-   --signer-workflow` takes it (`CONARY_SIGNER_WORKFLOW`, or `cn train
-   --signer-workflow`), with no default, such as burrow's
+   --signer-workflow` takes it (`CONARY_SIGNER_WORKFLOW`, or the flow's
+   `evidence.signer`), with no default, such as burrow's
    `flake-check.yml`. A branch of the signer's repo, or a PR's own run of
    the workflow it changes, can sign anything, so neither counts. What the ledger kept counts again (a gate's pass read on a
    later step, a revision's negative when it joins again) only while its
@@ -278,7 +278,7 @@ ran on. Nothing checks a bundle yet.
    - a self-hosted runner registered just in time for that one job, in a
      user and a state directory nothing ran in before, whose name starts
      with what the machine running the train names its fresh runners by
-     (`CONARY_FRESH_RUNNERS`, or `cn train step --fresh-runners`). GitHub's
+     (`CONARY_FRESH_RUNNERS`, or the flow's `evidence.fresh`). GitHub's
      record of the job
      (`GET /repos/{owner}/{repo}/actions/jobs/{job}`) says which runner took
      it, and only the launcher that starts fresh runners registers ones with
@@ -341,7 +341,7 @@ store taking a job's builds, admits the job by the same rules, asked of
 Conary rather than copied: `cn attest job --audience AUDIENCE` reads the
 token on stdin (never an argument, where any process could read it) and
 holds it to rules 1, 2, 4 and 5 under the machine's signer workflow and
-fresh runners, as `cn train step` takes them. There's no statement: the
+fresh runners, as the train takes them. There's no statement: the
 audience names what the job hands over, by its digest, in the door's own
 form (burrow's builds are `burrow-builds:v1:sha256:HEX`), and the door
 checks what it's handed against that digest. An attestation's
@@ -383,8 +383,6 @@ while rotating keys. `checks` is a nonempty list of exact check names or
 prefixes ending in `*`; `*` alone is refused. Unknown fields, invalid or
 weak keys and duplicate keys are errors.
 
-For `cn train step` and `cn train join --negative`, supply
-`--producer-keys /etc/conary/producers.json` or `CONARY_PRODUCER_KEYS`.
 For [flow](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md), set machine-owned
 `evidence.producers` to that file's path. The existing CI signer and runner
 configuration still applies to CI evidence. An omitted producers file

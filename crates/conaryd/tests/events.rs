@@ -1,6 +1,7 @@
 //! conaryd itself, its flow worker on, while GitHub is unavailable: the pass
-//! it starts with fails and is booked for recovery, a webhook's kick waits
-//! for that recovery, and the ledger socket goes on answering.
+//! it starts with fails and is booked for recovery, and a webhook's kick
+//! waits for that recovery. The flow serves no ledger socket: that's the
+//! plain conaryd's alone.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -63,7 +64,7 @@ impl Drop for Daemon {
 }
 
 #[test]
-fn the_socket_answers_while_github_is_unavailable_and_the_pass_is_booked() {
+fn a_pass_github_doesnt_answer_is_booked_and_the_flow_binds_no_socket() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     ledger(&root.join("ledger"));
@@ -171,18 +172,12 @@ fn the_socket_answers_while_github_is_unavailable_and_the_pass_is_booked() {
     assert_eq!(held["pending"], json!(["o/r"]), "{held}");
     assert_eq!(held["recovery"]["o/r"], recovery);
 
-    // The ledger's calls are still answered, from the same conaryd.
-    let mut client = conaryd::Client::new(&socket);
-    let list = client.call("change.list", &json!({})).unwrap();
-    let prs: Vec<_> = list
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["pr"].as_u64().unwrap())
-        .collect();
-    assert_eq!(prs, [1]);
+    // The socket it was given is the plain conaryd's: the flow binds none,
+    // nor takes its lock.
     thread::sleep(Duration::from_millis(200));
     alive(&mut daemon);
+    assert!(!socket.exists());
+    assert!(!root.join("run/conaryd.sock.lock").exists());
 
     daemon.0.kill().unwrap();
     daemon.0.wait().unwrap();
@@ -203,11 +198,11 @@ fn the_socket_answers_while_github_is_unavailable_and_the_pass_is_booked() {
     }
 }
 
-/// Beside the flow's worker conaryd reads the ledger for its socket at the
-/// first call, not as it starts: one whose log doesn't verify starts all the
-/// same, and a call says why it can't be answered.
+/// The flow reads the ledger only in its passes, never as it starts: one
+/// whose log doesn't verify starts all the same, with no socket, and its
+/// pass fails and is booked.
 #[test]
-fn beside_the_flow_the_socket_reads_the_ledger_at_its_first_call() {
+fn the_flow_starts_on_a_log_that_doesnt_verify_and_binds_no_socket() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let ledger_dir = root.join("ledger");
@@ -249,7 +244,8 @@ fn beside_the_flow_the_socket_reads_the_ledger_at_its_first_call() {
     }
     let mut daemon = Daemon(command.spawn().unwrap());
     let started = Instant::now();
-    while !socket.exists() {
+    let mailbox = data.join("events.json");
+    loop {
         if let Some(status) = daemon.0.try_wait().unwrap() {
             let mut err = String::new();
             daemon
@@ -261,11 +257,19 @@ fn beside_the_flow_the_socket_reads_the_ledger_at_its_first_call() {
                 .unwrap();
             panic!("conaryd didn't start ({status}):\n{err}");
         }
-        assert!(started.elapsed() < Duration::from_secs(10), "no socket");
+        let state: Value = std::fs::read(&mailbox)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        if state["recovery"]["o/r"].is_object() {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "no recovery booked: {state}"
+        );
         thread::sleep(Duration::from_millis(50));
     }
-    let mut client = conaryd::Client::new(&socket);
-    let refused = client.call("change.list", &json!({}));
-    assert!(refused.is_err(), "{refused:?}");
+    assert!(!socket.exists());
     assert!(daemon.0.try_wait().unwrap().is_none(), "conaryd stopped");
 }
