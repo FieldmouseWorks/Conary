@@ -27,23 +27,23 @@ use crate::op::Op;
 
 use super::open::{hash_prefix, prefix_matches};
 use super::verified::Mark;
-use super::{Anchor, LOG_FILE, LogError, Tail, verify_split};
+use super::{Anchor, LOG_FILE, LogError, OpLog, Tail, verify_split};
 
 /// What a reader verified of the log, to read it forward from.
 #[derive(Clone)]
 pub struct Follow {
     /// The log's file, by its inode; `None` when there was none.
-    ino: Option<u64>,
+    pub(super) ino: Option<u64>,
     /// Where its last whole line ends.
-    len: u64,
+    pub(super) len: u64,
     /// BLAKE3 over the log's first `len` bytes, as verified.
-    hasher: blake3::Hasher,
+    pub(super) hasher: blake3::Hasher,
     /// Every op's id, in order.
-    ids: Vec<OpId>,
+    pub(super) ids: Vec<OpId>,
     /// Whether it can be read forward from: not when the last op read was a
     /// whole one with no newline after it, which a forward read, taking
     /// whole lines only, would read again.
-    whole: bool,
+    pub(super) whole: bool,
 }
 
 /// What reading forward found.
@@ -189,6 +189,24 @@ impl Follow {
     /// How many ops it holds.
     pub fn ops(&self) -> usize {
         self.ids.len()
+    }
+
+    /// What a writer's `log` read, verified and wrote, to follow it from:
+    /// its own appends and those it caught up on, hashed as it took them.
+    /// `None` when an append of its failed partway, so the file may not end
+    /// where it thinks.
+    pub(crate) fn from_log(log: OpLog) -> Option<Self> {
+        if log.poisoned {
+            return None;
+        }
+        let ino = log.file.metadata().ok()?.ino();
+        Some(Self {
+            ino: Some(ino),
+            len: log.len,
+            hasher: log.hasher,
+            ids: log.ids,
+            whole: true,
+        })
     }
 }
 

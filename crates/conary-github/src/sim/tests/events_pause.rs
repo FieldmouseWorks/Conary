@@ -436,7 +436,7 @@ fn an_unlisted_repo_drains_local_workers_and_live_permissions_before_retiring() 
     let reports = runtime
         .retire_through(
             Api::new(&url, Tokens::given("t")),
-            &root.join("ledger"),
+            &conary_core::Kept::new(&root.join("ledger")),
             &work,
             &queue,
         )
@@ -501,7 +501,7 @@ fn an_unlisted_repo_retries_failed_retirement_cleanup_until_github_recovers() {
     let reports = runtime
         .retire_through(
             Api::new(&url, Tokens::given("t")),
-            &root.join("ledger"),
+            &conary_core::Kept::new(&root.join("ledger")),
             &work,
             &queue,
         )
@@ -526,7 +526,7 @@ fn an_unlisted_repo_retries_failed_retirement_cleanup_until_github_recovers() {
     let reports2 = runtime
         .retire_through(
             Api::new(&url, Tokens::given("t")),
-            &root.join("ledger"),
+            &conary_core::Kept::new(&root.join("ledger")),
             &retry,
             &queue,
         )
@@ -679,7 +679,7 @@ fn an_unlisted_repo_with_per_repo_flow_config_reconciles_pending_landing() {
     let reports = runtime
         .retire_with_github(
             &fixture.case.hub,
-            &fixture.ledger,
+            &conary_core::Kept::new(&fixture.ledger),
             &Work { repo: REPO.into() },
         )
         .unwrap();
@@ -724,7 +724,7 @@ fn an_unlisted_repo_with_per_repo_flow_config_falls_back_to_started_config() {
     let reports = live
         .retire_with_github(
             &fixture.case.hub,
-            &fixture.ledger,
+            &conary_core::Kept::new(&fixture.ledger),
             &Work { repo: REPO.into() },
         )
         .unwrap();
@@ -795,7 +795,7 @@ fn an_unlisted_repo_reconciles_pending_landing_when_anchor_repo_is_cleared_live(
     let reports = live
         .retire_with_github(
             &fixture.case.hub,
-            &fixture.ledger,
+            &conary_core::Kept::new(&fixture.ledger),
             &Work { repo: REPO.into() },
         )
         .unwrap();
@@ -850,7 +850,7 @@ fn an_unlisted_repo_reconciles_pending_landing_using_remembered_anchor_after_res
     let reports = live
         .retire_with_github(
             &fixture.case.hub,
-            &fixture.ledger,
+            &conary_core::Kept::new(&fixture.ledger),
             &Work { repo: REPO.into() },
         )
         .unwrap();
@@ -928,7 +928,7 @@ fn a_legacy_retire_state_with_string_accounts_falls_back_for_reconciliation_and_
     let reports = live
         .retire_with_github(
             &fixture.case.hub,
-            &fixture.ledger,
+            &conary_core::Kept::new(&fixture.ledger),
             &Work { repo: REPO.into() },
         )
         .unwrap();
@@ -987,7 +987,11 @@ fn a_legacy_retire_state_without_fallback_cleans_up_statuses_and_upgrades_on_liv
         api: "http://127.0.0.1:1".into(),
     };
     let reports = runtime
-        .retire_with_github(&case.hub, &root.join("ledger"), &Work { repo: REPO.into() })
+        .retire_with_github(
+            &case.hub,
+            &conary_core::Kept::new(&root.join("ledger")),
+            &Work { repo: REPO.into() },
+        )
         .unwrap();
     assert!(reports.is_empty(), "{reports:?}");
     assert!(Data::read(root, &repo, 3).unwrap().cleanup.is_empty());

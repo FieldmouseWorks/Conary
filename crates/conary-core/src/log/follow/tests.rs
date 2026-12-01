@@ -363,3 +363,83 @@ fn measure_on_a_real_sized_log() {
         size, whole.0, whole.1, forward.0, forward.1
     );
 }
+
+/// A writer's running hash is always the hash of the file's first `len`
+/// bytes as it holds them: after its open, its own appends, another
+/// writer's, and a torn or unterminated last line mended, at its open or as
+/// it catches up. A reader that follows on from it ([`Follow::from_log`])
+/// starts from bytes the writer verified, never from the file read again.
+#[test]
+fn a_writers_running_hash_is_the_hash_of_what_it_read_and_wrote() {
+    use crate::log::OpLog;
+    let dir = tempfile::tempdir().unwrap();
+    let log = log_path(dir.path());
+    let in_step = |writer: &OpLog, what: &str| {
+        let bytes = fs::read(&log).unwrap();
+        assert_eq!(writer.len, bytes.len() as u64, "{what}: not at the end");
+        assert_eq!(
+            writer.hasher.finalize(),
+            blake3::hash(&bytes),
+            "{what}: the running hash isn't the file's"
+        );
+    };
+    let open = || {
+        OpLog::open(Lock::take(dir.path()).unwrap(), key(), None)
+            .unwrap()
+            .0
+    };
+    let append = |writer: &mut OpLog| {
+        let change = ChangeId::new().unwrap();
+        let (mut w, _) = writer.writer().unwrap();
+        w.append(Body::Close { change }, 1).unwrap();
+    };
+    let catch_up = |writer: &mut OpLog| drop(writer.writer().unwrap());
+    let strip_newline = || {
+        let len = fs::metadata(&log).unwrap().len();
+        fs::File::options()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_len(len - 1)
+            .unwrap();
+    };
+
+    let mut a = open();
+    in_step(&a, "opened empty");
+    append(&mut a);
+    append(&mut a);
+    in_step(&a, "its own appends");
+    let mut b = open();
+    in_step(&b, "opened on another's ops");
+    append(&mut b);
+    catch_up(&mut a);
+    in_step(&a, "another's append caught up");
+    // A torn line: cut where it was torn.
+    fs::File::options()
+        .append(true)
+        .open(&log)
+        .unwrap()
+        .write_all(b"{\"id\":\"ab")
+        .unwrap();
+    catch_up(&mut a);
+    in_step(&a, "a torn line caught up");
+    // A whole op with no newline: given its newline.
+    append(&mut b);
+    strip_newline();
+    catch_up(&mut a);
+    in_step(&a, "an unterminated line caught up");
+    append(&mut a);
+    in_step(&a, "its own append after a mend");
+    // The same, at an open, once the writers before it are gone.
+    drop((a, b));
+    let mut c = open();
+    append(&mut c);
+    drop(c);
+    strip_newline();
+    assert!(!fs::read(&log).unwrap().ends_with(b"\n"));
+    let c = open();
+    in_step(&c, "an unterminated line mended at its open");
+    let follow = Follow::from_log(c).unwrap();
+    assert!(read(&follow, dir.path()).is_empty());
+    assert_eq!(follow.ops(), 6);
+}

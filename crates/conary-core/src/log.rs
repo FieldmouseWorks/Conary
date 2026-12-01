@@ -348,7 +348,7 @@ struct Line<'a> {
 }
 
 /// How the log's bytes end.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tail {
     /// On a newline.
     Whole,
@@ -647,6 +647,10 @@ pub struct OpLog {
     /// The bytes of the file read and verified: where another writer's ops
     /// start.
     len: u64,
+    /// BLAKE3 over those `len` bytes, kept in step from the bytes read,
+    /// verified and written, never from the file read again: what a reader
+    /// following the log goes on from ([`Follow`]).
+    hasher: blake3::Hasher,
     /// The lock, while its caller holds it across writes ([`OpLog::hold`]).
     held: Option<Lock>,
     poisoned: bool,
@@ -780,6 +784,12 @@ impl OpLog {
             None,
         )?;
         self.len = mend(&mut self.file, self.len, &bytes, tail)?;
+        // As the file holds them now, mended.
+        match tail {
+            Tail::Whole => self.hasher.update(&bytes),
+            Tail::Torn { at } => self.hasher.update(&bytes[..at]),
+            Tail::Unterminated => self.hasher.update(&bytes).update(b"\n"),
+        };
         self.ids.extend(ops.iter().map(|o| o.id));
         self.poisoned = false;
         Ok(ops)
@@ -851,11 +861,18 @@ impl Writer<'_> {
         }
         log.ids.push(id);
         log.len += line.len() as u64;
+        log.hasher.update(line.as_bytes());
         Ok(Op { id, op })
     }
 }
 
 impl OpLog {
+    /// Fails its next append partway, as a full disk would.
+    #[cfg(test)]
+    pub(crate) fn fail_next_write(&mut self) {
+        self.fail_next_write = true;
+    }
+
     fn write_line(&mut self, line: &[u8]) -> io::Result<()> {
         #[cfg(test)]
         if std::mem::take(&mut self.fail_next_write) {
