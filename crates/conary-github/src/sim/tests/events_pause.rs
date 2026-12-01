@@ -857,3 +857,171 @@ fn an_unlisted_repo_reconciles_pending_landing_using_remembered_anchor_after_res
     assert!(reports.is_empty(), "{reports:?}");
     assert_retired_landed(&fixture);
 }
+
+#[test]
+fn a_legacy_retire_state_with_string_accounts_falls_back_for_reconciliation_and_keeps_anchor() {
+    use super::flow_pass_case::REPO;
+    use crate::events::{Live, Work};
+    use serde_json::json;
+
+    let fixture = each_retire_fixture();
+    let root = fixture.case.dir.path();
+    let repo: conary_core::op::Repo = REPO.parse().unwrap();
+    let retire_path = crate::flow::persist::dir(root, &repo).join("retire.json");
+    std::fs::write(
+        &retire_path,
+        json!({
+            "flow": {
+                "flow_authors": [crate::sim::STEWARD],
+                "review_authors": ["reviewer[bot]"],
+            },
+            "anchor_repo": EACH_ANCHOR,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let saved = crate::flow::retire::remembered(root, &repo)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.anchor_repo.as_deref(), Some(EACH_ANCHOR));
+    let flow = saved.flow.as_ref().unwrap();
+    assert!(flow.flow_authors.accounts.is_empty());
+    assert!(flow.flow_authors.has_legacy());
+    assert!(flow.review_authors.accounts.is_empty());
+    assert!(flow.review_authors.has_legacy());
+
+    crate::flow::remember_anchor(root, &repo, "conary-test/other-ledger").unwrap();
+    let reanchored = crate::flow::retire::remembered(root, &repo)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reanchored.anchor_repo.as_deref(),
+        Some("conary-test/other-ledger")
+    );
+    assert!(reanchored.flow.as_ref().unwrap().flow_authors.has_legacy());
+    crate::flow::remember_anchor(root, &repo, EACH_ANCHOR).unwrap();
+
+    let events_path = root.join("events.json");
+    let write_events = |repos: serde_json::Value, flow_config: serde_json::Value| {
+        let doc = json!({
+            "listen": "127.0.0.1:8090",
+            "secret_path": fixture.secret_path,
+            "repos": repos,
+            "data": root,
+            "flow_config": flow_config,
+            "policy": fixture.policy_path,
+            "token_command": "true",
+            "anchor_repo": null,
+            "worker": "/nonexistent",
+            "api": "http://127.0.0.1:1",
+        });
+        std::fs::write(&events_path, doc.to_string()).unwrap();
+    };
+    write_events(
+        json!([REPO, "o/keep"]),
+        json!({REPO: fixture.retired_flow, "o/keep": fixture.keep_flow}),
+    );
+    let live = Live::open(&events_path).unwrap();
+    write_events(json!(["o/keep"]), json!({"o/keep": fixture.keep_flow}));
+
+    let reports = live
+        .retire_with_github(
+            &fixture.case.hub,
+            &fixture.ledger,
+            &Work { repo: REPO.into() },
+        )
+        .unwrap();
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_retired_landed(&fixture);
+}
+
+#[test]
+fn a_legacy_retire_state_without_fallback_cleans_up_statuses_and_upgrades_on_live_remember() {
+    use super::flow_pass_case::{Case, REPO};
+    use crate::events::{FlowConfig, Runtime, Work};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    let case = Case::new();
+    let root = case.dir.path();
+    let repo: conary_core::op::Repo = REPO.parse().unwrap();
+    crate::flow::Write::status(&case.hub, REPO, &super::head(3), true, "settled").unwrap();
+    {
+        let data = Data::open(root, &repo).unwrap();
+        let mut record = Record::default();
+        record.cleanup.insert(super::head(3));
+        data.save(3, &record).unwrap();
+    }
+    let retire_path = crate::flow::persist::dir(root, &repo).join("retire.json");
+    std::fs::write(
+        &retire_path,
+        json!({
+            "flow": {
+                "flow_authors": [crate::sim::STEWARD],
+                "review_authors": [],
+            },
+            "anchor_repo": EACH_ANCHOR,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let policy_path = root.join("policy.json");
+    let secret_path = root.join("secret");
+    let keep_flow = root.join("keep-flow.json");
+    std::fs::write(&policy_path, "{}").unwrap();
+    std::fs::write(&secret_path, b"s").unwrap();
+    std::fs::write(&keep_flow, "{}").unwrap();
+
+    let runtime = Runtime {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        secret_path,
+        repos: vec!["o/keep".parse().unwrap()],
+        data: root.to_path_buf(),
+        flow_config: FlowConfig::Each(BTreeMap::from([("o/keep".into(), keep_flow)])),
+        policy: policy_path,
+        token_command: "true".into(),
+        anchor_repo: None,
+        worker: "/nonexistent".into(),
+        api: "http://127.0.0.1:1".into(),
+    };
+    let reports = runtime
+        .retire_with_github(&case.hub, &root.join("ledger"), &Work { repo: REPO.into() })
+        .unwrap();
+    assert!(reports.is_empty(), "{reports:?}");
+    assert!(Data::read(root, &repo, 3).unwrap().cleanup.is_empty());
+    let settled: Vec<_> = crate::api::Source::statuses(&case.hub, REPO, &super::head(3))
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.context == crate::flow::SETTLED)
+        .collect();
+    assert_eq!(settled.first().map(|s| s.state.as_str()), Some("pending"));
+
+    {
+        let data = Data::open(root, &repo).unwrap();
+        crate::flow::retire::remember(&data, &case.config.settings).unwrap();
+    }
+    let upgraded = crate::flow::retire::remembered(root, &repo)
+        .unwrap()
+        .unwrap();
+    let flow = upgraded.flow.as_ref().unwrap();
+    assert!(!flow.flow_authors.has_legacy());
+    assert!(!flow.flow_authors.accounts.is_empty());
+    assert_eq!(
+        flow.flow_authors.accounts,
+        case.config.settings.flow_authors
+    );
+    assert_eq!(upgraded.anchor_repo.as_deref(), Some(EACH_ANCHOR));
+
+    for bad in [
+        json!({"flow": {"flow_authors": [{"login": crate::sim::STEWARD}]}}),
+        json!({"flow": {"flow_authors": [123]}}),
+    ] {
+        std::fs::write(&retire_path, bad.to_string()).unwrap();
+        assert!(
+            crate::flow::retire::remembered(root, &repo).is_err(),
+            "malformed retire.json must still fail: {bad}"
+        );
+    }
+}

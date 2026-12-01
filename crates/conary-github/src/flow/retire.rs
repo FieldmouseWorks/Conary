@@ -14,12 +14,80 @@ use super::{Data, Level, Next, Report, Stage, Step, Write, deferred, jobs, ledge
 
 const SETTINGS_FILE: &str = "retire.json";
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum SavedAccount {
+    Account(crate::account::Account),
+    LegacyLogin(String),
+}
+
+/// Accounts remembered for retirement: typed `{login, id}` entries plus any
+/// legacy bare-login strings kept only as fallback markers and never matched.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SavedAccounts {
+    pub accounts: crate::account::Accounts,
+    legacy: BTreeSet<String>,
+}
+
+impl SavedAccounts {
+    pub(crate) fn from_accounts(accounts: crate::account::Accounts) -> Self {
+        Self {
+            accounts,
+            legacy: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn has_legacy(&self) -> bool {
+        !self.legacy.is_empty()
+    }
+}
+
+impl Serialize for SavedAccounts {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        if self.legacy.is_empty() {
+            return self.accounts.serialize(serializer);
+        }
+        let items: Vec<SavedAccount> = self
+            .accounts
+            .iter()
+            .cloned()
+            .map(SavedAccount::Account)
+            .chain(self.legacy.iter().cloned().map(SavedAccount::LegacyLogin))
+            .collect();
+        items.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SavedAccounts {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let items = Vec::<SavedAccount>::deserialize(deserializer)?;
+        let mut accounts = crate::account::Accounts::default();
+        let mut legacy = BTreeSet::new();
+        for item in items {
+            match item {
+                SavedAccount::Account(account) => {
+                    accounts.insert(account);
+                }
+                SavedAccount::LegacyLogin(login) => {
+                    legacy.insert(login);
+                }
+            }
+        }
+        Ok(Self { accounts, legacy })
+    }
+}
+
 /// Non-secret repository flow settings remembered across live passes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct FlowSettings {
-    pub flow_authors: crate::account::Accounts,
-    pub review_authors: crate::account::Accounts,
+    pub flow_authors: SavedAccounts,
+    pub review_authors: SavedAccounts,
     pub review_adapter: super::ReviewAdapter,
     pub deferred: super::DeferredConfig,
 }
@@ -27,8 +95,8 @@ pub(crate) struct FlowSettings {
 impl FlowSettings {
     pub(crate) fn from_flow(settings: &super::Settings) -> Self {
         Self {
-            flow_authors: settings.flow_authors.clone(),
-            review_authors: settings.review_authors.clone(),
+            flow_authors: SavedAccounts::from_accounts(settings.flow_authors.clone()),
+            review_authors: SavedAccounts::from_accounts(settings.review_authors.clone()),
             review_adapter: settings.review_adapter.clone(),
             deferred: settings.deferred.clone(),
         }
@@ -36,8 +104,8 @@ impl FlowSettings {
 
     pub(crate) fn into_flow(self) -> super::Settings {
         super::Settings {
-            flow_authors: self.flow_authors,
-            review_authors: self.review_authors,
+            flow_authors: self.flow_authors.accounts,
+            review_authors: self.review_authors.accounts,
             review_adapter: self.review_adapter,
             deferred: self.deferred,
             ..super::Settings::default()
