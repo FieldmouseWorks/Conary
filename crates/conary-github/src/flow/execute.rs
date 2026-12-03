@@ -230,7 +230,13 @@ pub(crate) fn act<G: Write>(
             }
             Step::HandFix(kind) => {
                 let (problems, handed) = super::handoff::problems(f, *kind)?.into_iter().unzip();
-                pass.start(
+                // A two-pass review's fix round, saved with the job it
+                // starts, in the same write: the round it was handed for
+                // gets no other, and a restart never hands a third.
+                let round = super::passes::fixing(f).filter(|_| *kind == Kind::Findings);
+                let job = super::pass::job_id(f, record)?;
+                let new = round.is_some_and(|r| record.memory.fix_rounds.insert(r));
+                let started = pass.start(
                     f,
                     Purpose::Fix(*kind),
                     Task::Fix {
@@ -242,15 +248,16 @@ pub(crate) fn act<G: Write>(
                     handed,
                     record,
                     data,
-                )?;
-                // A two-pass review's fix round, saved once its job is: the
-                // round it was handed for gets no other.
-                if *kind == Kind::Findings
-                    && let Some(round) = super::passes::fixing(f)
-                    && record.memory.fix_rounds.insert(round)
+                );
+                // Not saved with a job, it was never handed.
+                if started.is_err()
+                    && new
+                    && !record.jobs.iter().any(|w| w.job.id == job)
+                    && let Some(r) = round
                 {
-                    data.save(f.number, record)?;
+                    record.memory.fix_rounds.remove(&r);
                 }
+                started?;
             }
             Step::Stuck(why, detail) => {
                 // Saved with the job it starts, in the same write: a wake or

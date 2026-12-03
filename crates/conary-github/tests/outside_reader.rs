@@ -97,9 +97,6 @@ impl Branches for Outside {
 }
 
 impl flow::Read for Outside {
-    fn issues(&self, _: &str) -> Result<Vec<flow::Issue>, ApiError> {
-        none()
-    }
     fn pushes(&self, _: &str, _: &str) -> Result<BTreeMap<String, User>, ApiError> {
         none()
     }

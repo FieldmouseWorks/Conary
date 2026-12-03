@@ -331,12 +331,6 @@ impl Read for Api {
         Api::limited(self)
     }
 
-    fn issues(&self, repo: &str) -> Result<Vec<crate::flow::Issue>, ApiError> {
-        self.get(&format!(
-            "/repos/{repo}/issues?state=all&sort=created&direction=desc&per_page=100"
-        ))
-    }
-
     fn pushes(&self, repo: &str, branch: &str) -> Result<BTreeMap<String, User>, ApiError> {
         #[derive(Deserialize)]
         struct Push {

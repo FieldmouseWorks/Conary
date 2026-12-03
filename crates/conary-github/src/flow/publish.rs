@@ -140,6 +140,7 @@ pub(super) fn answers<G: Write>(
     if head != f.revision.head {
         return Err("the head moved past the fix; its answers aren't posted".into());
     }
+    let (head, start) = (head.to_owned(), work.job.revision.head.clone());
     let mut planned = Vec::new();
     let mut unfixed = Vec::new();
     for answer in &answers {
@@ -155,11 +156,16 @@ pub(super) fn answers<G: Write>(
         planned.push((thread, answer.reply.trim_end().to_owned()));
     }
     // Under a two-pass review, what the fix left unfixed is saved before its
-    // answers resolve those threads: GitHub keeps only the words.
+    // answers resolve those threads, since GitHub keeps only the words; and
+    // so is the head it left, when it started from one a review speaks for.
     if super::passes::on(f) {
-        let before = record.memory.unfixed.len();
-        record.memory.unfixed.extend(unfixed);
-        if record.memory.unfixed.len() != before {
+        let memory = &mut record.memory;
+        let before = (memory.unfixed.len(), memory.fix_heads.len());
+        memory.unfixed.extend(unfixed);
+        if super::passes::cleared(f, memory, &start) {
+            memory.fix_heads.insert(head);
+        }
+        if (memory.unfixed.len(), memory.fix_heads.len()) != before {
             data.save(f.number, record)?;
         }
     }

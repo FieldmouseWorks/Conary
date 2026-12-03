@@ -20,8 +20,10 @@
 //! comment was posted in ([`ReviewThread::review`]), among the reviewer's
 //! reviews with findings ([`Reviewer::raised`]). Only what GitHub can't
 //! keep is the flow's own: the rounds a fix was handed for
-//! ([`Memory::fix_rounds`]) and the threads a fix answered unfixed
-//! ([`Memory::unfixed`]).
+//! ([`Memory::fix_rounds`]), the threads a fix answered unfixed
+//! ([`Memory::unfixed`]) and the heads fix rounds left
+//! ([`Memory::fix_heads`]). Past the cap, a head no review read goes to the
+//! judge unless the last fix round left it ([`unread`]).
 use super::*;
 use conary_core::plugin::Severity;
 use serde::{Deserialize, Serialize};
@@ -171,6 +173,23 @@ pub(super) fn exhausted(f: &Facts, m: &Memory) -> bool {
             .skip(1)
             .any(|r| m.fix_rounds.contains(&r.review))
         && !f.jobs.get(&Kind::Findings).is_some_and(|j| j.state.live())
+}
+
+/// Whether a fix round that started on `head` speaks for a review: a
+/// review with findings read it, or a fix round that did left it.
+pub(super) fn cleared(f: &Facts, m: &Memory, head: &str) -> bool {
+    raised(f).iter().any(|r| r.head == head) || m.fix_heads.contains(head)
+}
+
+/// Whether the head, past the cap, is one no review read and no fix round
+/// left from one ([`cleared`]): a push nothing reviews any more, which a
+/// judge reads rather than let it land on the reviews of other commits.
+pub(super) fn unread(f: &Facts, m: &Memory, rounds: u32) -> bool {
+    let read = !f.reviewers.is_empty()
+        && f.reviewers
+            .values()
+            .all(|r| matches!(r.verdict, Some(Verdict::Clean | Verdict::Findings)));
+    on(f) && rounds >= CAP && !read && !m.fix_heads.contains(&f.revision.head)
 }
 
 /// The round a fix handed now is for: the reviewer's latest with findings.

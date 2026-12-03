@@ -52,9 +52,6 @@ pub struct Issue {
 }
 
 pub trait Read: Source + crate::branches::Branches {
-    /// The repository's newest issues and PRs, newest first: one page,
-    /// enough to find one the flow filed moments ago.
-    fn issues(&self, repo: &str) -> Result<Vec<Issue>, ApiError>;
     /// Who put each of `branch`'s newest heads on it, by its head commit:
     /// GitHub's newest page of its activity, enough for the current head.
     fn pushes(

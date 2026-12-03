@@ -659,6 +659,12 @@ pub struct Memory {
     /// only the answer's words.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub unfixed: BTreeSet<String>,
+    /// The heads a two-pass review's fix rounds left, each from a head a
+    /// review read or another of these: past the cap, the only heads no
+    /// review read that may go on without a judge
+    /// ([`super::passes::unread`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub fix_heads: BTreeSet<String>,
     /// What listing findings in the follow-up issue has sent so far that
     /// GitHub acknowledged ([`super::followup`]).
     #[serde(default, skip_serializing_if = "super::jobs::Sent::is_empty")]

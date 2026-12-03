@@ -129,7 +129,7 @@ impl<'a> Run<'a> {
 
 /// The issues the flow filed, each with its comments.
 fn followups(c: &Case) -> Vec<(Issue, Vec<String>)> {
-    flow::Read::issues(&c.hub, REPO)
+    flow::Write::issues(&c.hub, REPO)
         .unwrap()
         .into_iter()
         .map(|i| {
@@ -421,4 +421,113 @@ fn a_door_gets_the_round_in_its_environment() {
         receipt_marker: "acme-receipt:v1".into(),
     });
     assert_eq!(custom.ask(Some(&context)).unwrap(), "/acme review");
+}
+
+#[test]
+fn a_push_past_the_cap_no_review_read_goes_to_the_judge() {
+    // After the last fix round: its own head goes on; a person's push on
+    // top of it, which no review reads, doesn't land unjudged.
+    let c = two_pass();
+    let (mut run, _) = second_pass(&c, Severity::P2, true);
+    c.hub.push(REPO, 3, &head(6));
+    c.hub.refresh_flow(REPO, 3);
+    c.good_ci(&head(6));
+    let judged = run.until(|s| matches!(s, Step::Judge(_) | Step::Merge));
+    assert_eq!(judged, Step::Judge(vec![Trigger::RoundLimit]));
+    assert_eq!(run.count(|s| matches!(s, Step::AskReview(_))), 1);
+    run.waited_on_no_owner();
+
+    // Nor after a second review that raised only a nit, which no fix
+    // round followed.
+    let c = two_pass();
+    let (mut run, _) = second_pass_any(&c, Severity::P3, false);
+    c.hub.push(REPO, 3, &head(6));
+    c.hub.refresh_flow(REPO, 3);
+    c.good_ci(&head(6));
+    let judged = run.until(|s| matches!(s, Step::Judge(_) | Step::Merge));
+    assert_eq!(judged, Step::Judge(vec![Trigger::RoundLimit]));
+
+    // Nor a last fix round handed on a person's push no review read.
+    let c = two_pass();
+    let mut run = first_pass(&c);
+    run.review(&[finding(Severity::P2, "second review's finding")]);
+    c.hub.push(REPO, 3, &head(6));
+    c.hub.refresh_flow(REPO, 3);
+    c.good_ci(&head(6));
+    run.until(|s| *s == Step::HandFix(Kind::Findings));
+    run.fix(&head(7), |_| true);
+    let judged = run.until(|s| matches!(s, Step::Judge(_) | Step::Merge));
+    assert_eq!(judged, Step::Judge(vec![Trigger::RoundLimit]));
+}
+
+#[test]
+fn findings_the_last_fix_round_left_open_go_to_the_follow_up_or_the_judge() {
+    let c = two_pass();
+    let mut run = first_pass(&c);
+    let ids = run.review(&[
+        finding(Severity::P1, "second review's P1"),
+        finding(Severity::P2, "second review's P2"),
+    ]);
+    run.until(|s| *s == Step::HandFix(Kind::Findings));
+    // The last fix round can't fix them: both stay open.
+    run.t += 1;
+    respond(
+        &c,
+        run.at(),
+        Answer::Fix {
+            result: FixResult::Unable {
+                why: "can't".into(),
+            },
+            answers: None,
+        },
+    );
+    run.until(|s| *s == Step::FollowUp);
+    let (issue, _) = &followups(&c)[0];
+    assert!(listed(&c, &ids[1], &issue.html_url));
+    assert!(!threads(&c)[&ids[0]].resolved);
+    run.until(|s| *s == Step::Concede);
+    assert!(threads(&c)[&ids[0]].resolved);
+    let judged = run.until(|s| matches!(s, Step::Judge(_)));
+    assert_eq!(judged, Step::Judge(vec![Trigger::RoundLimit]));
+    // No third fix round, no third review.
+    assert_eq!(run.count(|s| *s == Step::HandFix(Kind::Findings)), 2);
+    assert_eq!(run.count(|s| matches!(s, Step::AskReview(_))), 1);
+    run.waited_on_no_owner();
+}
+
+#[test]
+fn a_nit_beside_a_blocking_finding_is_listed_before_the_fix_is_handed_the_rest() {
+    let c = two_pass();
+    let mut run = Run::new(&c);
+    let ids = run.review(&[
+        finding(Severity::P2, "a finding"),
+        finding(Severity::P3, "a nit"),
+    ]);
+    assert_eq!(run.step(), Step::FollowUp);
+    run.until(|s| *s == Step::HandFix(Kind::Findings));
+    let work = c
+        .record()
+        .jobs
+        .into_iter()
+        .rev()
+        .find(|w| matches!(w.purpose, flow::jobs::Purpose::Fix(_)))
+        .unwrap();
+    let handed: Vec<_> = work.handed.into_iter().flatten().collect();
+    assert_eq!(handed, [ids[0].clone()]);
+}
+
+#[test]
+fn a_nit_anyone_but_the_reviewer_opened_still_blocks() {
+    let c = two_pass();
+    c.clean_review();
+    c.hub.flow_thread_at(
+        REPO,
+        3,
+        "T1",
+        ("src/lib.rs", 2),
+        ("someone", "![P3 Badge] a person's nit"),
+    );
+    let mut run = Run::new(&c);
+    run.until(|s| *s == Step::HandFix(Kind::Findings));
+    assert_eq!(run.count(|s| *s == Step::FollowUp), 0);
 }

@@ -4,6 +4,9 @@
 //! - Summary comment: `<!-- <state_marker> {"commit_sha":"...","status":"running"|"completed","has_any_findings":true|false|null} -->`
 //! - Findings review receipt: `<!-- <receipt_marker> {"commit_sha":"..."} -->`
 //! - Finding thread severity: `[P0]`..`[P3]` (defaulting to `P1`).
+//! - The ask, under a two-pass review and Conary's own protocol only:
+//!   `/conary review` then `<!-- conary-review-ask:v1 {"round":2,"since":"..."} -->`
+//!   ([`crate::flow::ReviewContext`]).
 use std::sync::LazyLock;
 
 use conary_core::plugin::Severity;

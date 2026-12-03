@@ -94,6 +94,19 @@ impl Write for Hub {
             },
         )
     }
+    fn issues(&self, repo: &str) -> Result<Vec<crate::flow::Issue>, ApiError> {
+        self.read(Asked::new(Call::Issues, repo), &[repo], |w| {
+            Ok(w.repos
+                .get(repo)
+                .ok_or_else(|| ApiError::new(format!("{repo}: Not Found")))?
+                .issues
+                .iter()
+                .rev()
+                .take(100)
+                .map(|i| super::parse(&w.shown(i)))
+                .collect())
+        })
+    }
     fn open_issue(&self, repo: &str, title: &str, body: &str) -> Result<String, ApiError> {
         self.write(
             Asked::new(Call::OpenIssue, repo),

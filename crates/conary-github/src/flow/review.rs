@@ -210,10 +210,14 @@ pub(super) fn look(f: &Facts, m: &mut Memory, now: u64, request_review: bool) ->
         return wait(Stage::Review, until, &description);
     }
     // A two-pass review's end goes to the judge only for a P0 or P1 a round
-    // past the first raised, or a finding conceded to it; anything lower
-    // went to the follow-up issue, and the PR goes on.
+    // past the first raised, a head no review read that the last fix round
+    // didn't leave, or a finding conceded to it; anything lower went to the
+    // follow-up issue, and the PR goes on.
     if passes {
-        capped = super::passes::judged(f) || conceded || broken.is_some();
+        capped = super::passes::judged(f)
+            || super::passes::unread(f, m, rounds)
+            || conceded
+            || broken.is_some();
     }
     Look::Settled {
         capped,

@@ -514,18 +514,6 @@ impl crate::flow::Read for Hub {
         self.faults.stop.met()
     }
 
-    fn issues(&self, repo: &str) -> Result<Vec<crate::flow::Issue>, ApiError> {
-        self.read(Asked::new(Call::Issues, repo), &[repo], |w| {
-            Ok(repo_of(w, repo)?
-                .issues
-                .iter()
-                .rev()
-                .take(100)
-                .map(|i| parse(&w.shown(i)))
-                .collect())
-        })
-    }
-
     fn pushes(
         &self,
         repo: &str,

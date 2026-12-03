@@ -115,7 +115,8 @@ pub struct CustomReviewAdapter {
 #[serde(rename_all = "snake_case")]
 pub enum ReviewAdapter {
     /// Conary's vendor-neutral marker protocol (`conary-review-state:v1`,
-    /// `conary-review-receipt:v1`, `/conary review`, and `[P0]`..`[P3]`).
+    /// `conary-review-receipt:v1`, `/conary review`, and `[P0]`..`[P3]`);
+    /// under a two-pass review its ask carries `conary-review-ask:v1`.
     #[default]
     Conary,
     /// Built-in adapter for the ChatGPT Codex Connector GitHub App.
