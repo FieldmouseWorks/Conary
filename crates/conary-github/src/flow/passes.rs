@@ -76,26 +76,108 @@ impl Context {
     }
 }
 
+/// The review rounds already present when the two-pass shape took effect:
+/// excluded from the two-pass cap so existing PRs still get two passes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Baseline {
+    #[serde(default)]
+    pub rounds: u32,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub raised: BTreeSet<u64>,
+}
+
 /// Whether the PR's review takes the two-pass shape.
 pub(super) fn on(f: &Facts) -> bool {
     f.settings.review_shape == ReviewShape::TwoPass
 }
 
-/// The reviewer's rounds GitHub gave an id and a commit: every reviewer of
-/// the settings reads the same review authors, so the longest list.
-fn raised(f: &Facts) -> &[Round] {
-    f.reviewers
+/// Anchor [`Memory::two_pass_baseline`] once when two-pass review takes effect,
+/// and clear it when switched back so any later re-enabling starts fresh.
+pub(super) fn anchor(f: &Facts, m: &mut Memory, preexisting: bool) {
+    if !on(f) {
+        m.two_pass_baseline = None;
+        return;
+    }
+    if m.two_pass_baseline.is_some() || f.reviewers.is_empty() {
+        return;
+    }
+    let baseline = if preexisting {
+        Baseline {
+            rounds: f.reviewers.values().map(|r| r.rounds).max().unwrap_or(0),
+            raised: f
+                .reviewers
+                .values()
+                .flat_map(|r| r.raised.iter().map(|x| x.review))
+                .collect(),
+        }
+    } else {
+        let rounds = f
+            .reviewers
+            .values()
+            .map(|r| {
+                let prior = r
+                    .raised
+                    .iter()
+                    .filter(|x| x.head != f.revision.head)
+                    .count() as u32;
+                if r.raised.len() == r.rounds as usize {
+                    prior
+                } else if r.verdict == Some(Verdict::Findings) {
+                    r.rounds.saturating_sub(1)
+                } else {
+                    r.rounds
+                }
+            })
+            .max()
+            .unwrap_or(0);
+        let raised = f
+            .reviewers
+            .values()
+            .flat_map(|r| {
+                r.raised
+                    .iter()
+                    .filter(|x| x.head != f.revision.head)
+                    .map(|x| x.review)
+            })
+            .collect();
+        Baseline { rounds, raised }
+    };
+    m.two_pass_baseline = Some(baseline);
+}
+
+/// The reviewer rounds counted since the two-pass shape took effect.
+pub(super) fn rounds(f: &Facts, m: &Memory) -> u32 {
+    let raw = f.reviewers.values().map(|r| r.rounds).max().unwrap_or(0);
+    let base = m.two_pass_baseline.as_ref().map_or(0, |b| b.rounds);
+    raw.saturating_sub(base)
+}
+
+/// The reviewer's rounds GitHub gave an id and a commit since the two-pass
+/// shape took effect: every reviewer of the settings reads the same review
+/// authors, so the longest list excluding baselined rounds.
+fn raised<'a>(f: &'a Facts, m: &Memory) -> Vec<&'a Round> {
+    let all = f
+        .reviewers
         .values()
         .map(|r| r.raised.as_slice())
         .max_by_key(|r| r.len())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let Some(base) = &m.two_pass_baseline else {
+        return all.iter().collect();
+    };
+    all.iter()
+        .filter(|r| !base.raised.contains(&r.review))
+        .collect()
 }
 
 /// Which round raised thread `t`, counted from one: none for a thread no
 /// round of the reviewer's raised.
-fn round(f: &Facts, t: &ReviewThread) -> Option<usize> {
+fn round(f: &Facts, m: &Memory, t: &ReviewThread) -> Option<usize> {
     let id = t.review?;
-    raised(f).iter().position(|r| r.review == id).map(|i| i + 1)
+    raised(f, m)
+        .iter()
+        .position(|r| r.review == id)
+        .map(|i| i + 1)
 }
 
 /// The severity thread `t` opens with, under the configured adapter: `P1`
@@ -168,8 +250,8 @@ pub(super) fn quiet(f: &Facts, r: &Reviewer) -> bool {
 /// round. Once it has ended no other follows.
 pub(super) fn exhausted(f: &Facts, m: &Memory) -> bool {
     on(f)
-        && raised(f)
-            .iter()
+        && raised(f, m)
+            .into_iter()
             .skip(1)
             .any(|r| m.fix_rounds.contains(&r.review))
         && !f.jobs.get(&Kind::Findings).is_some_and(|j| j.state.live())
@@ -178,7 +260,7 @@ pub(super) fn exhausted(f: &Facts, m: &Memory) -> bool {
 /// Whether a fix round that started on `head` speaks for a review: a
 /// review with findings read it, or a fix round that did left it.
 pub(super) fn cleared(f: &Facts, m: &Memory, head: &str) -> bool {
-    raised(f).iter().any(|r| r.head == head) || m.fix_heads.contains(head)
+    raised(f, m).into_iter().any(|r| r.head == head) || m.fix_heads.contains(head)
 }
 
 /// Whether the head, past the cap, is one no review read and no fix round
@@ -193,17 +275,19 @@ pub(super) fn unread(f: &Facts, m: &Memory, rounds: u32) -> bool {
 }
 
 /// The round a fix handed now is for: the reviewer's latest with findings.
-pub(super) fn fixing(f: &Facts) -> Option<u64> {
-    on(f).then(|| raised(f).last().map(|r| r.review)).flatten()
+pub(super) fn fixing(f: &Facts, m: &Memory) -> Option<u64> {
+    on(f)
+        .then(|| raised(f, m).last().map(|r| r.review))
+        .flatten()
 }
 
 /// Whether a round past the first raised a P0 or P1: the judge reads it,
 /// fixed or not, since no review checks the fix that followed it.
-pub(super) fn judged(f: &Facts) -> bool {
+pub(super) fn judged(f: &Facts, m: &Memory) -> bool {
     on(f)
         && f.threads
             .values()
-            .any(|t| round(f, t).is_some_and(|n| n > 1) && top(f, t))
+            .any(|t| round(f, m, t).is_some_and(|n| n > 1) && top(f, t))
 }
 
 /// Why one thread is listed rather than fixed.
@@ -233,7 +317,7 @@ pub(super) fn listing<'a>(f: &'a Facts, m: &Memory) -> Vec<(&'a str, &'a ReviewT
                 return Some((id.as_str(), t, Why::Below));
             }
             let left = !t.resolved
-                || round(f, t).is_some_and(|n| n > 1) && m.unfixed.contains(id.as_str());
+                || round(f, m, t).is_some_and(|n| n > 1) && m.unfixed.contains(id.as_str());
             (done && left && by_reviewer(f, t) && !top(f, t)).then_some((id.as_str(), t, Why::Left))
         })
         .collect()
@@ -242,16 +326,15 @@ pub(super) fn listing<'a>(f: &'a Facts, m: &Memory) -> Vec<(&'a str, &'a ReviewT
 /// The round context the reviewer is asked with, for a two-pass review:
 /// the round its next review is, and for the second the commit the first
 /// read.
-pub(super) fn context(f: &Facts) -> Option<Context> {
+pub(super) fn context(f: &Facts, m: &Memory) -> Option<Context> {
     if !on(f) {
         return None;
     }
-    let rounds = f.reviewers.values().map(|r| r.rounds).max().unwrap_or(0);
-    let round = rounds.saturating_add(1).min(CAP);
+    let round = rounds(f, m).saturating_add(1).min(CAP);
     Some(Context {
         round,
         since: (round > 1)
-            .then(|| raised(f).first().map(|r| r.head.clone()))
+            .then(|| raised(f, m).first().map(|r| r.head.clone()))
             .flatten(),
     })
 }

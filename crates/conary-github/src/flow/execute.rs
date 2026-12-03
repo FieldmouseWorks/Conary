@@ -205,7 +205,7 @@ pub(crate) fn act<G: Write>(
             Step::Wait { .. } | Step::Retry { .. } => {}
 
             Step::AskReview(_) => {
-                let context = super::passes::context(f);
+                let context = super::passes::context(f, &record.memory);
                 match pass
                     .config
                     .review_ask
@@ -233,7 +233,8 @@ pub(crate) fn act<G: Write>(
                 // A two-pass review's fix round, saved with the job it
                 // starts, in the same write: the round it was handed for
                 // gets no other, and a restart never hands a third.
-                let round = super::passes::fixing(f).filter(|_| *kind == Kind::Findings);
+                let round =
+                    super::passes::fixing(f, &record.memory).filter(|_| *kind == Kind::Findings);
                 let job = super::pass::job_id(f, record)?;
                 let new = round.is_some_and(|r| record.memory.fix_rounds.insert(r));
                 let started = pass.start(

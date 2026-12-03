@@ -56,7 +56,11 @@ pub(super) fn look(f: &Facts, m: &mut Memory, now: u64, request_review: bool) ->
     // its second, whatever `settings.rounds` says, and findings below the
     // blocking severity are as good as clean once they're listed.
     let passes = super::passes::on(f);
-    let rounds = f.reviewers.values().map(|r| r.rounds).max().unwrap_or(0);
+    let rounds = if passes {
+        super::passes::rounds(f, m)
+    } else {
+        f.reviewers.values().map(|r| r.rounds).max().unwrap_or(0)
+    };
     let limit = if passes {
         super::passes::CAP
     } else {
@@ -214,7 +218,7 @@ pub(super) fn look(f: &Facts, m: &mut Memory, now: u64, request_review: bool) ->
     // didn't leave, or a finding conceded to it; anything lower went to the
     // follow-up issue, and the PR goes on.
     if passes {
-        capped = super::passes::judged(f)
+        capped = super::passes::judged(f, m)
             || super::passes::unread(f, m, rounds)
             || conceded
             || broken.is_some();

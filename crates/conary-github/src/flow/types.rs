@@ -669,6 +669,10 @@ pub struct Memory {
     /// GitHub acknowledged ([`super::followup`]).
     #[serde(default, skip_serializing_if = "super::jobs::Sent::is_empty")]
     pub listings: super::jobs::Sent,
+    /// Prior reviews excluded from the two-pass round count when
+    /// `settings.review_shape` enables two-pass review on an open PR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_pass_baseline: Option<super::passes::Baseline>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

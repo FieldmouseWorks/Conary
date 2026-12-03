@@ -531,3 +531,211 @@ fn a_nit_anyone_but_the_reviewer_opened_still_blocks() {
     run.until(|s| *s == Step::HandFix(Kind::Findings));
     assert_eq!(run.count(|s| *s == Step::FollowUp), 0);
 }
+
+#[test]
+fn enabling_two_pass_on_open_pr_with_prior_rounds_asks_for_first_two_pass_review() {
+    const BOT: &str = "acme-reviewer[bot]";
+    let mut c = Case::new();
+    c.config.settings.review_adapter = ReviewAdapter::Conary;
+    c.config.settings.review_authors = [crate::sim::account(BOT)].into();
+    c.config.plugins.judge = Some(example());
+    let ask = |c: &Case| {
+        c.hub
+            .comments(REPO, 3)
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find(|m| m.user.as_ref().is_some_and(|u| u.login == STEWARD))
+            .and_then(|m| m.body)
+            .unwrap()
+    };
+    let post_conary_findings = |c: &Case, thread: &str, commit: &str, body: &str| {
+        let state = json!({"commit_sha": commit, "status": "completed", "has_any_findings": true});
+        c.hub.flow_comment(
+            REPO,
+            3,
+            BOT,
+            &format!("<!-- conary-review-state:v1 {state} -->"),
+        );
+        let receipt = json!({"commit_sha": commit});
+        c.hub.person_review(
+            REPO,
+            3,
+            BOT,
+            "Bot",
+            commit,
+            &format!("<!-- conary-review-receipt:v1 {receipt} -->"),
+            "COMMENTED",
+        );
+        let review = c.hub.reviews(REPO, 3).unwrap().last().unwrap().id;
+        c.hub
+            .flow_thread_at(REPO, 3, thread, ("src/lib.rs", 2), (BOT, body));
+        c.hub.edit_flow(REPO, 3, |s| {
+            s.threads.get_mut(thread).unwrap().review = review;
+        });
+    };
+
+    let mut run = Run::new(&c);
+    // Two review-and-fix rounds under `rounds` before enabling `two_pass`.
+    run.until(|s| matches!(s, Step::AskReview(_)));
+    post_conary_findings(&c, "T_pre1", &head(3), "[P2] prior finding 1");
+    run.until(|s| *s == Step::HandFix(Kind::Findings));
+    run.fix(&head(4), |_| true);
+
+    run.until(|s| matches!(s, Step::AskReview(_)));
+    post_conary_findings(&c, "T_pre2", &head(4), "[P2] prior finding 2");
+    run.until(|s| *s == Step::HandFix(Kind::Findings));
+    run.fix(&head(5), |_| true);
+    run.until(|s| matches!(s, Step::PostFix(_)));
+    let (saved_now, saved_t) = (run.now, run.t);
+    drop(run);
+
+    c.config.settings.review_shape = ReviewShape::TwoPass;
+    let mut run = Run {
+        c: &c,
+        now: saved_now,
+        t: saved_t,
+        seen: Vec::new(),
+    };
+    // Enabling two-pass on an already-reviewed PR must not immediately hit the
+    // two-pass cap on unread head(5); it asks for round 1 with no `since`.
+    let next = run.until(|s| !matches!(s, Step::Wait { .. }));
+    assert!(matches!(next, Step::AskReview(_)), "{next:?}");
+    assert_eq!(
+        ask(&c),
+        "/conary review\n\n<!-- conary-review-ask:v1 {\"round\":1} -->"
+    );
+    assert_eq!(
+        c.record()
+            .memory
+            .two_pass_baseline
+            .as_ref()
+            .map(|b| (b.rounds, b.raised.len())),
+        Some((2, 2))
+    );
+
+    // Its first two-pass review raises a P2; after fixing to head(6), the
+    // second ask ignores the baselined rounds and sets `since` to head(5).
+    let p1 = head(5);
+    post_conary_findings(&c, "T_tp1", &p1, "[P2] two-pass finding 1");
+    run.until(|s| *s == Step::HandFix(Kind::Findings));
+    run.fix(&head(6), |_| true);
+    let next = run.until(|s| matches!(s, Step::AskReview(_) | Step::Judge(_)));
+    assert!(matches!(next, Step::AskReview(_)), "{next:?}");
+    assert_eq!(
+        ask(&c),
+        format!(
+            "/conary review\n\n<!-- conary-review-ask:v1 {{\"round\":2,\"since\":\"{p1}\"}} -->"
+        )
+    );
+    // A clean second pass merges without hitting the judge.
+    let p2 = head(6);
+    let state = json!({"commit_sha": p2, "status": "completed", "has_any_findings": false});
+    c.hub.flow_comment(
+        REPO,
+        3,
+        BOT,
+        &format!("<!-- conary-review-state:v1 {state} -->"),
+    );
+    let receipt = json!({"commit_sha": p2});
+    c.hub.person_review(
+        REPO,
+        3,
+        BOT,
+        "Bot",
+        &p2,
+        &format!("<!-- conary-review-receipt:v1 {receipt} -->"),
+        "APPROVED",
+    );
+    run.until(|s| *s == Step::Merge);
+    assert_eq!(run.count(|s| matches!(s, Step::Judge(_))), 0);
+}
+
+#[test]
+fn fresh_memory_two_pass_baselines_prior_head_rounds() {
+    // Subcase A: unread current head with two resolved prior-head finding rounds
+    // and no persisted flow memory yet.
+    let c = two_pass();
+    let t1 = c.connector_findings(&[finding(Severity::P2, "old finding 1")], 10);
+    c.hub.edit_flow(REPO, 3, |s| {
+        s.threads.get_mut(&t1[0]).unwrap().resolved = true;
+        s.open_threads -= 1;
+    });
+    c.hub.push(REPO, 3, &head(4));
+    c.hub.refresh_flow(REPO, 3);
+    c.good_ci(&head(4));
+
+    let t2 = c.connector_findings(&[finding(Severity::P2, "old finding 2")], 20);
+    c.hub.edit_flow(REPO, 3, |s| {
+        s.threads.get_mut(&t2[0]).unwrap().resolved = true;
+        s.open_threads -= 1;
+    });
+    c.hub.push(REPO, 3, &head(5));
+    c.hub.refresh_flow(REPO, 3);
+    c.good_ci(&head(5));
+
+    let mut run = Run::new(&c);
+    let next = run.until(|s| !matches!(s, Step::Wait { .. }));
+    assert!(matches!(next, Step::AskReview(_)), "{next:?}");
+    assert_eq!(
+        c.record()
+            .memory
+            .two_pass_baseline
+            .as_ref()
+            .map(|b| (b.rounds, b.raised.len())),
+        Some((2, 2))
+    );
+
+    // Two-pass pass 1 on head(5) gets a full fix -> pass 2 -> clean -> merge.
+    run.review(&[finding(Severity::P2, "pass 1 finding")]);
+    run.until(|s| *s == Step::HandFix(Kind::Findings));
+    run.fix(&head(6), |_| true);
+    let next = run.until(|s| matches!(s, Step::AskReview(_) | Step::Judge(_)));
+    assert!(matches!(next, Step::AskReview(_)), "{next:?}");
+    run.t += 1;
+    c.hub.flow_review(REPO, 3, Verdict::Clean, run.at());
+    run.until(|s| *s == Step::Merge);
+    assert_eq!(run.count(|s| matches!(s, Step::Judge(_))), 0);
+
+    // Subcase B: fresh memory with one resolved prior-head finding round and
+    // unresolved findings already present on the current head.
+    let c2 = two_pass();
+    let old = c2.connector_findings(&[finding(Severity::P2, "old finding")], 10);
+    c2.hub.edit_flow(REPO, 3, |s| {
+        s.threads.get_mut(&old[0]).unwrap().resolved = true;
+        s.open_threads -= 1;
+    });
+    c2.hub.push(REPO, 3, &head(4));
+    c2.hub.refresh_flow(REPO, 3);
+    c2.good_ci(&head(4));
+    c2.connector_findings(&[finding(Severity::P2, "current head finding")], 20);
+
+    let mut run2 = Run::new(&c2);
+    let handed = run2.until(|s| *s == Step::HandFix(Kind::Findings));
+    assert_eq!(handed, Step::HandFix(Kind::Findings));
+    assert!(
+        !run2
+            .seen
+            .last()
+            .unwrap()
+            .description
+            .starts_with("The last fix round"),
+        "{:?}",
+        run2.seen.last()
+    );
+    assert_eq!(
+        c2.record()
+            .memory
+            .two_pass_baseline
+            .as_ref()
+            .map(|b| (b.rounds, b.raised.len())),
+        Some((1, 1))
+    );
+    run2.fix(&head(5), |_| true);
+    let next = run2.until(|s| matches!(s, Step::AskReview(_) | Step::Judge(_)));
+    assert!(matches!(next, Step::AskReview(_)), "{next:?}");
+    run2.t += 1;
+    c2.hub.flow_review(REPO, 3, Verdict::Clean, run2.at());
+    run2.until(|s| *s == Step::Merge);
+    assert_eq!(run2.count(|s| matches!(s, Step::Judge(_))), 0);
+}
