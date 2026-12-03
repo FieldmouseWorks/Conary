@@ -71,6 +71,12 @@ impl Since {
 pub(crate) trait ReviewerAdapter<'a> {
     fn check_name(&self) -> &'a str;
     fn ask_comment(&self) -> Option<&'a str>;
+    /// The HTML comment marker name an ask comment carries a two-pass
+    /// review's round context in ([`super::passes::Context`]), when this
+    /// protocol reads one. None: the ask is its comment alone.
+    fn ask_marker(&self) -> Option<&'a str> {
+        None
+    }
     fn words<'b>(
         &self,
         head: &str,
@@ -193,6 +199,7 @@ impl ReviewAdapter {
                     ask_comment: c.ask_comment.as_deref(),
                     state_marker: &c.state_marker,
                     receipt_marker: &c.receipt_marker,
+                    ask_marker: None,
                 };
                 f(&adapter)
             }
@@ -208,6 +215,21 @@ impl ReviewAdapter {
     /// door covers the repository.
     pub fn ask_comment(&self) -> Option<&str> {
         self.with_adapter(|a| a.ask_comment())
+    }
+
+    /// The PR comment posted to ask for a review, as [`Self::ask_comment`]
+    /// says it, carrying a two-pass review's round context under this
+    /// protocol's ask marker when it has one.
+    pub fn ask(&self, context: Option<&super::passes::Context>) -> Option<String> {
+        self.with_adapter(|a| {
+            let comment = a.ask_comment()?;
+            Some(match (context, a.ask_marker()) {
+                (Some(context), Some(marker)) => {
+                    format!("{comment}\n\n<!-- {marker} {} -->", context.mark())
+                }
+                _ => comment.to_owned(),
+            })
+        })
     }
 
     /// Parse the severity of a review thread's opening comment under this
@@ -246,6 +268,8 @@ pub(crate) struct Said<'a> {
     pub words: Vec<Word<'a>>,
     /// The rounds it took: its reviews with findings, at any head.
     pub rounds: u32,
+    /// Those rounds GitHub gave an id and a commit, in GitHub's order.
+    pub raised: Vec<super::Round>,
     /// Why one of its marks didn't parse, if one didn't: it says nothing, and
     /// the flow's decision waits on it ([`super::degraded`]).
     pub unparsed: Option<&'static str>,
@@ -265,6 +289,7 @@ pub(super) fn read(
     let Said {
         words,
         rounds,
+        raised,
         unparsed,
     } = settings
         .review_adapter
@@ -273,6 +298,7 @@ pub(super) fn read(
     let mut said = Reviewer {
         changed: since.changed(),
         rounds,
+        raised,
         ..Reviewer::default()
     };
     for w in words {

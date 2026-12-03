@@ -152,7 +152,8 @@ pub struct Settings {
     #[schemars(extend("x-spender" = false))]
     pub session_handoff_after: u64,
     /// Review rounds before a PR that still has findings goes past the limit:
-    /// with a `job` plugin, to the stuck role.
+    /// with a `job` plugin, to the stuck role. Not read when `review_shape`
+    /// is `two_pass`, whose limit is two.
     #[schemars(extend("x-spender" = false))]
     pub rounds: u32,
     /// The share, in percent, of a PR's diff before its first fix round
@@ -166,6 +167,23 @@ pub struct Settings {
     /// nothing, and the judge reads it.
     #[schemars(extend("x-spender" = false))]
     pub disputed_p2: super::Disputed,
+    /// The review loop's shape: `rounds`, the default, reviews and fixes
+    /// until the reviewers are clean or `rounds` rounds had findings, then
+    /// asks a judge; `two_pass`, for a repository the machine's own reviewer
+    /// reviews, takes one full review, a fix round, one review of that fix's
+    /// diff and at most one more fix round, then goes on: a P0 or P1 the
+    /// second review raised to the judge, anything lower to the PR's
+    /// follow-up issue, which the flow files. Under `two_pass` no third
+    /// review starts, `rounds` isn't read, and nothing waits on the owner
+    /// for the round limit.
+    #[schemars(extend("x-spender" = false))]
+    pub review_shape: super::ReviewShape,
+    /// Under `review_shape` `two_pass`, the least severe finding that starts
+    /// a fix round: a review author's finding below it is listed once in the
+    /// PR's follow-up issue and answered, never fixed in the PR. Read only
+    /// under `two_pass`, so it may be set only there.
+    #[schemars(extend("x-spender" = false))]
+    pub review_blocks: conary_core::plugin::Severity,
     /// Seconds a PR may wait at one stage before it's overdue, by its
     /// priority level.
     #[schemars(extend("x-spender" = false))]
@@ -268,6 +286,8 @@ impl Default for Settings {
             rounds: 5,
             fix_growth: None,
             disputed_p2: super::Disputed::Block,
+            review_shape: super::ReviewShape::Rounds,
+            review_blocks: conary_core::plugin::Severity::P2,
             stall_after: StallAfter::default(),
             hold_stall_after: 28800,
             train_stall_after: 7200,

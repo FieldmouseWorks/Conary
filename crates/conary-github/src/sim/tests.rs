@@ -436,6 +436,7 @@ mod flow_connector;
 mod flow_pushed;
 mod flow_rounds;
 mod flow_stuck;
+mod flow_two_pass;
 
 mod flow_jobs;
 

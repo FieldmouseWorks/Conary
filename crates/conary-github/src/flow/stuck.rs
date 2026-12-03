@@ -18,7 +18,8 @@
 //!
 //! All of it needs a `job` plugin (`plugins.job`), which serves the stuck
 //! role: without one, none of it happens, and the round limit sends what's
-//! left to a fix and a judge.
+//! left to a fix and a judge. A two-pass review's round limit is its own
+//! end and never the stuck role's ([`super::passes`]).
 //!
 //! The request is the `job` kind's ([plugins.md](../../../../docs/plugins.md#the-job-kind)):
 //! workdir `.`, and a prompt of one closed JSON object, `{"pr", "why",
@@ -209,7 +210,9 @@ pub(super) fn trigger(
     if !f.stuck_role || looped(m).is_some() {
         return None;
     }
-    if rounds >= f.settings.rounds {
+    // A two-pass review's round limit is its own end, never the stuck
+    // role's ([`super::passes`]).
+    if !super::passes::on(f) && rounds >= f.settings.rounds {
         return Some((
             Stuck::RoundLimit,
             format!(
@@ -316,9 +319,12 @@ pub fn followup(summary: &str, repo: &conary_core::op::Repo) -> Option<String> {
 }
 
 /// The open threads the flow concedes to the judge, each with its answer:
-/// after a loop handoff, every one still open; otherwise those that block
-/// nothing ([`disputed`]).
+/// after a loop handoff, or once a two-pass review's last fix round ended
+/// ([`super::passes::exhausted`]), every one still open; otherwise those
+/// that block nothing ([`disputed`]).
 pub(super) fn conceding(f: &Facts, m: &Memory) -> Vec<(String, String)> {
+    let exhausted = super::passes::exhausted(f, m);
+    let every = looped(m).is_some() || exhausted;
     let reply = match looped(m) {
         Some(h) => format!(
             "The flow handed this PR to the stuck role ({}), so this finding gets no other fix round: the judge reads it before the PR lands. {}",
@@ -328,12 +334,13 @@ pub(super) fn conceding(f: &Facts, m: &Memory) -> Vec<(String, String)> {
                 None => "The stuck role named no follow-up issue.".into(),
             }
         ),
+        None if exhausted => "This review's two passes are done and this finding is still open, so no fix round follows: the judge reads it before the PR lands.".into(),
         None => "Raised again, unchanged, after the flow answered it. With `disputed_p2` set to `judge`, an answered P2 or P3 blocks nothing: the judge reads it before the PR lands.".into(),
     };
     let disputed = disputed(f);
     f.threads
         .iter()
-        .filter(|(id, t)| !t.resolved && (looped(m).is_some() || disputed.contains(*id)))
+        .filter(|(id, t)| !t.resolved && (every || disputed.contains(*id)))
         .map(|(id, _)| (id.clone(), reply.clone()))
         .collect()
 }
@@ -364,54 +371,13 @@ pub(super) fn concede<G: Write>(
         record.memory.conceded = Some(f.revision.head.clone());
         data.save(f.number, record)?;
     }
-    let repo = f.repo.to_string();
-    let read = || -> Result<Vec<(bool, bool)>> {
-        let snapshot = github.snapshot(&repo, f.number)?;
-        if snapshot.revision != f.revision {
-            return Err("the PR moved before the flow's answers went up".into());
-        }
-        planned
-            .iter()
-            .map(|(thread, body)| {
-                let thread = snapshot
-                    .threads
-                    .get(thread)
-                    .ok_or("a conceded thread is gone")?;
-                let shown = thread
-                    .comments
-                    .iter()
-                    .any(|c| super::publish::ours(f, c.author.as_ref()) && &c.body == body);
-                Ok((shown, thread.resolved))
-            })
-            .collect()
-    };
-    for ((thread, body), (shown, _)) in planned.iter().zip(read()?) {
-        if !shown {
-            super::publish::send_once(
-                record,
-                data,
-                f.number,
-                (concessions, 0),
-                &format!("concede {} {thread}", f.revision.head),
-                now,
-                || github.reply(&repo, f.number, thread, body),
-            )?;
-        }
-    }
-    // A thread is resolved only once its answer reads back: resolved, it's
-    // no longer what a later pass concedes, so one resolved before its
-    // answer showed would be left unanswered for good.
-    for ((thread, _), (shown, resolved)) in planned.iter().zip(read()?) {
-        if shown && !resolved {
-            github.resolve(&repo, f.number, thread)?;
-        }
-    }
-    if read()?.iter().any(|&(shown, resolved)| !shown || !resolved) {
-        return Err(crate::api::ApiError::unavailable(
-            crate::api::ApiCause::Lagging,
-            "not every answer is on GitHub yet",
-        )
-        .into());
-    }
-    Ok(())
+    super::publish::answer_threads(
+        github,
+        f,
+        record,
+        data,
+        (concessions, "concede"),
+        &planned,
+        now,
+    )
 }

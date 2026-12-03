@@ -132,6 +132,14 @@ impl Write for Api {
         Ok(())
     }
 
+    fn open_issue(&self, repo: &str, title: &str, body: &str) -> Result<String, ApiError> {
+        let issue: crate::flow::Issue = self.send(
+            false,
+            &format!("/repos/{repo}/issues"),
+            &json!({"title":title,"body":body}),
+        )?;
+        Ok(issue.html_url)
+    }
     fn comment(&self, repo: &str, pr: u64, body: &str) -> Result<(), ApiError> {
         let _: Value = self.send(
             false,

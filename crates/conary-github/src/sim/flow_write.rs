@@ -94,6 +94,24 @@ impl Write for Hub {
             },
         )
     }
+    fn open_issue(&self, repo: &str, title: &str, body: &str) -> Result<String, ApiError> {
+        self.write(
+            Asked::new(Call::OpenIssue, repo),
+            &[repo, title, body],
+            || {
+                let mut world = self.world.borrow_mut();
+                let r = world.repos.get_mut(repo).unwrap();
+                // Numbered past the PRs, which share GitHub's numbering.
+                let number = 1000 + r.issues.len() as u64;
+                let url = format!("https://github.com/{repo}/issues/{number}");
+                r.issues.push(
+                    json!({"number":number,"html_url":url,"title":title,"body":body,
+                    "user":super::fixtures::user(STEWARD,"Bot")}),
+                );
+                Ok(url)
+            },
+        )
+    }
     fn comment(&self, repo: &str, pr: u64, body: &str) -> Result<(), ApiError> {
         self.write(
             Asked::new(Call::FlowComment, repo).pr(pr),

@@ -10,7 +10,7 @@ use conary_core::plugin::Severity;
 
 use super::{ReviewerAdapter, Said, Word, timestamp};
 use crate::api::{ApiError, Comment, Review as GithubReview, User};
-use crate::flow::Verdict;
+use crate::flow::{Round, Verdict};
 
 /// Default vendor-neutral check name recorded in the ledger.
 pub(crate) const CONARY_NAME: &str = "conary";
@@ -20,6 +20,9 @@ pub(crate) const CONARY_ASK: &str = "/conary review";
 pub(crate) const CONARY_STATE_MARKER: &str = "conary-review-state:v1";
 /// Default vendor-neutral review receipt marker.
 pub(crate) const CONARY_RECEIPT_MARKER: &str = "conary-review-receipt:v1";
+/// Default vendor-neutral marker a two-pass review's ask carries its round
+/// context in: `<!-- conary-review-ask:v1 {"round":2,"since":"..."} -->`.
+pub(crate) const CONARY_ASK_MARKER: &str = "conary-review-ask:v1";
 
 static SEVERITY_TAG: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\[P([0-3])\]").expect("pattern"));
@@ -45,6 +48,9 @@ pub(crate) struct MarkerAdapter<'a> {
     pub ask_comment: Option<&'a str>,
     pub state_marker: &'a str,
     pub receipt_marker: &'a str,
+    /// The marker an ask carries a two-pass review's round context in;
+    /// None for a custom protocol, which names no such marker.
+    pub ask_marker: Option<&'a str>,
 }
 
 impl MarkerAdapter<'static> {
@@ -54,6 +60,7 @@ impl MarkerAdapter<'static> {
             ask_comment: Some(CONARY_ASK),
             state_marker: CONARY_STATE_MARKER,
             receipt_marker: CONARY_RECEIPT_MARKER,
+            ask_marker: Some(CONARY_ASK_MARKER),
         }
     }
 }
@@ -75,6 +82,10 @@ impl<'a> ReviewerAdapter<'a> for MarkerAdapter<'a> {
 
     fn ask_comment(&self) -> Option<&'a str> {
         self.ask_comment
+    }
+
+    fn ask_marker(&self) -> Option<&'a str> {
+        self.ask_marker
     }
 
     fn words<'b>(
@@ -128,6 +139,7 @@ impl<'a> ReviewerAdapter<'a> for MarkerAdapter<'a> {
             });
         }
         let mut rounds = 0u32;
+        let mut raised = Vec::new();
         for r in records {
             if !theirs(r.user.as_ref()) {
                 continue;
@@ -143,6 +155,12 @@ impl<'a> ReviewerAdapter<'a> for MarkerAdapter<'a> {
                 continue;
             };
             rounds = rounds.saturating_add(1);
+            if let (Some(review), Some(commit)) = (r.id, r.commit_id.as_ref()) {
+                raised.push(Round {
+                    review,
+                    head: commit.clone(),
+                });
+            }
             if r.commit_id.as_deref() == Some(head) && receipt.commit_sha == head {
                 said.push(Word {
                     verdict: Verdict::Findings,
@@ -155,6 +173,7 @@ impl<'a> ReviewerAdapter<'a> for MarkerAdapter<'a> {
         Ok(Said {
             words: said,
             rounds,
+            raised,
             unparsed,
         })
     }

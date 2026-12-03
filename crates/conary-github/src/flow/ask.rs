@@ -26,7 +26,11 @@ pub struct ReviewAsk {
     /// repository (`OWNER/REPO`), the PR's number and the head's commit
     /// after them. Exit 0 says the head needs no ask from the flow again;
     /// anything else says it wasn't asked, and the next pass tries again.
-    /// Its arguments may carry a credential, so its value is never printed.
+    /// Under a two-pass review it also gets the round in
+    /// `CONARY_REVIEW_ROUND` (1 the full review, 2 the check of its fix) and,
+    /// for the second, the commit the first read in `CONARY_REVIEW_SINCE`,
+    /// so that review reads `since..head`. Its arguments may carry a
+    /// credential, so its value is never printed.
     #[serde(deserialize_with = "argv")]
     #[schemars(length(min = 1), extend("x-spender" = false, "x-secret" = true))]
     pub command: Vec<String>,
@@ -59,7 +63,13 @@ impl ReviewAsk {
     /// said it's done with that head. What it prints goes to the flow's
     /// standard error, beside its own log and apart from the flow's report,
     /// and its error names the program and the exit, never its arguments.
-    pub(super) fn ask(&self, repo: &Repo, pr: u64, head: &str) -> Result<()> {
+    pub(super) fn ask(
+        &self,
+        repo: &Repo,
+        pr: u64,
+        head: &str,
+        context: Option<&super::passes::Context>,
+    ) -> Result<()> {
         let asked = format!(
             "the review ask command ({}) for {repo}#{pr}",
             self.command[0]
@@ -73,6 +83,9 @@ impl ReviewAsk {
             .stderr(Stdio::inherit());
         for token in TOKENS {
             command.env_remove(token);
+        }
+        for (name, value) in context.map(|c| c.env()).unwrap_or_default() {
+            command.env(name, value);
         }
         // Its own group: at the deadline, whatever it started ends with it,
         // so nothing it began posts after the flow took it for not asked.

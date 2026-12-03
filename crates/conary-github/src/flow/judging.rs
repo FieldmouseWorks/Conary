@@ -289,6 +289,7 @@ mod tests {
         let threads = BTreeMap::from([(
             "T1".to_string(),
             ReviewThread {
+                review: None,
                 resolved: true,
                 path: "a.rs".into(),
                 line: Some(3),
@@ -438,6 +439,7 @@ mod tests {
             BTreeMap::from([(
                 "T1".to_string(),
                 ReviewThread {
+                    review: None,
                     resolved,
                     comments,
                     ..ReviewThread::default()

@@ -113,11 +113,22 @@ pub struct Reviewer {
     pub source: Option<String>,
     /// Its reviews of the PR that had findings, at any head: each a round.
     pub rounds: u32,
+    /// Those of its rounds GitHub gave an id and a commit, in GitHub's
+    /// order: which round raised a thread, and what each one read.
+    pub raised: Vec<Round>,
     /// Whether the PR was retargeted or its description edited at or after
     /// its head's push (or at all, when the push time isn't known): the
     /// reviewer's word binds only the commit, so it can't settle the PR
     /// alone.
     pub changed: bool,
+}
+
+/// One of a reviewer's reviews with findings: GitHub's id for the review,
+/// and the commit it read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Round {
+    pub review: u64,
+    pub head: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -340,6 +351,10 @@ pub struct ReviewThread {
     pub path: String,
     pub line: Option<u64>,
     pub comments: Vec<ThreadComment>,
+    /// The GitHub review its first comment was posted in, by its id: the
+    /// review round that raised it ([`Reviewer::raised`]). None for a
+    /// comment posted outside a review.
+    pub review: Option<u64>,
 }
 
 /// One comment on a review thread, or a review's body: who wrote it (`None`
@@ -623,7 +638,8 @@ pub struct Memory {
     /// growth is measured against, across every head after it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original: Option<u64>,
-    /// The PR's one follow-up issue, as the stuck role's job named it.
+    /// The PR's one follow-up issue, as the stuck role's job named it or
+    /// the flow filed it ([`super::followup`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub followup: Option<String>,
     /// The head whose open findings the flow conceded to the judge
@@ -633,6 +649,20 @@ pub struct Memory {
     /// What conceding has sent so far that GitHub acknowledged.
     #[serde(default, skip_serializing_if = "super::jobs::Sent::is_empty")]
     pub concessions: super::jobs::Sent,
+    /// The reviewer's rounds with findings, by GitHub's review id, a fix
+    /// round was handed for: under a two-pass review, one handed for a
+    /// round past the first is the last ([`super::passes::exhausted`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub fix_rounds: BTreeSet<u64>,
+    /// The review threads a fix answered without fixing, under a two-pass
+    /// review: saved before its answers resolve them, since GitHub keeps
+    /// only the answer's words.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unfixed: BTreeSet<String>,
+    /// What listing findings in the follow-up issue has sent so far that
+    /// GitHub acknowledged ([`super::followup`]).
+    #[serde(default, skip_serializing_if = "super::jobs::Sent::is_empty")]
+    pub listings: super::jobs::Sent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -656,6 +686,10 @@ pub enum Step {
     /// Answer each open finding the flow concedes to the judge, and
     /// resolve its thread ([`super::stuck::concede`]).
     Concede,
+    /// List the findings a two-pass review doesn't fix in the PR's
+    /// follow-up issue, answer each, and resolve its thread
+    /// ([`super::followup`]).
+    FollowUp,
     /// Ask a judge, for these reasons. Empty when a judge already started on
     /// this head and base is all that holds (the request then carries that
     /// judge's reasons), and in decisions saved before steps carried them.

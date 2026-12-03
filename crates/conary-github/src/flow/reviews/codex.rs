@@ -8,7 +8,7 @@ use conary_core::plugin::Severity;
 
 use super::{ReviewerAdapter, Said, Word, timestamp};
 use crate::api::{ApiError, Comment, Review as GithubReview, User};
-use crate::flow::Verdict;
+use crate::flow::{Round, Verdict};
 
 /// The check name recorded in the ledger for this adapter's verdicts.
 pub(crate) const NAME: &str = "codex";
@@ -105,6 +105,7 @@ impl<'a> ReviewerAdapter<'a> for CodexAdapter {
             });
         }
         let mut rounds = 0u32;
+        let mut raised = Vec::new();
         for r in records {
             if !theirs(r.user.as_ref()) {
                 continue;
@@ -116,6 +117,12 @@ impl<'a> ReviewerAdapter<'a> for CodexAdapter {
                 continue;
             };
             rounds = rounds.saturating_add(1);
+            if let (Some(review), Some(commit)) = (r.id, r.commit_id.as_ref()) {
+                raised.push(Round {
+                    review,
+                    head: commit.clone(),
+                });
+            }
             // A receipt names only a prefix of the commit, so it counts only on
             // the commit the review is on: findings there, never clean (the
             // summary says that).
@@ -131,6 +138,7 @@ impl<'a> ReviewerAdapter<'a> for CodexAdapter {
         Ok(Said {
             words: said,
             rounds,
+            raised,
             unparsed,
         })
     }

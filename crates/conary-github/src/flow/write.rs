@@ -23,6 +23,8 @@ pub trait Write: Read + crate::train::Forge {
         stage: Stage,
         labels: &StageLabels,
     ) -> Result<(), ApiError>;
+    /// Open an issue in `repo`; its address.
+    fn open_issue(&self, repo: &str, title: &str, body: &str) -> Result<String, ApiError>;
     /// Post a comment in the PR's conversation.
     fn comment(&self, repo: &str, pr: u64, body: &str) -> Result<(), ApiError>;
     /// Reply on review thread `thread`, by GitHub's id.

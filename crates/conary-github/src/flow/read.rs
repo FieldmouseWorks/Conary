@@ -41,7 +41,20 @@ pub struct Snapshot {
     pub since: super::reviews::Since,
 }
 
+/// An issue (or PR) as GitHub's REST API lists one: enough to find the
+/// follow-up issue the flow filed ([`super::followup`]).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Issue {
+    pub number: u64,
+    pub html_url: String,
+    pub user: Option<crate::api::User>,
+    pub body: Option<String>,
+}
+
 pub trait Read: Source + crate::branches::Branches {
+    /// The repository's newest issues and PRs, newest first: one page,
+    /// enough to find one the flow filed moments ago.
+    fn issues(&self, repo: &str) -> Result<Vec<Issue>, ApiError>;
     /// Who put each of `branch`'s newest heads on it, by its head commit:
     /// GitHub's newest page of its activity, enough for the current head.
     fn pushes(

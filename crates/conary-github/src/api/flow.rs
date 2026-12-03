@@ -331,6 +331,12 @@ impl Read for Api {
         Api::limited(self)
     }
 
+    fn issues(&self, repo: &str) -> Result<Vec<crate::flow::Issue>, ApiError> {
+        self.get(&format!(
+            "/repos/{repo}/issues?state=all&sort=created&direction=desc&per_page=100"
+        ))
+    }
+
     fn pushes(&self, repo: &str, branch: &str) -> Result<BTreeMap<String, User>, ApiError> {
         #[derive(Deserialize)]
         struct Push {
@@ -543,7 +549,14 @@ impl Read for Api {
                 .nodes
                 .into_iter()
                 .map(|t| {
+                    let review = t
+                        .comments
+                        .nodes
+                        .first()
+                        .and_then(|c| c.pull_request_review.as_ref())
+                        .map(|r| r.database_id);
                     let thread = ReviewThread {
+                        review,
                         resolved: t.is_resolved,
                         path: t.path.unwrap_or_default(),
                         // An outdated thread has no line on the head: the
