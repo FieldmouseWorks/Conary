@@ -110,6 +110,7 @@ mod tests {
 
     fn at(line: Option<u64>, comments: &[(&str, &str)]) -> ReviewThread {
         ReviewThread {
+            review: None,
             resolved: false,
             path: "src/lib.rs".into(),
             line,

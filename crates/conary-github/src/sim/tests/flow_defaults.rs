@@ -44,6 +44,8 @@ fn defaults_name_no_machine_and_start_no_paid_work() {
         rounds: _,
         fix_growth,
         disputed_p2,
+        review_shape,
+        review_blocks: _,
         stall_after: _,
         hold_stall_after: _,
         train_stall_after: _,
@@ -63,6 +65,9 @@ fn defaults_name_no_machine_and_start_no_paid_work() {
     // blocks, as it always has.
     assert_eq!(fix_growth, None);
     assert_eq!(disputed_p2, Disputed::Block);
+    // The review loop keeps its open-ended shape until a repository opts
+    // into the two-pass one.
+    assert_eq!(review_shape, ReviewShape::Rounds);
     // Gates stay closed.
     assert!(require_ci);
     // No machine's accounts, people, keys, label or engines.

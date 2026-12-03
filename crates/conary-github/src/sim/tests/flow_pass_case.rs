@@ -353,6 +353,11 @@ impl Case {
                     (&f.path, f.line),
                     (crate::sim::CONNECTOR, &body),
                 );
+                // Opened in that review, as GitHub links a thread's first
+                // comment to it.
+                self.hub.edit_flow(REPO, 3, |s| {
+                    s.threads.get_mut(&thread).unwrap().review = Some(id as u64);
+                });
                 thread
             })
             .collect()

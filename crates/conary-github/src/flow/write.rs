@@ -23,6 +23,12 @@ pub trait Write: Read + crate::train::Forge {
         stage: Stage,
         labels: &StageLabels,
     ) -> Result<(), ApiError>;
+    /// The repository's newest issues and PRs, newest first: one page,
+    /// enough to find one the flow filed moments ago, before it files
+    /// another ([`super::followup`]).
+    fn issues(&self, repo: &str) -> Result<Vec<super::Issue>, ApiError>;
+    /// Open an issue in `repo`; its address.
+    fn open_issue(&self, repo: &str, title: &str, body: &str) -> Result<String, ApiError>;
     /// Post a comment in the PR's conversation.
     fn comment(&self, repo: &str, pr: u64, body: &str) -> Result<(), ApiError>;
     /// Reply on review thread `thread`, by GitHub's id.

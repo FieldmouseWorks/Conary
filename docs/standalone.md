@@ -279,7 +279,10 @@ in `crates/conary-github/src/api/`:
     (`review-settled`, and the train's `conary/train`)
   - **Issues: Read & write** — `POST /repos/{repo}/issues/{pr}/labels`,
     `DELETE /repos/{repo}/issues/{pr}/labels/{label}`,
-    `POST /repos/{repo}/issues/{pr}/comments`
+    `POST /repos/{repo}/issues/{number}/comments`, and for a two-pass
+    review's follow-up issue (`settings.review_shape` `two_pass`)
+    `POST /repos/{repo}/issues` and
+    `GET /repos/{repo}/issues?state=all&sort=created&direction=desc&per_page=100`
   - **Pull requests: Read & write** (and **Contents: Read & write** for branch
     updates) — `PATCH /repos/{repo}/pulls/{pr}`,
     `PUT /repos/{repo}/pulls/{pr}/update-branch`, plus GraphQL

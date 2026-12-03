@@ -300,6 +300,7 @@ impl Hub {
             s.threads.insert(
                 id.into(),
                 crate::flow::ReviewThread {
+                    review: None,
                     resolved: false,
                     path: path.into(),
                     line: Some(line),

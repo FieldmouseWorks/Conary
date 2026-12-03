@@ -60,6 +60,8 @@ pub(super) struct Repo {
     pub(super) timeline: HashMap<u64, Vec<Value>>,
     /// The PRs each commit is linked to: a PR's merge links its commit.
     pub(super) linked: HashMap<String, Vec<u64>>,
+    /// Issues as GitHub's REST API shows them, oldest first.
+    pub(super) issues: Vec<Value>,
 }
 
 impl Hub {

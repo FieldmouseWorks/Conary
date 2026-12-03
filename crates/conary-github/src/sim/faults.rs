@@ -16,6 +16,8 @@ pub(crate) enum Call {
     FlowStatus,
     FlowStage,
     FlowComment,
+    OpenIssue,
+    Issues,
     FlowReply,
     FlowResolve,
     FlowUpdate,

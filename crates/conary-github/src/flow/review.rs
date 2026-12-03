@@ -52,11 +52,24 @@ fn ask(f: &Facts, m: &Memory, now: u64, why: &str, description: &str) -> Look {
 }
 
 pub(super) fn look(f: &Facts, m: &mut Memory, now: u64, request_review: bool) -> Look {
-    let rounds = f.reviewers.values().map(|r| r.rounds).max().unwrap_or(0);
+    // A two-pass review ([`super::passes`]) has a fixed end: no review past
+    // its second, whatever `settings.rounds` says, and findings below the
+    // blocking severity are as good as clean once they're listed.
+    let passes = super::passes::on(f);
+    let rounds = if passes {
+        super::passes::rounds(f, m)
+    } else {
+        f.reviewers.values().map(|r| r.rounds).max().unwrap_or(0)
+    };
+    let limit = if passes {
+        super::passes::CAP
+    } else {
+        f.settings.rounds
+    };
     let mut clean = !f.reviewers.is_empty()
         && f.reviewers
             .values()
-            .all(|r| r.verdict == Some(Verdict::Clean));
+            .all(|r| r.verdict == Some(Verdict::Clean) || super::passes::quiet(f, r));
     // The stuck role's job, no longer running (or the branch would still be
     // its), that didn't answer: no loop is broken on nothing, and a head
     // that isn't clean waits until it moves ([`super::stuck::settle`]).
@@ -68,7 +81,7 @@ pub(super) fn look(f: &Facts, m: &mut Memory, now: u64, request_review: bool) ->
     // with a `job` plugin the stuck role, settles what's left on its
     // merits, and a judge decides whether it lands. The reviewer still
     // reviews each push; it just isn't waited for.
-    let mut capped = !clean && rounds >= f.settings.rounds;
+    let mut capped = !clean && rounds >= limit;
     // Documentation alone that isn't R2 needs green CI and no review round.
     let unreviewed = !clean && !(f.classified.review() && request_review);
     if unreviewed {
@@ -87,9 +100,22 @@ pub(super) fn look(f: &Facts, m: &mut Memory, now: u64, request_review: bool) ->
     // An answered P2 or P3 raised again blocks nothing when the switch says
     // the judge reads it.
     let disputed = super::stuck::disputed(f);
-    let what = f.open_threads > disputed.len() as u32 || f.changes_requested;
+    // Open threads below a two-pass review's blocking severity block
+    // nothing: they're listed first, before any fix round is handed.
+    let low = super::passes::low(f);
+    let blocking_none = disputed.union(&low).count() as u32;
+    let what = f.open_threads > blocking_none || f.changes_requested;
+    if !super::passes::listing(f, m).is_empty() {
+        return Look::Next(decide::at(
+            Stage::Review,
+            Step::FollowUp,
+            "Listing the findings this review doesn't fix in the PR's follow-up issue",
+        ));
+    }
     let age = now.saturating_sub(m.seen);
-    let waiting: Vec<_> = if clean || capped && !again {
+    // A two-pass review at its cap waits on no reviewer and asks none, on
+    // any path: no third review starts.
+    let waiting: Vec<_> = if clean || capped && (passes || !again) {
         Vec::new()
     } else {
         f.reviewers
@@ -151,6 +177,21 @@ pub(super) fn look(f: &Facts, m: &mut Memory, now: u64, request_review: bool) ->
         return concede("The stuck role is done: conceding its open findings to the judge");
     }
     if what {
+        // Once a two-pass review's last fix round has ended, none follows:
+        // what's still open, the follow-up issue took if it could, and the
+        // rest the judge reads.
+        if super::passes::exhausted(f, m) {
+            if super::stuck::conceding(f, m).is_empty() {
+                return wait(
+                    Stage::Review,
+                    None,
+                    "The last fix round ended with changes requested no thread holds",
+                );
+            }
+            return concede(
+                "This review's two passes are done: conceding its open findings to the judge",
+            );
+        }
         return findings(f, m, now, (rounds, capped), &disputed);
     }
     if !disputed.is_empty() {
@@ -171,6 +212,16 @@ pub(super) fn look(f: &Facts, m: &mut Memory, now: u64, request_review: bool) ->
             }
         }
         return wait(Stage::Review, until, &description);
+    }
+    // A two-pass review's end goes to the judge only for a P0 or P1 a round
+    // past the first raised, a head no review read that the last fix round
+    // didn't leave, or a finding conceded to it; anything lower went to the
+    // follow-up issue, and the PR goes on.
+    if passes {
+        capped = super::passes::judged(f, m)
+            || super::passes::unread(f, m, rounds)
+            || conceded
+            || broken.is_some();
     }
     Look::Settled {
         capped,
@@ -198,7 +249,12 @@ fn findings(
     {
         m.original.get_or_insert(diff);
     }
-    if capped {
+    if capped && super::passes::on(f) {
+        decision.2 = format!(
+            "The last fix round, after the review of the first: {}",
+            decision.2
+        );
+    } else if capped {
         decision.2 = format!("Past the review-round limit ({rounds}): {}", decision.2);
     }
     Look::Next(decision)

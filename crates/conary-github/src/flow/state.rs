@@ -83,6 +83,7 @@ pub fn next(f: &Facts, memory: &Memory, now: u64) -> (Next, Memory) {
         .get(&raised.revision)
         .map(|(generation, _)| *generation);
     let f = &raised;
+    let preexisting = !m.head.is_empty();
     if m.head != f.revision.head {
         m.head = f.revision.head.clone();
         m.seen = now;
@@ -126,6 +127,7 @@ pub fn next(f: &Facts, memory: &Memory, now: u64) -> (Next, Memory) {
     if m.followup.is_none() {
         m.followup = f.followup.clone();
     }
+    super::passes::anchor(f, &mut m, preexisting);
     super::stuck::settle(f, &mut m);
     for (kind, job) in &f.jobs {
         if kind.fixes_branch() {

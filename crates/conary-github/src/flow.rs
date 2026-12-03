@@ -42,7 +42,7 @@ pub use train::{Candidate, Seat, TrainState};
 
 pub use ci::{Suite, Workflow};
 pub use markers::SealKey;
-pub use read::{BaseObservation, Read, Snapshot, read};
+pub use read::{BaseObservation, Issue, Read, Snapshot, read};
 pub use reviews::{CustomReviewAdapter, ReviewAdapter, Since, fingerprint};
 pub use settings::*;
 pub use state::next;
@@ -92,7 +92,10 @@ pub(crate) mod status;
 mod approval;
 pub use approval::{Door, Labeller, Request, Subject, owner_approval};
 
+mod followup;
 mod handoff;
+mod passes;
+pub use passes::{Context as ReviewContext, ReviewShape};
 mod stuck;
 pub use stuck::{Disputed, ENDED as STUCK_ENDED, Handoff, Stuck, followup as stuck_followup};
 

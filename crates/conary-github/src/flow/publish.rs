@@ -140,7 +140,9 @@ pub(super) fn answers<G: Write>(
     if head != f.revision.head {
         return Err("the head moved past the fix; its answers aren't posted".into());
     }
+    let (head, start) = (head.to_owned(), work.job.revision.head.clone());
     let mut planned = Vec::new();
+    let mut unfixed = Vec::new();
     for answer in &answers {
         let thread = work
             .handed
@@ -148,7 +150,24 @@ pub(super) fn answers<G: Write>(
             .cloned()
             .flatten()
             .ok_or("a fix answer names no thread it was handed")?;
+        if !answer.fixed {
+            unfixed.push(thread.clone());
+        }
         planned.push((thread, answer.reply.trim_end().to_owned()));
+    }
+    // Under a two-pass review, what the fix left unfixed is saved before its
+    // answers resolve those threads, since GitHub keeps only the words; and
+    // so is the head it left, when it started from one a review speaks for.
+    if super::passes::on(f) {
+        let memory = &mut record.memory;
+        let before = (memory.unfixed.len(), memory.fix_heads.len());
+        memory.unfixed.extend(unfixed);
+        if super::passes::cleared(f, memory, &start) {
+            memory.fix_heads.insert(head);
+        }
+        if (memory.unfixed.len(), memory.fix_heads.len()) != before {
+            data.save(f.number, record)?;
+        }
     }
     let repo = f.repo.to_string();
     // Whether each reply is on its thread now, and whether that thread is
@@ -189,6 +208,67 @@ pub(super) fn answers<G: Write>(
         }
         // Resolving is idempotent: until GitHub shows it resolved.
         if !resolved {
+            github.resolve(&repo, f.number, thread)?;
+        }
+    }
+    if read()?.iter().any(|&(shown, resolved)| !shown || !resolved) {
+        return Err(lagging("not every answer is on GitHub yet"));
+    }
+    Ok(())
+}
+
+/// Answer each of `planned`'s threads with its body as the flow's account,
+/// and resolve it once that answer reads back: each reply sent once
+/// ([`send_once`]), its progress kept where `progress` says under `prefix`
+/// and the head, and complete once every answer and resolution reads back,
+/// as a fix's answers are. A thread is resolved only once its answer reads
+/// back: resolved, it's no longer one a later pass plans to answer, so one
+/// resolved before its answer showed would be left unanswered for good.
+pub(super) fn answer_threads<G: Write>(
+    github: &G,
+    f: &Facts,
+    record: &mut Record,
+    data: &Data,
+    (progress, prefix): (Progress, &str),
+    planned: &[(String, String)],
+    now: u64,
+) -> Result<()> {
+    let repo = f.repo.to_string();
+    let read = || -> Result<Vec<(bool, bool)>> {
+        let snapshot = github.snapshot(&repo, f.number)?;
+        if snapshot.revision != f.revision {
+            return Err("the PR moved before the flow's answers went up".into());
+        }
+        planned
+            .iter()
+            .map(|(thread, body)| {
+                let thread = snapshot
+                    .threads
+                    .get(thread)
+                    .ok_or("a thread the flow answers is gone")?;
+                let shown = thread
+                    .comments
+                    .iter()
+                    .any(|c| ours(f, c.author.as_ref()) && &c.body == body);
+                Ok((shown, thread.resolved))
+            })
+            .collect()
+    };
+    for ((thread, body), (shown, _)) in planned.iter().zip(read()?) {
+        if !shown {
+            send_once(
+                record,
+                data,
+                f.number,
+                (progress, 0),
+                &format!("{prefix} {} {thread}", f.revision.head),
+                now,
+                || github.reply(&repo, f.number, thread, body),
+            )?;
+        }
+    }
+    for ((thread, _), (shown, resolved)) in planned.iter().zip(read()?) {
+        if shown && !resolved {
             github.resolve(&repo, f.number, thread)?;
         }
     }

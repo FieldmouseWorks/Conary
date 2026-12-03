@@ -281,6 +281,7 @@ impl Consistent for super::Config {
         self.settings.validate_stage_labels()?;
         self.settings.validate_red_fix_branch()?;
         self.settings.validate_proof_names()?;
+        self.settings.validate_review_shape()?;
         self.settings.review_adapter.validate()
     }
 }

@@ -132,6 +132,19 @@ impl Write for Api {
         Ok(())
     }
 
+    fn issues(&self, repo: &str) -> Result<Vec<crate::flow::Issue>, ApiError> {
+        self.get(&format!(
+            "/repos/{repo}/issues?state=all&sort=created&direction=desc&per_page=100"
+        ))
+    }
+    fn open_issue(&self, repo: &str, title: &str, body: &str) -> Result<String, ApiError> {
+        let issue: crate::flow::Issue = self.send(
+            false,
+            &format!("/repos/{repo}/issues"),
+            &json!({"title":title,"body":body}),
+        )?;
+        Ok(issue.html_url)
+    }
     fn comment(&self, repo: &str, pr: u64, body: &str) -> Result<(), ApiError> {
         let _: Value = self.send(
             false,
