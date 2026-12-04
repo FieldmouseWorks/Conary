@@ -465,6 +465,14 @@ impl Ledger {
         self.changes.len()
     }
 
+    pub(crate) fn candidate_count(&self) -> usize {
+        self.candidates.len()
+    }
+
+    pub(crate) fn outside_count(&self) -> usize {
+        self.outside.len()
+    }
+
     fn existing(&self, id: ChangeId) -> Result<&Change, Invalid> {
         self.changes.get(&id).ok_or(Invalid::UnknownChange(id))
     }

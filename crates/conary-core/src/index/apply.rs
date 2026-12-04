@@ -27,9 +27,22 @@ use super::schema::{
     Meta, Stamp, StoredLanding, clear_tables, status_str, verifying_key_hex, write_meta,
 };
 
-/// Flush and evict the scratch cache during large cold rebuilds so peak RAM
-/// stays bounded regardless of total log size.
+/// Flush and evict the scratch cache during rebuilds and incremental catch-up
+/// once cached changes, candidates, or outside records reach this cap so peak
+/// RAM stays bounded regardless of whether history is change-heavy or
+/// candidate-heavy.
 const EVICT_THRESHOLD: usize = 2048;
+
+fn evict_threshold() -> usize {
+    #[cfg(test)]
+    {
+        test_hooks::threshold()
+    }
+    #[cfg(not(test))]
+    {
+        EVICT_THRESHOLD
+    }
+}
 
 struct ChangeSlot {
     seq_order: i64,
@@ -94,6 +107,25 @@ impl ScratchLedger {
         self.loaded_candidates.clear();
         self.candidate_seqs.clear();
         self.dirty_candidates.clear();
+    }
+
+    /// Flushes and evicts cached scratch state inside the open transaction
+    /// whenever cached changes, candidates, or outside entries reach the cap.
+    fn maybe_evict(&mut self, conn: &Connection) -> Result<(), IndexError> {
+        let limit = evict_threshold();
+        let candidates = self.ledger.candidate_count();
+        #[cfg(test)]
+        test_hooks::observe_candidates(candidates);
+        if self.ledger.change_count() >= limit
+            || candidates >= limit
+            || self.ledger.outside_count() >= limit
+        {
+            self.flush_dirty(conn)?;
+            self.clear_cache();
+            #[cfg(test)]
+            test_hooks::record_eviction();
+        }
+        Ok(())
     }
 
     fn ensure_change(&mut self, conn: &Connection, id: ChangeId) -> Result<(), IndexError> {
@@ -282,11 +314,37 @@ impl ScratchLedger {
                         .train(&repo)
                         .map(|t| (t.held_changes().collect(), t.candidates().to_vec()))
                         .unwrap_or_default();
+                    let mut needed: Vec<crate::op::Member> = Vec::new();
                     for cid in held_ids {
                         self.ensure_change(conn, cid)?;
+                        if let Some(c) = self.ledger.change(cid)
+                            && c.status() == crate::ledger::Status::Open
+                            && let Some(rev) = c.current
+                            && self.ledger.train(&repo).and_then(|t| t.held(cid, rev))
+                                == Some(crate::ledger::Held::Red)
+                        {
+                            needed.push(crate::op::Member {
+                                change: cid,
+                                revision: rev,
+                            });
+                        }
                     }
-                    for cand_id in cand_ids {
-                        self.ensure_candidate(conn, cand_id)?;
+                    // Load only the suffix of train candidates that
+                    // `Ledger::red_alone` scans (newest first until each
+                    // active red-held change finds its matching red candidate).
+                    if !needed.is_empty() {
+                        for cand_id in cand_ids.into_iter().rev() {
+                            self.ensure_candidate(conn, cand_id)?;
+                            if let Some(cand) = self.ledger.candidate(cand_id)
+                                && cand.state == crate::ledger::State::Red
+                                && cand.changes.len() == 1
+                            {
+                                needed.retain(|m| m != &cand.changes[0]);
+                                if needed.is_empty() {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -705,9 +763,8 @@ pub(crate) fn rebuild_full(
                         if invalid.is_none() {
                             if let Err(e) = scratch.apply_op(&tx, &op)? {
                                 *invalid = Some((op.id, e));
-                            } else if scratch.ledger.change_count() >= EVICT_THRESHOLD {
-                                scratch.flush_dirty(&tx)?;
-                                scratch.clear_cache();
+                            } else {
+                                scratch.maybe_evict(&tx)?;
                             }
                         }
                         Ok(())
@@ -832,10 +889,12 @@ pub(crate) fn try_incremental(
         true,
         |seq, op| {
             insert_op(&tx, seq, &op)?;
-            if invalid.is_none()
-                && let Err(e) = scratch.apply_op(&tx, &op)?
-            {
-                invalid = Some((op.id, e));
+            if invalid.is_none() {
+                if let Err(e) = scratch.apply_op(&tx, &op)? {
+                    invalid = Some((op.id, e));
+                } else {
+                    scratch.maybe_evict(&tx)?;
+                }
             }
             Ok::<(), IndexError>(())
         },
@@ -875,4 +934,54 @@ fn insert_op(tx: &Transaction<'_>, seq: usize, op: &Op) -> rusqlite::Result<()> 
     let mut stmt = tx.prepare_cached("INSERT INTO ops (seq, op_id, at) VALUES (?1, ?2, ?3)")?;
     stmt.execute(params![seq as i64, op.id.to_string(), op.op.at])?;
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) use test_hooks::{evictions, peak_candidates, with_threshold};
+
+#[cfg(test)]
+mod test_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static THRESHOLD: Cell<usize> = const { Cell::new(super::EVICT_THRESHOLD) };
+        static EVICTIONS: Cell<usize> = const { Cell::new(0) };
+        static PEAK_CANDIDATES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn threshold() -> usize {
+        THRESHOLD.get()
+    }
+
+    pub(crate) fn record_eviction() {
+        EVICTIONS.set(EVICTIONS.get() + 1);
+    }
+
+    pub(crate) fn observe_candidates(count: usize) {
+        if count > PEAK_CANDIDATES.get() {
+            PEAK_CANDIDATES.set(count);
+        }
+    }
+
+    pub(in crate::index) fn evictions() -> usize {
+        EVICTIONS.get()
+    }
+
+    pub(in crate::index) fn peak_candidates() -> usize {
+        PEAK_CANDIDATES.get()
+    }
+
+    pub(in crate::index) fn with_threshold<T>(limit: usize, f: impl FnOnce() -> T) -> T {
+        struct Reset(usize);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                THRESHOLD.set(self.0);
+            }
+        }
+        let prev = THRESHOLD.replace(limit);
+        let _guard = Reset(prev);
+        EVICTIONS.set(0);
+        PEAK_CANDIDATES.set(0);
+        f()
+    }
 }

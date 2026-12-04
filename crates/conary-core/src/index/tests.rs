@@ -18,6 +18,8 @@ use crate::{Store, rpc};
 
 use super::*;
 
+mod eviction;
+
 fn key() -> SigningKey {
     SigningKey::from_bytes(&[7; 32])
 }
