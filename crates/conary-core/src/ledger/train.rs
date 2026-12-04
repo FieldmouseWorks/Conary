@@ -538,12 +538,54 @@ impl Ledger {
     }
 
     pub(super) fn check_release(&self, candidate: CandidateId) -> Result<(), Invalid> {
-        let c = self.existing_candidate(candidate)?;
-        if self.red_alone(&c.repo).contains(&candidate) {
-            Ok(())
-        } else {
-            Err(Invalid::NotHolding)
+        let Ok(res) = self.check_release_with::<std::convert::Infallible>(candidate, |_| Ok(None));
+        res
+    }
+
+    /// Validates [`Body::Release`] without requiring every historical
+    /// candidate in `train.candidates` to be loaded into `self.candidates`.
+    /// Candidates already in `self.candidates` are checked in place; older
+    /// candidates are peeked through `load` and never retained.
+    pub(crate) fn check_release_with<E>(
+        &self,
+        candidate: CandidateId,
+        mut load: impl FnMut(CandidateId) -> Result<Option<Candidate>, E>,
+    ) -> Result<Result<(), Invalid>, E> {
+        let Ok(c) = self.existing_candidate(candidate) else {
+            return Ok(Err(Invalid::UnknownCandidate(candidate)));
+        };
+        if c.state != State::Red || c.changes.len() != 1 {
+            return Ok(Err(Invalid::NotHolding));
         }
+        let member = &c.changes[0];
+        let Some(train) = self.trains.get(&c.repo) else {
+            return Ok(Err(Invalid::NotHolding));
+        };
+        if train.held(member.change, member.revision) != Some(Held::Red) {
+            return Ok(Err(Invalid::NotHolding));
+        }
+        let Some(change) = self.changes.get(&member.change) else {
+            return Ok(Err(Invalid::NotHolding));
+        };
+        if change.status() != Status::Open || change.current != Some(member.revision) {
+            return Ok(Err(Invalid::NotHolding));
+        }
+        for &id in train.candidates.iter().rev() {
+            if id == candidate {
+                return Ok(Ok(()));
+            }
+            let matches_member = if let Some(red) = self.candidates.get(&id) {
+                red.state == State::Red && red.changes.as_slice() == std::slice::from_ref(member)
+            } else if let Some(red) = load(id)? {
+                red.state == State::Red && red.changes.as_slice() == std::slice::from_ref(member)
+            } else {
+                false
+            };
+            if matches_member {
+                return Ok(Err(Invalid::NotHolding));
+            }
+        }
+        Ok(Err(Invalid::NotHolding))
     }
 
     pub(super) fn check_finish(&self, candidate: CandidateId) -> Result<(), Invalid> {

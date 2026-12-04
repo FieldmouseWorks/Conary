@@ -22,7 +22,9 @@ use crate::log::{self, Anchor, LogError, Mark, Tail};
 use crate::op::{Body, Op, Repo};
 
 use super::IndexError;
-use super::query::{change_id_by_pr, change_id_by_trunk, load_change_with_order, load_train};
+use super::query::{
+    change_id_by_pr, change_id_by_trunk, load_candidate, load_change_with_order, load_train,
+};
 use super::schema::{
     Meta, Stamp, StoredLanding, clear_tables, status_str, verifying_key_hex, write_meta,
 };
@@ -307,44 +309,15 @@ impl ScratchLedger {
             }
             Body::Release { candidate } => {
                 self.ensure_candidate(conn, *candidate)?;
-                if let Some(repo) = self.ledger.candidate(*candidate).map(|c| c.repo.clone()) {
+                if let Some((repo, sole_change)) = self.ledger.candidate(*candidate).map(|c| {
+                    (
+                        c.repo.clone(),
+                        (c.changes.len() == 1).then(|| c.changes[0].change),
+                    )
+                }) {
                     self.ensure_train(conn, &repo)?;
-                    let (held_ids, cand_ids): (Vec<ChangeId>, Vec<CandidateId>) = self
-                        .ledger
-                        .train(&repo)
-                        .map(|t| (t.held_changes().collect(), t.candidates().to_vec()))
-                        .unwrap_or_default();
-                    let mut needed: Vec<crate::op::Member> = Vec::new();
-                    for cid in held_ids {
+                    if let Some(cid) = sole_change {
                         self.ensure_change(conn, cid)?;
-                        if let Some(c) = self.ledger.change(cid)
-                            && c.status() == crate::ledger::Status::Open
-                            && let Some(rev) = c.current
-                            && self.ledger.train(&repo).and_then(|t| t.held(cid, rev))
-                                == Some(crate::ledger::Held::Red)
-                        {
-                            needed.push(crate::op::Member {
-                                change: cid,
-                                revision: rev,
-                            });
-                        }
-                    }
-                    // Load only the suffix of train candidates that
-                    // `Ledger::red_alone` scans (newest first until each
-                    // active red-held change finds its matching red candidate).
-                    if !needed.is_empty() {
-                        for cand_id in cand_ids.into_iter().rev() {
-                            self.ensure_candidate(conn, cand_id)?;
-                            if let Some(cand) = self.ledger.candidate(cand_id)
-                                && cand.state == crate::ledger::State::Red
-                                && cand.changes.len() == 1
-                            {
-                                needed.retain(|m| m != &cand.changes[0]);
-                                if needed.is_empty() {
-                                    break;
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -358,7 +331,13 @@ impl ScratchLedger {
             }
         }
 
-        if let Err(invalid) = self.ledger.check(&op.op.body) {
+        let checked = match &op.op.body {
+            Body::Release { candidate } => self
+                .ledger
+                .check_release_with(*candidate, |id| load_candidate(conn, id))?,
+            body => self.ledger.check(body),
+        };
+        if let Err(invalid) = checked {
             return Ok(Err(invalid));
         }
         self.ledger.apply(op);

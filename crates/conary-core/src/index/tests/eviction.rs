@@ -205,3 +205,221 @@ fn candidate_cache_eviction_bounds_cold_rebuild_and_incremental_catch_up() {
         65
     );
 }
+
+#[test]
+fn release_buried_behind_many_candidates_stays_bounded_without_retaining_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger_dir = dir.path().join("ledger");
+    let index_dir = dir.path().join("index");
+    let mut store = setup_store(&ledger_dir);
+    let r = repo("o/r");
+
+    let c1 = ChangeId::new().unwrap();
+    let c2 = ChangeId::new().unwrap();
+    let rev1 = RevisionId::new(&commit("1"), &commit("2"));
+    let rev2 = RevisionId::new(&commit("1"), &commit("3"));
+    let buried_red = CandidateId::new().unwrap();
+
+    // Observe c1 and c2, then put c1 red alone and leave it held while c2
+    // produces many newer non-matching candidates in the same train.
+    for (i, body) in [
+        Body::Observe {
+            change: c1,
+            repo: r.clone(),
+            pr: 1,
+            author: actor("alice", Some("sess-1")),
+        },
+        Body::Revision {
+            change: c1,
+            base: commit("1"),
+            head: commit("2"),
+        },
+        Body::Observe {
+            change: c2,
+            repo: r.clone(),
+            pr: 2,
+            author: actor("bob", None),
+        },
+        Body::Revision {
+            change: c2,
+            base: commit("1"),
+            head: commit("3"),
+        },
+        Body::Join {
+            change: c1,
+            revision: rev1,
+            alone: false,
+            raised: Vec::new(),
+        },
+        Body::Candidate {
+            candidate: buried_red,
+            repo: r.clone(),
+            trunk: "main".into(),
+            base: commit("1"),
+            changes: vec![Member {
+                change: c1,
+                revision: rev1,
+            }],
+            commit: commit("a"),
+            tree: tree("e"),
+            of: None,
+        },
+        Body::Verdict {
+            candidate: buried_red,
+            verdict: Verdict::Red,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        store.record_at(body, 100 + i as i64).unwrap();
+    }
+
+    // Bury `buried_red` behind 30 newer non-matching candidates (far over cap=8).
+    append_red_release_cycles(&mut store, &r, c2, rev2, 1, 30, 1_000);
+    // Release `buried_red` in the initial log so cold rebuild exercises scanning
+    // past all 30 newer candidates without retaining them.
+    store
+        .record_at(
+            Body::Release {
+                candidate: buried_red,
+            },
+            10_000,
+        )
+        .unwrap();
+    let head1 = store.head();
+    log::save_anchor(store.writer().unwrap().lock(), head1, "a1").unwrap();
+
+    let public = key().verifying_key();
+    let index = with_threshold(8, || {
+        let idx = LedgerIndex::open(&ledger_dir, &index_dir, public).unwrap();
+        assert!(
+            evictions() >= 3,
+            "expected repeated candidate evictions during cold rebuild, got {}",
+            evictions()
+        );
+        assert!(
+            peak_candidates() <= 8,
+            "Body::Release scan must not retain non-matching candidates past cap=8, peaked at {}",
+            peak_candidates()
+        );
+        idx
+    });
+    assert_equivalent(
+        store.ledger(),
+        &index,
+        &["o/r"],
+        &[&"d".repeat(40), &"e".repeat(40)],
+    );
+
+    // Repeat via incremental catch-up: put c1 red alone again, bury it behind
+    // 25 more candidates (flushed/evicted), then release it in a fresh refresh.
+    let buried_red_2 = CandidateId::new().unwrap();
+    for (i, body) in [
+        Body::Join {
+            change: c1,
+            revision: rev1,
+            alone: false,
+            raised: Vec::new(),
+        },
+        Body::Candidate {
+            candidate: buried_red_2,
+            repo: r.clone(),
+            trunk: "main".into(),
+            base: commit("1"),
+            changes: vec![Member {
+                change: c1,
+                revision: rev1,
+            }],
+            commit: commit("b"),
+            tree: tree("e"),
+            of: None,
+        },
+        Body::Verdict {
+            candidate: buried_red_2,
+            verdict: Verdict::Red,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        store.record_at(body, 20_000 + i as i64).unwrap();
+    }
+    append_red_release_cycles(&mut store, &r, c2, rev2, 31, 25, 21_000);
+    let head2 = store.head();
+    log::save_anchor(store.writer().unwrap().lock(), head2, "a2").unwrap();
+    with_threshold(8, || {
+        index.refresh().unwrap();
+        assert!(peak_candidates() <= 8);
+    });
+
+    // Stale `buried_red` is superseded by newer `buried_red_2` for (c1, rev1):
+    // both in-memory `Store::record_at` and SQLite-backed `LedgerIndex` replay
+    // must reject releasing `buried_red`.
+    assert!(
+        store
+            .record_at(
+                Body::Release {
+                    candidate: buried_red
+                },
+                29_999
+            )
+            .is_err()
+    );
+    let bad_ledger = dir.path().join("bad-ledger");
+    let bad_index = dir.path().join("bad-index");
+    fs::create_dir_all(&bad_ledger).unwrap();
+    for entry in fs::read_dir(&ledger_dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            fs::copy(entry.path(), bad_ledger.join(entry.file_name())).unwrap();
+        }
+    }
+    let bad_lock = log::Lock::take(&bad_ledger).unwrap();
+    let (mut bad_log, _) = log::OpLog::open(bad_lock, key(), None).unwrap();
+    let (mut bad_writer, _) = bad_log.writer().unwrap();
+    bad_writer
+        .append(
+            Body::Release {
+                candidate: buried_red,
+            },
+            29_999,
+        )
+        .unwrap();
+    drop(bad_writer);
+    drop(bad_log);
+    let bad_err = with_threshold(8, || LedgerIndex::open(&bad_ledger, &bad_index, public))
+        .err()
+        .unwrap();
+    assert!(
+        matches!(bad_err, IndexError::Invalid(_)),
+        "expected IndexError::Invalid for superseded Release, got {bad_err:?}"
+    );
+
+    // Now release `buried_red_2` in its own incremental refresh so all 25 newer
+    // candidates live only in SQLite and must be peeked without entering the cache.
+    store
+        .record_at(
+            Body::Release {
+                candidate: buried_red_2,
+            },
+            30_000,
+        )
+        .unwrap();
+    let head3 = store.head();
+    log::save_anchor(store.writer().unwrap().lock(), head3, "a3").unwrap();
+    with_threshold(8, || {
+        index.refresh().unwrap();
+        assert!(
+            peak_candidates() <= 2,
+            "single Body::Release refresh should cache only the released candidate, peaked at {}",
+            peak_candidates()
+        );
+    });
+    assert_equivalent(
+        store.ledger(),
+        &index,
+        &["o/r"],
+        &[&"d".repeat(40), &"e".repeat(40)],
+    );
+}

@@ -47,9 +47,19 @@ struct Cli {
 
 /// Opens a shared ledger handle backed by `LedgerIndex` (zero in-memory
 /// `Ledger`), falling back to in-memory `Reader` only when `--index-dir` is
-/// unset and the default index directory is not writable.
+/// unset and the default index directory is not writable (both eager and lazy).
 fn open_shared(
     cli: &Cli,
+    key: ed25519_dalek::VerifyingKey,
+    lazy: bool,
+) -> Result<Shared, Box<dyn std::error::Error>> {
+    let default_dir = index::resolve_dir(None, &cli.ledger);
+    open_shared_at(cli, &default_dir, key, lazy)
+}
+
+fn open_shared_at(
+    cli: &Cli,
+    default_dir: &std::path::Path,
     key: ed25519_dalek::VerifyingKey,
     lazy: bool,
 ) -> Result<Shared, Box<dyn std::error::Error>> {
@@ -60,11 +70,14 @@ fn open_shared(
             Ok(Shared::opened_indexed(&cli.ledger, dir, key)?)
         };
     }
-    let default_dir = index::resolve_dir(None, &cli.ledger);
     if lazy {
-        return Ok(Shared::unopened_indexed(&cli.ledger, &default_dir, key));
+        return Ok(Shared::unopened_indexed_or_memory(
+            &cli.ledger,
+            default_dir,
+            key,
+        ));
     }
-    match Shared::opened_indexed(&cli.ledger, &default_dir, key) {
+    match Shared::opened_indexed(&cli.ledger, default_dir, key) {
         Ok(shared) => Ok(shared),
         Err(e) if e.is_storage_unavailable() => Ok(Shared::opened(&cli.ledger, key)?),
         Err(e) => Err(e.into()),
@@ -194,5 +207,121 @@ fn main() -> ExitCode {
             eprintln!("conaryd: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use conary_core::CandidateLookup;
+    use conary_core::Store;
+    use conary_core::id::{CandidateId, ChangeId, CommitId, RevisionId, TreeId};
+    use conary_core::op::{Actor, ActorKind, Body, Member};
+
+    fn commit(c: &str) -> CommitId {
+        c.repeat(40 / c.len()).parse().unwrap()
+    }
+
+    fn tree(c: &str) -> TreeId {
+        c.repeat(40 / c.len()).parse().unwrap()
+    }
+
+    fn seed(dir: &std::path::Path) -> ed25519_dalek::VerifyingKey {
+        let lock = log::Lock::take(dir).unwrap();
+        let key = log::load_or_create_key(&log::key_path(dir)).unwrap();
+        let public = key.verifying_key();
+        log::save_anchor(&lock, None, "c0").unwrap();
+        let mut store = Store::open(lock, key, None).unwrap();
+        let c1 = ChangeId::new().unwrap();
+        let rev = RevisionId::new(&commit("1"), &commit("2"));
+        let cand = CandidateId::new().unwrap();
+        for (i, body) in [
+            Body::Observe {
+                change: c1,
+                repo: "example/project".parse().unwrap(),
+                pr: 1,
+                author: Actor {
+                    kind: ActorKind::Agent,
+                    login: "alice".into(),
+                    id: None,
+                    session: None,
+                },
+            },
+            Body::Revision {
+                change: c1,
+                base: commit("1"),
+                head: commit("2"),
+            },
+            Body::Join {
+                change: c1,
+                revision: rev,
+                alone: false,
+                raised: Vec::new(),
+            },
+            Body::Candidate {
+                candidate: cand,
+                repo: "example/project".parse().unwrap(),
+                trunk: "main".into(),
+                base: commit("1"),
+                changes: vec![Member {
+                    change: c1,
+                    revision: rev,
+                }],
+                commit: commit("c"),
+                tree: tree("7"),
+                of: None,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store.record_at(body, 1_000 + i as i64).unwrap();
+        }
+        let head = store.head();
+        log::save_anchor(store.writer().unwrap().lock(), head, "c1").unwrap();
+        public
+    }
+
+    fn test_cli(ledger: PathBuf, index_dir: Option<PathBuf>) -> Cli {
+        Cli {
+            ledger,
+            events_config: None,
+            gate_reuse_config: None,
+            socket: PathBuf::from("/tmp/unused.sock"),
+            cache_dir: None,
+            index_dir,
+        }
+    }
+
+    #[test]
+    fn lazy_default_index_falls_back_to_memory_when_unwritable_but_explicit_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger_dir = dir.path().join("ledger");
+        let public = seed(&ledger_dir);
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"file").unwrap();
+        let unwritable = blocker.join("ledger-index");
+        let repo: conary_core::op::Repo = "example/project".parse().unwrap();
+
+        // Lazy default path (e.g., --events-config + --gate-reuse-config without --index-dir):
+        // defers opening, then falls back cleanly to in-memory Reader on first lookup.
+        let cli_default = test_cli(ledger_dir.clone(), None);
+        let shared = open_shared_at(&cli_default, &unwritable, public, true).unwrap();
+        assert!(!shared.is_open());
+        let view = shared.candidates().unwrap();
+        assert!(shared.is_open());
+        assert!(!shared.is_indexed());
+        assert_eq!(
+            view.candidate_commits_for_tree(&repo, &"7".repeat(40))
+                .unwrap(),
+            vec!["c".repeat(40)]
+        );
+
+        // Lazy explicit --index-dir: must return the storage error rather than falling back.
+        let cli_explicit = test_cli(ledger_dir, Some(unwritable.clone()));
+        let explicit = open_shared_at(&cli_explicit, &unwritable, public, true).unwrap();
+        assert!(!explicit.is_open());
+        assert!(explicit.candidates().is_err());
+        assert!(!explicit.is_open());
     }
 }

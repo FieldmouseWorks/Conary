@@ -315,3 +315,80 @@ fn conaryd_binary_runs_socket_and_gate_reuse_with_index_dir() {
     assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
     assert!(resp.contains(CONTRACT), "{resp}");
 }
+
+#[test]
+fn lazy_default_index_fallback_serves_candidates_and_rpc_without_masking_log_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger_dir = dir.path().join("ledger");
+    let (mut store, public, c1, _rev) = seed_ledger(&ledger_dir);
+    let blocker = dir.path().join("blocked");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    let unwritable = blocker.join("index");
+    let repo: conary_core::op::Repo = "example/project".parse().unwrap();
+
+    // 1. Default lazy handle falls back cleanly when index storage is unavailable.
+    let lazy_default = Shared::unopened_indexed_or_memory(&ledger_dir, &unwritable, public);
+    assert!(!lazy_default.is_open());
+    assert!(lazy_default.is_indexed());
+
+    let view = lazy_default.candidates().unwrap();
+    assert!(lazy_default.is_open());
+    assert!(!lazy_default.is_indexed());
+    assert_eq!(
+        view.candidate_commits_for_tree(&repo, &"7".repeat(40))
+            .unwrap(),
+        vec!["c".repeat(40)]
+    );
+
+    // Subsequent RPC calls and live appends continue using the cached Reader.
+    let got = lazy_default
+        .answer_rpc(None, "change.get", &json!({"change": c1.to_string()}))
+        .unwrap();
+    assert_eq!(got["pr"], 1);
+    store
+        .record(Body::Observe {
+            change: ChangeId::new().unwrap(),
+            repo: "example/project".parse().unwrap(),
+            pr: 2,
+            author: Actor {
+                kind: ActorKind::Person,
+                login: "bob".into(),
+                id: None,
+                session: None,
+            },
+        })
+        .unwrap();
+    let list = lazy_default
+        .answer_rpc(None, "change.list", &json!({}))
+        .unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 2);
+
+    // 2. Explicit lazy --index-dir never falls back when index storage is unavailable.
+    let lazy_explicit = Shared::unopened_indexed(&ledger_dir, &unwritable, public);
+    assert!(lazy_explicit.candidates().is_err());
+    assert!(
+        lazy_explicit
+            .answer_rpc(None, "change.list", &json!({}))
+            .is_err()
+    );
+    assert!(!lazy_explicit.is_open());
+
+    // 3. Corrupt ops.jsonl is never masked, whether the index dir is writable or not.
+    let mut f = std::fs::File::options()
+        .append(true)
+        .open(log::log_path(&ledger_dir))
+        .unwrap();
+    f.write_all(b"not-valid-json\n").unwrap();
+    drop(f);
+
+    let writable = dir.path().join("writable-index");
+    let corrupt_writable = Shared::unopened_indexed_or_memory(&ledger_dir, &writable, public);
+    let err = corrupt_writable.candidates().err().unwrap();
+    assert!(!corrupt_writable.is_open());
+    assert!(err.contains("corrupt") || err.contains("line"), "{err}");
+
+    let corrupt_unwritable = Shared::unopened_indexed_or_memory(&ledger_dir, &unwritable, public);
+    let err = corrupt_unwritable.candidates().err().unwrap();
+    assert!(!corrupt_unwritable.is_open());
+    assert!(err.contains("corrupt") || err.contains("line"), "{err}");
+}

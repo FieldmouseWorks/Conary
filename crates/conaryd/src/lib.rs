@@ -53,12 +53,14 @@ impl Default for Limits {
     }
 }
 
-enum Backing {
-    Memory(Mutex<Option<Box<Reader>>>),
-    Index {
+enum State {
+    UnopenedMemory,
+    Memory(Box<Reader>),
+    UnopenedIndex {
         index_dir: PathBuf,
-        index: Mutex<Option<Arc<LedgerIndex>>>,
+        fallback_to_memory: bool,
     },
+    Index(Arc<LedgerIndex>),
 }
 
 /// A refreshed candidate lookup handle returned by [`Shared::candidates`]:
@@ -84,7 +86,7 @@ impl CandidateLookup for CandidateView {
 pub struct Shared {
     dir: PathBuf,
     key: VerifyingKey,
-    backing: Backing,
+    state: Mutex<State>,
 }
 
 impl Shared {
@@ -95,7 +97,7 @@ impl Shared {
         Ok(Self {
             dir: dir.to_owned(),
             key,
-            backing: Backing::Memory(Mutex::new(Some(Box::new(reader)))),
+            state: Mutex::new(State::Memory(Box::new(reader))),
         })
     }
 
@@ -105,7 +107,7 @@ impl Shared {
         Self {
             dir: dir.to_owned(),
             key,
-            backing: Backing::Memory(Mutex::new(None)),
+            state: Mutex::new(State::UnopenedMemory),
         }
     }
 
@@ -120,24 +122,38 @@ impl Shared {
         Ok(Self {
             dir: dir.to_owned(),
             key,
-            backing: Backing::Index {
-                index_dir: index_dir.to_owned(),
-                index: Mutex::new(Some(index)),
-            },
+            state: Mutex::new(State::Index(index)),
         })
     }
 
     /// The ledger at `dir` served directly from a SQLite WAL [`LedgerIndex`]
     /// in `index_dir`, opened at the first call that reads it, with zero
-    /// in-memory [`Ledger`].
+    /// in-memory [`Ledger`]. Failures to open `index_dir` are returned as
+    /// errors (no fallback).
     pub fn unopened_indexed(dir: &Path, index_dir: &Path, key: VerifyingKey) -> Self {
         Self {
             dir: dir.to_owned(),
             key,
-            backing: Backing::Index {
+            state: Mutex::new(State::UnopenedIndex {
                 index_dir: index_dir.to_owned(),
-                index: Mutex::new(None),
-            },
+                fallback_to_memory: false,
+            }),
+        }
+    }
+
+    /// The ledger at `dir` served directly from a SQLite WAL [`LedgerIndex`]
+    /// in `index_dir` at the first call that reads it, falling back to an
+    /// in-memory [`Reader`] only when `index_dir` cannot be opened for storage
+    /// ([`IndexError::is_storage_unavailable`]). Real log verification and
+    /// replay errors are never masked.
+    pub fn unopened_indexed_or_memory(dir: &Path, index_dir: &Path, key: VerifyingKey) -> Self {
+        Self {
+            dir: dir.to_owned(),
+            key,
+            state: Mutex::new(State::UnopenedIndex {
+                index_dir: index_dir.to_owned(),
+                fallback_to_memory: true,
+            }),
         }
     }
 
@@ -145,57 +161,66 @@ impl Shared {
     /// first if no call has read it yet. An open that fails keeps nothing:
     /// the next call tries again.
     pub fn refresh(&self) -> Result<Arc<Ledger>, ReadError> {
-        match &self.backing {
-            Backing::Memory(slot) => {
-                let mut reader = slot.lock().unwrap_or_else(PoisonError::into_inner);
-                match &mut *reader {
-                    Some(reader) => reader.refresh(),
-                    None => {
-                        let opened = Reader::open(&self.dir, self.key)?;
-                        let ledger = opened.ledger();
-                        *reader = Some(Box::new(opened));
-                        Ok(ledger)
-                    }
-                }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match &mut *state {
+            State::Memory(reader) => reader.refresh(),
+            State::UnopenedMemory => {
+                let opened = Reader::open(&self.dir, self.key)?;
+                let ledger = opened.ledger();
+                *state = State::Memory(Box::new(opened));
+                Ok(ledger)
             }
-            Backing::Index { .. } => reader::read(&self.dir, &self.key).map(Arc::new),
+            State::UnopenedIndex { .. } | State::Index(_) => {
+                drop(state);
+                reader::read(&self.dir, &self.key).map(Arc::new)
+            }
         }
     }
 
-    /// Refreshes the SQLite [`LedgerIndex`] backing this handle, opening it
-    /// first if unopened.
-    fn refresh_index(
-        &self,
-        index_dir: &Path,
-        slot: &Mutex<Option<Arc<LedgerIndex>>>,
-    ) -> Result<Arc<LedgerIndex>, IndexError> {
-        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-        match &*guard {
-            Some(index) => {
-                index.refresh()?;
-                Ok(Arc::clone(index))
+    /// Opens or refreshes the active backing store, transitioning an unopened
+    /// default index to an in-memory [`Reader`] when index storage is
+    /// unavailable.
+    fn open_or_refresh(&self) -> Result<CandidateView, String> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match &mut *state {
+            State::Memory(reader) => reader
+                .refresh()
+                .map(CandidateView::Memory)
+                .map_err(|e| e.to_string()),
+            State::UnopenedMemory => {
+                let opened = Reader::open(&self.dir, self.key).map_err(|e| e.to_string())?;
+                let ledger = opened.ledger();
+                *state = State::Memory(Box::new(opened));
+                Ok(CandidateView::Memory(ledger))
             }
-            None => {
-                let opened = Arc::new(LedgerIndex::open(&self.dir, index_dir, self.key)?);
-                *guard = Some(Arc::clone(&opened));
-                Ok(opened)
+            State::Index(index) => {
+                index.refresh().map_err(|e| e.to_string())?;
+                Ok(CandidateView::Index(Arc::clone(index)))
             }
+            State::UnopenedIndex {
+                index_dir,
+                fallback_to_memory,
+            } => match LedgerIndex::open(&self.dir, index_dir, self.key) {
+                Ok(index) => {
+                    let index = Arc::new(index);
+                    *state = State::Index(Arc::clone(&index));
+                    Ok(CandidateView::Index(index))
+                }
+                Err(e) if *fallback_to_memory && e.is_storage_unavailable() => {
+                    let opened = Reader::open(&self.dir, self.key).map_err(|e| e.to_string())?;
+                    let ledger = opened.ledger();
+                    *state = State::Memory(Box::new(opened));
+                    Ok(CandidateView::Memory(ledger))
+                }
+                Err(e) => Err(e.to_string()),
+            },
         }
     }
 
     /// Returns a refreshed [`CandidateView`] for gate-reuse lookups without
     /// loading an in-memory [`Ledger`] when backed by [`LedgerIndex`].
     pub fn candidates(&self) -> Result<CandidateView, String> {
-        match &self.backing {
-            Backing::Memory(_) => self
-                .refresh()
-                .map(CandidateView::Memory)
-                .map_err(|e| e.to_string()),
-            Backing::Index { index_dir, index } => self
-                .refresh_index(index_dir, index)
-                .map(CandidateView::Index)
-                .map_err(|e| e.to_string()),
-        }
+        self.open_or_refresh()
     }
 
     /// Answers one parsed JSON-RPC call: live calls use [`LedgerIndex`]
@@ -212,19 +237,12 @@ impl Shared {
                 .map_err(|e| rpc::Error::new(rpc::Error::FAILED, e.to_string()))?;
             return rpc::call(&ledger, method, params);
         }
-        match &self.backing {
-            Backing::Memory(_) => {
-                let ledger = self
-                    .refresh()
-                    .map_err(|e| rpc::Error::new(rpc::Error::FAILED, e.to_string()))?;
-                rpc::call(&ledger, method, params)
-            }
-            Backing::Index { index_dir, index } => {
-                let idx = self
-                    .refresh_index(index_dir, index)
-                    .map_err(|e| rpc::Error::new(rpc::Error::FAILED, e.to_string()))?;
-                rpc::call_source(&*idx, method, params)
-            }
+        match self
+            .open_or_refresh()
+            .map_err(|e| rpc::Error::new(rpc::Error::FAILED, e))?
+        {
+            CandidateView::Memory(ledger) => rpc::call(&ledger, method, params),
+            CandidateView::Index(idx) => rpc::call_source(&*idx, method, params),
         }
     }
 
@@ -236,22 +254,19 @@ impl Shared {
 
     /// Whether it has opened its reader or index yet.
     pub fn is_open(&self) -> bool {
-        match &self.backing {
-            Backing::Memory(slot) => slot
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_some(),
-            Backing::Index { index, .. } => index
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_some(),
-        }
+        matches!(
+            *self.state.lock().unwrap_or_else(PoisonError::into_inner),
+            State::Memory(_) | State::Index(_)
+        )
     }
 
     /// Whether this handle serves queries from a SQLite [`LedgerIndex`]
     /// rather than an in-memory [`Ledger`].
     pub fn is_indexed(&self) -> bool {
-        matches!(self.backing, Backing::Index { .. })
+        matches!(
+            *self.state.lock().unwrap_or_else(PoisonError::into_inner),
+            State::UnopenedIndex { .. } | State::Index(_)
+        )
     }
 }
 
