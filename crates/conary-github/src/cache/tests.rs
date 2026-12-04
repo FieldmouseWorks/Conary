@@ -487,6 +487,54 @@ fn a_cache_kept_open_heals_when_its_file_goes_bad_under_it() {
     assert_eq!(sql::<i64>(&cache, "PRAGMA user_version"), SCHEMA);
 }
 
+/// A database whose header and schema read but whose pages are damaged
+/// opens as it is; the first use that meets the damage makes it again, and
+/// that use and every one after works.
+#[test]
+fn a_database_damaged_past_its_first_page_is_made_again_when_used() {
+    use std::io::{Seek, SeekFrom, Write};
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let cache = open(dir.path());
+        let etags = cache.etags(Scope::Ledger);
+        for i in 0..200 {
+            etags
+                .put(&format!("https://x/{i}"), "\"1\"", &[b'x'; 500])
+                .unwrap();
+        }
+        cache
+            .run(|c| c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)"))
+            .unwrap();
+    }
+    let page: u64 = 4096;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join(DB))
+        .unwrap();
+    let len = file.metadata().unwrap().len();
+    assert!(len > 4 * page, "{len}");
+    file.seek(SeekFrom::Start(page)).unwrap();
+    file.write_all(&vec![0xa5; usize::try_from(len - page).unwrap()])
+        .unwrap();
+    drop(file);
+
+    let cache = Cache::open_with(
+        dir.path(),
+        Limits {
+            // Nothing for its upkeep at open to delete, so it reads no page
+            // of the table: the damage is met at the first use.
+            ttl: Duration::from_secs(u64::MAX / 2000),
+            cap: u64::MAX / 2,
+        },
+    )
+    .unwrap();
+    let etags = cache.etags(Scope::Ledger);
+    etags.put("https://x/new", "\"2\"", b"2").unwrap();
+    assert_eq!(etags.get("https://x/new").unwrap().0, "\"2\"");
+    assert_eq!(etags.get("https://x/5"), None);
+    assert_eq!(sql::<i64>(&cache, "SELECT count(*) FROM etags"), 1);
+}
+
 /// What came before the database is retired at open: the merge bases'
 /// file moved into it, the stores of a file per answer removed, but only
 /// ones that say they're caches, and never the cache itself.
