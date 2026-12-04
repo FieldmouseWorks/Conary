@@ -448,7 +448,7 @@ impl Cache {
 
     /// Gives the free pages back to the file system: only upkeep.
     fn vacuum(&self) {
-        _ = self.run(|conn| conn.execute_batch("PRAGMA incremental_vacuum"));
+        _ = self.run(|conn| super::give_back(conn));
     }
 }
 

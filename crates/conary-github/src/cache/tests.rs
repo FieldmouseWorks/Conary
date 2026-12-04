@@ -94,7 +94,7 @@ fn writers_at_once_each_keep_a_whole_answer() {
             // A handle each, as processes have.
             let etags = open(dir.path()).etags(Scope::Ledger);
             s.spawn(move || {
-                for i in 0..50 {
+                for i in 0..200 {
                     let n = format!("{w}-{i}");
                     let body = n.repeat(500);
                     etags
@@ -758,4 +758,92 @@ fn stats_say_what_s_kept_and_where() {
     assert_eq!(stats.etags.bytes, (2 + 3 + 2) + (2 + 3 + 3));
     assert_eq!(stats.ttl_secs, 14 * 24 * 3600);
     assert_eq!(stats.cap_bytes, 512 * 1024 * 1024);
+}
+
+/// A prune or a clear gives the pages it freed back to the file system:
+/// the file shrinks, nothing left on its free list.
+#[test]
+fn what_s_dropped_is_given_back_to_the_file_system() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    let etags = cache.etags(Scope::Flow);
+    for i in 0..200 {
+        etags
+            .put(&format!("https://x/{i}"), "\"1\"", &[b'x'; 5000])
+            .unwrap();
+    }
+    let full = cache.stats().unwrap().file_bytes;
+    assert!(full > 200 * 5000, "{full}");
+    cache.clear(Table::Etags, &audit()).unwrap();
+    let stats = cache.stats().unwrap();
+    assert_eq!(stats.free_bytes, 0);
+    assert!(
+        stats.file_bytes < full / 10,
+        "{} of {full}",
+        stats.file_bytes
+    );
+
+    // Upkeep's prune, too.
+    let t = now_ms();
+    for i in 0..200 {
+        etags
+            .put_at(
+                &format!("https://x/{i}"),
+                "\"1\"",
+                &[b'x'; 5000],
+                t - 20 * DAY,
+            )
+            .unwrap();
+    }
+    assert_eq!(cache.prune_at(t).unwrap().expired, 200);
+    assert_eq!(cache.stats().unwrap().free_bytes, 0);
+}
+
+/// Processes opening the cache at once, on an empty directory or on a
+/// database of another schema, each get a cache that works: none fails to
+/// open, so none goes without one.
+#[test]
+fn opens_at_once_each_get_a_working_cache() {
+    for other in [None, Some(SCHEMA + 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(other) = other {
+            let cache = open(dir.path());
+            cache
+                .run(|c| c.pragma_update(None, "user_version", other))
+                .unwrap();
+        }
+        std::thread::scope(|s| {
+            let opened: Vec<_> = (0..8)
+                .map(|i| {
+                    let dir = dir.path();
+                    s.spawn(move || {
+                        let cache = Cache::open(dir).map_err(|e| format!("{e}"))?;
+                        let etags = cache.etags(Scope::Ledger);
+                        let url = format!("https://x/{i}");
+                        etags.put(&url, "\"1\"", b"1").map_err(|e| format!("{e}"))?;
+                        etags.get(&url).ok_or("not kept".to_owned())
+                    })
+                })
+                .collect();
+            for o in opened {
+                o.join().unwrap().unwrap();
+            }
+        });
+        let cache = open(dir.path());
+        assert_eq!(sql::<i64>(&cache, "PRAGMA user_version"), SCHEMA);
+    }
+}
+
+/// A directory already its reader's alone isn't changed: no chmod, so one
+/// another user owns, already so, opens as it is. A chmod would clear the
+/// sticky bit.
+#[test]
+fn a_cache_already_its_readers_alone_is_left_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("cache");
+    fs::create_dir(&at).unwrap();
+    fs::set_permissions(&at, fs::Permissions::from_mode(0o1700)).unwrap();
+    open(&at);
+    let mode = fs::metadata(&at).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o1700, "chmod-ed: {mode:o}");
 }

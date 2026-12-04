@@ -158,8 +158,16 @@ fn open(cli: &Cli, args: &CacheArgs) -> Result<Cache> {
     open_in(cli.cache_dir.as_deref(), &home)
 }
 
+/// The cache in `given`, or beside `home`: refused when there's none
+/// there, so a mistyped directory isn't made one.
 fn open_in(given: Option<&Path>, home: &Path) -> Result<Cache> {
     let dir = Cache::dir(given, home);
+    if !dir.join(cache::DB).is_file() {
+        return Err(Box::new(cache::CacheError::Refused(format!(
+            "no cache in {}: check --cache-dir, --data or the ledger",
+            dir.display()
+        ))));
+    }
     Cache::open(&dir).map_err(|e| format!("the cache in {}: {e}", dir.display()).into())
 }
 

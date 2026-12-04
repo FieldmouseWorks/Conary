@@ -436,9 +436,18 @@ fn prune(conn: &mut Connection, now: i64, limits: Limits) -> rusqlite::Result<Pr
     let pruned = prune_in(&tx, now, limits)?;
     tx.commit()?;
     if pruned.expired + pruned.evicted > 0 {
-        conn.execute_batch("PRAGMA incremental_vacuum")?;
+        give_back(conn)?;
     }
     Ok(pruned)
+}
+
+/// Gives every free page back to the file system. The pragma frees a page
+/// at each step, so it's stepped to its end.
+pub(crate) fn give_back(conn: &Connection) -> rusqlite::Result<()> {
+    let mut vacuum = conn.prepare("PRAGMA incremental_vacuum")?;
+    let mut freed = vacuum.query([])?;
+    while freed.next()?.is_some() {}
+    Ok(())
 }
 
 /// [`prune`]'s deletes, in a transaction already begun.

@@ -93,18 +93,32 @@ fn the_cache_is_where_it_is_given_or_beside_the_ledger() {
     assert!(stats["result"]["etags"]["ledger"].as_u64().unwrap() > 0);
     assert!(!beside.exists());
 
-    // `--data` names the flow's.
+    // `--data` names the flow's; one that isn't there is refused, and not
+    // made, so a mistyped directory stays as it was.
     let data = place.path().join("data");
-    let stats = json(&cn(
+    std::fs::create_dir(&data).unwrap();
+    let missing = cn(
         ledger_dir,
         &url,
         &[],
         &["cache", "--data", data.to_str().unwrap(), "stats"],
-    ));
-    assert_eq!(
-        stats["cache"],
-        data.join("cache").join("cache.db").display().to_string()
     );
+    assert_eq!(missing.status.code(), Some(65), "{missing:?}");
+    let said = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        said.contains(&data.join("cache").display().to_string()),
+        "{said}"
+    );
+    assert!(!data.join("cache").exists());
+    let typo = place.path().join("typo");
+    let missing = cn(
+        ledger_dir,
+        &url,
+        &[],
+        &["cache", "--cache-dir", typo.to_str().unwrap(), "stats"],
+    );
+    assert_eq!(missing.status.code(), Some(65), "{missing:?}");
+    assert!(!typo.exists());
 }
 
 /// `cn cache`: stats, list and get read; delete, prune and clear change,

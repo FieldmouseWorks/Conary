@@ -73,8 +73,8 @@ standard Linux paths managed by systemd:
 - Configuration and secrets: `/etc/conary` (`ConfigurationDirectory=conary`,
   mode `0750`)
 - Optional environment file: `/etc/conary/conaryd.env`
-- Cache: `/var/cache/conary` (`CacheDirectory=conary`, mode `0700`), for the
-  flow's `--cache-dir` ([The cache](#the-cache))
+- Cache: the unit's cache directory, `%C/conary` (`CacheDirectory=conary`,
+  mode `0700`), for the flow's `--cache-dir` ([The cache](#the-cache))
 
 ### Initial setup
 
@@ -161,9 +161,9 @@ standard Linux paths managed by systemd:
      sudo -u conary /usr/local/bin/cn flow pause --all --events-config /etc/conary/events.json --reason "maintenance"
      sudo -u conary /usr/local/bin/cn flow resume --all --events-config /etc/conary/events.json
      ```
-   - Give the flow's unit `--cache-dir /var/cache/conary` (or
-     `CONARY_CACHE_DIR`), so the cache of GitHub's answers sits apart from
-     the state you back up ([The cache](#the-cache)).
+   - Give the flow's unit `--cache-dir %C/conary` (or `CONARY_CACHE_DIR`),
+     so the cache of GitHub's answers sits apart from the state you back up
+     ([The cache](#the-cache)).
    - If you run custom flow plugins or token helpers that require a JIT
      runtime (such as Node.js), relax `MemoryDenyWriteExecute=no` in a
      drop-in override.
@@ -193,17 +193,20 @@ cache: losing it costs API calls, never a decision.
   `delete`, `prune`, `clear` and `audit`. Every change needs `--reason` and
   is recorded, with who made it, in the database's append-only audit table.
   It opens the writer's cache, or the flow's with `--data` or
-  `--events-config`, or the one `--cache-dir` names:
+  `--events-config`, or the one `--cache-dir` names, and refuses one that
+  isn't there rather than make it:
 
   ```sh
-  sudo -u conary /usr/local/bin/cn cache --cache-dir /var/cache/conary stats
-  sudo -u conary /usr/local/bin/cn cache --cache-dir /var/cache/conary clear etags --reason "token rotated"
+  sudo -u conary /usr/local/bin/cn cache --cache-dir <dir> stats
+  sudo -u conary /usr/local/bin/cn cache --cache-dir <dir> clear etags --reason "token rotated"
   ```
 
   A rebuild (a schema change, or a damaged file) empties the audit too.
-- **Before it:** the earlier `etags/` and `flow-etags/` stores of a file per
-  answer, and the `merge-bases` file, are retired at the first open: the
-  merge bases move into the database, and the stores are removed.
+- **Before it:** the earlier stores are retired at the first open: the
+  `merge-bases` file's merge bases move into the database and the file goes,
+  and the `etags/` and `flow-etags/` stores of a file per answer are removed
+  when they carry their cache tag (every one opened since the tag came in);
+  an untagged one is left for you to remove.
 
 ## GitHub App prerequisites
 
