@@ -7,6 +7,7 @@ use clap::Parser;
 
 use std::sync::Arc;
 
+use conary_core::index::{self, IndexError};
 use conary_core::log;
 use conaryd::{Limits, Shared};
 
@@ -37,6 +38,37 @@ struct Cli {
     /// `data`). Read once, as it starts.
     #[arg(long, env = "CONARY_CACHE_DIR")]
     cache_dir: Option<PathBuf>,
+    /// Dedicated directory for `ledger-index.db`, the rebuildable SQLite WAL
+    /// index over `ops.jsonl` (default: `$CACHE_DIRECTORY/ledger-index` or a
+    /// per-consumer cache directory).
+    #[arg(long, env = "CONARY_INDEX_DIR")]
+    index_dir: Option<PathBuf>,
+}
+
+/// Opens a shared ledger handle backed by `LedgerIndex` (zero in-memory
+/// `Ledger`), falling back to in-memory `Reader` only when `--index-dir` is
+/// unset and the default index directory is not writable.
+fn open_shared(
+    cli: &Cli,
+    key: ed25519_dalek::VerifyingKey,
+    lazy: bool,
+) -> Result<Shared, Box<dyn std::error::Error>> {
+    if let Some(dir) = &cli.index_dir {
+        return if lazy {
+            Ok(Shared::unopened_indexed(&cli.ledger, dir, key))
+        } else {
+            Ok(Shared::opened_indexed(&cli.ledger, dir, key)?)
+        };
+    }
+    let default_dir = index::resolve_dir(None, &cli.ledger);
+    if lazy {
+        return Ok(Shared::unopened_indexed(&cli.ledger, &default_dir, key));
+    }
+    match Shared::opened_indexed(&cli.ledger, &default_dir, key) {
+        Ok(shared) => Ok(shared),
+        Err(IndexError::Io(_)) => Ok(Shared::opened(&cli.ledger, key)?),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// One role a conaryd runs: the ledger's socket, or the flow and the
@@ -46,7 +78,7 @@ struct Cli {
 fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     if cli.events_config.is_none() && cli.gate_reuse_config.is_none() {
         let key = public_key(cli)?;
-        let ledger = Arc::new(Shared::opened(&cli.ledger, key)?);
+        let ledger = Arc::new(open_shared(cli, key, false)?);
         let bound = conaryd::bind(&cli.socket)
             .map_err(|e| format!("listening at {}: {e}", cli.socket.display()))?;
         eprintln!(
@@ -62,11 +94,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             // Beside the flow's worker the lookup reads the ledger at its
             // first call: the worker's passes read the ledger for their
             // own.
-            let ledger = Arc::new(if cli.events_config.is_some() {
-                Shared::unopened(&cli.ledger, key)
-            } else {
-                Shared::opened(&cli.ledger, key)?
-            });
+            let ledger = Arc::new(open_shared(cli, key, cli.events_config.is_some())?);
             Some(gate_reuse(path, ledger)?)
         }
         None => None,
@@ -143,12 +171,12 @@ fn gate_reuse(
     Ok(std::thread::Builder::new().spawn(move || {
         let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             conaryd::reuse::serve(listener, move |authorization, body| {
-                let ledger = ledger.refresh().map_err(|e| e.to_string());
+                let candidates = ledger.candidates();
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-                let ledger = ledger.as_deref().map_err(Clone::clone);
-                lookup.answer(ledger, now, authorization, body)
+                let candidates = candidates.as_ref().map_err(Clone::clone);
+                lookup.answer(candidates, now, authorization, body)
             })
         }));
         if !matches!(served, Ok(Ok(()))) {

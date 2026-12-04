@@ -12,7 +12,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use conary_core::ledger::Ledger;
+use conary_core::CandidateLookup;
 use conary_core::op::Repo;
 
 use super::{Answer, Config, Gate, Settings, Target, Wanted, held, search};
@@ -36,7 +36,11 @@ pub struct Asked {
 /// configuration at `path`, the file the lookup's service reads, so the
 /// two trust the same signer and runners and read GitHub with the same
 /// tokens. When the file doesn't read, nothing is trusted: `unknown`.
-pub fn covers_as_configured(path: &Path, ledger: Result<&Ledger, String>, asked: &Asked) -> Answer {
+pub fn covers_as_configured<L: CandidateLookup + ?Sized>(
+    path: &Path,
+    ledger: Result<&L, String>,
+    asked: &Asked,
+) -> Answer {
     let settings = std::fs::read(path)
         .map_err(|e| e.to_string())
         .and_then(|file| {
@@ -63,10 +67,10 @@ pub fn covers_as_configured(path: &Path, ledger: Result<&Ledger, String>, asked:
 /// `checks` names each check, and neither its `skipped` nor its gate's
 /// `build-skip` names any. GitHub not answering, or the ledger not reading,
 /// is `unknown`; so is a repository the configuration doesn't name.
-pub fn covers(
+pub fn covers<L: CandidateLookup + ?Sized>(
     forge: &dyn Forge,
     source: &dyn Source,
-    ledger: Result<&Ledger, String>,
+    ledger: Result<&L, String>,
     config: &Config,
     asked: &Asked,
 ) -> Answer {

@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use conary_core::CandidateLookup;
+#[cfg(test)]
 use conary_core::ledger::Ledger;
 use conary_core::op::Repo;
 
@@ -257,10 +259,10 @@ impl Request {
 /// gate names at the commit it names. `ledger` holds the trains' candidates,
 /// or says why it can't be read. Only a request that doesn't read, or a
 /// requester that isn't trusted, gets anything but 200.
-pub fn answer(
+pub fn answer<L: CandidateLookup + ?Sized>(
     forge: &dyn Forge,
     source: &dyn Source,
-    ledger: Result<&Ledger, String>,
+    ledger: Result<&L, String>,
     config: &Config,
     now: i64,
     authorization: Option<&str>,
@@ -358,10 +360,10 @@ fn requester(
 }
 
 /// Looks for the pass, once the requester is trusted.
-fn lookup(
+fn lookup<L: CandidateLookup + ?Sized>(
     forge: &dyn Forge,
     source: &dyn Source,
-    ledger: Result<&Ledger, String>,
+    ledger: Result<&L, String>,
     config: &Config,
     request: &Request,
 ) -> Answer {
@@ -413,10 +415,10 @@ fn held(forge: &dyn Forge, target: &Target) -> Result<Option<String>, ApiError> 
 /// The first passed check run, on a commit that could hold a pass on
 /// `target`'s tree, whose attestation holds and is what `wanted` asks: a
 /// hit naming its run; else why none is, or that it couldn't tell.
-fn search(
+fn search<L: CandidateLookup + ?Sized>(
     forge: &dyn Forge,
     source: &dyn Source,
-    ledger: Result<&Ledger, String>,
+    ledger: Result<&L, String>,
     config: &Config,
     target: &Target,
     wanted: &Wanted,
@@ -427,7 +429,8 @@ fn search(
         Err(why) => return unknown(format!("the ledger can't be read: {why}")),
     };
     let commits = match commits(source, ledger, target) {
-        Ok(c) => c,
+        Ok(Ok(c)) => c,
+        Ok(Err(why)) => return unknown(format!("the ledger can't be read: {why}")),
         Err(e) => return unknown(format!("GitHub didn't answer: {e}")),
     };
     let mut why = Vec::new();
@@ -482,26 +485,24 @@ fn search(
 /// earlier attempt of its own run). The ledger only says where to look:
 /// whatever it names, a hit still rests on GitHub's signature. Newest candidates first; no commit
 /// twice.
-fn commits(source: &dyn Source, ledger: &Ledger, target: &Target) -> Result<Vec<String>, ApiError> {
+fn commits<L: CandidateLookup + ?Sized>(
+    source: &dyn Source,
+    ledger: &L,
+    target: &Target,
+) -> Result<Result<Vec<String>, String>, ApiError> {
     let mut commits: Vec<String> = Vec::new();
     for pr in source.commit_pulls(target.repository, target.commit)? {
         commits.push(source.pull(target.repository, pr)?.head.sha);
     }
-    if let Some(train) = ledger.train(target.repo) {
-        commits.extend(
-            train
-                .candidates()
-                .iter()
-                .rev()
-                .filter_map(|id| ledger.candidate(*id))
-                .filter(|c| c.tree.as_str() == target.tree)
-                .map(|c| c.commit.as_str().to_owned()),
-        );
-    }
+    let candidate_commits = match ledger.candidate_commits_for_tree(target.repo, target.tree) {
+        Ok(c) => c,
+        Err(e) => return Ok(Err(e)),
+    };
+    commits.extend(candidate_commits);
     commits.push(target.commit.to_owned());
     let mut seen = BTreeSet::new();
     commits.retain(|c| seen.insert(c.clone()));
-    Ok(commits)
+    Ok(Ok(commits))
 }
 
 /// Whether `run`, a passed check run on `commit`, is a pass on the target's
@@ -740,9 +741,9 @@ impl Lookup {
     /// configuration as it reads now. When that doesn't read, nothing is
     /// trusted, so the request is refused with 503 and the gate runs; the
     /// reason goes to conaryd's log, never to the requester.
-    pub fn answer(
+    pub fn answer<L: CandidateLookup + ?Sized>(
         &self,
-        ledger: Result<&Ledger, String>,
+        ledger: Result<&L, String>,
         now: i64,
         authorization: Option<&str>,
         body: &[u8],

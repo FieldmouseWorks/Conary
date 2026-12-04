@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 use ed25519_dalek::VerifyingKey;
 
+use crate::id::OpId;
 use crate::ledger::{Invalid, Ledger};
 use crate::log::{self, LogError};
-use crate::op::Op;
 
 #[derive(Debug)]
 pub enum ReadError {
@@ -73,23 +73,44 @@ pub fn read(dir: &Path, key: &VerifyingKey) -> Result<Ledger, ReadError> {
 /// (`at` in burrow's docs/CANON.md): the whole log verified as ever, and
 /// only what it held then replayed.
 pub fn read_at(dir: &Path, key: &VerifyingKey, at: i64) -> Result<Ledger, ReadError> {
-    replay(until(&log::read_anchored(dir, key)?, at))
-}
-
-fn replay(ops: &[Op]) -> Result<Ledger, ReadError> {
-    Ledger::replay(ops).map_err(|(id, e): (_, Invalid)| {
-        ReadError::Invalid(format!("op {id} in the log doesn't apply: {e}"))
-    })
-}
-
-/// What the log held at `at`: its ops up to the first one recorded after
-/// then. Each op's time is when it was appended, so that's every op
-/// appended by then. One that a clock stepped back put after a later one
-/// is left out with all that follows it, never taken out of order: the log
-/// is append-only, so nothing after an op recorded past `at` was there at
-/// `at`.
-fn until(ops: &[Op], at: i64) -> &[Op] {
-    &ops[..ops.iter().position(|o| o.op.at > at).unwrap_or(ops.len())]
+    struct AtState {
+        ledger: Ledger,
+        past: bool,
+        invalid: Option<(OpId, Invalid)>,
+    }
+    let state = log::stream_anchored(
+        dir,
+        key,
+        || {
+            Ok::<_, ReadError>(AtState {
+                ledger: Ledger::default(),
+                past: false,
+                invalid: None,
+            })
+        },
+        |state, _, op| {
+            // Once an op recorded past `at` is reached, stop applying: the log
+            // is append-only, so nothing after it was present at `at` even if
+            // a clock stepped back. Keep streaming to verify the whole log.
+            if !state.past {
+                if op.op.at > at {
+                    state.past = true;
+                } else if state.invalid.is_none() {
+                    match state.ledger.check(&op.op.body) {
+                        Ok(()) => state.ledger.apply(&op),
+                        Err(e) => state.invalid = Some((op.id, e)),
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
+    if let Some((id, e)) = state.invalid {
+        return Err(ReadError::Invalid(format!(
+            "op {id} in the log doesn't apply: {e}"
+        )));
+    }
+    Ok(state.ledger)
 }
 
 /// The ledger at `dir` read whole, as [`read`] reads it, and what was read
@@ -98,13 +119,31 @@ pub(crate) fn whole(dir: &Path, key: &VerifyingKey) -> Result<(log::Follow, Ledg
     // Load the anchor before the log: a writer appends before it replaces the
     // anchor, so an anchor loaded first is already in any log read after.
     let anchor = log::load_anchor(dir)?;
-    let (follow, ops) = log::Follow::start(dir, key)?;
+    let (follow, (ledger, invalid)) = log::Follow::start_with(
+        dir,
+        key,
+        || Ok::<_, ReadError>((Ledger::default(), None::<(OpId, Invalid)>)),
+        |(ledger, invalid), op| {
+            if invalid.is_none() {
+                match ledger.check(&op.op.body) {
+                    Ok(()) => ledger.apply(&op),
+                    Err(e) => *invalid = Some((op.id, e)),
+                }
+            }
+            Ok(())
+        },
+    )?;
     #[cfg(test)]
     tests::after_log_read();
     if let Some(anchor) = anchor {
-        anchor.check(&ops)?;
+        follow.holds_at(anchor)?;
     }
-    Ok((follow, replay(&ops)?))
+    if let Some((id, e)) = invalid {
+        return Err(ReadError::Invalid(format!(
+            "op {id} in the log doesn't apply: {e}"
+        )));
+    }
+    Ok((follow, ledger))
 }
 
 impl Reader {

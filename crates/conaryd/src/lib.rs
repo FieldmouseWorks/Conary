@@ -19,8 +19,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use conary_core::index::{IndexError, LedgerIndex};
+use conary_core::op::Repo;
 use conary_core::reader::{self, ReadError, Reader};
-use conary_core::rpc;
+use conary_core::{CandidateLookup, Ledger, rpc};
 use ed25519_dalek::VerifyingKey;
 use serde_json::{Value, json};
 
@@ -51,49 +53,177 @@ impl Default for Limits {
     }
 }
 
-/// The ledger conaryd's calls read: one [`Reader`] for the socket and the
-/// gate-reuse lookup alike, opened as conaryd starts, or at the first call
-/// that reads it.
+enum Backing {
+    Memory(Mutex<Option<Box<Reader>>>),
+    Index {
+        index_dir: PathBuf,
+        index: Mutex<Option<Arc<LedgerIndex>>>,
+    },
+}
+
+/// A refreshed candidate lookup handle returned by [`Shared::candidates`]:
+/// backed directly by [`LedgerIndex`] when indexed (zero in-memory [`Ledger`]),
+/// or by an in-memory [`Ledger`] snapshot otherwise.
+pub enum CandidateView {
+    Memory(Arc<Ledger>),
+    Index(Arc<LedgerIndex>),
+}
+
+impl CandidateLookup for CandidateView {
+    fn candidate_commits_for_tree(&self, repo: &Repo, tree: &str) -> Result<Vec<String>, String> {
+        match self {
+            Self::Memory(ledger) => ledger.candidate_commits_for_tree(repo, tree),
+            Self::Index(index) => CandidateLookup::candidate_commits_for_tree(&**index, repo, tree),
+        }
+    }
+}
+
+/// The ledger conaryd's calls read: one shared reader or SQLite [`LedgerIndex`]
+/// for the socket and the gate-reuse lookup alike, opened as conaryd starts,
+/// or at the first call that reads it.
 pub struct Shared {
     dir: PathBuf,
     key: VerifyingKey,
-    reader: Mutex<Option<Reader>>,
+    backing: Backing,
 }
 
 impl Shared {
-    /// The ledger at `dir`, read and verified now, so conaryd verifies it
-    /// before it listens.
+    /// The ledger at `dir`, read and verified now into memory, so conaryd
+    /// verifies it before it listens.
     pub fn opened(dir: &Path, key: VerifyingKey) -> Result<Self, ReadError> {
         let reader = Reader::open(dir, key)?;
         Ok(Self {
             dir: dir.to_owned(),
             key,
-            reader: Mutex::new(Some(reader)),
+            backing: Backing::Memory(Mutex::new(Some(Box::new(reader)))),
         })
     }
 
-    /// The ledger at `dir`, read and verified at the first call that reads
-    /// it: one conaryd that may never be asked holds none.
+    /// The ledger at `dir`, read and verified into memory at the first call
+    /// that reads it: one conaryd that may never be asked holds none.
     pub fn unopened(dir: &Path, key: VerifyingKey) -> Self {
         Self {
             dir: dir.to_owned(),
             key,
-            reader: Mutex::new(None),
+            backing: Backing::Memory(Mutex::new(None)),
+        }
+    }
+
+    /// The ledger at `dir` served directly from a SQLite WAL [`LedgerIndex`]
+    /// in `index_dir`, opened and verified now with zero in-memory [`Ledger`].
+    pub fn opened_indexed(
+        dir: &Path,
+        index_dir: &Path,
+        key: VerifyingKey,
+    ) -> Result<Self, IndexError> {
+        let index = Arc::new(LedgerIndex::open(dir, index_dir, key)?);
+        Ok(Self {
+            dir: dir.to_owned(),
+            key,
+            backing: Backing::Index {
+                index_dir: index_dir.to_owned(),
+                index: Mutex::new(Some(index)),
+            },
+        })
+    }
+
+    /// The ledger at `dir` served directly from a SQLite WAL [`LedgerIndex`]
+    /// in `index_dir`, opened at the first call that reads it, with zero
+    /// in-memory [`Ledger`].
+    pub fn unopened_indexed(dir: &Path, index_dir: &Path, key: VerifyingKey) -> Self {
+        Self {
+            dir: dir.to_owned(),
+            key,
+            backing: Backing::Index {
+                index_dir: index_dir.to_owned(),
+                index: Mutex::new(None),
+            },
         }
     }
 
     /// The ledger as the log now holds it ([`Reader::refresh`]), opened
     /// first if no call has read it yet. An open that fails keeps nothing:
     /// the next call tries again.
-    pub fn refresh(&self) -> Result<Arc<conary_core::Ledger>, ReadError> {
-        let mut reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
-        match &mut *reader {
-            Some(reader) => reader.refresh(),
+    pub fn refresh(&self) -> Result<Arc<Ledger>, ReadError> {
+        match &self.backing {
+            Backing::Memory(slot) => {
+                let mut reader = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                match &mut *reader {
+                    Some(reader) => reader.refresh(),
+                    None => {
+                        let opened = Reader::open(&self.dir, self.key)?;
+                        let ledger = opened.ledger();
+                        *reader = Some(Box::new(opened));
+                        Ok(ledger)
+                    }
+                }
+            }
+            Backing::Index { .. } => reader::read(&self.dir, &self.key).map(Arc::new),
+        }
+    }
+
+    /// Refreshes the SQLite [`LedgerIndex`] backing this handle, opening it
+    /// first if unopened.
+    fn refresh_index(
+        &self,
+        index_dir: &Path,
+        slot: &Mutex<Option<Arc<LedgerIndex>>>,
+    ) -> Result<Arc<LedgerIndex>, IndexError> {
+        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*guard {
+            Some(index) => {
+                index.refresh()?;
+                Ok(Arc::clone(index))
+            }
             None => {
-                let opened = Reader::open(&self.dir, self.key)?;
-                let ledger = opened.ledger();
-                *reader = Some(opened);
-                Ok(ledger)
+                let opened = Arc::new(LedgerIndex::open(&self.dir, index_dir, self.key)?);
+                *guard = Some(Arc::clone(&opened));
+                Ok(opened)
+            }
+        }
+    }
+
+    /// Returns a refreshed [`CandidateView`] for gate-reuse lookups without
+    /// loading an in-memory [`Ledger`] when backed by [`LedgerIndex`].
+    pub fn candidates(&self) -> Result<CandidateView, String> {
+        match &self.backing {
+            Backing::Memory(_) => self
+                .refresh()
+                .map(CandidateView::Memory)
+                .map_err(|e| e.to_string()),
+            Backing::Index { index_dir, index } => self
+                .refresh_index(index_dir, index)
+                .map(CandidateView::Index)
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Answers one parsed JSON-RPC call: live calls use [`LedgerIndex`]
+    /// directly when indexed (zero in-memory [`Ledger`]), and `at` calls
+    /// stream `ops.jsonl` up to `at`.
+    pub fn answer_rpc(
+        &self,
+        at: Option<i64>,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, rpc::Error> {
+        if let Some(t) = at {
+            let ledger = reader::read_at(&self.dir, &self.key, t)
+                .map_err(|e| rpc::Error::new(rpc::Error::FAILED, e.to_string()))?;
+            return rpc::call(&ledger, method, params);
+        }
+        match &self.backing {
+            Backing::Memory(_) => {
+                let ledger = self
+                    .refresh()
+                    .map_err(|e| rpc::Error::new(rpc::Error::FAILED, e.to_string()))?;
+                rpc::call(&ledger, method, params)
+            }
+            Backing::Index { index_dir, index } => {
+                let idx = self
+                    .refresh_index(index_dir, index)
+                    .map_err(|e| rpc::Error::new(rpc::Error::FAILED, e.to_string()))?;
+                rpc::call_source(&*idx, method, params)
             }
         }
     }
@@ -104,12 +234,24 @@ impl Shared {
         (self.dir.clone(), self.key)
     }
 
-    /// Whether it has read the ledger yet.
+    /// Whether it has opened its reader or index yet.
     pub fn is_open(&self) -> bool {
-        self.reader
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
+        match &self.backing {
+            Backing::Memory(slot) => slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some(),
+            Backing::Index { index, .. } => index
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some(),
+        }
+    }
+
+    /// Whether this handle serves queries from a SQLite [`LedgerIndex`]
+    /// rather than an in-memory [`Ledger`].
+    pub fn is_indexed(&self) -> bool {
+        matches!(self.backing, Backing::Index { .. })
     }
 }
 
@@ -262,20 +404,11 @@ fn connection(stream: &UnixStream, reader: &Shared, limits: Limits) -> io::Resul
         if text.trim().is_empty() {
             continue;
         }
-        // The lock is held only while the ledger is brought up to date: the
-        // call reads its own snapshot, beside every other call.
-        // A call at a time reads the log on its own, holding no one up.
-        let ledger = |at: Option<i64>| {
-            match at {
-                None => reader.refresh(),
-                Some(t) => {
-                    let (dir, key) = reader.source();
-                    reader::read_at(&dir, &key, t).map(Arc::new)
-                }
-            }
-            .map_err(|e| e.to_string())
-        };
-        if let Some(response) = rpc::answer(&text, ledger) {
+        // Live calls refresh and query `LedgerIndex` directly (or the shared
+        // snapshot in memory mode); `at` calls stream `ops.jsonl` up to `at`.
+        if let Some(response) = rpc::answer_with(&text, |at, method, params| {
+            reader.answer_rpc(at, method, params)
+        }) {
             writeln!(out, "{response}")?;
         }
     }

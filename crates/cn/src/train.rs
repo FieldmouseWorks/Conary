@@ -12,10 +12,11 @@ use conary_core::op::Repo;
 use std::path::PathBuf;
 
 use conary_core::ChangeId;
+use conary_core::LedgerIndex;
 use conary_github::flow::pause;
 use conary_github::train;
 
-use crate::{Cli, GithubArgs, Result, read, write_notes, write_train};
+use crate::{Cli, GithubArgs, Result, open_index, read, write_notes, write_train};
 
 #[derive(Subcommand)]
 pub enum TrainCommand {
@@ -54,6 +55,14 @@ pub enum TrainQuery {
 /// time.
 pub fn query(cli: &Cli, q: &TrainQuery, at: Option<i64>) -> Result<()> {
     let TrainQuery::Show { repo } = q;
+    if at.is_none()
+        && let Some(idx) = open_index(cli)?
+    {
+        print(cli, show_indexed(&idx, repo)?, || {
+            human_show_indexed(&idx, repo)
+        });
+        return Ok(());
+    }
     let ledger = read(cli, at)?;
     print(cli, show(&ledger, repo), || human_show(&ledger, repo));
     Ok(())
@@ -161,6 +170,74 @@ fn human_show(ledger: &Ledger, repo: &Repo) -> String {
         let state = serde_json::to_value(&c.state).expect("a state serializes");
         let state = state["state"].as_str().unwrap_or_default().to_owned();
         lines.push(format!("  {} {state:<8} {}", c.id, list(&prs)));
+    }
+    lines.join("\n")
+}
+
+fn pr_of_indexed(idx: &LedgerIndex, change: ChangeId) -> u64 {
+    idx.change(change).ok().flatten().map_or(0, |c| c.pr)
+}
+
+fn show_indexed(idx: &LedgerIndex, repo: &Repo) -> Result<Value> {
+    let Some(t) = idx.train(repo)? else {
+        return Ok(json!({"joined": [], "in_flight": null, "red_alone": [], "candidates": []}));
+    };
+    let mut red_alone = Vec::new();
+    for id in idx.red_alone(repo)? {
+        if let Some(c) = idx.candidate(id)? {
+            red_alone.push(pr_of_indexed(idx, c.changes[0].change));
+        }
+    }
+    let mut candidates = Vec::new();
+    for &id in t.candidates() {
+        if let Some(c) = idx.candidate(id)? {
+            candidates.push(json!({
+                "candidate": c.id.to_string(),
+                "state": serde_json::to_value(&c.state).expect("a state serializes"),
+                "prs": c.changes.iter().map(|m| pr_of_indexed(idx, m.change)).collect::<Vec<_>>(),
+                "landed": c.landed.iter().map(|id| pr_of_indexed(idx, *id)).collect::<Vec<_>>(),
+                "base": c.base.to_string(),
+                "commit": c.commit.to_string(),
+                "of": c.of.map(|id| id.to_string()),
+                "alone": c.alone,
+                "same_tree": c.same_tree(),
+            }));
+        }
+    }
+    Ok(json!({
+        "joined": t.joined().iter().map(|m| json!({
+            "pr": pr_of_indexed(idx, m.change),
+            "change": m.change.to_string(),
+            "revision": m.revision.to_string(),
+            "alone": t.alone(m.change),
+        })).collect::<Vec<_>>(),
+        "in_flight": t.in_flight().map(|id| id.to_string()),
+        "red_alone": red_alone,
+        "candidates": candidates,
+    }))
+}
+
+fn human_show_indexed(idx: &LedgerIndex, repo: &Repo) -> String {
+    let Ok(Some(t)) = idx.train(repo) else {
+        return format!("{repo}: no train");
+    };
+    let joined: Vec<u64> = t
+        .joined()
+        .iter()
+        .map(|m| pr_of_indexed(idx, m.change))
+        .collect();
+    let mut lines = vec![format!("{repo}: in the train {}", list(&joined))];
+    for &id in t.candidates() {
+        if let Ok(Some(c)) = idx.candidate(id) {
+            let prs: Vec<u64> = c
+                .changes
+                .iter()
+                .map(|m| pr_of_indexed(idx, m.change))
+                .collect();
+            let state = serde_json::to_value(&c.state).expect("a state serializes");
+            let state = state["state"].as_str().unwrap_or_default().to_owned();
+            lines.push(format!("  {} {state:<8} {}", c.id, list(&prs)));
+        }
     }
     lines.join("\n")
 }

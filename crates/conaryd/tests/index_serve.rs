@@ -1,0 +1,317 @@
+//! `conaryd` socket mode and gate-reuse mode running with `--index-dir`
+//! (`LedgerIndex`, zero in-memory `Arc<Ledger>`).
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use conary_core::id::{CandidateId, ChangeId, CommitId, RevisionId, TreeId};
+use conary_core::index::{self, DB, TAG};
+use conary_core::op::{Actor, ActorKind, Authority, Body, CheckKind, Member, Outcome};
+use conary_core::{CandidateLookup, Store, log};
+use conary_github::reuse::CONTRACT;
+use conaryd::{Limits, Shared};
+
+fn commit(c: &str) -> CommitId {
+    c.repeat(40 / c.len()).parse().unwrap()
+}
+
+fn tree(c: &str) -> TreeId {
+    c.repeat(40 / c.len()).parse().unwrap()
+}
+
+fn seed_ledger(dir: &Path) -> (Store, ed25519_dalek::VerifyingKey, ChangeId, RevisionId) {
+    let lock = log::Lock::take(dir).unwrap();
+    let key = log::load_or_create_key(&log::key_path(dir)).unwrap();
+    let public = key.verifying_key();
+    log::save_anchor(&lock, None, "c0").unwrap();
+    let mut store = Store::open(lock, key, None).unwrap();
+    let c1 = ChangeId::new().unwrap();
+    let rev = RevisionId::new(&commit("1"), &commit("2"));
+    let cand = CandidateId::new().unwrap();
+    for (i, body) in [
+        Body::Observe {
+            change: c1,
+            repo: "example/project".parse().unwrap(),
+            pr: 1,
+            author: Actor {
+                kind: ActorKind::Agent,
+                login: "alice".into(),
+                id: Some(7),
+                session: Some("sess-1".into()),
+            },
+        },
+        Body::Intent {
+            change: c1,
+            summary: "index: serve conaryd from SQLite".into(),
+            body: "zero in-memory ledger in daemon".into(),
+            task: Some("example/project#1".into()),
+        },
+        Body::Revision {
+            change: c1,
+            base: commit("1"),
+            head: commit("2"),
+        },
+        Body::Evidence {
+            change: c1,
+            revision: rev,
+            kind: CheckKind::Ci,
+            check: "cargo".into(),
+            result: Outcome::Pass,
+            source: "https://github.com/example/project/runs/1".into(),
+            attest: None,
+        },
+        Body::Join {
+            change: c1,
+            revision: rev,
+            alone: false,
+            raised: Vec::new(),
+        },
+        Body::Candidate {
+            candidate: cand,
+            repo: "example/project".parse().unwrap(),
+            trunk: "main".into(),
+            base: commit("1"),
+            changes: vec![Member {
+                change: c1,
+                revision: rev,
+            }],
+            commit: commit("c"),
+            tree: tree("7"),
+            of: None,
+        },
+        Body::Land {
+            change: c1,
+            revision: rev,
+            before: commit("1"),
+            after: commit("3"),
+            by: Authority::Status {
+                login: "steward".into(),
+                id: Some(1),
+            },
+            landed_at: Some(5_000),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        store.record_at(body, 1_000 + i as i64 * 100).unwrap();
+    }
+    let head = store.head();
+    log::save_anchor(store.writer().unwrap().lock(), head, "c1").unwrap();
+    (store, public, c1, rev)
+}
+
+struct Daemon(Child);
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn rpc_call(socket: &Path, id: u64, method: &str, params: Value) -> Value {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    writeln!(stream, "{req}").unwrap();
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line).unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["id"], id, "{reply}");
+    reply
+}
+
+#[test]
+fn indexed_shared_serves_socket_and_gate_reuse_without_in_memory_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger_dir = dir.path().join("ledger");
+    let index_dir = dir.path().join("index");
+    let socket = dir.path().join("run/conaryd.sock");
+    let (mut store, public, c1, rev) = seed_ledger(&ledger_dir);
+
+    let shared = Arc::new(Shared::opened_indexed(&ledger_dir, &index_dir, public).unwrap());
+    assert!(shared.is_indexed());
+    assert!(shared.is_open());
+    assert!(index_dir.join(DB).is_file());
+    assert!(index_dir.join(TAG).is_file());
+    assert!(!ledger_dir.join(TAG).exists());
+
+    // Gate-reuse CandidateLookup through Shared::candidates uses LedgerIndex.
+    let view = shared.candidates().unwrap();
+    let repo: conary_core::op::Repo = "EXAMPLE/PROJECT".parse().unwrap();
+    assert_eq!(
+        view.candidate_commits_for_tree(&repo, &"7".repeat(40))
+            .unwrap(),
+        vec!["c".repeat(40)]
+    );
+
+    let bound = conaryd::bind(&socket).unwrap();
+    let served = Arc::clone(&shared);
+    thread::spawn(move || conaryd::serve(&bound.listener, served, Limits::default()));
+
+    // All 5 RPC methods work over the socket.
+    let got = rpc_call(&socket, 1, "change.get", json!({"change": c1.to_string()}));
+    assert_eq!(got["result"]["pr"], 1);
+    assert_eq!(got["result"]["status"], "landed");
+
+    let list = rpc_call(&socket, 2, "change.list", json!({"status": "landed"}));
+    assert_eq!(list["result"].as_array().unwrap().len(), 1);
+
+    let ev = rpc_call(
+        &socket,
+        3,
+        "evidence.query",
+        json!({"change": c1.to_string(), "revision": rev.to_string()}),
+    );
+    assert_eq!(ev["result"].as_array().unwrap().len(), 1);
+
+    let landings = rpc_call(&socket, 4, "landings", json!({"repo": "example/project"}));
+    assert_eq!(landings["result"].as_array().unwrap().len(), 1);
+
+    // Historical `at` streams ops.jsonl up to the requested time.
+    let before_any = rpc_call(
+        &socket,
+        5,
+        "at",
+        json!({"time": 500, "method": "change.list"}),
+    );
+    assert_eq!(before_any["result"], json!([]));
+
+    // Live append is picked up incrementally by the running indexed daemon.
+    store
+        .record(Body::Observe {
+            change: ChangeId::new().unwrap(),
+            repo: "example/project".parse().unwrap(),
+            pr: 2,
+            author: Actor {
+                kind: ActorKind::Person,
+                login: "bob".into(),
+                id: None,
+                session: None,
+            },
+        })
+        .unwrap();
+    let list2 = rpc_call(&socket, 6, "change.list", json!({}));
+    assert_eq!(list2["result"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn conaryd_binary_runs_socket_and_gate_reuse_with_index_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger_dir = dir.path().join("ledger");
+    let socket_index = dir.path().join("socket-index");
+    let reuse_index = dir.path().join("reuse-index");
+    let socket = dir.path().join("run/conaryd.sock");
+    let (_store, public, c1, _rev) = seed_ledger(&ledger_dir);
+
+    // 1. Socket mode with --index-dir.
+    let mut daemon = Daemon(
+        Command::new(env!("CARGO_BIN_EXE_conaryd"))
+            .arg("--ledger")
+            .arg(&ledger_dir)
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--index-dir")
+            .arg(&socket_index)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let started = Instant::now();
+    while UnixStream::connect(&socket).is_err() {
+        if let Some(status) = daemon.0.try_wait().unwrap() {
+            let mut err = String::new();
+            daemon
+                .0
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut err)
+                .unwrap();
+            panic!("conaryd socket exited ({status}):\n{err}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let got = rpc_call(&socket, 1, "change.get", json!({"change": c1.to_string()}));
+    assert_eq!(got["result"]["pr"], 1);
+    assert!(socket_index.join(DB).is_file());
+    assert!(socket_index.join(TAG).is_file());
+    assert!(!ledger_dir.join(TAG).exists());
+    let st = index::status(&socket_index, &ledger_dir, &public);
+    assert_eq!(st.freshness, index::Freshness::Fresh);
+    assert_eq!(st.changes, Some(1));
+    drop(daemon);
+
+    // 2. Gate-reuse mode with --index-dir.
+    let listen = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let nothing = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let config = json!({
+        "listen": listen.to_string(),
+        "repos": ["example/project"],
+        "token_command": "echo token",
+        "signer": "example/ci/.github/workflows/gate.yml",
+        "api": format!("http://{nothing}"),
+    });
+    let cfg_path = dir.path().join("gate-reuse.json");
+    std::fs::write(&cfg_path, config.to_string()).unwrap();
+
+    let mut reuse_daemon = Daemon(
+        Command::new(env!("CARGO_BIN_EXE_conaryd"))
+            .arg("--ledger")
+            .arg(&ledger_dir)
+            .arg("--gate-reuse-config")
+            .arg(&cfg_path)
+            .arg("--index-dir")
+            .arg(&reuse_index)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let started = Instant::now();
+    while TcpStream::connect(listen).is_err() {
+        if let Some(status) = reuse_daemon.0.try_wait().unwrap() {
+            let mut err = String::new();
+            reuse_daemon
+                .0
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut err)
+                .unwrap();
+            panic!("conaryd gate-reuse exited ({status}):\n{err}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    assert!(reuse_index.join(DB).is_file());
+    assert!(reuse_index.join(TAG).is_file());
+    let mut stream = TcpStream::connect(listen).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let req = "POST /gate-reuse HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+    assert!(resp.contains(CONTRACT), "{resp}");
+}

@@ -3,14 +3,14 @@
 //! lasts, and a later op says it works again. Nothing is removed: the
 //! change keeps every degradation, cleared or not.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{Invalid, Ledger};
 use crate::id::{ChangeId, RevisionId};
 use crate::op::{DEGRADED_WHY, Degraded};
 
 /// One degraded outcome of a change's revision.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Degradation {
     pub revision: RevisionId,
     pub what: Degraded,
