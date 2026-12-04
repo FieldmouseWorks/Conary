@@ -7,7 +7,7 @@ use clap::Parser;
 
 use std::sync::Arc;
 
-use conary_core::index::{self, IndexError};
+use conary_core::index;
 use conary_core::log;
 use conaryd::{Limits, Shared};
 
@@ -66,7 +66,7 @@ fn open_shared(
     }
     match Shared::opened_indexed(&cli.ledger, &default_dir, key) {
         Ok(shared) => Ok(shared),
-        Err(IndexError::Io(_)) => Ok(Shared::opened(&cli.ledger, key)?),
+        Err(e) if e.is_storage_unavailable() => Ok(Shared::opened(&cli.ledger, key)?),
         Err(e) => Err(e.into()),
     }
 }

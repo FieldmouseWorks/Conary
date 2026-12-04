@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
-use conary_core::index::{self, IndexError};
+use conary_core::index;
 use conary_core::ledger::Change;
 use conary_core::log;
 use conary_core::notes::Links;
@@ -735,14 +735,15 @@ fn query(cli: &Cli, q: &Query, at: Option<i64>) -> Result<()> {
 }
 
 /// Opens the SQLite `LedgerIndex` when writable; returns `Ok(None)` only when
-/// `--index-dir` is unset and the default index directory cannot be written.
+/// `--index-dir` is unset and the default index storage is unavailable or
+/// unwritable. Never masks ledger verification or replay errors.
 pub(crate) fn open_index(cli: &Cli) -> Result<Option<LedgerIndex>> {
     let key = public_key(cli)?;
     let ledger = cli.ledger();
     let index_dir = cli.index_dir();
     match LedgerIndex::open(&ledger, &index_dir, key) {
         Ok(idx) => Ok(Some(idx)),
-        Err(IndexError::Io(_)) if cli.index_dir.is_none() => Ok(None),
+        Err(e) if cli.index_dir.is_none() && e.is_storage_unavailable() => Ok(None),
         Err(e) => Err(e.into()),
     }
 }

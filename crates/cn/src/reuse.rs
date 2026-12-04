@@ -92,20 +92,12 @@ pub fn run(cli: &Cli, command: &GateReuseCommand) -> Result<()> {
             }
         }
     }
-    let use_index = cli.index_dir.is_some()
-        || std::env::var_os("CACHE_DIRECTORY").is_some_and(|v| !v.is_empty());
-    let source = if use_index {
-        match open_index(cli) {
-            Ok(Some(idx)) => Ok(Source::Index(idx)),
-            Ok(None) => public_key(cli)
-                .and_then(|key| Ok(Source::Memory(reader::read(&cli.ledger(), &key)?)))
-                .map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
-        }
-    } else {
-        public_key(cli)
+    let source = match open_index(cli) {
+        Ok(Some(idx)) => Ok(Source::Index(idx)),
+        Ok(None) => public_key(cli)
             .and_then(|key| Ok(Source::Memory(reader::read(&cli.ledger(), &key)?)))
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
     };
     let answer = reuse::covers_as_configured(config, source.as_ref().map_err(Clone::clone), &asked);
     println!("{}", Value::Object(answer.json()));

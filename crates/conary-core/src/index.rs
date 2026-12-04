@@ -64,6 +64,29 @@ pub enum IndexError {
     CorruptIndex(String),
 }
 
+impl IndexError {
+    /// Whether this error indicates the index directory or SQLite file is
+    /// unavailable or unwritable (safe to fall back to streaming
+    /// `reader::read` when `--index-dir` was not explicitly given), rather
+    /// than a real ledger verification or replay error.
+    pub fn is_storage_unavailable(&self) -> bool {
+        match self {
+            Self::Io(_) => true,
+            Self::Sqlite(e) => matches!(
+                e.sqlite_error_code(),
+                Some(
+                    ErrorCode::CannotOpen
+                        | ErrorCode::ReadOnly
+                        | ErrorCode::PermissionDenied
+                        | ErrorCode::DiskFull
+                        | ErrorCode::SystemIoFailure
+                )
+            ),
+            Self::Log(_) | Self::Invalid(_) | Self::CorruptIndex(_) => false,
+        }
+    }
+}
+
 impl std::fmt::Display for IndexError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

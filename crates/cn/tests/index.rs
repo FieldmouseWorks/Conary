@@ -255,3 +255,156 @@ fn cn_reads_read_only_ledger_dir_using_conary_index_dir_env() {
     assert!(index_dir.join(DB).is_file());
     assert!(index_dir.join(TAG).is_file());
 }
+
+/// Minimal mock GitHub HTTP server answering commit tree, commit pulls, and
+/// empty check-runs so `cn gate-reuse covers` exercises candidate lookup.
+fn spawn_gate_reuse_api(tree_sha: String) -> std::net::SocketAddr {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let path = request_line.split_whitespace().nth(1).unwrap_or("/");
+            loop {
+                let mut hdr = String::new();
+                if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" || hdr == "\n" {
+                    break;
+                }
+            }
+            let body = if path.contains("/git/commits/") {
+                format!(r#"{{"tree":{{"sha":"{tree_sha}"}}}}"#)
+            } else if path.contains("/check-runs") {
+                r#"{"total_count":0,"check_runs":[]}"#.to_owned()
+            } else {
+                "[]".to_owned()
+            };
+            let mut stream = stream;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    addr
+}
+
+#[test]
+fn cn_gate_reuse_uses_default_index_and_falls_back_when_unwritable() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = dir.path().join("ledger");
+    let _store = seed_ledger(&ledger);
+    let tree_sha = "d".repeat(40);
+    let push_sha = "9".repeat(40);
+    let api_addr = spawn_gate_reuse_api(tree_sha.clone());
+
+    let cfg_path = dir.path().join("gate-reuse.json");
+    fs::write(
+        &cfg_path,
+        serde_json::json!({
+            "listen": "127.0.0.1:8091",
+            "repos": ["Org/Alpha"],
+            "token_command": "printf token",
+            "signer": "example/ci/.github/workflows/gate.yml",
+            "api": format!("http://{api_addr}"),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let run_covers = |extra_env: &[(&str, &Path)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cn"));
+        cmd.arg("--ledger")
+            .arg(&ledger)
+            .args(["gate-reuse", "covers", "--config"])
+            .arg(&cfg_path)
+            .args([
+                "--repo",
+                "Org/Alpha",
+                "--commit",
+                &push_sha,
+                "--tree",
+                &tree_sha,
+                "--checks",
+                "crates",
+            ])
+            .env_remove("CONARY_INDEX_DIR")
+            .env_remove("CACHE_DIRECTORY")
+            .env_remove("CONARY_GATE_REUSE_CONFIG");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    };
+
+    // 1. With neither --index-dir nor CACHE_DIRECTORY set, cn gate-reuse covers
+    //    uses the resolved default index directory (`<ledger>/index`) and finds
+    //    the candidate commit (2 commits checked: candidate + push commit).
+    let default_index = ledger.join("index");
+    assert!(!default_index.exists());
+    let ans1 = json_ok(&run_covers(&[]));
+    assert_eq!(ans1["evidence"], "miss", "{ans1}");
+    assert!(
+        ans1["why"]
+            .as_str()
+            .unwrap()
+            .contains("2 commits of this tree"),
+        "expected candidate from default index to be included: {ans1}"
+    );
+    assert!(default_index.join(DB).is_file());
+    assert!(default_index.join(TAG).is_file());
+
+    // 2. When the default index directory is unavailable/unwritable (read-only
+    //    ledger dir), cn gate-reuse covers falls back gracefully to reader::read
+    //    and still returns the exact same 2-commit lookup result.
+    fs::remove_dir_all(&default_index).unwrap();
+    fs::set_permissions(&ledger, Permissions::from_mode(0o555)).unwrap();
+    let out2 = run_covers(&[]);
+    fs::set_permissions(&ledger, Permissions::from_mode(0o755)).unwrap();
+    let ans2 = json_ok(&out2);
+    assert_eq!(ans2["evidence"], "miss", "{ans2}");
+    assert!(
+        ans2["why"]
+            .as_str()
+            .unwrap()
+            .contains("2 commits of this tree"),
+        "expected fallback reader::read to find candidate commit: {ans2}"
+    );
+    assert!(!default_index.exists());
+
+    // 3. Explicit --index-dir pointing to an unwritable parent is NOT masked
+    //    (reports unknown because the ledger index could not be opened).
+    let locked_parent = dir.path().join("locked");
+    fs::create_dir(&locked_parent).unwrap();
+    fs::set_permissions(&locked_parent, Permissions::from_mode(0o555)).unwrap();
+    let blocked_index = locked_parent.join("index");
+    let out3 = run_covers(&[("CONARY_INDEX_DIR", &blocked_index)]);
+    fs::set_permissions(&locked_parent, Permissions::from_mode(0o755)).unwrap();
+    let ans3 = json_ok(&out3);
+    assert_eq!(ans3["evidence"], "unknown", "{ans3}");
+    assert!(
+        ans3["why"]
+            .as_str()
+            .unwrap()
+            .contains("the ledger can't be read"),
+        "expected explicit unwritable index dir to surface error: {ans3}"
+    );
+
+    // 4. Real ops.jsonl corruption is NEVER masked by the fallback.
+    let log_file = log::log_path(&ledger);
+    let mut text = fs::read_to_string(&log_file).unwrap();
+    text.push_str("corrupt-line\n");
+    fs::write(&log_file, text).unwrap();
+    let ans4 = json_ok(&run_covers(&[]));
+    assert_eq!(ans4["evidence"], "unknown", "{ans4}");
+    assert!(
+        ans4["why"].as_str().unwrap().contains("op log line"),
+        "expected corrupt ops.jsonl to surface error: {ans4}"
+    );
+}
