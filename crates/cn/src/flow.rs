@@ -1,8 +1,9 @@
 use conary_core::op::Repo;
 use conary_core::{Policy, log};
+use conary_github::cache::{self, Cache};
 use conary_github::events::Runtime;
 use conary_github::flow::{self, Config, Pass, Pause, Scope, jobs, pause, schema};
-use conary_github::{Api, Etags, Tokens, anchor};
+use conary_github::{Api, Tokens, anchor};
 use std::path::PathBuf;
 
 #[derive(clap::Subcommand)]
@@ -215,13 +216,15 @@ pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
         std::env::var("GITHUB_TOKEN").ok().as_deref(),
     )?;
     // One pass, which stops at the first rate limit it meets. A real one
-    // asks on condition from the flow's store under `--data`, conaryd's; a
-    // dry run writes nothing there.
-    // A store that can't be made, or made its reader's alone, isn't used:
-    // every read is asked in full, and the pass goes on.
-    let store = (!dry_run).then(|| conary_github::etags::kept(Etags::flow(&data), "cn flow"));
+    // asks on condition from the flow's answers in its cache, conaryd's,
+    // `cache` under `--data` unless `--cache-dir` says otherwise; a dry run
+    // writes nothing there. A cache that can't be opened isn't used: every
+    // read is asked in full, and the pass goes on.
+    let store = (!dry_run)
+        .then(|| cache::kept(Cache::open_for(cli.cache_dir.as_deref(), &data), "cn flow"))
+        .flatten();
     let api = Api::new(&args.api, tokens)
-        .with_store(store.flatten())
+        .with_store(store.map(|c| c.etags(cache::Scope::Flow)))
         .stopping_at_limits();
     let needs_ledger =
         config.settings.train || config.evidence.is_some() || args.anchor_repo.is_some();

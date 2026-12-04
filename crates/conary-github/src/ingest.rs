@@ -20,7 +20,6 @@ use crate::api::{
     ApiError, CheckRun, Comment, Commit, Event, PullRequest, Pulls, Review, Source,
     Status as CommitStatus,
 };
-use crate::bases::BasesError;
 use crate::undo::Marker as Undo;
 
 /// What ingest trusts, from the machine's configuration. Both are needed:
@@ -92,8 +91,6 @@ pub enum IngestError {
     Random(String),
     /// What ingest needs to know isn't configured; nothing was read.
     Config(&'static str),
-    /// The merge-base cache beside the ledger can't be read or added to.
-    Cache(std::io::Error),
     /// An unrecorded PR on one of the repo's own undo branches that can't
     /// be read as the undo it says it is. It's never read as an ordinary
     /// PR, and a sync refuses it alone ([`Synced::refused`]).
@@ -117,7 +114,6 @@ impl std::fmt::Display for IngestError {
             Self::Malformed(what) => write!(f, "GitHub sent {what}"),
             Self::Random(e) => write!(f, "no randomness for a change id: {e}"),
             Self::Config(what) => write!(f, "{what} isn't configured"),
-            Self::Cache(e) => write!(f, "merge-base cache: {e}"),
             Self::Undo(Refusal::Marker(what)) => write!(f, "an undo's marker: {what}"),
             Self::Undo(Refusal::Reason) => f.write_str("an undo with no reason"),
         }
@@ -142,15 +138,6 @@ impl From<ApiError> for IngestError {
 impl From<StoreError> for IngestError {
     fn from(e: StoreError) -> Self {
         Self::Store(e)
-    }
-}
-
-impl From<BasesError> for IngestError {
-    fn from(e: BasesError) -> Self {
-        match e {
-            BasesError::Api(e) => Self::Api(e),
-            BasesError::Io(e) => Self::Cache(e),
-        }
     }
 }
 

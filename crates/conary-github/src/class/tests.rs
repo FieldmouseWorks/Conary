@@ -84,7 +84,16 @@ fn asked(
         before: Arc::clone(&ledger),
         now: ledger,
     };
-    ask(&mut given, hub, config, policy, repo, pr, head, &dir)
+    ask(
+        &mut given,
+        hub,
+        config,
+        policy,
+        repo,
+        pr,
+        head,
+        Some(&crate::cache::Cache::beside(&dir)),
+    )
 }
 
 /// [`ask`] about PR 7 at `head`, with the ledger as it was `before` GitHub
@@ -101,7 +110,16 @@ fn asked_since(
         before,
         now: Arc::new(store.ledger().clone()),
     };
-    ask(&mut given, hub, &config(), policy, &repo(), 7, head, &dir)
+    ask(
+        &mut given,
+        hub,
+        &config(),
+        policy,
+        &repo(),
+        7,
+        head,
+        Some(&crate::cache::Cache::beside(&dir)),
+    )
 }
 
 /// Every read of GitHub a class makes, by kind, in order.

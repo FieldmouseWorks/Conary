@@ -202,7 +202,9 @@ fn a_live_option_changed_between_passes_is_acted_on() {
     events(dir.path(), |_| {});
     let live = Arc::new(Live::open(&dir.path().join("events.json")).unwrap());
     let queue = Arc::new(Queue::open(&live.started().data).unwrap());
-    let etags = conary_github::Etags::flow(&live.started().data).unwrap();
+    let etags = conary_github::Cache::open_for(None, &live.started().data)
+        .unwrap()
+        .etags(conary_github::cache::Scope::Flow);
     let listed = Arc::clone(&live);
     let mut receiver = Receiver::open(
         b"s".to_vec(),

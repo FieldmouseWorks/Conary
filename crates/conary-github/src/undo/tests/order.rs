@@ -448,7 +448,13 @@ fn delayed_sync_and_backfill_use_real_merge_time_and_order() {
             }
             "delayed-sync" => {
                 let d = store.dir().to_owned();
-                let gathered = ingest::gather(&hub, &config(), &repo(), &d).unwrap();
+                let gathered = ingest::gather(
+                    &hub,
+                    &config(),
+                    &repo(),
+                    Some(&crate::cache::Cache::beside(&d)),
+                )
+                .unwrap();
                 ingest::sync(&mut store, &hub, gathered).unwrap();
             }
             _ => {

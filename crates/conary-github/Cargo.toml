@@ -7,6 +7,12 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+default = ["bundled-sqlite"]
+# SQLite built from source with the crate, so a plain `cargo build` needs no
+# system libsqlite3. Off (`--no-default-features`), the system's is linked.
+bundled-sqlite = ["rusqlite/bundled"]
+
 [dependencies]
 base64 = "0.23.1"
 conary-core = { version = "0.0.0", path = "../conary-core" }
@@ -15,6 +21,7 @@ ed25519-dalek = "3.0.0"
 jiff = { version = "1.0.1", default-features = false, features = ["std"] }
 regex = "1.13.1"
 ring = "0.17.14"
+rusqlite = "0.43.0"
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

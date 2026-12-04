@@ -521,7 +521,9 @@ fn each_repository_passes_under_its_own_flow_configuration() {
     events(json!(["o/r", "o/s"]), each.clone());
     let live = Live::open(&path).unwrap();
     let queue = Arc::new(Queue::open(&root.join("data")).unwrap());
-    let etags = crate::Etags::flow(&root.join("data")).unwrap();
+    let etags = crate::Cache::open_for(None, &root.join("data"))
+        .unwrap()
+        .etags(crate::cache::Scope::Flow);
     // Every pass here fails before GitHub, and its error says what its flow
     // needs: one with evidence or the train on the anchor_repo none is
     // given, one with neither on reading the ledger, never anchored.

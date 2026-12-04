@@ -1,9 +1,10 @@
 //! conaryd's passes read GitHub on condition: what GitHub answered is kept
-//! with its ETag in the flow's own store, and a later pass sends the ETag
+//! with its ETag in the flow's own cache, and a later pass sends the ETag
 //! back and uses the kept body when GitHub says it's current
 //! (FieldmouseWorks/Conary#682).
+use crate::anchor;
+use crate::cache::{Cache, DB, Scope};
 use crate::events::{FlowConfig, Queue, Runtime, Work};
-use crate::{Etags, anchor};
 use conary_core::log;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -146,7 +147,9 @@ fn a_second_passs_read_of_an_unchanged_pr_sends_if_none_match_and_uses_the_kept_
     let runtime = runtime(root, &base);
     let queue = Arc::new(Queue::open(&runtime.data).unwrap());
     // Opened once, as conaryd's worker opens it, for every pass.
-    let etags = Etags::flow(&runtime.data).unwrap();
+    let etags = Cache::open_for(None, &runtime.data)
+        .unwrap()
+        .etags(Scope::Flow);
     let work = Work { repo: REPO.into() };
     let kept = conary_core::Kept::new(&ledger);
     let pr =
@@ -181,15 +184,18 @@ fn a_second_passs_read_of_an_unchanged_pr_sends_if_none_match_and_uses_the_kept_
         "the pass didn't read on from the kept body: {asked:?}"
     );
 
-    // The store is the flow's own, in its data directory, and its alone.
-    let store = runtime.data.join("flow-etags");
+    // The cache is in the flow's data directory by default, its own, and
+    // its alone; nothing of it is beside the ledger.
+    let store = runtime.data.join("cache");
     let mode = std::fs::metadata(&store).unwrap().permissions();
     assert_eq!(
         std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
         0o700
     );
-    assert!(std::fs::read_dir(&store).unwrap().count() >= 2);
-    assert!(!ledger.join("etags").exists());
+    assert!(store.join(DB).is_file());
+    let kept = etags.cache().etag_entries(Some(Scope::Flow), 100).unwrap();
+    assert!(!kept.is_empty(), "nothing kept in the flow's scope");
+    assert!(!ledger.join("cache").exists());
 }
 
 /// Where the flow's store can't be made, conaryd's worker starts all the
@@ -205,7 +211,8 @@ fn the_worker_runs_with_no_store_when_the_store_cant_be_kept() {
     let (github, base) = GitHub::serve();
     let runtime = runtime(root, &base);
     std::fs::create_dir_all(&runtime.data).unwrap();
-    std::fs::write(runtime.data.join("flow-etags"), "not a directory").unwrap();
+    // Something else where the cache's directory would be.
+    std::fs::write(runtime.data.join("cache"), "not a directory").unwrap();
     let path = root.join("events.json");
     std::fs::write(&path, serde_json::to_vec(&runtime).unwrap()).unwrap();
     let live = crate::events::Live::open(&path).unwrap();
@@ -213,7 +220,7 @@ fn the_worker_runs_with_no_store_when_the_store_cant_be_kept() {
     {
         let queue = Arc::clone(&queue);
         // Runs until the test ends: the worker never stops on its own.
-        thread::spawn(move || live.run(&ledger, &queue));
+        thread::spawn(move || live.run(&ledger, None, &queue));
     }
     let pr =
         |asked: &Asked| asked.method == "GET" && asked.path == format!("/repos/{REPO}/pulls/7");
@@ -246,5 +253,65 @@ fn the_worker_runs_with_no_store_when_the_store_cant_be_kept() {
             .all(|a| a.if_none_match.is_none() && a.status == 200),
         "{all:?}"
     );
-    assert!(runtime.data.join("flow-etags").is_file());
+    assert!(runtime.data.join("cache").is_file());
+}
+
+/// Given a cache directory, as conaryd's `--cache-dir` (`CONARY_CACHE_DIR`)
+/// gives it, the worker keeps the flow's answers there, tagged as a cache,
+/// and nowhere in the data directory, and its later passes ask on condition
+/// from it.
+#[test]
+fn the_worker_keeps_its_cache_in_the_directory_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let ledger = root.join("ledger");
+    let hub = crate::sim::Hub::new("o/ledger", super::TRUNK);
+    anchor::init(&ledger, &log::key_path(&ledger), &hub, "o/ledger").unwrap();
+    let (github, base) = GitHub::serve();
+    let runtime = runtime(root, &base);
+    let path = root.join("events.json");
+    std::fs::write(&path, serde_json::to_vec(&runtime).unwrap()).unwrap();
+    let live = crate::events::Live::open(&path).unwrap();
+    let queue = Arc::new(Queue::open(&runtime.data).unwrap());
+    let given = root.join("unbacked").join("conary");
+    {
+        let (queue, given) = (Arc::clone(&queue), given.clone());
+        // Runs until the test ends: the worker never stops on its own.
+        thread::spawn(move || live.run(&ledger, Some(&given), &queue));
+    }
+    let pr =
+        |asked: &Asked| asked.method == "GET" && asked.path == format!("/repos/{REPO}/pulls/7");
+    let reads = |at_least: usize| {
+        let started = std::time::Instant::now();
+        loop {
+            let reads: Vec<Asked> = github.asked().into_iter().filter(pr).collect();
+            if reads.len() >= at_least {
+                return reads;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(30),
+                "the worker read the PR {} times, not {at_least}",
+                reads.len()
+            );
+            thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    let first = reads(1).len();
+    queue
+        .kick(crate::events::Kick {
+            repo: REPO.into(),
+            pr: None,
+        })
+        .unwrap();
+    let all = reads(first + 1);
+    assert!(
+        all[first..]
+            .iter()
+            .any(|a| a.if_none_match.as_deref() == Some("\"p7\"") && a.status == 304),
+        "{all:?}"
+    );
+    assert!(given.join(DB).is_file());
+    let tag = std::fs::read_to_string(given.join(crate::cache::TAG)).unwrap();
+    assert!(tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55\n"));
+    assert!(!runtime.data.join("cache").exists());
 }

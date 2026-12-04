@@ -15,9 +15,12 @@ Type=simple
 User=conary
 Group=conary
 
-# Creates /var/lib/conary (ledger), /run/conary (socket), and /etc/conary (config).
+# Creates /var/lib/conary (ledger), /run/conary (socket), /etc/conary (config)
+# and /var/cache/conary (the flow's cache.db, given as --cache-dir below).
 StateDirectory=conary
 StateDirectoryMode=0700
+CacheDirectory=conary
+CacheDirectoryMode=0700
 RuntimeDirectory=conary
 RuntimeDirectoryMode=0750
 ConfigurationDirectory=conary
@@ -40,7 +43,8 @@ ExecStart=/usr/local/bin/conaryd \
 # ExecStart=
 # ExecStart=/usr/local/bin/conaryd \
 #     --ledger /var/lib/conary \
-#     --events-config /etc/conary/events.json
+#     --events-config /etc/conary/events.json \
+#     --cache-dir /var/cache/conary
 
 Restart=on-failure
 RestartSec=5s

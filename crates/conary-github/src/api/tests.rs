@@ -7,6 +7,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use super::*;
+use crate::cache::Scope;
 
 /// Serves `answers` in turn, one per connection, and sends back each
 /// request's head (its request line and headers, lower-cased), then a blank
@@ -60,7 +61,8 @@ const NOT_MODIFIED: &str = "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r
 fn asks_whether_what_it_kept_is_current_and_reads_it_on_a_304() {
     let dir = tempfile::tempdir().unwrap();
     let (base, heads) = github(vec![ok("\"v1\""), NOT_MODIFIED]);
-    let api = Api::new(&base, Tokens::given("t")).with_etags(Etags::open(dir.path()).unwrap());
+    let api = Api::new(&base, Tokens::given("t"))
+        .with_etags(Cache::open(dir.path()).unwrap().etags(Scope::Ledger));
     assert_eq!(api.pull("o/r", 7).unwrap().head.sha, "h");
     assert!(!heads.recv().unwrap().contains("if-none-match"));
     // The second answer has no body: what it reads is what was kept.
@@ -74,7 +76,7 @@ fn asks_whether_what_it_kept_is_current_and_reads_it_on_a_304() {
 #[test]
 fn a_kept_body_that_doesnt_parse_is_asked_for_again_plainly() {
     let dir = tempfile::tempdir().unwrap();
-    let etags = Etags::open(dir.path()).unwrap();
+    let etags = Cache::open(dir.path()).unwrap().etags(Scope::Ledger);
     let url = |base: &str| format!("{base}/repos/o/r/pulls/7");
     let (base, heads) = github(vec![NOT_MODIFIED, ok("\"v2\""), NOT_MODIFIED]);
     etags.put(&url(&base), "\"v1\"", b"{not json").unwrap();

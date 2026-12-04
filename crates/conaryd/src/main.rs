@@ -32,6 +32,11 @@ struct Cli {
     /// gate-reuse lookup; ignored when it does.
     #[arg(long, env = "CONARY_SOCKET", default_value_os_t = conaryd::default_socket())]
     socket: PathBuf,
+    /// Where the flow keeps `cache.db`, GitHub's answers, for a place no
+    /// backup reads (default: `cache` in the events configuration's
+    /// `data`). Read once, as it starts.
+    #[arg(long, env = "CONARY_CACHE_DIR")]
+    cache_dir: Option<PathBuf>,
 }
 
 /// One role a conaryd runs: the ledger's socket, or the flow and the
@@ -67,7 +72,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
     if let Some(path) = &cli.events_config {
-        return flow(path, &cli.ledger);
+        return flow(path, &cli.ledger, cli.cache_dir.as_deref());
     }
     match reuse.map(std::thread::JoinHandle::join) {
         Some(Ok(())) | None => Err("the gate-reuse listener stopped".into()),
@@ -86,6 +91,7 @@ fn public_key(cli: &Cli) -> Result<ed25519_dalek::VerifyingKey, Box<dyn std::err
 fn flow(
     path: &std::path::Path,
     ledger: &std::path::Path,
+    cache_dir: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Read again at each delivery and pass, but for the options that
     // take effect only at a restart, which are these.
@@ -115,7 +121,7 @@ fn flow(
     // a mailbox that can't be written, or a panic past a pass, stops the
     // worker, and with it conaryd. Not the error's text, which a pass's
     // panic or a token command's output could carry.
-    match live.run(ledger, &queue) {
+    match live.run(ledger, cache_dir, &queue) {
         Ok(never) => match never {},
         Err(e) if e.is::<conary_github::events::Panicked>() => {
             Err("flow worker stopped: it panicked past a pass".into())

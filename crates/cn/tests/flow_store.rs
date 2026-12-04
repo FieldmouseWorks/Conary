@@ -1,5 +1,5 @@
-//! `cn flow`'s store of GitHub's answers, under `--data`: a pass asks on
-//! condition from it, and where it can't be made, asks every read in full,
+//! `cn flow`'s cache of GitHub's answers, under `--data`: a pass asks on
+//! condition from it, and where it can't be opened, asks every read in full,
 //! says so once, and passes all the same.
 
 // Shared with `sync.rs`, which uses the rest of it.
@@ -17,7 +17,8 @@ fn two_passes(blocked: bool) -> (usize, Vec<String>) {
     let data = files.path().join("data");
     std::fs::create_dir(&data).unwrap();
     if blocked {
-        std::fs::write(data.join("flow-etags"), "not a directory").unwrap();
+        // Something else where the cache's directory would be.
+        std::fs::write(data.join("cache"), "not a directory").unwrap();
     }
     let (config, policy) = (
         files.path().join("flow.json"),

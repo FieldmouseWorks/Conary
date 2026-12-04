@@ -2,7 +2,6 @@
 //! what the machine's policy says of the files a PR's revision
 //! touches, recorded in the ledger as a `classify` op.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use conary_core::ledger::{Change, Classed, Ledger};
@@ -13,7 +12,7 @@ use conary_core::store::StoreError;
 use conary_core::{ChangeId, CommitId, OpId, RevisionId, Store};
 
 use crate::api::{ApiError, PullRequest, Source};
-use crate::bases::MergeBases;
+use crate::cache::{Cache, MergeBases};
 use crate::ingest::{self, Config, IngestError};
 
 #[derive(Debug)]
@@ -140,7 +139,6 @@ pub struct Read {
     pr: PullRequest,
     base: CommitId,
     read: ingest::Read,
-    bases: MergeBases,
     /// The PR's revision as read, and the files it changes from its merge
     /// base, unless the ledger already held its class under this policy.
     revision: RevisionId,
@@ -158,9 +156,8 @@ pub struct Read {
 /// record: the PR's other news since is left to a sync. That's asked of
 /// the ledger as it is after the reads: another writer may have recorded
 /// the PR meanwhile, a raise by a label taken off since too, and a raise
-/// stays once it's recorded. The merge base comes from the cache beside the
-/// ledger in `dir`, read as it is; one it doesn't hold is asked of GitHub,
-/// and [`class`] keeps it there.
+/// stays once it's recorded. The merge base comes from `cache` when it
+/// holds it, and is asked of GitHub and kept there when it doesn't.
 #[allow(clippy::too_many_arguments)]
 pub fn ask(
     ledger: &mut dyn Unlocked,
@@ -170,19 +167,15 @@ pub fn ask(
     repo: &Repo,
     pr: u64,
     head: &str,
-    dir: &Path,
+    cache: Option<&Cache>,
 ) -> Result<Asked, ClassError> {
     config.check()?;
     let full = repo.to_string();
     let before = ledger.before();
     let held = before.by_pr(repo, pr);
     let pr = source.pull(&full, pr)?;
-    let mut bases = MergeBases::read(dir).map_err(IngestError::Cache)?;
-    let base = ingest::commit(
-        &bases
-            .get(source, repo, &pr.base.sha, &pr.head.sha)
-            .map_err(IngestError::from)?,
-    )?;
+    let base =
+        ingest::commit(&MergeBases::new(cache).get(source, repo, &pr.base.sha, &pr.head.sha)?)?;
     let revision = RevisionId::new(&base, &ingest::commit(&pr.head.sha)?);
     let moved = pr.head.sha != head;
     let classed = held.and_then(|c| answer(c, revision, policy, pr.raises()));
@@ -211,7 +204,6 @@ pub fn ask(
         pr,
         base,
         read,
-        bases,
         revision,
         paths,
         last: held.and_then(Change::last),
@@ -239,7 +231,6 @@ pub fn class(
         pr,
         base,
         read,
-        bases: asked,
         revision,
         paths,
         last,
@@ -250,9 +241,6 @@ pub fn class(
     crate::train::holding_repo(store, &repo, |store| {
         store.holding(|store| {
             let number = pr.number;
-            MergeBases::load(store.writer().map_err(IngestError::Store)?.lock())
-                .and_then(|mut bases| bases.keep(asked))
-                .map_err(IngestError::Cache)?;
             let (got, pr) = if store.ledger().by_pr(&repo, number).and_then(Change::last) == last {
                 let got = ingest::record(store, source, &config, &repo, &pr, base, read)?;
                 (got, pr)
@@ -299,13 +287,22 @@ pub(crate) fn at_once(
     pr: u64,
     head: &str,
 ) -> Result<Classes, ClassError> {
-    let dir = store.dir().to_owned();
+    let cache = Some(Cache::beside(store.dir()));
     let ledger = Arc::new(store.ledger().clone());
     let mut given = Given {
         before: Arc::clone(&ledger),
         now: ledger,
     };
-    match ask(&mut given, source, config, policy, repo, pr, head, &dir)? {
+    match ask(
+        &mut given,
+        source,
+        config,
+        policy,
+        repo,
+        pr,
+        head,
+        cache.as_ref(),
+    )? {
         Asked::Held(got) => Ok(got),
         Asked::Read(read) => class(store, source, policy, *read),
     }

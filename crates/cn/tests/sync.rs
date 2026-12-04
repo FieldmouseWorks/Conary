@@ -85,8 +85,8 @@ fn several_repos_each_get_a_line_and_the_exit_says_the_worst() {
     );
 }
 
-/// `cn sync` keeps GitHub's answers in the ledger's store and asks on
-/// condition after; where the store can't be made, it asks every read in
+/// `cn sync` keeps GitHub's answers in the ledger's cache and asks on
+/// condition after; where the cache can't be opened, it asks every read in
 /// full, says so once, and syncs all the same.
 #[test]
 fn a_sync_runs_with_no_store_when_the_store_cant_be_kept() {
@@ -95,7 +95,8 @@ fn a_sync_runs_with_no_store_when_the_store_cant_be_kept() {
         let (url, state) = hub::github_with(&[(r, Pulls::Empty)]);
         let dir = ledger(&url);
         if blocked {
-            let store = dir.path().join("etags");
+            // Something else where the cache's directory would be.
+            let store = dir.path().join("cache");
             if store.is_dir() {
                 std::fs::remove_dir_all(&store).unwrap();
             }

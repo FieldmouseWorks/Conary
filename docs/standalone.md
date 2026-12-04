@@ -73,6 +73,8 @@ standard Linux paths managed by systemd:
 - Configuration and secrets: `/etc/conary` (`ConfigurationDirectory=conary`,
   mode `0750`)
 - Optional environment file: `/etc/conary/conaryd.env`
+- Cache: `/var/cache/conary` (`CacheDirectory=conary`, mode `0700`), for the
+  flow's `--cache-dir` ([The cache](#the-cache))
 
 ### Initial setup
 
@@ -159,10 +161,49 @@ standard Linux paths managed by systemd:
      sudo -u conary /usr/local/bin/cn flow pause --all --events-config /etc/conary/events.json --reason "maintenance"
      sudo -u conary /usr/local/bin/cn flow resume --all --events-config /etc/conary/events.json
      ```
+   - Give the flow's unit `--cache-dir /var/cache/conary` (or
+     `CONARY_CACHE_DIR`), so the cache of GitHub's answers sits apart from
+     the state you back up ([The cache](#the-cache)).
    - If you run custom flow plugins or token helpers that require a JIT
      runtime (such as Node.js), relax `MemoryDenyWriteExecute=no` in a
      drop-in override.
    - Terminate TLS in front of the HTTP listener(s).
+
+## The cache
+
+`cn` and `conaryd`'s flow keep GitHub's answers, each with its ETag, and the
+merge bases GitHub worked out in one SQLite database, `cache.db`, so a read
+that finds nothing new costs none of the primary rate limit. It's only a
+cache: losing it costs API calls, never a decision.
+
+- **Where:** `--cache-dir` / `CONARY_CACHE_DIR` on `cn` and `conaryd`, or by
+  default `cache` in the reader's own directory: the ledger's for `cn`'s
+  writer (`sync`, `ingest`, `class`, ...), the events configuration's `data`
+  for the flow (`conaryd`, `cn flow`). Pointing both at one directory shares
+  one database; the writer's and the flow's answers stay apart in it, as
+  their tokens differ. The directory is made mode `0700` and gets a
+  `CACHEDIR.TAG`, so backups that honour the convention skip it.
+- **Limits:** an answer no read has used for 14 days goes, and past 512 MiB
+  the least recently used go, both at each open and each flow pass. Merge
+  bases never change and are kept.
+- **Repair:** a database that's missing, isn't one, is damaged, or was made
+  by another version's schema (its `user_version`, older or newer) is made
+  again, empty, without failing a start or a pass. `cn cache` looks into it
+  and repairs it by hand while the daemons run: `stats`, `list`, `get`,
+  `delete`, `prune`, `clear` and `audit`. Every change needs `--reason` and
+  is recorded, with who made it, in the database's append-only audit table.
+  It opens the writer's cache, or the flow's with `--data` or
+  `--events-config`, or the one `--cache-dir` names:
+
+  ```sh
+  sudo -u conary /usr/local/bin/cn cache --cache-dir /var/cache/conary stats
+  sudo -u conary /usr/local/bin/cn cache --cache-dir /var/cache/conary clear etags --reason "token rotated"
+  ```
+
+  A rebuild (a schema change, or a damaged file) empties the audit too.
+- **Before it:** the earlier `etags/` and `flow-etags/` stores of a file per
+  answer, and the `merge-bases` file, are retired at the first open: the
+  merge bases move into the database, and the stores are removed.
 
 ## GitHub App prerequisites
 

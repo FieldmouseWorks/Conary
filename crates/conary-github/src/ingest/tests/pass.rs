@@ -86,9 +86,17 @@ fn word(ended: &Ended) -> &'static str {
 /// Syncs [`REPOS`], and returns how each ended, in order.
 fn pass(dir: &Path, hub: &Hub) -> (Ends, Result<(), Stopped>) {
     let mut ends = Vec::new();
-    let passed = sync_all(dir, ANCHOR, hub, &config(), &targets(), |r, e| {
-        ends.push((r.to_string(), word(&e)));
-    });
+    let passed = sync_all(
+        dir,
+        Some(&crate::cache::Cache::beside(dir)),
+        ANCHOR,
+        hub,
+        &config(),
+        &targets(),
+        |r, e| {
+            ends.push((r.to_string(), word(&e)));
+        },
+    );
     (ends, passed)
 }
 
@@ -279,9 +287,15 @@ fn an_unavailable_and_a_failed_repo_leave_the_third_synced() {
 fn a_pass_killed_after_its_first_repo_leaves_it_recorded_and_anchored() {
     let (dir, hub, key) = world();
     let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        sync_all(dir.path(), ANCHOR, &hub, &config(), &targets(), |_, _| {
-            panic!("killed")
-        })
+        sync_all(
+            dir.path(),
+            Some(&crate::cache::Cache::beside(dir.path())),
+            ANCHOR,
+            &hub,
+            &config(),
+            &targets(),
+            |_, _| panic!("killed"),
+        )
     }));
     assert!(killed.is_err());
     let (ledger, _) = ledger(dir.path(), &key);
