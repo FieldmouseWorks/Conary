@@ -254,17 +254,24 @@ impl LedgerIndex {
         self.refresh_locked(&mut db)
     }
 
+    /// Forces a single-pass removal and streaming rebuild of `ledger-index.db`
+    /// in `index_dir` from `ops.jsonl`, skipping any initial open/refresh pass.
+    pub fn rebuild_at(
+        ledger_dir: &Path,
+        index_dir: &Path,
+        key: VerifyingKey,
+    ) -> Result<IndexStatus, IndexError> {
+        let fresh = build_fresh_db(ledger_dir, index_dir, &key)?;
+        drop(fresh);
+        Ok(admin::status(index_dir, ledger_dir, &key))
+    }
+
     /// Forces a complete removal and streaming rebuild of `ledger-index.db`
     /// from `ops.jsonl`.
     pub fn rebuild(&self) -> Result<IndexStatus, IndexError> {
         let mut db = self.lock();
-        let db_path = self.path();
-        prepare_index_dir(&self.index_dir, &self.ledger_dir)?;
         // Close existing connection by replacing it with a freshly created DB.
-        let now_stamp = schema::stamp(&self.ledger_dir);
-        remove_db_files(&db_path)?;
-        let mut fresh = create_fresh_db(&db_path)?;
-        apply::rebuild_full(&mut fresh.conn, &self.ledger_dir, &self.key, now_stamp)?;
+        let fresh = build_fresh_db(&self.ledger_dir, &self.index_dir, &self.key)?;
         *db = fresh;
         drop(db);
         Ok(admin::status(&self.index_dir, &self.ledger_dir, &self.key))
@@ -429,13 +436,7 @@ impl LedgerIndex {
     }
 
     fn recreate_and_rebuild(&self, db: &mut Db) -> Result<(), IndexError> {
-        prepare_index_dir(&self.index_dir, &self.ledger_dir)?;
-        let db_path = self.path();
-        let now_stamp = schema::stamp(&self.ledger_dir);
-        remove_db_files(&db_path)?;
-        let mut fresh = create_fresh_db(&db_path)?;
-        apply::rebuild_full(&mut fresh.conn, &self.ledger_dir, &self.key, now_stamp)?;
-        *db = fresh;
+        *db = build_fresh_db(&self.ledger_dir, &self.index_dir, &self.key)?;
         Ok(())
     }
 }
@@ -573,6 +574,20 @@ fn is_db_damaged(e: &rusqlite::Error) -> bool {
                 | ErrorCode::Unknown
         )
     )
+}
+
+fn build_fresh_db(
+    ledger_dir: &Path,
+    index_dir: &Path,
+    key: &VerifyingKey,
+) -> Result<Db, IndexError> {
+    prepare_index_dir(index_dir, ledger_dir)?;
+    let db_path = index_dir.join(DB);
+    let now_stamp = schema::stamp(ledger_dir);
+    remove_db_files(&db_path)?;
+    let mut fresh = create_fresh_db(&db_path)?;
+    apply::rebuild_full(&mut fresh.conn, ledger_dir, key, now_stamp)?;
+    Ok(fresh)
 }
 
 fn connect_or_recreate(path: &Path) -> Result<Db, IndexError> {

@@ -44,8 +44,7 @@ pub fn run(cli: &Cli, args: &IndexArgs) -> Result<()> {
         }
         IndexCommand::Rebuild => {
             let key = public_key(cli)?;
-            let idx = LedgerIndex::open(&ledger_dir, &index_dir, key)?;
-            let st = idx.rebuild()?;
+            let st = LedgerIndex::rebuild_at(&ledger_dir, &index_dir, key)?;
             if as_json {
                 println!("{}", serde_json::to_string(&st)?);
             } else {

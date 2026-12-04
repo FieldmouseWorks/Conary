@@ -492,3 +492,33 @@ fn cn_index_clear_fails_when_index_dir_is_read_only() {
         "ledger-index.db should remain on disk after failed clear"
     );
 }
+
+#[test]
+fn cn_index_rebuild_recovers_missing_corrupt_and_existing_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = dir.path().join("ledger");
+    let index_dir = dir.path().join("index");
+    let _store = seed_ledger(&ledger);
+
+    // 1. Missing index.
+    assert!(!index_dir.exists());
+    let st1 = json_ok(&cn(&ledger, &index_dir, &["index", "rebuild"]));
+    assert_eq!(st1["freshness"], "fresh");
+    assert!(index_dir.join(DB).is_file());
+    assert!(index_dir.join(TAG).is_file());
+    let v1 = json_ok(&cn(&ledger, &index_dir, &["index", "verify"]));
+    assert_eq!(v1["ok"], true);
+
+    // 2. Corrupt index DB.
+    fs::write(index_dir.join(DB), b"corrupt-sqlite-bytes").unwrap();
+    let st2 = json_ok(&cn(&ledger, &index_dir, &["index", "rebuild"]));
+    assert_eq!(st2["freshness"], "fresh");
+    let v2 = json_ok(&cn(&ledger, &index_dir, &["index", "verify"]));
+    assert_eq!(v2["ok"], true);
+
+    // 3. Existing fresh index.
+    let st3 = json_ok(&cn(&ledger, &index_dir, &["index", "rebuild"]));
+    assert_eq!(st3["freshness"], "fresh");
+    let v3 = json_ok(&cn(&ledger, &index_dir, &["index", "verify"]));
+    assert_eq!(v3["ok"], true);
+}

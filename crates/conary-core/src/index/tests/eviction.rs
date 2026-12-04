@@ -423,3 +423,67 @@ fn release_buried_behind_many_candidates_stays_bounded_without_retaining_scan() 
         &[&"d".repeat(40), &"e".repeat(40)],
     );
 }
+
+#[test]
+fn rebuild_at_rebuilds_missing_corrupt_and_existing_in_single_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger_dir = dir.path().join("ledger");
+    let index_dir = dir.path().join("index");
+    let mut store = setup_store(&ledger_dir);
+    let r = repo("o/r");
+
+    let c1 = ChangeId::new().unwrap();
+    let rev1 = RevisionId::new(&commit("1"), &commit("2"));
+    for (i, body) in [
+        Body::Observe {
+            change: c1,
+            repo: r.clone(),
+            pr: 1,
+            author: actor("alice", Some("sess-1")),
+        },
+        Body::Revision {
+            change: c1,
+            base: commit("1"),
+            head: commit("2"),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        store.record_at(body, 100 + i as i64).unwrap();
+    }
+    append_red_release_cycles(&mut store, &r, c1, rev1, 1, 3, 1_000);
+    let head = store.head();
+    log::save_anchor(store.writer().unwrap().lock(), head, "a1").unwrap();
+
+    let expected_ops = 2 + 3 * 5;
+    let public = key().verifying_key();
+
+    // 1. Missing index: single streaming pass (no initial open/refresh double pass).
+    let before = log::lines_read();
+    let st = LedgerIndex::rebuild_at(&ledger_dir, &index_dir, public).unwrap();
+    assert_eq!(log::lines_read() - before, expected_ops);
+    assert_eq!(st.freshness, super::super::Freshness::Fresh);
+    assert_eq!(st.ops, Some(expected_ops));
+    assert!(index_dir.join(super::super::TAG).is_file());
+    assert!(super::super::verify(&index_dir, &ledger_dir, &public).ok);
+
+    // 2. Corrupt index DB: single streaming pass recovers cleanly.
+    fs::write(index_dir.join(super::super::DB), b"not-a-sqlite-database").unwrap();
+    let before = log::lines_read();
+    let st = LedgerIndex::rebuild_at(&ledger_dir, &index_dir, public).unwrap();
+    assert_eq!(log::lines_read() - before, expected_ops);
+    assert_eq!(st.freshness, super::super::Freshness::Fresh);
+    assert_eq!(st.ops, Some(expected_ops));
+    assert!(super::super::verify(&index_dir, &ledger_dir, &public).ok);
+
+    // 3. Existing fresh index: still performs exactly one forced rebuild pass.
+    let before = log::lines_read();
+    let st = LedgerIndex::rebuild_at(&ledger_dir, &index_dir, public).unwrap();
+    assert_eq!(log::lines_read() - before, expected_ops);
+    assert_eq!(st.freshness, super::super::Freshness::Fresh);
+    assert_eq!(st.ops, Some(expected_ops));
+
+    let opened = LedgerIndex::open(&ledger_dir, &index_dir, public).unwrap();
+    assert_equivalent(store.ledger(), &opened, &["o/r"], &[&"d".repeat(40)]);
+}
