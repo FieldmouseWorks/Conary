@@ -123,12 +123,14 @@ impl From<rusqlite::Error> for IndexError {
 ///
 /// 1. Explicit `given` (`--index-dir` / `CONARY_INDEX_DIR`), if set.
 /// 2. Systemd `$CACHE_DIRECTORY/ledger-index`, if `CACHE_DIRECTORY` is set.
-/// 3. `ledger_dir/index` when `ledger_dir` exists and is owned by the current
-///    UID (avoids cross-UID WAL `-shm` sharing while staying self-contained in
-///    same-UID setups and test directories).
+/// 3. `ledger_dir/index` when `ledger_dir` exists, is owned by the current UID,
+///    and either `ledger_dir/index` already exists as a writable directory or
+///    `ledger_dir` itself is writable so `ledger_dir/index` can be created
+///    (avoids cross-UID WAL `-shm` sharing while staying self-contained in
+///    writable same-UID setups and test directories).
 /// 4. Per-user `$XDG_CACHE_HOME/conary/index/<hash>` or
-///    `$HOME/.cache/conary/index/<hash>` when reading another UID's (possibly
-///    read-only) ledger directory.
+///    `$HOME/.cache/conary/index/<hash>` when reading another UID's or a
+///    read-only ledger directory.
 pub fn resolve_dir(given: Option<&Path>, ledger_dir: &Path) -> PathBuf {
     if let Some(dir) = given {
         return dir.to_path_buf();
@@ -138,7 +140,10 @@ pub fn resolve_dir(given: Option<&Path>, ledger_dir: &Path) -> PathBuf {
     }
     let uid = rustix::process::getuid().as_raw();
     if fs::metadata(ledger_dir).is_ok_and(|m| m.uid() == uid) {
-        return ledger_dir.join("index");
+        let local = ledger_dir.join("index");
+        if can_use_local_index(ledger_dir, &local) {
+            return local;
+        }
     }
     if let Some(cache_home) = user_cache_home() {
         let canonical = fs::canonicalize(ledger_dir).unwrap_or_else(|_| ledger_dir.to_path_buf());
@@ -147,6 +152,20 @@ pub fn resolve_dir(given: Option<&Path>, ledger_dir: &Path) -> PathBuf {
         return cache_home.join("conary").join("index").join(short);
     }
     ledger_dir.join("index")
+}
+
+fn can_use_local_index(ledger_dir: &Path, local: &Path) -> bool {
+    let check_dir = match fs::metadata(local) {
+        Ok(meta) if meta.is_dir() => local,
+        Ok(_) => return false,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => ledger_dir,
+        Err(_) => return false,
+    };
+    rustix::fs::access(
+        check_dir,
+        rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+    )
+    .is_ok()
 }
 
 fn env_first_path(var: &str) -> Option<PathBuf> {
@@ -243,7 +262,7 @@ impl LedgerIndex {
         prepare_index_dir(&self.index_dir, &self.ledger_dir)?;
         // Close existing connection by replacing it with a freshly created DB.
         let now_stamp = schema::stamp(&self.ledger_dir);
-        remove_db_files(&db_path);
+        remove_db_files(&db_path)?;
         let mut fresh = create_fresh_db(&db_path)?;
         apply::rebuild_full(&mut fresh.conn, &self.ledger_dir, &self.key, now_stamp)?;
         *db = fresh;
@@ -413,7 +432,7 @@ impl LedgerIndex {
         prepare_index_dir(&self.index_dir, &self.ledger_dir)?;
         let db_path = self.path();
         let now_stamp = schema::stamp(&self.ledger_dir);
-        remove_db_files(&db_path);
+        remove_db_files(&db_path)?;
         let mut fresh = create_fresh_db(&db_path)?;
         apply::rebuild_full(&mut fresh.conn, &self.ledger_dir, &self.key, now_stamp)?;
         *db = fresh;
@@ -527,12 +546,21 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
     fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
-pub(crate) fn remove_db_files(path: &Path) {
+/// Removes `path` and its SQLite sidecars (`-wal`, `-shm`, `-journal`).
+/// Returns `Ok(true)` if at least one file was removed, `Ok(false)` if none
+/// existed, or the first non-`NotFound` I/O error encountered.
+pub(crate) fn remove_db_files(path: &Path) -> io::Result<bool> {
+    let mut removed = false;
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
-        let _ = fs::remove_file(PathBuf::from(name));
+        match fs::remove_file(PathBuf::from(name)) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
+    Ok(removed)
 }
 
 fn is_db_damaged(e: &rusqlite::Error) -> bool {
@@ -549,13 +577,13 @@ fn is_db_damaged(e: &rusqlite::Error) -> bool {
 
 fn connect_or_recreate(path: &Path) -> Result<Db, IndexError> {
     if !path.is_file() {
-        remove_db_files(path);
+        remove_db_files(path)?;
         return create_fresh_db(path);
     }
     match open_existing(path) {
         Ok(db) => Ok(db),
         Err(e) if is_db_damaged(&e) => {
-            remove_db_files(path);
+            remove_db_files(path)?;
             create_fresh_db(path)
         }
         Err(e) => Err(e.into()),

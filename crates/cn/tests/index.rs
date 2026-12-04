@@ -360,13 +360,13 @@ fn cn_gate_reuse_uses_default_index_and_falls_back_when_unwritable() {
     assert!(default_index.join(DB).is_file());
     assert!(default_index.join(TAG).is_file());
 
-    // 2. When the default index directory is unavailable/unwritable (read-only
-    //    ledger dir), cn gate-reuse covers falls back gracefully to reader::read
-    //    and still returns the exact same 2-commit lookup result.
+    // 2. When the default index directory is unavailable/unwritable (blocked
+    //    CACHE_DIRECTORY), cn gate-reuse covers falls back gracefully to
+    //    reader::read and still returns the exact same 2-commit lookup result.
     fs::remove_dir_all(&default_index).unwrap();
-    fs::set_permissions(&ledger, Permissions::from_mode(0o555)).unwrap();
-    let out2 = run_covers(&[]);
-    fs::set_permissions(&ledger, Permissions::from_mode(0o755)).unwrap();
+    let blocked_cache = dir.path().join("blocked-cache");
+    fs::write(&blocked_cache, b"not-a-dir").unwrap();
+    let out2 = run_covers(&[("CACHE_DIRECTORY", &blocked_cache)]);
     let ans2 = json_ok(&out2);
     assert_eq!(ans2["evidence"], "miss", "{ans2}");
     assert!(
@@ -406,5 +406,89 @@ fn cn_gate_reuse_uses_default_index_and_falls_back_when_unwritable() {
     assert!(
         ans4["why"].as_str().unwrap().contains("op log line"),
         "expected corrupt ops.jsonl to surface error: {ans4}"
+    );
+}
+
+#[test]
+fn cn_search_uses_per_user_cache_dir_for_read_only_same_uid_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = dir.path().join("ledger");
+    let xdg_cache = dir.path().join("xdg-cache");
+    let _store = seed_ledger(&ledger);
+
+    // Same-UID read-only ledger directory with no existing `index` child:
+    // default resolution must fall through to `$XDG_CACHE_HOME/conary/index/<hash>`.
+    fs::set_permissions(&ledger, Permissions::from_mode(0o500)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_cn"))
+        .arg("--ledger")
+        .arg(&ledger)
+        .args(["search", "SQLite"])
+        .env_remove("CONARY_INDEX_DIR")
+        .env_remove("CACHE_DIRECTORY")
+        .env("XDG_CACHE_HOME", &xdg_cache)
+        .output()
+        .unwrap();
+    // Restore permissions before assertions so TempDir cleanup always succeeds.
+    fs::set_permissions(&ledger, Permissions::from_mode(0o755)).unwrap();
+
+    let hits = json_ok(&output);
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert!(
+        !ledger.join("index").exists(),
+        "read-only ledger should not have a local index child"
+    );
+    let cache_root = xdg_cache.join("conary").join("index");
+    let entries: Vec<_> = fs::read_dir(&cache_root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(entries.len(), 1, "expected one hashed per-user index dir");
+    assert!(entries[0].join(DB).is_file());
+    assert!(entries[0].join(TAG).is_file());
+
+    // Conversely, if a writable `ledger/index` child already exists inside a
+    // read-only ledger dir, default resolution keeps using `ledger/index`.
+    let local_index = ledger.join("index");
+    fs::create_dir_all(&local_index).unwrap();
+    fs::set_permissions(&ledger, Permissions::from_mode(0o500)).unwrap();
+    let output_local = Command::new(env!("CARGO_BIN_EXE_cn"))
+        .arg("--ledger")
+        .arg(&ledger)
+        .args(["search", "SQLite"])
+        .env_remove("CONARY_INDEX_DIR")
+        .env_remove("CACHE_DIRECTORY")
+        .env("XDG_CACHE_HOME", &xdg_cache)
+        .output()
+        .unwrap();
+    fs::set_permissions(&ledger, Permissions::from_mode(0o755)).unwrap();
+    let hits_local = json_ok(&output_local);
+    assert_eq!(hits_local.as_array().unwrap().len(), 1);
+    assert!(local_index.join(DB).is_file());
+    assert!(local_index.join(TAG).is_file());
+}
+
+#[test]
+fn cn_index_clear_fails_when_index_dir_is_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = dir.path().join("ledger");
+    let index_dir = dir.path().join("index");
+    let _store = seed_ledger(&ledger);
+
+    let rebuilt = cn(&ledger, &index_dir, &["index", "rebuild"]);
+    assert!(rebuilt.status.success());
+    assert!(index_dir.join(DB).is_file());
+
+    fs::set_permissions(&index_dir, Permissions::from_mode(0o500)).unwrap();
+    let cleared = cn(&ledger, &index_dir, &["index", "clear"]);
+    fs::set_permissions(&index_dir, Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        !cleared.status.success(),
+        "cn index clear must fail when index dir is read-only; stdout={}",
+        String::from_utf8_lossy(&cleared.stdout)
+    );
+    assert!(
+        index_dir.join(DB).is_file(),
+        "ledger-index.db should remain on disk after failed clear"
     );
 }

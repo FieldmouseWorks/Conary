@@ -421,14 +421,40 @@ fn verify_head(
 /// Removes `ledger-index.db` and its WAL/SHM/journal sidecars from `index_dir`.
 pub fn clear(index_dir: &Path) -> Result<IndexCleared, IndexError> {
     let path = index_dir.join(DB);
-    let existed = path.exists() || wal_path(&path).exists() || {
-        let mut shm = path.as_os_str().to_owned();
-        shm.push("-shm");
-        PathBuf::from(shm).exists()
-    };
-    remove_db_files(&path);
-    Ok(IndexCleared {
-        path,
-        removed: existed,
-    })
+    let removed = remove_db_files(&path)?;
+    Ok(IndexCleared { path, removed })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn clear_propagates_permission_error_on_read_only_index_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let index_dir = dir.path().join("index");
+        fs::create_dir_all(&index_dir).unwrap();
+        let db = index_dir.join(DB);
+        fs::write(&db, b"sqlite-placeholder").unwrap();
+
+        fs::set_permissions(&index_dir, Permissions::from_mode(0o500)).unwrap();
+        let res = clear(&index_dir);
+        fs::set_permissions(&index_dir, Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            matches!(res, Err(IndexError::Io(ref e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
+            "expected PermissionDenied error from clear on read-only dir, got {res:?}"
+        );
+        assert!(db.is_file(), "stale DB file should still be present");
+
+        // Once writable again, clear removes it and reports removed=true, then false.
+        let cleared = clear(&index_dir).unwrap();
+        assert!(cleared.removed);
+        assert!(!db.exists());
+        let again = clear(&index_dir).unwrap();
+        assert!(!again.removed);
+    }
 }
