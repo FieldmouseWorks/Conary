@@ -155,7 +155,8 @@ pub fn status(index_dir: &Path, ledger_dir: &Path, key: &VerifyingKey) -> IndexS
     let candidates = count_table("candidates");
 
     let key_matches = meta.verifying_key == verifying_key_hex(key);
-    let freshness = if !meta.complete || !key_matches {
+    let counts_ok = changes.is_some() && ops.is_some() && candidates.is_some();
+    let freshness = if !meta.complete || !key_matches || !counts_ok {
         Freshness::Corrupt
     } else if meta.stamp == stamp(ledger_dir) {
         Freshness::Fresh
@@ -400,15 +401,20 @@ fn verify_head(
         }
         return true;
     }
-    let op_id: Option<String> = conn
+    let op_id: Option<String> = match conn
         .query_row(
             "SELECT op_id FROM ops WHERE seq = ?1",
             [head_seq as i64],
             |r| r.get(0),
         )
         .optional()
-        .ok()
-        .flatten();
+    {
+        Ok(v) => v,
+        Err(e) => {
+            details.push(format!("querying head op_id failed: {e}"));
+            return false;
+        }
+    };
     match (op_id, head_op_id) {
         (Some(got), Some(expected)) if got == expected.to_string() => true,
         _ => {

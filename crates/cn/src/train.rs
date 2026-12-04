@@ -58,9 +58,11 @@ pub fn query(cli: &Cli, q: &TrainQuery, at: Option<i64>) -> Result<()> {
     if at.is_none()
         && let Some(idx) = open_index(cli)?
     {
-        print(cli, show_indexed(&idx, repo)?, || {
-            human_show_indexed(&idx, repo)
-        });
+        if cli.human {
+            println!("{}", human_show_indexed(&idx, repo)?);
+        } else {
+            println!("{}", show_indexed(&idx, repo)?);
+        }
         return Ok(());
     }
     let ledger = read(cli, at)?;
@@ -174,8 +176,8 @@ fn human_show(ledger: &Ledger, repo: &Repo) -> String {
     lines.join("\n")
 }
 
-fn pr_of_indexed(idx: &LedgerIndex, change: ChangeId) -> u64 {
-    idx.change(change).ok().flatten().map_or(0, |c| c.pr)
+fn pr_of_indexed(idx: &LedgerIndex, change: ChangeId) -> Result<u64> {
+    Ok(idx.change(change)?.map_or(0, |c| c.pr))
 }
 
 fn show_indexed(idx: &LedgerIndex, repo: &Repo) -> Result<Value> {
@@ -185,17 +187,25 @@ fn show_indexed(idx: &LedgerIndex, repo: &Repo) -> Result<Value> {
     let mut red_alone = Vec::new();
     for id in idx.red_alone(repo)? {
         if let Some(c) = idx.candidate(id)? {
-            red_alone.push(pr_of_indexed(idx, c.changes[0].change));
+            red_alone.push(pr_of_indexed(idx, c.changes[0].change)?);
         }
     }
     let mut candidates = Vec::new();
     for &id in t.candidates() {
         if let Some(c) = idx.candidate(id)? {
+            let mut prs = Vec::with_capacity(c.changes.len());
+            for m in &c.changes {
+                prs.push(pr_of_indexed(idx, m.change)?);
+            }
+            let mut landed = Vec::with_capacity(c.landed.len());
+            for &cid in &c.landed {
+                landed.push(pr_of_indexed(idx, cid)?);
+            }
             candidates.push(json!({
                 "candidate": c.id.to_string(),
                 "state": serde_json::to_value(&c.state).expect("a state serializes"),
-                "prs": c.changes.iter().map(|m| pr_of_indexed(idx, m.change)).collect::<Vec<_>>(),
-                "landed": c.landed.iter().map(|id| pr_of_indexed(idx, *id)).collect::<Vec<_>>(),
+                "prs": prs,
+                "landed": landed,
                 "base": c.base.to_string(),
                 "commit": c.commit.to_string(),
                 "of": c.of.map(|id| id.to_string()),
@@ -204,40 +214,42 @@ fn show_indexed(idx: &LedgerIndex, repo: &Repo) -> Result<Value> {
             }));
         }
     }
-    Ok(json!({
-        "joined": t.joined().iter().map(|m| json!({
-            "pr": pr_of_indexed(idx, m.change),
+    let mut joined = Vec::with_capacity(t.joined().len());
+    for m in t.joined() {
+        joined.push(json!({
+            "pr": pr_of_indexed(idx, m.change)?,
             "change": m.change.to_string(),
             "revision": m.revision.to_string(),
             "alone": t.alone(m.change),
-        })).collect::<Vec<_>>(),
+        }));
+    }
+    Ok(json!({
+        "joined": joined,
         "in_flight": t.in_flight().map(|id| id.to_string()),
         "red_alone": red_alone,
         "candidates": candidates,
     }))
 }
 
-fn human_show_indexed(idx: &LedgerIndex, repo: &Repo) -> String {
-    let Ok(Some(t)) = idx.train(repo) else {
-        return format!("{repo}: no train");
+fn human_show_indexed(idx: &LedgerIndex, repo: &Repo) -> Result<String> {
+    let Some(t) = idx.train(repo)? else {
+        return Ok(format!("{repo}: no train"));
     };
-    let joined: Vec<u64> = t
-        .joined()
-        .iter()
-        .map(|m| pr_of_indexed(idx, m.change))
-        .collect();
+    let mut joined = Vec::with_capacity(t.joined().len());
+    for m in t.joined() {
+        joined.push(pr_of_indexed(idx, m.change)?);
+    }
     let mut lines = vec![format!("{repo}: in the train {}", list(&joined))];
     for &id in t.candidates() {
-        if let Ok(Some(c)) = idx.candidate(id) {
-            let prs: Vec<u64> = c
-                .changes
-                .iter()
-                .map(|m| pr_of_indexed(idx, m.change))
-                .collect();
+        if let Some(c) = idx.candidate(id)? {
+            let mut prs = Vec::with_capacity(c.changes.len());
+            for m in &c.changes {
+                prs.push(pr_of_indexed(idx, m.change)?);
+            }
             let state = serde_json::to_value(&c.state).expect("a state serializes");
             let state = state["state"].as_str().unwrap_or_default().to_owned();
             lines.push(format!("  {} {state:<8} {}", c.id, list(&prs)));
         }
     }
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }

@@ -522,3 +522,84 @@ fn cn_index_rebuild_recovers_missing_corrupt_and_existing_index() {
     let v3 = json_ok(&cn(&ledger, &index_dir, &["index", "verify"]));
     assert_eq!(v3["ok"], true);
 }
+
+#[test]
+fn cn_train_show_propagates_indexed_change_lookup_error_instead_of_pr_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = dir.path().join("ledger");
+    let index_dir = dir.path().join("index");
+    let _store = seed_ledger(&ledger);
+
+    // Build a fresh index and confirm `cn train show` succeeds with PR 10.
+    let st = json_ok(&cn(&ledger, &index_dir, &["index", "rebuild"]));
+    assert_eq!(st["freshness"], "fresh");
+    let before = json_ok(&cn(&ledger, &index_dir, &["train", "show", "Org/Alpha"]));
+    assert_eq!(before["candidates"][0]["prs"], serde_json::json!([10]));
+
+    // Corrupt only `author_json` inside the `changes` row in place (same byte
+    // length, leaving `meta`, `trains`, and `candidates` intact) so
+    // `LedgerIndex::open`, `idx.train`, and `idx.candidate` all succeed while
+    // `idx.change` fails with a decode error.
+    let needle = br#""login":"alice""#;
+    let corrupt = br#""login":!!!!!!! "#;
+    assert_eq!(needle.len(), corrupt.len() - 1);
+    let corrupt = &corrupt[..needle.len()];
+    let db_path = index_dir.join(DB);
+    let mut bytes = fs::read(&db_path).unwrap();
+    let mut replaced = 0usize;
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            bytes[i..i + needle.len()].copy_from_slice(corrupt);
+            replaced += 1;
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    assert!(replaced > 0, "expected author_json in ledger-index.db");
+    fs::write(&db_path, &bytes).unwrap();
+
+    // Make `ops.jsonl` unreadable without changing its `(dev, ino, len, mtime)`
+    // stamp so `LedgerIndex::open`, `idx.train`, and `idx.candidate` all
+    // succeed from the fresh index, while `idx.change` hits the corrupted
+    // `changes` row and fails when attempting to rebuild from `ops.jsonl`.
+    let log_path = log::log_path(&ledger);
+    fs::set_permissions(&log_path, Permissions::from_mode(0o000)).unwrap();
+    let json_out = cn(&ledger, &index_dir, &["train", "show", "Org/Alpha"]);
+    // Restore the corrupted DB snapshot before testing `--human` so both paths
+    // pass `open()`, `train()`, and `candidate()` and fail inside `idx.change()`.
+    fs::write(&db_path, &bytes).unwrap();
+    let human_out = cn(
+        &ledger,
+        &index_dir,
+        &["--human", "train", "show", "Org/Alpha"],
+    );
+    fs::set_permissions(&log_path, Permissions::from_mode(0o644)).unwrap();
+
+    // JSON output must fail and propagate the error instead of emitting PR 0.
+    assert!(
+        !json_out.status.success(),
+        "cn train show must fail on indexed change lookup error; stdout={}",
+        String::from_utf8_lossy(&json_out.stdout)
+    );
+    assert!(json_out.stdout.is_empty());
+    let json_err = String::from_utf8_lossy(&json_out.stderr);
+    assert!(
+        !json_err.is_empty(),
+        "expected error message in stderr for failed cn train show"
+    );
+
+    // Human output must also fail and propagate the error instead of `#0`.
+    assert!(
+        !human_out.status.success(),
+        "cn --human train show must fail on indexed change lookup error; stdout={}",
+        String::from_utf8_lossy(&human_out.stdout)
+    );
+    assert!(human_out.stdout.is_empty());
+    let human_err = String::from_utf8_lossy(&human_out.stderr);
+    assert!(
+        !human_err.is_empty(),
+        "expected error message in stderr for failed cn --human train show"
+    );
+}
