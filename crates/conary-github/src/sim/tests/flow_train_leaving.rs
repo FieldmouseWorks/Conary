@@ -313,7 +313,13 @@ fn a_merge_invisible_to_both_checks_is_recorded_once_github_shows_it() {
         let dir = store.dir().to_owned();
         let config = crate::flow::ledger::config(&c.config.settings);
         let repo: conary_core::op::Repo = REPO.parse().unwrap();
-        let gathered = crate::ingest::gather(&c.hub, &config, &repo, &dir).unwrap();
+        let gathered = crate::ingest::gather(
+            &c.hub,
+            &config,
+            &repo,
+            Some(&crate::cache::Cache::beside(&dir)),
+        )
+        .unwrap();
         crate::ingest::sync(&mut store, &c.hub, gathered).unwrap();
     }
     assert_eq!(

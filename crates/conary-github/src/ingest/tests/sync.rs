@@ -109,7 +109,13 @@ fn sync_reads_open_prs_before_the_lock_and_records_them_under_it() {
     );
     let watch = Watch::new(&f, dir.path());
 
-    let gathered = gather(&watch, &config(), &repo(), dir.path()).unwrap();
+    let gathered = gather(
+        &watch,
+        &config(),
+        &repo(),
+        Some(&crate::cache::Cache::beside(dir.path())),
+    )
+    .unwrap();
     let mut store = open_in(dir.path());
     // Read now, it would be read under the lock.
     watch.timeline(REPO, 9).unwrap();
@@ -135,7 +141,13 @@ fn sync_reads_again_under_the_lock_what_changed_since_it_gathered() {
         [pr(9, HEAD, "open", false), pr(10, HEAD2, "open", false)],
     );
     let watch = Watch::new(&f, dir.path());
-    let gathered = gather(&watch, &config(), &repo(), dir.path()).unwrap();
+    let gathered = gather(
+        &watch,
+        &config(),
+        &repo(),
+        Some(&crate::cache::Cache::beside(dir.path())),
+    )
+    .unwrap();
 
     // 9 is pushed to and recorded so by another writer; 11 opens.
     f.put_pulls(
@@ -206,7 +218,13 @@ fn sync_leaves_out_gathered_results_from_before_a_retarget_since() {
         ]),
     );
     let watch = Watch::new(&f, dir.path());
-    let gathered = gather(&watch, &config(), &repo(), dir.path()).unwrap();
+    let gathered = gather(
+        &watch,
+        &config(),
+        &repo(),
+        Some(&crate::cache::Cache::beside(dir.path())),
+    )
+    .unwrap();
 
     f.put_event(REPO, 9, "base_ref_changed", "2026-10-27T12:59:00Z");
     f.put_event(REPO, 9, "base_ref_changed", "2026-10-27T13:00:00Z");
@@ -242,7 +260,13 @@ fn sync_reads_again_a_pr_whose_merge_base_changed_since_it_gathered() {
         f.put_pulls(REPO, [pr(9, TIP, "open", false)]);
         f.put_checks(TIP, json!([run(4, "first", "2026-10-27T12:00:00Z")]));
         let watch = Watch::new(&f, dir.path());
-        let gathered = gather(&watch, &config(), &repo(), dir.path()).unwrap();
+        let gathered = gather(
+            &watch,
+            &config(),
+            &repo(),
+            Some(&crate::cache::Cache::beside(dir.path())),
+        )
+        .unwrap();
 
         let mut on = pr(9, TIP, "open", false);
         on["base"]["sha"] = json!(moved);
@@ -289,7 +313,13 @@ fn sync_reads_again_the_timeline_of_a_pr_changed_just_before_it_gathered() {
         .to_string();
     f.edit_pull(REPO, 9, |p| p["updated_at"] = json!(just));
     let watch = Watch::new(&f, dir.path());
-    let gathered = gather(&watch, &config(), &repo(), dir.path()).unwrap();
+    let gathered = gather(
+        &watch,
+        &config(),
+        &repo(),
+        Some(&crate::cache::Cache::beside(dir.path())),
+    )
+    .unwrap();
     let mut store = open_in(dir.path());
     sync(&mut store, &watch, gathered).unwrap();
     assert_eq!(watch.locked(), ["timeline 9"]);
@@ -300,7 +330,13 @@ fn sync_reads_again_the_timeline_of_a_pr_changed_just_before_it_gathered() {
         _ = p.as_object_mut().unwrap().remove("updated_at")
     });
     let watch = Watch::new(&f, dir.path());
-    let gathered = gather(&watch, &config(), &repo(), dir.path()).unwrap();
+    let gathered = gather(
+        &watch,
+        &config(),
+        &repo(),
+        Some(&crate::cache::Cache::beside(dir.path())),
+    )
+    .unwrap();
     let mut store = open_in(dir.path());
     sync(&mut store, &watch, gathered).unwrap();
     assert_eq!(watch.locked(), ["timeline 9"]);

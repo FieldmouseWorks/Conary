@@ -10,7 +10,7 @@ use ureq::tls::{RootCerts, TlsConfig};
 
 use conary_core::policy::{Paths, Touched, raises};
 
-use crate::etags::Etags;
+use crate::cache::{Cache, Etags};
 use crate::tokens::Tokens;
 
 /// An account as GitHub names one: its login, a label a rename changes, and
@@ -468,12 +468,18 @@ impl Api {
     }
 
     /// [`Self::with_etags`], or every read asked in full with no store
-    /// ([`crate::etags::kept`]).
+    /// ([`crate::cache::kept`]).
     pub fn with_store(self, etags: Option<Etags>) -> Self {
         match etags {
             Some(etags) => self.with_etags(etags),
             None => self,
         }
+    }
+
+    /// The cache its answers are kept in, if any: its reader's merge bases
+    /// are kept there too.
+    pub fn cache(&self) -> Option<&Cache> {
+        self.etags.as_ref().map(Etags::cache)
     }
 
     /// For an API serving one pass: once a call meets GitHub's rate limit,

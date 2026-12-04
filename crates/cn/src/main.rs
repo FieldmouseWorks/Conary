@@ -17,18 +17,23 @@ use conary_core::{ChangeId, Ledger, Policy};
 use conary_core::{reader, rpc};
 use conary_github::account::Accounts;
 use conary_github::anchor::{self, Anchored};
+use conary_github::cache::{self, Cache, Scope};
 use conary_github::class;
 use conary_github::flow::pause;
-use conary_github::undo::{self, How, Stopped, Undid, UndoError, Undone, Unrecorded};
-use conary_github::{Api, Config, Etags, Ingested, Tokens, ingest, notes};
+use conary_github::undo::{self, Stopped, Undid, UndoError};
+use conary_github::{Api, Config, Ingested, Tokens, ingest, notes};
 
 mod attest;
+mod cache_cmd;
 mod flow;
 mod lessons;
 mod plugin;
 mod reuse;
 mod sync;
 mod train;
+mod undo_cmd;
+
+use undo_cmd::{noted, print_gone, print_undone, print_unrecorded};
 
 #[derive(Parser)]
 #[command(
@@ -43,6 +48,11 @@ struct Cli {
     /// Print for people instead of JSON.
     #[arg(long, global = true)]
     human: bool,
+    /// Where `cache.db`, GitHub's answers and merge bases, is kept, for a
+    /// place no backup reads (default: `cache` in the ledger's directory,
+    /// and the flow's in its data directory).
+    #[arg(long, global = true, env = "CONARY_CACHE_DIR")]
+    cache_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -274,6 +284,9 @@ enum Command {
         #[command(subcommand)]
         command: reuse::GateReuseCommand,
     },
+    /// The cache of GitHub's answers and merge bases: look into it, prune
+    /// or repair it by hand, each change audited with its reason.
+    Cache(cache_cmd::CacheArgs),
 }
 
 /// What `cn` reads without writing, which `at` asks too.
@@ -349,6 +362,8 @@ fn refused(e: &(dyn std::error::Error + 'static)) -> bool {
     e.downcast_ref::<Stopped>().is_some_and(Stopped::refused)
         || e.is::<Unnamed>()
         || e.is::<attest::Refused>()
+        || e.downcast_ref::<cache::CacheError>()
+            .is_some_and(cache::CacheError::refused)
 }
 
 /// A change named by something the ledger has no change for.
@@ -438,7 +453,7 @@ fn run(cli: &Cli) -> Result<()> {
                 repo,
                 *pr,
                 head,
-                &ledger_dir,
+                api.cache(),
             )?;
             drop(ledger);
             let got = match asked {
@@ -637,6 +652,7 @@ fn run(cli: &Cli) -> Result<()> {
         Command::Attest { command } => attest::run(cli, command)?,
         Command::GateReuse { command } => reuse::run(cli, command)?,
         Command::Plugin { command } => plugin::run(command)?,
+        Command::Cache(args) => cache_cmd::run(cli, args)?,
     }
     Ok(())
 }
@@ -731,10 +747,14 @@ fn write_train(cli: &Cli, github: &GithubArgs) -> Result<(Anchored, Api, Config)
 /// GitHub as the ledger's writer reads it, and what ingest trusts: neither
 /// takes the ledger's lock.
 fn writer(cli: &Cli, github: &GithubArgs) -> Result<(Api, Config)> {
-    // A store that can't be made, or made its reader's alone, isn't used:
-    // every read is asked in full, and the command goes on.
+    // A cache that can't be opened isn't used: every read is asked in full,
+    // and the command goes on.
+    let cache = cache::kept(
+        Cache::open_for(cli.cache_dir.as_deref(), &cli.ledger()),
+        "cn",
+    );
     let api = Api::new(&github.remote.api, tokens(&github.remote)?)
-        .with_store(conary_github::etags::kept(Etags::open(&cli.ledger()), "cn"));
+        .with_store(cache.map(|c| c.etags(Scope::Ledger)));
     let review_adapter = match github.review_adapter.as_deref() {
         Some(spec) => conary_github::flow::ReviewAdapter::parse(spec)?,
         None => conary_github::flow::ReviewAdapter::default(),
@@ -853,88 +873,6 @@ fn named(ledger: &Ledger, said: &str) -> std::result::Result<ChangeId, Unnamed> 
         .by_pr(&repo, pr)
         .ok_or_else(|| Unnamed(format!("{repo}#{pr} isn't in the ledger")))?
         .id)
-}
-
-fn print_undone(cli: &Cli, got: &Undone, ledger: &Ledger) {
-    let u = ledger.change(got.change).expect("undo recorded it");
-    let reverts: Vec<String> = got.reverts.iter().map(|id| id.to_string()).collect();
-    if cli.human {
-        let how = match got.how {
-            How::Opened { conflicts: false } => "opened",
-            How::Opened { conflicts: true } => {
-                "opened, conflicting with trunk: what came after builds on it"
-            }
-            How::Found => "open already",
-        };
-        println!("{}: reverts {}, {how}", u.url(), reverts.join(", "));
-        if !got.left.is_empty() {
-            let left: Vec<String> = got.left.iter().map(|id| id.to_string()).collect();
-            println!(
-                "  left out, conflicting with the others: {}",
-                left.join(", ")
-            );
-        }
-        return;
-    }
-    let (opened, conflicts) = match got.how {
-        How::Opened { conflicts } => (true, Some(conflicts)),
-        How::Found => (false, None),
-    };
-    println!(
-        "{}",
-        json!({"change": u.id.to_string(), "pr": u.pr, "url": u.url(), "reverts": reverts,
-               "left": got.left.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
-               "opened": opened, "conflicts": conflicts, "recorded": got.recorded})
-    );
-}
-
-/// The repos an undo writes the notes of: those of what it found or
-/// opened, and of what was asked, that the ledger keeps. One it keeps
-/// nothing of has no notes, and isn't asked about.
-fn noted(
-    ledger: &Ledger,
-    done: &Undid,
-    change: Option<ChangeId>,
-    repo: Option<&Repo>,
-) -> Vec<Repo> {
-    let mut repos: Vec<Repo> = done
-        .undos
-        .iter()
-        .map(|u| u.change)
-        .chain(change)
-        .filter_map(|id| ledger.change(id).map(|c| c.repo.clone()))
-        .chain(repo.cloned())
-        .filter(|r| ledger.changes().any(|c| &c.repo == r))
-        .collect();
-    repos.sort();
-    repos.dedup();
-    repos
-}
-
-fn print_unrecorded(cli: &Cli, u: &Unrecorded) {
-    if cli.human {
-        println!(
-            "{}: opened, and stopped before it was recorded: run it again to record it",
-            u.url()
-        );
-    } else {
-        println!("{}", json!({"unrecorded": u.url(), "pr": u.pr}));
-    }
-}
-
-fn print_gone(cli: &Cli, gone: &[ChangeId]) {
-    if gone.is_empty() {
-        return;
-    }
-    let gone: Vec<String> = gone.iter().map(ChangeId::to_string).collect();
-    if cli.human {
-        println!(
-            "trunk already lacks what these brought: {}",
-            gone.join(", ")
-        );
-    } else {
-        println!("{}", json!({"gone": gone}));
-    }
 }
 
 fn print_why(cli: &Cli, why: &Why) {

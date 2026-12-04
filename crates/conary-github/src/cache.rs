@@ -1,0 +1,551 @@
+//! What Conary keeps of GitHub's answers, to ask GitHub less: one SQLite
+//! database, `cache.db`, in a directory of its own.
+//!
+//! - **etags**: each read's answer with the ETag it came with, sent back so
+//!   GitHub answers 304, at no cost to the primary rate limit, when nothing
+//!   changed ([`Etags`]). The ledger writer's and the flow's are apart by
+//!   their [`Scope`], even in one database. An entry no read has used for
+//!   [`Limits::ttl`] goes, and past [`Limits::cap`] bytes the least recently
+//!   used go, both by an indexed delete: nothing is swept file by file.
+//! - **merge_bases**: the merge base of two commits, which never changes
+//!   ([`MergeBases`]). The repository is keyed without case, as GitHub names
+//!   it.
+//! - **cache_audit**: what an operator changed by hand (`cn cache`), who,
+//!   when and why. It's append-only: the database refuses to change or
+//!   delete a row of it.
+//!
+//! It's only a cache. A database that's missing, isn't one, is damaged or
+//! was made by another schema ([`SCHEMA`], its `user_version`, older or
+//! newer alike) is made again empty, never failing what it serves; a read
+//! it can't answer is a miss, asked of GitHub again, and losing it all
+//! costs calls. A cache that can't be opened at all isn't used: its reader
+//! asks every read in full ([`kept`]).
+//!
+//! The answers are of whatever the token can read, private repositories
+//! included, so the directory is its reader's alone (mode 0700, made so if
+//! it isn't), and it says it's a cache, as the cache-directory convention
+//! has it ([`TAG`]), so a backup that honours the convention leaves it out.
+//! The directory is `--cache-dir` (`CONARY_CACHE_DIR`) when one is given,
+//! for a deployment to keep it apart from what's backed up, and otherwise
+//! `cache` in its reader's own directory ([`Cache::dir`]).
+//!
+//! Every process that uses it, conaryd's passes side by side, `cn` beside
+//! them and `cn cache` by hand, shares the one database: it's in WAL mode,
+//! each change is one transaction, and a writer waits up to [`BUSY`] for
+//! another.
+
+use std::fs::{self, DirBuilder, Permissions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, ErrorCode, TransactionBehavior};
+
+mod admin;
+mod bases;
+mod etags;
+mod legacy;
+#[cfg(test)]
+mod tests;
+
+pub use admin::{
+    Audit, AuditEntry, CacheError, Cleared, EtagEntry, EtagStats, MergeBaseEntry, Pruned, Stats,
+    Table,
+};
+pub use bases::MergeBases;
+pub use etags::{Etags, Scope};
+
+/// The database's file, in the cache's directory.
+pub const DB: &str = "cache.db";
+
+/// The cache's directory in its reader's own when none is given.
+pub const DIR: &str = "cache";
+
+/// The schema this build reads and writes, kept as the database's
+/// `user_version`. Any other is made again, empty.
+pub const SCHEMA: i64 = 1;
+
+/// How long a writer waits for another before its change is given up: a
+/// read's is then a miss, an operator's an error.
+pub const BUSY: Duration = Duration::from_secs(5);
+
+/// The cache-directory tag (<https://bford.info/cachedir/>), which a backup
+/// that honours the convention leaves the directory out for.
+pub const TAG: &str = "CACHEDIR.TAG";
+
+/// The tag's first line, the convention's signature, and what it says of
+/// itself after.
+const TAGGED: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+# This file is a cache directory tag created by conary: GitHub's answers,\n\
+# kept to ask on condition, all asked for again if lost.\n\
+# For information about cache directory tags, see https://bford.info/cachedir/\n";
+
+/// The convention's signature, which a tag's first line is.
+pub(crate) const SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
+
+/// How long an etag entry is kept without a read, and how many bytes of
+/// them are kept at most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// An entry no read has used for this long goes: a head's checks and
+    /// statuses, once its PR has closed, are never asked about again.
+    pub ttl: Duration,
+    /// Past this many bytes (URL, ETag and body), the least recently used
+    /// go until a tenth of it is free again.
+    pub cap: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            ttl: Duration::from_secs(14 * 24 * 3600),
+            cap: 512 * 1024 * 1024,
+        }
+    }
+}
+
+impl Limits {
+    fn ttl_ms(&self) -> i64 {
+        i64::try_from(self.ttl.as_millis()).unwrap_or(i64::MAX)
+    }
+
+    fn cap_bytes(&self) -> i64 {
+        i64::try_from(self.cap).unwrap_or(i64::MAX)
+    }
+
+    /// What's kept once the cap is passed: nine tenths of it, so one put
+    /// over it doesn't evict at every put after.
+    fn low_water(&self) -> i64 {
+        self.cap_bytes() / 10 * 9
+    }
+}
+
+/// The cache, open. Clones are the one database and connection.
+#[derive(Clone)]
+pub struct Cache {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    dir: PathBuf,
+    limits: Limits,
+    db: Mutex<Db>,
+}
+
+/// The connection, and which file it opened: one removed or replaced under
+/// a cache kept open is opened again at its next upkeep.
+struct Db {
+    conn: Connection,
+    file: Option<(u64, u64)>,
+}
+
+/// The cache `opened` gave, or none when it couldn't be opened: `by` then
+/// asks every read in full, and says so once on stderr, naming the cause by
+/// its kind alone, never a path or what's in one.
+pub fn kept(opened: io::Result<Cache>, by: &str) -> Option<Cache> {
+    match opened {
+        Ok(cache) => Some(cache),
+        Err(e) => {
+            eprintln!(
+                "{by}: GitHub's answers aren't kept ({:?}): every read is asked in full",
+                e.kind()
+            );
+            None
+        }
+    }
+}
+
+/// Milliseconds since the Unix epoch, as the cache's times are kept.
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+impl Cache {
+    /// The cache's directory: `given` (`--cache-dir`, `CONARY_CACHE_DIR`),
+    /// or `cache` in `home`, its reader's own directory (the ledger's for
+    /// its writer, the data directory for the flow). Never `home` itself,
+    /// which the cache's tag would leave out of backups.
+    pub fn dir(given: Option<&Path>, home: &Path) -> PathBuf {
+        given.map_or_else(|| home.join(DIR), Path::to_path_buf)
+    }
+
+    /// The cache of a reader whose own directory is `home`, in
+    /// [`Self::dir`]. What came before it in `home`, the stores of a file
+    /// per answer and the merge bases' file, is retired: the merge bases
+    /// moved into it, the rest removed.
+    pub fn open_for(given: Option<&Path>, home: &Path) -> io::Result<Self> {
+        let opened = Self::open(&Self::dir(given, home));
+        legacy::retire(home, opened.as_ref().ok());
+        opened
+    }
+
+    /// The cache in `dir`, with the default [`Limits`].
+    pub fn open(dir: &Path) -> io::Result<Self> {
+        Self::open_with(dir, Limits::default())
+    }
+
+    /// The cache in `dir`, made if it's missing, its reader's alone, tagged
+    /// as a cache, its database made again if it can't be used as it is,
+    /// and kept to `limits`. An error when it can't be: then it's not to be
+    /// used.
+    pub fn open_with(dir: &Path, limits: Limits) -> io::Result<Self> {
+        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        // Made by something else, or before, with a wider mode: it's this
+        // reader's alone now. One that's already so is left as it is,
+        // whoever owns it.
+        if fs::metadata(dir)?.permissions().mode() & 0o777 != 0o700 {
+            fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+        }
+        tag(dir)?;
+        let db = connect(&dir.join(DB)).map_err(io::Error::other)?;
+        let cache = Self {
+            inner: Arc::new(Inner {
+                dir: dir.to_path_buf(),
+                limits,
+                db: Mutex::new(db),
+            }),
+        };
+        cache.upkeep();
+        Ok(cache)
+    }
+
+    /// The cache's directory.
+    pub fn directory(&self) -> &Path {
+        &self.inner.dir
+    }
+
+    /// The database's file.
+    pub fn path(&self) -> PathBuf {
+        self.inner.dir.join(DB)
+    }
+
+    /// The limits it's kept to.
+    pub fn limits(&self) -> Limits {
+        self.inner.limits
+    }
+
+    /// `scope`'s answers.
+    pub fn etags(&self, scope: Scope) -> Etags {
+        Etags::new(self.clone(), scope)
+    }
+
+    /// Drops the etag entries past [`Limits::ttl`] and over [`Limits::cap`],
+    /// and gives the pages they held back to the file system. A cache kept
+    /// open for long, as conaryd's is, is kept so at each pass, and opened
+    /// again first if its file was removed or replaced. It's only upkeep,
+    /// so it fails nothing.
+    pub fn upkeep(&self) {
+        _ = self.prune_at(now_ms());
+    }
+
+    pub(crate) fn prune_at(&self, now: i64) -> rusqlite::Result<Pruned> {
+        self.reopen_if_moved();
+        let limits = self.inner.limits;
+        self.run(|conn| prune(conn, now, limits))
+    }
+
+    /// Opens the database again when its file isn't the one the connection
+    /// has: removed, or replaced (a heal by another process).
+    fn reopen_if_moved(&self) {
+        let path = self.path();
+        let mut db = self.lock();
+        if db.file != identity(&path)
+            && let Ok(fresh) = connect(&path)
+        {
+            *db = fresh;
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Db> {
+        self.inner.db.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `f` on the connection. When the database fails it for anything but
+    /// waiting on another writer or a constraint, it's opened again (made
+    /// again, if it's damaged) and `f` runs once more.
+    pub(crate) fn run<T>(
+        &self,
+        f: impl Fn(&mut Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let mut db = self.lock();
+        match f(&mut db.conn) {
+            Err(e) if healable(&e) => {
+                let path = self.path();
+                if damaged(&e) {
+                    remove(&path);
+                }
+                *db = connect(&path)?;
+                f(&mut db.conn)
+            }
+            done => done,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Cache {
+    /// The cache a test keeps where its ledger writer's is by default,
+    /// `cache` in the ledger's directory `dir`.
+    pub(crate) fn beside(dir: &Path) -> Self {
+        Self::open(&dir.join(DIR)).expect("a test's cache")
+    }
+}
+
+/// Puts the cache-directory tag in `dir`, unless one is there, which stays
+/// as it is: written whole and renamed into place, never over another's.
+fn tag(dir: &Path) -> io::Result<()> {
+    let path = dir.join(TAG);
+    if path.exists() {
+        return Ok(());
+    }
+    let mut tmp = tempfile::Builder::new().prefix(".tag").tempfile_in(dir)?;
+    tmp.write_all(TAGGED.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    match tmp.persist_noclobber(&path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e.error),
+    }
+}
+
+/// Which file is at `path`, if any: its device and inode.
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// The database at `path`, ready: made again when it isn't one or is
+/// damaged.
+fn connect(path: &Path) -> rusqlite::Result<Db> {
+    let conn = match prepare(path) {
+        Err(e) if damaged(&e) => {
+            remove(path);
+            prepare(path)?
+        }
+        conn => conn?,
+    };
+    Ok(Db {
+        conn,
+        file: identity(path),
+    })
+}
+
+/// Removes a database that can't be used, its journal and WAL with it.
+fn remove(path: &Path) {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        _ = fs::remove_file(PathBuf::from(name));
+    }
+}
+
+/// Whether `e` says the file isn't a database, or is a damaged one.
+fn damaged(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+    )
+}
+
+/// Whether opening the database again might help with `e`: not when it
+/// was waiting on another writer, which waiting longer would, nor a
+/// constraint, which is what was asked.
+fn healable(e: &rusqlite::Error) -> bool {
+    !matches!(
+        e.sqlite_error_code(),
+        None | Some(
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked | ErrorCode::ConstraintViolation
+        )
+    )
+}
+
+/// Opens the database at `path` with the cache's settings, made again in
+/// place when its schema isn't [`SCHEMA`].
+fn prepare(path: &Path) -> rusqlite::Result<Connection> {
+    let mut conn = Connection::open(path)?;
+    // First, so everything after waits for another writer.
+    conn.busy_timeout(BUSY)?;
+    // Before any table, so a new file gives pages back as they free.
+    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+    // A file system without shared memory keeps its rollback journal: the
+    // cache works the same, its readers waiting on its writers.
+    let _: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    if !current(&conn)? {
+        rebuild(&mut conn)?;
+    }
+    Ok(conn)
+}
+
+/// The tables this schema has.
+const TABLES: [&str; 4] = ["etags", "etags_total", "merge_bases", "cache_audit"];
+
+/// Whether the database is this schema's, every table of it there.
+fn current(conn: &Connection) -> rusqlite::Result<bool> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version != SCHEMA {
+        return Ok(false);
+    }
+    let tables: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN (?1, ?2, ?3, ?4)",
+        TABLES,
+        |r| r.get(0),
+    )?;
+    Ok(tables == 4)
+}
+
+/// Makes the database this schema's, empty, unless another process did
+/// while this one waited: every table dropped and made again in one
+/// transaction, so another process's open connection sees the old schema
+/// or the new, never the file gone from under it.
+fn rebuild(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !current(&tx)? {
+        let tables: Vec<String> = tx
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for table in tables {
+            tx.execute_batch(&format!(
+                "DROP TABLE IF EXISTS \"{}\"",
+                table.replace('"', "\"\"")
+            ))?;
+        }
+        tx.execute_batch(SCHEMA_SQL)?;
+        tx.pragma_update(None, "user_version", SCHEMA)?;
+    }
+    tx.commit()?;
+    // A file made before auto_vacuum was asked for gives no pages back
+    // until it's vacuumed: it's empty now, so that's quick.
+    let vacuum: i64 = conn.pragma_query_value(None, "auto_vacuum", |r| r.get(0))?;
+    if vacuum != 2 {
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        conn.execute_batch("VACUUM")?;
+    }
+    Ok(())
+}
+
+/// Drops the etag entries no read has used within the TTL, then the least
+/// recently used while they're over the cap, and gives the freed pages
+/// back.
+fn prune(conn: &mut Connection, now: i64, limits: Limits) -> rusqlite::Result<Pruned> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let pruned = prune_in(&tx, now, limits)?;
+    tx.commit()?;
+    if pruned.expired + pruned.evicted > 0 {
+        give_back(conn)?;
+    }
+    Ok(pruned)
+}
+
+/// Gives every free page back to the file system. The pragma frees a page
+/// at each step, so it's stepped to its end.
+pub(crate) fn give_back(conn: &Connection) -> rusqlite::Result<()> {
+    let mut vacuum = conn.prepare("PRAGMA incremental_vacuum")?;
+    let mut freed = vacuum.query([])?;
+    while freed.next()?.is_some() {}
+    Ok(())
+}
+
+/// [`prune`]'s deletes, in a transaction already begun.
+fn prune_in(conn: &Connection, now: i64, limits: Limits) -> rusqlite::Result<Pruned> {
+    let expired = conn.execute(
+        "DELETE FROM etags WHERE last_used_at < ?1",
+        [now.saturating_sub(limits.ttl_ms())],
+    )?;
+    let evicted = evict(conn, limits)?;
+    Ok(Pruned { expired, evicted })
+}
+
+/// Over the cap, drops the least recently used etag entries until what's
+/// left is within nine tenths of it.
+fn evict(conn: &Connection, limits: Limits) -> rusqlite::Result<usize> {
+    let total: i64 = conn.query_row("SELECT bytes FROM etags_total", [], |r| r.get(0))?;
+    if total <= limits.cap_bytes() {
+        return Ok(0);
+    }
+    conn.execute(
+        "DELETE FROM etags WHERE rowid IN (
+            SELECT rowid FROM (
+                SELECT rowid, sum(size_bytes) OVER (ORDER BY last_used_at DESC, rowid DESC) AS kept
+                FROM etags
+            ) WHERE kept > ?1
+        )",
+        [limits.low_water()],
+    )
+}
+
+/// A SHA's check, as a column's.
+macro_rules! sha {
+    ($col:literal) => {
+        concat!(
+            "CHECK (length(",
+            $col,
+            ") = 40 AND ",
+            $col,
+            " NOT GLOB '*[^0-9a-f]*')"
+        )
+    };
+}
+
+/// The schema, [`SCHEMA`]. An entry's size is its URL's, ETag's and
+/// body's bytes, checked so, and their total is kept by triggers, so the
+/// cap is checked without reading every entry. The body is last, so the
+/// LRU index and the TTL's delete never read it.
+const SCHEMA_SQL: &str = concat!(
+    "CREATE TABLE etags (
+        scope TEXT NOT NULL CHECK (scope IN ('ledger', 'flow')),
+        url TEXT NOT NULL,
+        etag TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        last_used_at INTEGER NOT NULL,
+        size_bytes INTEGER NOT NULL
+            CHECK (size_bytes = length(CAST(url AS BLOB)) + length(CAST(etag AS BLOB)) + length(body)),
+        body BLOB NOT NULL,
+        PRIMARY KEY (scope, url)
+    );
+    CREATE INDEX etags_lru ON etags (last_used_at, size_bytes);
+    CREATE TABLE etags_total (id INTEGER PRIMARY KEY CHECK (id = 1), bytes INTEGER NOT NULL);
+    INSERT INTO etags_total (id, bytes) VALUES (1, 0);
+    CREATE TRIGGER etags_added AFTER INSERT ON etags BEGIN
+        UPDATE etags_total SET bytes = bytes + NEW.size_bytes WHERE id = 1;
+    END;
+    CREATE TRIGGER etags_resized AFTER UPDATE OF size_bytes ON etags BEGIN
+        UPDATE etags_total SET bytes = bytes - OLD.size_bytes + NEW.size_bytes WHERE id = 1;
+    END;
+    CREATE TRIGGER etags_removed AFTER DELETE ON etags BEGIN
+        UPDATE etags_total SET bytes = bytes - OLD.size_bytes WHERE id = 1;
+    END;
+    CREATE TABLE merge_bases (
+        repo TEXT NOT NULL COLLATE NOCASE,
+        base TEXT NOT NULL ",
+    sha!("base"),
+    ",
+        head TEXT NOT NULL ",
+    sha!("head"),
+    ",
+        merge_base TEXT NOT NULL ",
+    sha!("merge_base"),
+    ",
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (repo, head, base)
+    ) WITHOUT ROWID;
+    CREATE TABLE cache_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at INTEGER NOT NULL,
+        actor TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        reason TEXT NOT NULL
+    );
+    CREATE TRIGGER cache_audit_unchanged BEFORE UPDATE ON cache_audit BEGIN
+        SELECT RAISE(ABORT, 'the cache audit is append-only');
+    END;
+    CREATE TRIGGER cache_audit_undeleted BEFORE DELETE ON cache_audit BEGIN
+        SELECT RAISE(ABORT, 'the cache audit is append-only');
+    END;"
+);

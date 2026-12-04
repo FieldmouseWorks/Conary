@@ -296,7 +296,7 @@ fn class_write_waits_for_a_running_step_of_the_same_repository_while_other_repo_
                 &repo(),
                 3,
                 &head(3),
-                &dir,
+                Some(&crate::cache::Cache::beside(&dir)),
             )
             .unwrap();
             drop(reader);
@@ -335,7 +335,7 @@ fn class_write_waits_for_a_running_step_of_the_same_repository_while_other_repo_
         &other_repo,
         9,
         &head(9),
-        &ledger_dir,
+        Some(&crate::cache::Cache::beside(&ledger_dir)),
     )
     .unwrap();
     drop(reader);

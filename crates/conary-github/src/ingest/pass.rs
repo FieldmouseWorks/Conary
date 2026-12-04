@@ -21,6 +21,7 @@ use conary_core::store::StoreError;
 use super::{Config, IngestError, Synced, gather, sync};
 use crate::anchor::{self, AnchorError, Anchored, Anchors};
 use crate::api::{Source, unavailable};
+use crate::cache::Cache;
 use crate::notes::{self, Notes};
 
 /// A repo to sync, and whether its notes keep session links.
@@ -77,7 +78,8 @@ impl std::error::Error for Stopped {
 }
 
 /// Syncs each of `targets` in turn, the ledger at `dir` opened once with
-/// the key beside it, its anchor in `anchor_repo`, and tells `done` how each ended as it ends,
+/// the key beside it, its anchor in `anchor_repo`, merge bases kept in
+/// `cache` when there's one, and tells `done` how each ended as it ends,
 /// after its lock is let go. The ledger is opened only once a repo is
 /// gathered, so a pass whose every gather fails never touches it. A repo
 /// whose gather, sync or notes fail ends [`Ended::Unavailable`] or
@@ -87,6 +89,7 @@ impl std::error::Error for Stopped {
 /// during a sync, stops the pass: [`Stopped`] names the repos not synced.
 pub fn sync_all<G: Source + Anchors + Notes>(
     dir: &Path,
+    cache: Option<&Cache>,
     anchor_repo: &str,
     github: &G,
     config: &Config,
@@ -99,7 +102,7 @@ pub fn sync_all<G: Source + Anchors + Notes>(
             error,
             unsynced: targets[i..].iter().map(|t| t.repo.clone()).collect(),
         };
-        let gathered = match gather(github, config, repo, dir) {
+        let gathered = match gather(github, config, repo, cache) {
             Ok(gathered) => gathered,
             Err(e) => {
                 done(repo, Ended::of(&e));

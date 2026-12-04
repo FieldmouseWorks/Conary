@@ -1,6 +1,7 @@
 use super::*;
 use conary_github::anchor::AnchorError;
 use conary_github::undo::UndoError;
+use conary_github::undo::{How, Undone};
 use conary_github::{ApiError, IngestError};
 
 #[test]

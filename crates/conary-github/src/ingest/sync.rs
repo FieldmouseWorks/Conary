@@ -6,7 +6,6 @@
 //! PR changed since, and everything again when its revision did.
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use conary_core::ledger::{Change, Ledger, Status};
@@ -15,7 +14,7 @@ use conary_core::{RevisionId, Store};
 
 use super::{Config, IngestError, Ingested, Read, Refusal, Results, commit, record};
 use crate::api::{Event, PullRequest, Pulls, Source};
-use crate::bases::MergeBases;
+use crate::cache::{Cache, MergeBases};
 
 /// What a [`sync`] or [`backfill`](super::backfill) of a repo did.
 #[derive(Debug, Default)]
@@ -96,18 +95,17 @@ const SETTLED_FOR: Duration = Duration::from_secs(60);
 /// PR refused there is refused alone.
 ///
 /// Each PR's merge base, what tells [`sync`] whether the results are still
-/// the revision's it records, comes from the cache beside the ledger in
-/// `dir`, read as it is; one it doesn't hold is asked of GitHub, and [`sync`]
-/// keeps it there.
+/// the revision's it records, comes from `cache` when it holds it, and is
+/// asked of GitHub and kept there when it doesn't.
 pub fn gather(
     source: &dyn Source,
     config: &Config,
     repo: &Repo,
-    dir: &Path,
+    cache: Option<&Cache>,
 ) -> Result<Gathered, IngestError> {
     config.check()?;
     let full = repo.to_string();
-    let mut bases = MergeBases::read(dir).map_err(IngestError::Cache)?;
+    let mut bases = MergeBases::new(cache);
     let mut open = HashMap::new();
     for pr in source.pulls(&full, Pulls::Open)? {
         let Ok(held) = held(source, &mut bases, repo, &pr) else {
@@ -161,7 +159,7 @@ fn settled_by(at: &str, asked: SystemTime) -> bool {
 /// `gathered` was read from: every open PR, since its checks and reviews
 /// come and go, and every recently closed one the ledger doesn't hold as it
 /// finished yet. The merge base of a PR's base and head never changes, so
-/// it comes from the cache beside the ledger, and a closed PR the ledger
+/// it comes from the cache [`gather`] was given, and a closed PR the ledger
 /// already holds as GitHub shows it costs no calls.
 ///
 /// The PRs are listed again here, under the lock: another writer may have
@@ -188,14 +186,11 @@ pub fn sync(
     let Gathered {
         config,
         repo,
-        bases: asked,
+        mut bases,
         mut open,
     } = gathered;
     config.check()?;
     let full = repo.to_string();
-    let mut bases = MergeBases::load(store.writer().map_err(IngestError::Store)?.lock())
-        .map_err(IngestError::Cache)?;
-    bases.keep(asked).map_err(IngestError::Cache)?;
     let mut got = Synced::default();
     for pr in source.pulls(&full, Pulls::Open)? {
         let base = commit(&bases.get(source, &repo, &pr.base.sha, &pr.head.sha)?)?;

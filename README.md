@@ -190,6 +190,10 @@ by smoke-testing the release tarball and `SHA256SUMS` produced by
     cargo test --workspace --locked
     cargo build --release --locked --bin cn --bin conaryd --bin conary-mcp
 
+SQLite, for the cache of GitHub's answers, is compiled in by the default
+`bundled-sqlite` feature (a C compiler is all it needs); build with
+`--no-default-features` to link the system's `libsqlite3` instead.
+
 It runs all of them on each merge train candidate, where it is one of the
 candidate's checks, so the standalone build gates every landing, and on
 `main`; a PR runs the first two, formatting and clippy, for a fast answer.

@@ -557,7 +557,13 @@ fn a_stopped_run_that_merged_after_its_rival_landed_is_trunk_moving_outside() {
         match read_first {
             Some(true) => {
                 let dir = store.dir().to_owned();
-                let gathered = ingest::gather(&hub, &config(), &repo(), &dir).unwrap();
+                let gathered = ingest::gather(
+                    &hub,
+                    &config(),
+                    &repo(),
+                    Some(&crate::cache::Cache::beside(&dir)),
+                )
+                .unwrap();
                 _ = ingest::sync(&mut store, &hub, gathered).unwrap();
             }
             Some(false) => _ = ingest::pull(&mut store, &hub, &config(), &repo(), second).unwrap(),

@@ -1,5 +1,6 @@
 //! Machine-owned configuration and the shared pass entry, without shell commands.
 use super::{Queue, Work};
+use crate::cache::{self, Cache, Scope};
 use crate::{
     Api, Etags, Tokens, anchor,
     flow::{self, persist::Result},
@@ -204,14 +205,16 @@ impl Live {
     /// other repositories' and never beside another of its own. A failed
     /// pass books its repository's recovery and the rest go on. Only the
     /// mailbox's own errors, or a panic past a pass, stop it. Every pass reads GitHub on condition
-    /// from the flow's one store of its answers, opened here, once, in the
-    /// data directory (which takes effect only at a restart), and reads the
+    /// from the flow's answers in its one cache, opened here, once, in
+    /// `cache_dir` or else `cache` in the data directory (which takes effect
+    /// only at a restart), and reads the
     /// ledger from one copy kept here for all of them ([`Kept`]). The log names
     /// the repository and its retry, never an error's text, which no
     /// webhook reaches but a token command's output might.
     pub fn run(
         &self,
         ledger: &Path,
+        cache_dir: Option<&Path>,
         queue: &std::sync::Arc<Queue>,
     ) -> Result<std::convert::Infallible> {
         self.started().restart(queue)?;
@@ -219,9 +222,10 @@ impl Live {
         // from where the last left it (FieldmouseWorks/Conary#699).
         let ledger = Kept::new(ledger);
         let ledger = &ledger;
-        // A store that can't be made, or made its reader's alone, isn't
-        // used: every pass asks in full, and the worker runs all the same.
-        let etags = crate::etags::kept(Etags::flow(&self.started().data), "conaryd");
+        // A cache that can't be opened isn't used: every pass asks in
+        // full, and the worker runs all the same.
+        let etags = cache::kept(Cache::open_for(cache_dir, &self.started().data), "conaryd")
+            .map(|c| c.etags(Scope::Flow));
         queue.work(
             |work| self.work(ledger, work, queue, etags.as_ref()),
             |repo, recovery| {
@@ -241,8 +245,8 @@ impl Live {
 impl Runtime {
     /// This is the same Pass::run used by cn flow kick. Never accept a path,
     /// executable or policy from a webhook payload. Its reads are asked on
-    /// condition from `etags`, the flow's store, swept first, when there is
-    /// one, and in full when there isn't.
+    /// condition from `etags`, the flow's answers, their cache kept to its
+    /// limits first, when there are any, and in full when there aren't.
     pub fn pass(
         &self,
         ledger: &Kept,
@@ -251,8 +255,7 @@ impl Runtime {
         etags: Option<&Etags>,
     ) -> Result<Vec<flow::Report>> {
         if let Some(etags) = etags {
-            // Only upkeep of a cache: what can't be swept stays.
-            etags.sweep();
+            etags.cache().upkeep();
         }
         let api =
             Api::new(&self.api, Tokens::command(&self.token_command)?).with_store(etags.cloned());
@@ -394,8 +397,7 @@ impl Runtime {
             return Ok(flow::retire::local_reports(&repo, &local.errors));
         }
         if let Some(etags) = etags {
-            // Only upkeep of a cache: what can't be swept stays.
-            etags.sweep();
+            etags.cache().upkeep();
         }
         let api =
             Api::new(&self.api, Tokens::command(&self.token_command)?).with_store(etags.cloned());
