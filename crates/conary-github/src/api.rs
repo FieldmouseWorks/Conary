@@ -8,6 +8,8 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use ureq::tls::{RootCerts, TlsConfig};
 
+#[cfg(test)]
+use conary_core::policy::Touched;
 use conary_core::policy::raises;
 
 use crate::cache::{Cache, Etags};
