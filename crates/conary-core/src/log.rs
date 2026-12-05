@@ -1,7 +1,9 @@
-//! The op log (burrow's `docs/CANON.md`): one append-only file,
-//! one operation per line, each hash-chained to the one before it and signed
-//! by the ledger's key. It's the ledger's source of truth; everything else is
-//! rebuilt by replaying it.
+//! The op log (burrow's `docs/CANON.md`): append-only, one operation per
+//! line, each hash-chained to the one before it and signed by the ledger's
+//! key. It's the ledger's source of truth; everything else is rebuilt by
+//! replaying it. Its older ops are sealed in compressed segments, each with
+//! a signed checkpoint of the ledger at its last op ([`rotate`]); the rest
+//! are in the active log, `ops.jsonl`.
 //!
 //! A line is `{"id":…,"sig":…,"op":{…}}`. The id is the hash of the `op`
 //! bytes exactly as written, so verifying a line never depends on how a

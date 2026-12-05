@@ -281,3 +281,26 @@ fn an_op_that_doesnt_apply_keeps_nothing() {
     assert!(kept.read(&key().verifying_key()).is_err());
     assert!(open(&kept).is_err());
 }
+
+/// Across a rotation another writer made, what's kept is read again from
+/// the newest checkpoint: the active log's ops alone, none sealed read
+/// twice, none lost.
+#[test]
+fn a_rotation_is_read_from_its_checkpoint() {
+    let (dir, mut other) = ledger_of(20);
+    let kept = Kept::new(dir.path());
+    assert_eq!(read(&kept), (20, 20));
+    other.rotate().unwrap().unwrap();
+    observe(&mut other, 100);
+    assert_eq!(read(&kept), (21, 1), "read a sealed op");
+    let (changes, read_, mut store) = open(&kept).unwrap();
+    assert_eq!((changes, read_), (21, 0), "read an op twice");
+    observe(&mut store, 200);
+    kept.keep(store);
+    other.rotate().unwrap().unwrap();
+    let (changes, read_, store) = open(&kept).unwrap();
+    assert_eq!((changes, read_), (22, 0), "read a sealed op");
+    kept.keep(store);
+    assert_eq!(read(&kept), (22, 0), "read an op twice");
+    assert_eq!(whole(dir.path()), 22);
+}

@@ -151,7 +151,7 @@ impl Ledger {
             .iter()
             .map(|((repo, pr), id)| (repo.clone(), *pr, *id))
             .collect();
-        by_pr.sort_by(|a, b| (a.0.canonical(), a.1).cmp(&(b.0.canonical(), b.1)));
+        by_pr.sort_by_key(|(repo, pr, _)| (repo.canonical(), *pr));
         let mut by_trunk: Vec<_> = self
             .by_trunk
             .iter()

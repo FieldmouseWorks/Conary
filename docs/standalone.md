@@ -209,14 +209,69 @@ cache: losing it costs API calls, never a decision.
   when they carry their cache tag (every one opened since the tag came in);
   an untagged one is left for you to remove.
 
+## The op log's segments
+
+The ledger's op log is its sealed segments, in order, then the active log,
+`ops.jsonl`. A writer rotates the active log once it holds 64 MiB or 100,000
+ops, under the ledger's lock: its bytes are compressed, unchanged, into
+`segments/ops-<first_seq>-<last_seq>.jsonl.zst`, the whole ledger as it
+stood at its last op is written to `checkpoints/ckpt-<last_seq>.json.zst`,
+signed by the ledger's key (its `format_version`, `seq`, `head_op_id`,
+`prev_checkpoint`, the segment's BLAKE3 and time span, and the state's
+BLAKE3), and `manifest.json` naming both is renamed into place. Then the
+active log is started again after them. The sealed files are mode `0644` in
+`0755` directories, `manifest.json` `0644`, whatever the umask. Rotating
+adds no op, so `refs/conary/anchor` doesn't move.
+
+- **By hand:** `cn ledger rotate` seals the active log now, whatever its
+  size; `cn ledger segments` lists the segments and their checkpoints.
+
+  ```sh
+  sudo -u conary CONARY_LEDGER=/var/lib/conary /usr/local/bin/cn ledger rotate --human
+  sudo -u conary CONARY_LEDGER=/var/lib/conary /usr/local/bin/cn ledger segments --human
+  ```
+
+- **Crashes:** `manifest.json` renamed into place is the rotation's commit.
+  A writer stopped before it leaves files the manifest doesn't name, which
+  the next writer sweeps; one stopped after leaves an active log that still
+  holds what was sealed, which readers leave out and the next writer cuts,
+  once it holds exactly the segment's bytes and the segment hashes as its
+  checkpoint signed. Nothing is lost or read twice either way.
+- **Readers** (`cn`, `conaryd`, the ledger index) start from the newest
+  checkpoint, its signature and state hash checked, and read the active log
+  after it; `cn at` starts from the newest checkpoint before its time. A
+  read that a rotation overtakes reads again. The ledger directory can be
+  read-only to them.
+- **Verifying:** `cn verify` checks the anchor's tip on GitHub against the
+  log: every checkpoint's signature, the newest one's state, and every op
+  after it, each signature checked. `cn verify --full` checks every move on
+  the anchor and every sealed segment too, each op's id, hash link and
+  signature, each segment's BLAKE3 and each checkpoint's state hash,
+  streaming, in memory that doesn't grow with the log.
+- **Backups:** back the whole ledger directory up: `key`, `key.pub`,
+  `anchor`, `ops.jsonl`, `manifest.json`, `segments/` and `checkpoints/`.
+- **Rolling back** to a build from before segments: stop every writer, then
+  put the log back together as one file. The segments' names sort in log
+  order, and the result is byte for byte the log the ledger would have had
+  without them:
+
+  ```sh
+  cd /var/lib/conary
+  { for s in segments/ops-*.jsonl.zst; do zstd -dc "$s"; done; cat ops.jsonl; } > ops.jsonl.whole
+  mv ops.jsonl.whole ops.jsonl
+  rm -r manifest.json segments checkpoints
+  ```
+
 ## The ledger index
 
 `conaryd` (both socket and gate-reuse modes) and `cn` keep a private,
-rebuildable SQLite WAL index (`ledger-index.db`) over `ops.jsonl`, with FTS5
-intent search (`cn search`). `ops.jsonl` remains the sole cryptographic source
-of truth: every cold build verifies the log via streaming `BufReader`, and
-every incremental catch-up verifies the prefix BLAKE3 digest and each newly
-appended op's hash chain and signature.
+rebuildable SQLite WAL index (`ledger-index.db`) over the op log, with FTS5
+intent search (`cn search`). The op log remains the sole cryptographic
+source of truth: every cold build streams and verifies every sealed segment,
+held to the hash its checkpoint signed, then `ops.jsonl`, and every
+incremental catch-up verifies the prefix BLAKE3 digest and each newly
+appended op's hash chain and signature, reading the ops sealed since from
+their segments when a rotation came between.
 
 - **Where:** `--index-dir` / `CONARY_INDEX_DIR` on `cn` and `conaryd`. When
   unset, Conary checks systemd's `CACHE_DIRECTORY` (`$CACHE_DIRECTORY/ledger-index`),
@@ -226,7 +281,7 @@ appended op's hash chain and signature.
   is mode `0700` and tagged with `CACHEDIR.TAG` (never the ledger root itself).
 - **Repair:** any missing, corrupt, incomplete, wrong-key, or different-schema
   (`user_version`, older or newer) database is removed and rebuilt cleanly
-  from `ops.jsonl`. Real `ops.jsonl` corruption or anchor mismatches are never
+  from the op log. Real op log corruption or anchor mismatches are never
   masked. `cn index status`, `cn index verify`, `cn index rebuild`, and
   `cn index clear` inspect, verify, rebuild, or remove the index by hand.
 

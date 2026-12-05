@@ -173,9 +173,11 @@ fn the_segments_then_the_active_log_are_the_log_byte_for_byte() {
     // A rollback: the monolith put back, with nothing sealed beside it, is
     // the same ledger, and a writer goes on from it.
     let restored = tempfile::tempdir().unwrap();
-    for file in ["anchor"] {
-        fs::copy(rotated.path().join(file), restored.path().join(file)).unwrap();
-    }
+    fs::copy(
+        rotated.path().join("anchor"),
+        restored.path().join("anchor"),
+    )
+    .unwrap();
     fs::write(
         restored.path().join("ops.jsonl"),
         rolled_back(rotated.path()),
