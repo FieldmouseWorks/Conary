@@ -99,6 +99,10 @@ impl Call {
     pub(crate) fn pr(self, pr: u64) -> On {
         On::from(self).pr(pr)
     }
+
+    pub(crate) fn with(self, arg: &str) -> On {
+        On::from(self).with(arg)
+    }
 }
 
 impl On {

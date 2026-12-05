@@ -310,18 +310,22 @@ fn ci(f: &Facts, m: &mut Memory, now: u64) -> Ci {
     }
 }
 
-/// The judgment that speaks for this revision now. A fail or misdescribed
+/// The judgment that speaks for this revision now: its own, or one an
+/// earlier head carries to it ([`super::carry`]). A fail or misdescribed
 /// verdict always does. A pass or owner verdict only while it covers every
 /// reason in `why` and the discussion now ([`Judged::covers`]); otherwise
 /// the flow asks again before granting anything, and the old issuance stays.
 fn judgment(f: &Facts, why: &[Trigger]) -> Option<Judgment> {
-    f.judgment
-        .as_ref()
-        .filter(|j| j.revision == f.revision)
-        .filter(|j| {
-            !matches!(j.verdict, Judgment::Pass | Judgment::Owner) || j.covers(why, &f.discussion())
-        })
-        .map(|j| j.verdict)
+    let discussion = f.discussion();
+    let Some(own) = f.judgment.as_ref().filter(|j| j.revision == f.revision) else {
+        return f
+            .carried
+            .as_ref()
+            .filter(|c| c.covers(why, &discussion))
+            .map(|c| c.judged.verdict);
+    };
+    (!matches!(own.verdict, Judgment::Pass | Judgment::Owner) || own.covers(why, &discussion))
+        .then_some(own.verdict)
 }
 
 fn after_review(

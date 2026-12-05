@@ -362,6 +362,22 @@ pub(crate) fn authorize<G: Write>(
             )),
             looked,
         )?;
+    } else if let Some(carried) = &f.carried {
+        // A carried judgment's evidence is its own receipt, on the head it
+        // judged: that head's runs, not the head now's.
+        let j = &carried.judged;
+        let head = &j.revision.head;
+        let name = "conary/judgment";
+        let receipt = judgment_receipt_by(
+            &j.revision,
+            carried.generation,
+            Some(j.verdict),
+            j.provenance.as_ref(),
+            j.basis.as_ref(),
+        );
+        let answer = told(name, github.check_runs(&repo, head).map_err(Into::into))
+            .and_then(|runs| verify(github, f, &trust, head, name, runs, Some(&receipt)));
+        seen(name, answer, looked)?;
     }
     if let Some(generation) = f.major_generation {
         if f.major.is_none() {
@@ -440,7 +456,17 @@ fn check<G: Write>(
     receipt: Option<&[u8]>,
     looked: &mut std::collections::BTreeSet<super::Degraded>,
 ) -> Result<()> {
-    let answer = lookup(github, f, trust, head, name, receipt);
+    let answer = told(name, observations(github, f, head))
+        .and_then(|observed| verify(github, f, trust, head, name, observed.runs, receipt));
+    seen(name, answer, looked)
+}
+/// `answer`, with `name` recorded as looked at unless GitHub didn't answer
+/// a read it needed ([`told`]).
+fn seen(
+    name: &str,
+    answer: Result<()>,
+    looked: &mut std::collections::BTreeSet<super::Degraded>,
+) -> Result<()> {
     if !answer.as_ref().is_err_and(|e| e.is::<CantTell>()) {
         looked.insert(super::Degraded::Lookup {
             check: name.to_owned(),
@@ -448,20 +474,19 @@ fn check<G: Write>(
     }
     answer
 }
-fn lookup<G: Write>(
+/// Whether `runs`, `head`'s, hold `name`'s attested pass for `head`'s tree,
+/// its signed log binding `receipt` when there is one.
+fn verify<G: Write>(
     github: &G,
     f: &Facts,
     trust: &Trust,
     head: &str,
     name: &str,
+    runs: Vec<crate::api::CheckRun>,
     receipt: Option<&[u8]>,
 ) -> Result<()> {
     let repo = f.repo.to_string();
-    let mut latest: Vec<_> = told(name, observations(github, f, head))?
-        .runs
-        .into_iter()
-        .filter(|r| r.name == name)
-        .collect();
+    let mut latest: Vec<_> = runs.into_iter().filter(|r| r.name == name).collect();
     if receipt.is_some() {
         // A receipt is one producer issuance, not a conjunction of every
         // workflow that published this role in the past.

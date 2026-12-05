@@ -427,6 +427,9 @@ pub struct Facts {
     /// worker's answer. None for a verdict only a mark on the PR carries.
     pub judge_reason: Option<String>,
     pub judgment_generation: Option<u64>,
+    /// The judgment of an earlier head this head carries, when no judgment
+    /// of this head under its base is known ([`super::carry`]).
+    pub carried: Option<super::carry::Carried>,
     pub major_generation: Option<u64>,
     pub jobs: BTreeMap<Kind, Job>,
     pub claims: Vec<FixClaim>,

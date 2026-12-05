@@ -2,6 +2,8 @@
 //! has no clock or effects; its returned step is an intention, never a merge.
 //! Explicit CLI passes execute intentions through GitHub and plugin traits.
 
+mod carry;
+pub use carry::Carried;
 mod ci;
 mod claims;
 pub use claims::{FixAnswer, FixClaim, FixResult, Unposted};

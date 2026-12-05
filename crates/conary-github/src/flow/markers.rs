@@ -188,6 +188,10 @@ pub(super) struct Markers {
     /// trust for verdicts, didn't parse: it can't be authenticated, so it
     /// may be a newer generation than any that did ([`super::degraded`]).
     pub unparsed: Option<&'static str>,
+    /// The newest judgment of another head under the base and description
+    /// now, at its revision's latest generation, when it may carry to the
+    /// head ([`super::carry::Carried::of`]): an older one never does.
+    pub earlier: Option<super::carry::Carried>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -254,14 +258,16 @@ pub(super) fn read(
         judge_asked: false,
         major: None,
         unparsed: None,
+        earlier: None,
     };
     let current = Revision::from(pull);
     let pat =
         regex::Regex::new(r"(?m)^<!-- (autoland-judgment|major-verdict):(v2|v3) ([^\n]*) -->$")
             .expect("constant regex");
     // A judgment's words are its issued JSON, or None for an authenticated
-    // issuance that breaks its version's format: a tombstone.
-    let mut judges = BTreeMap::<u64, BTreeSet<Option<String>>>::new();
+    // issuance that breaks its version's format: a tombstone. By the
+    // revision it judged: the PR's now, or an earlier one's it may carry.
+    let mut judges = BTreeMap::<Revision, Words>::new();
     let mut majors = BTreeMap::<u64, BTreeSet<String>>::new();
     for c in comments
         .iter()
@@ -301,57 +307,85 @@ pub(super) fn read(
             {
                 result.judge_asked = true;
             }
-            if issued.revision != current {
-                continue;
-            }
             // An authenticated newer generation supersedes older words even
             // when its verdict or format is unsupported: decoding it then
             // fails closed.
             if name == "major-verdict" {
+                if issued.revision != current {
+                    continue;
+                }
                 majors
                     .entry(issued.generation)
                     .or_default()
                     .insert(issued.verdict.clone());
             } else {
-                judges.entry(issued.generation).or_default().insert(
-                    issued
-                        .basis(version)
-                        .is_ok()
-                        .then(|| serde_json::to_string(issued).expect("issued JSON")),
-                );
+                judges
+                    .entry(issued.revision.clone())
+                    .or_default()
+                    .entry(issued.generation)
+                    .or_default()
+                    .insert(
+                        issued
+                            .basis(version)
+                            .is_ok()
+                            .then(|| serde_json::to_string(issued).expect("issued JSON")),
+                    );
             }
         }
     }
-    result.judgment_generation = judges.last_key_value().map(|(g, _)| *g);
+    let own = judges.remove(&current).unwrap_or_default();
+    result.judgment_generation = own.last_key_value().map(|(g, _)| *g);
     result.major_generation = majors.last_key_value().map(|(g, _)| *g);
     result.major = latest(majors).and_then(|v| match v.as_str() {
         "ok" => Some(Major::Cleared),
         "held" => Some(Major::Held),
         _ => None,
     });
-    result.judgment = latest(judges)
-        .flatten()
-        .and_then(|v| serde_json::from_str::<Issued>(&v).ok())
-        .and_then(|issued| {
-            if issued.provenance.as_ref().is_some_and(|p| !p.valid()) {
-                return None;
-            }
-            // Only a v3 issuance carries why, and every v3 one does.
-            let version = if issued.why.is_some() {
-                Version::V3
-            } else {
-                Version::V2
-            };
-            let basis = issued.basis(version).ok()?;
-            let verdict = Judgment::from_word(&issued.verdict)?;
-            Some(Judged {
-                revision: current,
-                verdict,
-                provenance: issued.provenance,
-                basis,
-            })
-        });
+    result.judgment = judged(own, current.clone());
+    // Of the other heads' judgments under the base and description now, the
+    // one at the newest generation; two revisions at it carry nothing.
+    let earlier: Vec<_> = judges
+        .into_iter()
+        .filter(|(r, _)| super::carry::under(r, &current))
+        .filter_map(|(r, words)| Some((*words.last_key_value()?.0, r, words)))
+        .collect();
+    let newest = earlier.iter().map(|(g, ..)| *g).max();
+    let mut at_newest = earlier.into_iter().filter(|(g, ..)| Some(*g) == newest);
+    result.earlier = match (at_newest.next(), at_newest.next()) {
+        (Some((generation, revision, words)), None) => {
+            judged(words, revision).and_then(|j| super::carry::Carried::of(j, generation, &current))
+        }
+        _ => None,
+    };
     result
+}
+
+/// One revision's authenticated judgments, by generation: each one's
+/// words, or None for a tombstone.
+type Words = std::collections::BTreeMap<u64, std::collections::BTreeSet<Option<String>>>;
+
+/// What `revision`'s judgments say at their latest generation, when that
+/// is one judgment that decodes: conflicting words, a tombstone or a word
+/// this Conary doesn't know say nothing.
+fn judged(words: Words, revision: Revision) -> Option<Judged> {
+    let issued = serde_json::from_str::<Issued>(&latest(words).flatten()?).ok()?;
+    if issued.provenance.as_ref().is_some_and(|p| !p.valid()) {
+        return None;
+    }
+    // Only a v3 issuance carries why, and every v3 one does.
+    let version = if issued.why.is_some() {
+        Version::V3
+    } else {
+        Version::V2
+    };
+    let basis = issued.basis(version).ok()?;
+    let verdict = Judgment::from_word(&issued.verdict)?;
+    Some(Judged {
+        revision,
+        verdict,
+        provenance: issued.provenance,
+        basis,
+    })
 }
 
 /// The words at the latest generation. Duplicates are idempotent;

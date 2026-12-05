@@ -322,6 +322,7 @@ pub(crate) fn issuances(f: &mut Facts, memory: &Memory) {
     )
     .map(|result| Judged::from_result(f.revision.clone(), result));
     f.judgment_generation = judges.get(&f.revision).map(|(generation, _)| *generation);
+    super::carry::resolve(f, &mut judges);
     let mut majors = memory.major_issuance.clone();
     f.major = super::state::issuance(&mut majors, &f.revision, f.major_generation, f.major);
     f.major_generation = majors.get(&f.revision).map(|(generation, _)| *generation);

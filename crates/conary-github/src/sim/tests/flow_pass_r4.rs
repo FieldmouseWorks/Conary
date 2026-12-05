@@ -519,7 +519,7 @@ fn configured_machine_proofs_cannot_be_replaced_by_neutral_or_skipped_runs() {
 }
 
 /// What `authorize` says of PR 3 as GitHub shows it now.
-fn authorized(c: &Case) -> std::result::Result<(), String> {
+pub(super) fn authorized(c: &Case) -> std::result::Result<(), String> {
     let facts = read(
         &c.hub,
         &REPO.parse().unwrap(),

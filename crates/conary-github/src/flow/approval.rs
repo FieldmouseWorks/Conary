@@ -29,10 +29,15 @@ pub(crate) fn required(f: &Facts) -> bool {
                     .as_ref()
                     .is_some_and(|b| b.why.contains(&Trigger::Asked)))
     });
+    // An R2 change passes only on a judgment of its own; a carried one
+    // asks for its owner as its own would.
     (f.classified.class == conary_core::Class::R2 && !passed)
         || f.judgment
             .as_ref()
             .is_some_and(|j| j.revision == f.revision && j.verdict == Judgment::Owner)
+        || f.carried
+            .as_ref()
+            .is_some_and(|c| c.judged.verdict == Judgment::Owner)
 }
 pub(crate) fn approved<G: Read>(pass: &Pass<'_>, github: &G, f: &Facts) -> Result<bool> {
     if super::read::excluded(f) || !required(f) {

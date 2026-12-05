@@ -194,6 +194,7 @@ fn gather(
         judgment: None,
         judge_reason: None,
         judgment_generation: None,
+        carried: None,
         major_generation: None,
         jobs: BTreeMap::new(),
         claims: Vec::new(),
@@ -407,12 +408,31 @@ fn gather(
             .is_none_or(|b| b.ci != Ci::Red || tip.as_deref() != Some(&b.head));
     }
 
-    facts.gate_edited = super::gates::edited(&paths, || {
-        reads.take(
-            Reading::Diff,
-            source.diff(&repository, base, &pull.head.sha),
-        )
-    });
+    // The PR's diff, read at most once, for the gates and the carry rule.
+    let mut read_diff = None;
+    let mut diff = |reads: &mut Reads| -> Option<String> {
+        read_diff
+            .get_or_insert_with(|| {
+                reads.take(
+                    Reading::Diff,
+                    source.diff(&repository, base, &pull.head.sha),
+                )
+            })
+            .clone()
+    };
+    facts.gate_edited = super::gates::edited(&paths, || diff(reads));
+    // An earlier head's judgment carries only to a head no judge read under
+    // its base, and never to an R2 change ([`super::carry::resolve`]).
+    if !facts.judge_asked && facts.classified.class != conary_core::Class::R2 {
+        facts.carried = markers.earlier.filter(|earlier| {
+            let head = super::carry::Head {
+                line: history.as_ref(),
+                files: &paths,
+            };
+            let judged = &earlier.judged.revision.head;
+            super::carry::kept(source, &repository, base, judged, head, &mut diff, reads)
+        });
+    }
     facts.proof = if machine.is_empty() || ci.docs {
         Proof::NotNeeded
     } else if ci

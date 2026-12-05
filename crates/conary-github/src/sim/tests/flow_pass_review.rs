@@ -236,7 +236,7 @@ fn a_train_admission_records_the_verified_negative() {
             .any(|e| e.kind == conary_core::op::CheckKind::Negative && e.attest.is_some())
     );
 }
-fn needs_judge(c: &mut Case) {
+pub(super) fn needs_judge(c: &mut Case) {
     c.config.plugins.judge = Some(example());
     c.config.settings.judge_engines = ["fixture-author".into()].into();
     c.hub.commit_details(
