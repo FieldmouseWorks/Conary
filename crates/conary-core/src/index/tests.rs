@@ -20,6 +20,7 @@ use super::*;
 
 mod eviction;
 mod hardening;
+mod segments;
 
 fn key() -> SigningKey {
     SigningKey::from_bytes(&[7; 32])

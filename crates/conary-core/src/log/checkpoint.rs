@@ -27,8 +27,10 @@ use super::{LogError, hex, parse_sig, sync_dir};
 pub(crate) const FORMAT: u32 = 1;
 /// Opens every checkpoint's signed message.
 const DOMAIN: &str = "conary ledger checkpoint v1";
-/// zstd's level for sealed files: written once, read for years.
-pub(crate) const LEVEL: i32 = 9;
+/// zstd's level for sealed files: its default. A higher one compresses the
+/// log's hex ids and signatures little better and takes several times as
+/// long, under the writer's lock.
+pub(crate) const LEVEL: i32 = 3;
 
 /// What a checkpoint says of itself, signed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

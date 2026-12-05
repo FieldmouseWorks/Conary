@@ -152,6 +152,8 @@ fn rebuild_once(
     ledger_dir: &Path,
     key: &VerifyingKey,
 ) -> Result<(), IndexError> {
+    #[cfg(test)]
+    REBUILDS.set(REBUILDS.get() + 1);
     // The stamp, then the anchor and mark, before the log (matches
     // reader::whole).
     let stamp = schema::stamp(ledger_dir);
@@ -374,4 +376,15 @@ fn insert_op(tx: &Transaction<'_>, seq: usize, op: &Op) -> rusqlite::Result<()> 
     let mut stmt = tx.prepare_cached("INSERT INTO ops (seq, op_id, at) VALUES (?1, ?2, ?3)")?;
     stmt.execute(params![seq as i64, op.id.to_string(), op.op.at])?;
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many full rebuilds this thread started.
+#[cfg(test)]
+pub(super) fn rebuilds() -> usize {
+    REBUILDS.get()
 }
