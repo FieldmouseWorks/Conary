@@ -51,6 +51,41 @@ pub struct ProofConfig {
     pub repos: BTreeMap<String, RepoProofConfig>,
 }
 
+/// Configuration for one proof check: either a plain shell command string
+/// (offline by default, `network: false`) or an object declaring `command` and
+/// whether the check requires network access.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum CheckConfig {
+    Command(String),
+    Detailed(DetailedCheckConfig),
+}
+
+/// Detailed configuration for a proof check command.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetailedCheckConfig {
+    pub command: String,
+    #[serde(default)]
+    pub network: bool,
+}
+
+impl CheckConfig {
+    pub fn command(&self) -> &str {
+        match self {
+            Self::Command(cmd) => cmd,
+            Self::Detailed(detail) => &detail.command,
+        }
+    }
+
+    pub fn network(&self) -> bool {
+        match self {
+            Self::Command(_) => false,
+            Self::Detailed(detail) => detail.network,
+        }
+    }
+}
+
 /// Per-repository checkout and check commands for `conary-proof-plugin`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,7 +93,7 @@ pub struct RepoProofConfig {
     pub checkout: PathBuf,
     #[serde(default)]
     pub fetch: bool,
-    pub checks: BTreeMap<String, String>,
+    pub checks: BTreeMap<String, CheckConfig>,
 }
 
 fn default_engine() -> String {
@@ -128,8 +163,8 @@ impl ProofConfig {
                     "proof plugin repo {repo} must configure at least one check"
                 )));
             }
-            for (name, cmd) in &entry.checks {
-                if name.trim().is_empty() || cmd.trim().is_empty() {
+            for (name, check) in &entry.checks {
+                if name.trim().is_empty() || check.command().trim().is_empty() {
                     return Err(Failure(format!(
                         "proof plugin check name and command for {repo} must not be blank"
                     )));
@@ -140,7 +175,9 @@ impl ProofConfig {
     }
 
     fn network(&self) -> bool {
-        self.repos.values().any(|r| r.fetch)
+        self.repos
+            .values()
+            .any(|r| r.fetch || r.checks.values().any(CheckConfig::network))
     }
 }
 
@@ -332,7 +369,7 @@ fn run_proof(
 
     let mut results = Vec::with_capacity(checks.len());
     for check in checks {
-        let cmd_str = entry
+        let check_cfg = entry
             .checks
             .get(check)
             .ok_or_else(|| Failure(format!("missing command for check '{check}'")))?;
@@ -345,7 +382,7 @@ fn run_proof(
         };
         let (verdict, why) = run_check_command(
             &config.shell,
-            cmd_str,
+            check_cfg.command(),
             materialized.workdir(),
             repo,
             head,
@@ -663,5 +700,40 @@ mod tests {
         let long = "é".repeat(MAX_WHY_DETAIL + 50);
         let clipped = last_nonblank_line(long.as_bytes()).unwrap();
         assert_eq!(clipped.chars().count(), MAX_WHY_DETAIL);
+    }
+
+    #[test]
+    fn check_network_requirement_drives_advertised_network_capability() {
+        let offline = ProofConfig::parse(
+            r#"{"repos":{"o/r":{"checkout":"/tmp/r","fetch":false,"checks":{"unit":"true","lint":{"command":"true","network":false}}}}}"#,
+        )
+        .unwrap();
+        assert!(!offline.network());
+
+        let online_check = ProofConfig::parse(
+            r#"{"repos":{"o/r":{"checkout":"/tmp/r","fetch":false,"checks":{"unit":"true","live":{"command":"true","network":true}}}}}"#,
+        )
+        .unwrap();
+        assert!(online_check.network());
+
+        let online_fetch = ProofConfig::parse(
+            r#"{"repos":{"o/r":{"checkout":"/tmp/r","fetch":true,"checks":{"unit":"true"}}}}"#,
+        )
+        .unwrap();
+        assert!(online_fetch.network());
+
+        // Unknown fields and blank commands in detailed check objects fail closed.
+        assert!(
+            ProofConfig::parse(
+                r#"{"repos":{"o/r":{"checkout":"/tmp/r","checks":{"live":{"command":"true","extra":1}}}}}"#,
+            )
+            .is_err()
+        );
+        assert!(
+            ProofConfig::parse(
+                r#"{"repos":{"o/r":{"checkout":"/tmp/r","checks":{"live":{"command":"  ","network":true}}}}}"#,
+            )
+            .is_err()
+        );
     }
 }

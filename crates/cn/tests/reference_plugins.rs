@@ -948,3 +948,40 @@ fn cmd_plugin_rejects_oversized_wrapped_command_stdout() {
     let stderr_text = std::fs::read_to_string(&stderr_path).unwrap();
     assert!(stderr_text.contains("stdout exceeded"), "{stderr_text}");
 }
+
+#[test]
+fn proof_plugin_advertises_network_capability_from_check_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_conary-proof-plugin");
+    let describe_network = |name: &str, checks: serde_json::Value| -> bool {
+        let cfg_path = dir.path().join(format!("{name}.json"));
+        let cfg = serde_json::json!({
+            "repos": {"acme/widget": {"checkout": dir.path(), "fetch": false, "checks": checks}}
+        });
+        std::fs::write(&cfg_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let wrapper = write_executable(
+            dir.path(),
+            &format!("{name}.sh"),
+            &format!(
+                "#!/bin/sh\nexport CONARY_PROOF_CONFIG={}\nexec {}\n",
+                sh_quote(&cfg_path.display().to_string()),
+                sh_quote(bin),
+            ),
+        );
+        Plugin::describe(&wrapper, limits())
+            .unwrap()
+            .offers()
+            .expect("v5 offers")
+            .capabilities
+            .network
+    };
+
+    assert!(!describe_network(
+        "offline",
+        serde_json::json!({"plain": "true", "explicit": {"command": "true", "network": false}}),
+    ));
+    assert!(describe_network(
+        "online-check",
+        serde_json::json!({"plain": "true", "online": {"command": "true", "network": true}}),
+    ));
+}

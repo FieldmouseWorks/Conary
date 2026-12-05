@@ -483,12 +483,22 @@ Set `CONARY_PROOF_CONFIG` to a JSON file (`deny_unknown_fields`):
       "fetch": false,
       "checks": {
         "test": "cargo test --workspace --locked",
-        "lint": "cargo clippy --workspace --all-targets --locked -- -D warnings"
+        "lint": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+        "integration": {
+          "command": "cargo test --test integration",
+          "network": true
+        }
       }
     }
   }
 }
 ```
+
+- Each entry in `checks` is either a shell command string (offline by default,
+  `network: false`) or an object `{"command": "...", "network": true|false}`.
+  `describe` advertises `capabilities.network: true` whenever any configured
+  repository sets `"fetch": true` or any configured check sets `"network": true`,
+  and `false` otherwise.
 
 - `prepare` verifies that `head` is present in `checkout` (fetching `origin`
   only if `"fetch": true`) and that `head^{tree}` equals the requested `tree`,
@@ -529,7 +539,10 @@ Configure it either with `CONARY_CMD_PLUGIN_CONFIG` pointing to a JSON file
 ```
 
 or via per-kind shell command environment variables (`CONARY_CMD_REVIEW`,
-`CONARY_CMD_FIX`, `CONARY_CMD_JUDGE`, `CONARY_CMD_JOB`). When no commands are
+`CONARY_CMD_FIX`, `CONARY_CMD_JUDGE`, `CONARY_CMD_JOB`). Use
+`CONARY_CMD_PLUGIN_CONFIG` with `"capabilities": {"network": true, ...}` when
+any wrapped command needs network access (the environment-variable shortcuts
+default to `network: false`). When no commands are
 configured, `describe` advertises `["review", "fix", "judge"]` so
 `cn plugin check` validates conformance out of the box, while any real
 repository request fails closed.
