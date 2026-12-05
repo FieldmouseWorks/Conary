@@ -16,6 +16,18 @@ fn commit(n: u64) -> CommitId {
 struct Book {
     ledger: Ledger,
     n: u64,
+    /// Every op applied, in order.
+    ops: Vec<Op>,
+}
+
+/// Every undo these tests run is restored from its checkpoint at each of
+/// its ops, and must go on exactly as replayed.
+impl Drop for Book {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            crate::ledger::snapshot::assert_restores(&self.ops);
+        }
+    }
 }
 
 impl Book {
@@ -31,6 +43,7 @@ impl Book {
             },
         };
         self.ledger.apply(&op);
+        self.ops.push(op);
         Ok(())
     }
 

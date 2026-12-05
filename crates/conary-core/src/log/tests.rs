@@ -1,5 +1,7 @@
 use super::*;
 use crate::id::ChangeId;
+use crate::op::Body;
+use ed25519_dalek::Signer;
 use std::cell::RefCell;
 
 // Declared here, where the code before the mark already compiles it, so a
@@ -7,6 +9,7 @@ use std::cell::RefCell;
 pub(super) mod marks;
 
 mod leftovers;
+mod segments;
 
 thread_local! {
     /// Every directory this thread synced, in order.

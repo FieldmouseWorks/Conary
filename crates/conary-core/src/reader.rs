@@ -39,13 +39,13 @@ impl From<LogError> for ReadError {
     }
 }
 
-/// The log's and the anchor copy's file, size and change time: when
-/// neither moved, neither did the ledger. The change time is the kernel's,
-/// moved by every write and every change of times, and no writer sets it
-/// back, so an edit that keeps the size and puts the modification time back
-/// still moves it. The anchor copy is renamed into place, so a new one is
-/// a new file as well.
-type Stamp = [Option<(u64, u64, i64, i64)>; 2];
+/// The log's, the anchor copy's and the manifest's file, size and change
+/// time: when none moved, neither did the ledger. The change time is the
+/// kernel's, moved by every write and every change of times, and no writer
+/// sets it back, so an edit that keeps the size and puts the modification
+/// time back still moves it. The anchor copy and the manifest are renamed
+/// into place, so a new one is a new file as well.
+type Stamp = [Option<(u64, u64, i64, i64)>; 3];
 
 pub struct Reader {
     dir: PathBuf,
@@ -57,7 +57,12 @@ pub struct Reader {
 }
 
 fn stamp(dir: &Path) -> Stamp {
-    [log::log_path(dir), log::anchor_path(dir)].map(|path| {
+    [
+        log::log_path(dir),
+        log::anchor_path(dir),
+        log::manifest_path(dir),
+    ]
+    .map(|path| {
         fs::metadata(path)
             .ok()
             .map(|m| (m.ino(), m.len(), m.ctime(), m.ctime_nsec()))
@@ -70,47 +75,95 @@ pub fn read(dir: &Path, key: &VerifyingKey) -> Result<Ledger, ReadError> {
 }
 
 /// The same, as it stood at `at`, in milliseconds since the Unix epoch
-/// (`at` in burrow's docs/CANON.md): the whole log verified as ever, and
-/// only what it held then replayed.
+/// (`at` in burrow's docs/CANON.md): replayed from the newest checkpoint no
+/// op up to which was recorded past `at`, and only what the log held then
+/// after it. What it reads is verified as ever: that checkpoint, the
+/// segments it replays, each held to the hash its own checkpoint signed,
+/// the active log whole, and the anchor beside the log.
 pub fn read_at(dir: &Path, key: &VerifyingKey, at: i64) -> Result<Ledger, ReadError> {
-    struct AtState {
-        ledger: Ledger,
-        past: bool,
-        invalid: Option<(OpId, Invalid)>,
+    // The anchor before the log, as `whole` loads it.
+    let anchor = log::load_anchor(dir)?;
+    log::active::settled(dir, || read_at_once(dir, key, anchor, at))
+}
+
+/// Why a replay at a time stopped reading the sealed segments.
+enum Stop {
+    /// It reached an op recorded past the time: nothing after it was
+    /// present then, even if a clock stepped back.
+    Past,
+    Failed(ReadError),
+}
+
+impl From<LogError> for Stop {
+    fn from(e: LogError) -> Self {
+        Self::Failed(e.into())
     }
-    let state = log::stream_anchored(
-        dir,
-        key,
-        || {
-            Ok::<_, ReadError>(AtState {
-                ledger: Ledger::default(),
-                past: false,
-                invalid: None,
-            })
-        },
-        |state, _, op| {
-            // Once an op recorded past `at` is reached, stop applying: the log
-            // is append-only, so nothing after it was present at `at` even if
-            // a clock stepped back. Keep streaming to verify the whole log.
-            if !state.past {
-                if op.op.at > at {
-                    state.past = true;
-                } else if state.invalid.is_none() {
-                    match state.ledger.check(&op.op.body) {
-                        Ok(()) => state.ledger.apply(&op),
-                        Err(e) => state.invalid = Some((op.id, e)),
-                    }
-                }
+}
+
+fn read_at_once(
+    dir: &Path,
+    key: &VerifyingKey,
+    anchor: Option<log::Anchor>,
+    at: i64,
+) -> Result<Ledger, ReadError> {
+    let mark = log::Mark::load(dir);
+    let mut active = log::active::Active::open(dir, key)?;
+    let manifest = active.manifest.take();
+    let base = active.start.base;
+    let origin = log::Origin::at(dir, key, manifest.as_ref(), at);
+    let mut ledger = origin.ledger()?;
+    let mut invalid = None;
+    let mut past = false;
+    let mut apply = |ledger: &mut Ledger, op: &crate::op::Op| {
+        if op.op.at > at {
+            return false;
+        }
+        if invalid.is_none() {
+            match ledger.check(&op.op.body) {
+                Ok(()) => ledger.apply(op),
+                Err(e) => invalid = Some((op.id, e)),
             }
+        }
+        true
+    };
+    let sealed = log::active::sealed_after(dir, key, manifest.as_ref(), origin.head(), |_, op| {
+        if apply(&mut ledger, &op) {
             Ok(())
+        } else {
+            Err(Stop::Past)
+        }
+    });
+    match sealed {
+        Ok(()) => {}
+        Err(Stop::Past) => past = true,
+        Err(Stop::Failed(e)) => return Err(e),
+    }
+    let mut saw = None;
+    active.stream(
+        key,
+        mark.as_ref(),
+        true,
+        || Ok(()),
+        |_, seq, op| {
+            if anchor.is_some_and(|a| a.seq == seq) {
+                saw = Some(op.id);
+            }
+            past = past || !apply(&mut ledger, &op);
+            Ok::<(), ReadError>(())
         },
     )?;
-    if let Some((id, e)) = state.invalid {
+    if let Some(a) = anchor {
+        if base.is_some_and(|b| a.seq <= b.seq) {
+            saw = log::active::op_at(dir, key, base, &[], a.seq)?;
+        }
+        a.found(saw)?;
+    }
+    if let Some((id, e)) = invalid {
         return Err(ReadError::Invalid(format!(
             "op {id} in the log doesn't apply: {e}"
         )));
     }
-    Ok(state.ledger)
+    Ok(ledger)
 }
 
 /// The ledger at `dir` read whole, as [`read`] reads it, and what was read
@@ -122,7 +175,7 @@ pub(crate) fn whole(dir: &Path, key: &VerifyingKey) -> Result<(log::Follow, Ledg
     let (follow, (ledger, invalid)) = log::Follow::start_with(
         dir,
         key,
-        || Ok::<_, ReadError>((Ledger::default(), None::<(OpId, Invalid)>)),
+        |origin| Ok::<_, ReadError>((origin.ledger()?, None::<(OpId, Invalid)>)),
         |(ledger, invalid), op| {
             if invalid.is_none() {
                 match ledger.check(&op.op.body) {
@@ -136,7 +189,7 @@ pub(crate) fn whole(dir: &Path, key: &VerifyingKey) -> Result<(log::Follow, Ledg
     #[cfg(test)]
     tests::after_log_read();
     if let Some(anchor) = anchor {
-        follow.holds_at(anchor)?;
+        follow.holds_at(dir, key, anchor)?;
     }
     if let Some((id, e)) = invalid {
         return Err(ReadError::Invalid(format!(
@@ -233,7 +286,7 @@ pub(crate) fn forward<'a>(
     #[cfg(test)]
     tests::after_log_read();
     if let Some(anchor) = anchor {
-        follow.holds(&step, anchor)?;
+        follow.holds(dir, key, &step, anchor)?;
     }
     if !step.ops.is_empty() {
         let ledger = ledger();

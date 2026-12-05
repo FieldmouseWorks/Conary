@@ -249,22 +249,22 @@ fn the_anchor_is_checked_against_what_was_read_and_appended() {
     observe(&mut store, 5);
     let head = store.head().unwrap();
     let step = read(&follow, dir.path());
-    follow.holds(&step, head).unwrap();
+    follow.holds(dir.path(), &key().verifying_key(), &step, head).unwrap();
     let first = Anchor {
         seq: 1,
         op: crate::log::read(dir.path(), &key().verifying_key(), None).unwrap()[0].id,
     };
-    follow.holds(&step, first).unwrap();
+    follow.holds(dir.path(), &key().verifying_key(), &step, first).unwrap();
     let past = Anchor {
         seq: head.seq + 1,
         op: head.op,
     };
-    assert!(follow.holds(&step, past).is_err());
+    assert!(follow.holds(dir.path(), &key().verifying_key(), &step, past).is_err());
     let wrong = Anchor {
         seq: 2,
         op: head.op,
     };
-    assert!(follow.holds(&step, wrong).is_err());
+    assert!(follow.holds(dir.path(), &key().verifying_key(), &step, wrong).is_err());
 }
 
 /// Writes `n` signed ops after `parent` to `file`, each line about

@@ -1,4 +1,5 @@
-//! Streaming full rebuild and incremental tail catch-up for `ledger-index.db`.
+//! Applying ops to `ledger-index.db`, for the full rebuild and incremental
+//! tail catch-up ([`super::catch_up`]).
 //!
 //! Both cold builds and incremental tail catch-ups share [`ScratchLedger`],
 //! which loads only the rows touched by each op, delegates validation and state
@@ -7,18 +8,12 @@
 //! transaction.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::File;
-use std::io;
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
 
-use ed25519_dalek::VerifyingKey;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::id::{CandidateId, ChangeId, OpId};
 use crate::ledger::{Invalid, Ledger};
-use crate::log::stream::{self, prefix_hasher};
-use crate::log::{self, Anchor, LogError, Mark, Tail};
+use crate::log::Anchor;
 use crate::op::{Body, Op, Repo};
 
 use super::IndexError;
@@ -26,9 +21,7 @@ use super::query::{
     change_id_by_pr, change_id_by_trunk, latest_red_alone_candidate, load_change_with_order,
     load_train,
 };
-use super::schema::{
-    Meta, Stamp, StoredLanding, clear_tables, status_str, verifying_key_hex, write_meta,
-};
+use super::schema::{StoredLanding, status_str};
 
 /// Flush and evict the scratch cache during rebuilds and incremental catch-up
 /// once cached changes, candidates, or outside records reach this cap so peak
@@ -56,7 +49,7 @@ struct ChangeSlot {
     intent_dirty: bool,
 }
 
-struct ScratchLedger {
+pub(super) struct ScratchLedger {
     ledger: Ledger,
     changes: HashMap<ChangeId, ChangeSlot>,
     dirty_changes: HashSet<ChangeId>,
@@ -71,7 +64,7 @@ struct ScratchLedger {
 }
 
 impl ScratchLedger {
-    fn open(conn: &Connection) -> Result<Self, IndexError> {
+    pub(super) fn open(conn: &Connection) -> Result<Self, IndexError> {
         let next_change_order: i64 = conn.query_row(
             "SELECT COALESCE(MAX(seq_order), 0) + 1 FROM changes",
             [],
@@ -114,7 +107,7 @@ impl ScratchLedger {
 
     /// Flushes and evicts cached scratch state inside the open transaction
     /// whenever cached changes, candidates, or outside entries reach the cap.
-    fn maybe_evict(&mut self, conn: &Connection) -> Result<(), IndexError> {
+    pub(super) fn maybe_evict(&mut self, conn: &Connection) -> Result<(), IndexError> {
         let limit = evict_threshold();
         let candidates = self.ledger.candidate_count();
         #[cfg(test)]
@@ -211,7 +204,11 @@ impl ScratchLedger {
     /// Loads only the rows required to validate and apply `op`, validates via
     /// [`Ledger::check`], applies via [`Ledger::apply`], and marks touched
     /// entities dirty.
-    fn apply_op(&mut self, conn: &Connection, op: &Op) -> Result<Result<(), Invalid>, IndexError> {
+    pub(super) fn apply_op(
+        &mut self,
+        conn: &Connection,
+        op: &Op,
+    ) -> Result<Result<(), Invalid>, IndexError> {
         // Track pre-apply train candidates & undo closure so post-apply dirty
         // tracking captures every mutated row.
         let mut pre_candidates: Vec<CandidateId> = Vec::new();
@@ -450,7 +447,7 @@ impl ScratchLedger {
         Ok(Ok(()))
     }
 
-    fn flush_dirty(&mut self, conn: &Connection) -> Result<(), IndexError> {
+    pub(super) fn flush_dirty(&mut self, conn: &Connection) -> Result<(), IndexError> {
         let mut upsert_change = conn.prepare_cached(
             "INSERT INTO changes (
                 id, seq_order, repo, pr, author_json, author_session, seen,
@@ -726,213 +723,6 @@ pub(crate) fn check_anchor_in_db(
         .optional()?;
     let found_id = found.and_then(|s| s.parse::<OpId>().ok());
     a.found(found_id).map_err(IndexError::Log)
-}
-
-/// Rebuilds the entire index from `ops.jsonl` inside a single `IMMEDIATE`
-/// transaction, streaming via `BufReader` and honoring `Mark`.
-pub(crate) fn rebuild_full(
-    conn: &mut Connection,
-    ledger_dir: &Path,
-    key: &VerifyingKey,
-    now_stamp: Stamp,
-) -> Result<(), IndexError> {
-    // Load anchor and mark before opening ops.jsonl (matches reader::whole).
-    let anchor = log::load_anchor(ledger_dir)?;
-    let mark = Mark::load(ledger_dir);
-    let key_hex = verifying_key_hex(key);
-
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    clear_tables(&tx)?;
-
-    let log_path = log::log_path(ledger_dir);
-    let (log_len, log_whole, prefix_blake3, head_seq, head_op_id, invalid) =
-        match File::open(&log_path) {
-            Ok(mut file) => {
-                let (streamed, hasher, (mut scratch, invalid)) = stream::stream_whole(
-                    &mut file,
-                    key,
-                    mark.as_ref(),
-                    true,
-                    || {
-                        clear_tables(&tx)?;
-                        Ok::<_, IndexError>((ScratchLedger::open(&tx)?, None::<(OpId, Invalid)>))
-                    },
-                    |(scratch, invalid), seq, op| {
-                        insert_op(&tx, seq, &op)?;
-                        if invalid.is_none() {
-                            if let Err(e) = scratch.apply_op(&tx, &op)? {
-                                *invalid = Some((op.id, e));
-                            } else {
-                                scratch.maybe_evict(&tx)?;
-                            }
-                        }
-                        Ok(())
-                    },
-                )?;
-                scratch.flush_dirty(&tx)?;
-                (
-                    streamed.whole_len,
-                    streamed.tail != Tail::Unterminated,
-                    *hasher.finalize().as_bytes(),
-                    streamed.count as u64,
-                    streamed.last,
-                    invalid,
-                )
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                (0, true, *blake3::hash(b"").as_bytes(), 0, None, None)
-            }
-            Err(e) => return Err(LogError::from(e).into()),
-        };
-
-    check_anchor_in_db(&tx, anchor)?;
-    if let Some((id, e)) = invalid {
-        return Err(IndexError::Invalid(format!(
-            "op {id} in the log doesn't apply: {e}"
-        )));
-    }
-
-    let meta = Meta {
-        verifying_key: key_hex,
-        stamp: now_stamp,
-        log_len,
-        log_whole,
-        prefix_blake3,
-        head_seq,
-        head_op_id,
-        anchor_seq: anchor.map(|a| a.seq as u64),
-        anchor_op_id: anchor.map(|a| a.op),
-        complete: true,
-    };
-    write_meta(&tx, &meta)?;
-    tx.commit()?;
-    Ok(())
-}
-
-pub(crate) enum Incremental {
-    Applied,
-    NeedsRebuild,
-}
-
-/// Attempts an incremental tail catch-up from `meta.log_len` to EOF.
-/// Returns `Ok(Incremental::NeedsRebuild)` whenever the file was replaced,
-/// shrunk, edited in prefix, ended on an unterminated op, or failed any check
-/// that a full rebuild must decide.
-pub(crate) fn try_incremental(
-    conn: &mut Connection,
-    ledger_dir: &Path,
-    key: &VerifyingKey,
-    now_stamp: Stamp,
-    meta: &Meta,
-) -> Result<Incremental, IndexError> {
-    if !meta.log_whole {
-        return Ok(Incremental::NeedsRebuild);
-    }
-    let anchor = log::load_anchor(ledger_dir)?;
-    let log_path = log::log_path(ledger_dir);
-    let mut file = match File::open(&log_path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if meta.stamp.log.is_some() || meta.log_len > 0 {
-                return Ok(Incremental::NeedsRebuild);
-            }
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            check_anchor_in_db(&tx, anchor)?;
-            let updated = Meta {
-                stamp: now_stamp,
-                anchor_seq: anchor.map(|a| a.seq as u64),
-                anchor_op_id: anchor.map(|a| a.op),
-                ..meta.clone()
-            };
-            write_meta(&tx, &updated)?;
-            tx.commit()?;
-            return Ok(Incremental::Applied);
-        }
-        Err(e) => return Err(LogError::from(e).into()),
-    };
-
-    let file_meta = file.metadata().map_err(LogError::from)?;
-    let ino = file_meta.ino();
-    let size = file_meta.len();
-
-    // Same inode check (or initial empty log that now exists on disk).
-    if let Some(prev_log) = meta.stamp.log {
-        if prev_log.ino != ino || size < meta.log_len {
-            return Ok(Incremental::NeedsRebuild);
-        }
-    } else if meta.log_len > 0 {
-        return Ok(Incremental::NeedsRebuild);
-    }
-
-    let expected_hash = blake3::Hash::from_bytes(meta.prefix_blake3);
-    let Some(mut hasher) =
-        prefix_hasher(&mut file, meta.log_len, &expected_hash).map_err(LogError::from)?
-    else {
-        return Ok(Incremental::NeedsRebuild);
-    };
-
-    // Stream only newly appended bytes `meta.log_len..EOF` inside one
-    // IMMEDIATE transaction. Any error rolls back and falls back to full rebuild.
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut scratch = ScratchLedger::open(&tx)?;
-    let before = usize::try_from(meta.head_seq)
-        .map_err(|_| IndexError::Log(LogError::Io(io::Error::other("op sequence overflow"))))?;
-    let mut invalid: Option<(OpId, Invalid)> = None;
-
-    let streamed = match stream::stream_from(
-        &mut file,
-        key,
-        before,
-        meta.head_op_id,
-        &mut hasher,
-        true,
-        |seq, op| {
-            insert_op(&tx, seq, &op)?;
-            if invalid.is_none() {
-                if let Err(e) = scratch.apply_op(&tx, &op)? {
-                    invalid = Some((op.id, e));
-                } else {
-                    scratch.maybe_evict(&tx)?;
-                }
-            }
-            Ok::<(), IndexError>(())
-        },
-    ) {
-        Ok(s) => s,
-        Err(IndexError::Log(_)) => return Ok(Incremental::NeedsRebuild),
-        Err(e) => return Err(e),
-    };
-
-    if streamed.tail == Tail::Unterminated {
-        return Ok(Incremental::NeedsRebuild);
-    }
-
-    scratch.flush_dirty(&tx)?;
-    if check_anchor_in_db(&tx, anchor).is_err() || invalid.is_some() {
-        return Ok(Incremental::NeedsRebuild);
-    }
-
-    let new_meta = Meta {
-        verifying_key: meta.verifying_key.clone(),
-        stamp: now_stamp,
-        log_len: meta.log_len + streamed.whole_len,
-        log_whole: true,
-        prefix_blake3: *hasher.finalize().as_bytes(),
-        head_seq: meta.head_seq + streamed.count as u64,
-        head_op_id: streamed.last,
-        anchor_seq: anchor.map(|a| a.seq as u64),
-        anchor_op_id: anchor.map(|a| a.op),
-        complete: true,
-    };
-    write_meta(&tx, &new_meta)?;
-    tx.commit()?;
-    Ok(Incremental::Applied)
-}
-
-fn insert_op(tx: &Transaction<'_>, seq: usize, op: &Op) -> rusqlite::Result<()> {
-    let mut stmt = tx.prepare_cached("INSERT INTO ops (seq, op_id, at) VALUES (?1, ?2, ?3)")?;
-    stmt.execute(params![seq as i64, op.id.to_string(), op.op.at])?;
-    Ok(())
 }
 
 #[cfg(test)]

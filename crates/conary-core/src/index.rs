@@ -31,6 +31,7 @@ use crate::rpc::{self, QuerySource};
 
 mod admin;
 mod apply;
+mod catch_up;
 mod query;
 mod readonly;
 mod schema;
@@ -794,13 +795,13 @@ fn sync_existing_locked(
         return Ok(());
     }
 
-    match apply::try_incremental(&mut db.conn, ledger_dir, key, now_stamp, &meta) {
-        Ok(apply::Incremental::Applied) => {
+    match catch_up::try_incremental(&mut db.conn, ledger_dir, key, now_stamp, &meta) {
+        Ok(catch_up::Incremental::Applied) => {
             private::tighten(&index_dir.join(DB))?;
             Ok(())
         }
-        Ok(apply::Incremental::NeedsRebuild) => {
-            match apply::rebuild_full(&mut db.conn, ledger_dir, key, now_stamp) {
+        Ok(catch_up::Incremental::NeedsRebuild) => {
+            match catch_up::rebuild_full(&mut db.conn, ledger_dir, key) {
                 Ok(()) => {
                     private::tighten(&index_dir.join(DB))?;
                     Ok(())
@@ -830,10 +831,9 @@ fn build_fresh_db_locked(
     key: &VerifyingKey,
 ) -> Result<Db, IndexError> {
     let db_path = index_dir.join(DB);
-    let now_stamp = schema::stamp(ledger_dir);
     remove_db_files(&db_path)?;
     let mut fresh = create_fresh_db(&db_path)?;
-    apply::rebuild_full(&mut fresh.conn, ledger_dir, key, now_stamp)?;
+    catch_up::rebuild_full(&mut fresh.conn, ledger_dir, key)?;
     private::tighten(&db_path)?;
     Ok(fresh)
 }

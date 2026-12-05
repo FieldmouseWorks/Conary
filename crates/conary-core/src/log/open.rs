@@ -8,6 +8,10 @@
 //! digest, then reads and verifies only the bytes appended since. Anything else
 //! falls back to verifying from byte 0 under the lock.
 //!
+//! Both read the active log only: the ledger before it starts from the
+//! newest checkpoint ([`Origin`]), and the locked open first finishes a
+//! rotation another writer left half done ([`super::rotate::settle`]).
+//!
 //! [`Opening`] holds the lock before the mark is updated or any torn tail is
 //! mended, so its caller can verify every anchor checkpoint against the
 //! verified op IDs and save its anchor copy under the same lock before
@@ -23,9 +27,12 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use crate::id::OpId;
 use crate::op::Op;
 
-use super::stream::{self, prefix_hasher};
+use super::active::{Active, Origin};
+use super::manifest::{self, Manifest};
+use super::stream::prefix_hasher;
 use super::verified::{self, Mark};
-use super::{Anchor, Follow, LOG_FILE, Lock, LogError, OpLog, Tail, mend, sync_dir};
+use super::write::mend;
+use super::{Anchor, Follow, LOG_FILE, Lock, LogError, OpLog, Tail, active, rotate, stream, sync_dir};
 
 /// Whether the first `len` bytes of `file` hash to `expected` under BLAKE3.
 /// Leaves `file` positioned at `len` when it returns `Ok(true)`.
@@ -40,8 +47,12 @@ pub(super) fn prefix_matches(
 /// Complete lines of the log read and verified before taking the writer lock.
 pub struct Prepared {
     key: VerifyingKey,
+    /// The manifest's file, and the last op it seals, as it was read.
+    stamp: manifest::Stamp,
+    base: Option<Anchor>,
     /// The log's file, by its inode; `None` when there was none.
     ino: Option<u64>,
+    /// The active log's ops, after the base.
     ids: Vec<OpId>,
     ops: Vec<Op>,
     /// Byte offset of the end of the last complete `\n`-terminated line verified.
@@ -58,6 +69,8 @@ impl Prepared {
         self.ops.is_empty().then_some((
             self.key,
             Follow {
+                stamp: self.stamp,
+                base: self.base,
                 ino: self.ino,
                 len: self.len,
                 hasher: self.hasher,
@@ -73,6 +86,8 @@ impl Prepared {
     pub(crate) fn following(follow: Follow, key: VerifyingKey) -> Option<Self> {
         follow.whole.then_some(Self {
             key,
+            stamp: follow.stamp,
+            base: follow.base,
             ino: follow.ino,
             ids: follow.ids,
             ops: Vec::new(),
@@ -89,6 +104,8 @@ pub struct Opening {
     lock: Lock,
     file: File,
     key: SigningKey,
+    stamp: manifest::Stamp,
+    base: Option<Anchor>,
     ids: Vec<OpId>,
     /// Ops to return from [`Opening::finish`]: every op when opening from byte
     /// 0 via [`OpLog::open_prepared`], or empty when a streaming caller already
@@ -110,13 +127,13 @@ impl Opening {
 
     /// Whether the verified log holds `anchor`.
     pub fn check(&self, anchor: Anchor) -> Result<(), LogError> {
-        anchor.found(
-            anchor
-                .seq
-                .checked_sub(1)
-                .and_then(|i| self.ids.get(i))
-                .copied(),
-        )
+        anchor.found(active::op_at(
+            &self.lock.dir,
+            &self.key.verifying_key(),
+            self.base,
+            &self.ids,
+            anchor.seq,
+        )?)
     }
 
     /// Updates the verified mark, mends any torn or unterminated tail, lets
@@ -144,6 +161,8 @@ impl Opening {
                 file: self.file,
                 dir,
                 key: self.key,
+                base: self.base,
+                stamp: self.stamp,
                 ids: self.ids,
                 len,
                 hasher: self.hasher,
@@ -151,6 +170,8 @@ impl Opening {
                 poisoned: false,
                 #[cfg(test)]
                 fail_next_write: false,
+                #[cfg(test)]
+                crash_at: None,
             },
             self.ops,
         ))
@@ -166,7 +187,7 @@ impl OpLog {
         let (mut prepared, ops) = Self::prepare_into(
             dir,
             key,
-            || Ok(Vec::new()),
+            |_| Ok(Vec::new()),
             |ops, op| {
                 ops.push(op);
                 Ok::<(), LogError>(())
@@ -177,60 +198,50 @@ impl OpLog {
     }
 
     /// Streams every complete line currently in the log at `dir` directly into
-    /// a sink without buffering all ops in memory.
+    /// a sink without buffering all ops in memory: the active log's, into the
+    /// state `make_state` makes from where it starts.
     pub(crate) fn prepare_into<S, E: From<LogError>>(
         dir: &Path,
         key: SigningKey,
-        mut make_state: impl FnMut() -> Result<S, E>,
+        mut make_state: impl FnMut(&Origin) -> Result<S, E>,
         mut on_op: impl FnMut(&mut S, Op) -> Result<(), E>,
     ) -> Result<(Prepared, S), E> {
         let verifying = key.verifying_key();
-        // Load the mark before reading the log: one written after could cover
-        // bytes past what we read.
-        let mark = Mark::load(dir);
-        let mut file = match File::open(dir.join(LOG_FILE)) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok((
-                    Prepared {
-                        key: verifying,
-                        ino: None,
-                        ids: Vec::new(),
-                        ops: Vec::new(),
-                        len: 0,
-                        hasher: blake3::Hasher::new(),
-                    },
-                    make_state()?,
-                ));
-            }
-            Err(e) => return Err(LogError::from(e).into()),
-        };
-        let ino = file.metadata().map_err(LogError::from)?.ino();
-        // Leave any trailing bytes after the last newline for the locked open:
-        // a concurrent writer may still be finishing that line, or it may be a
-        // torn/unterminated tail that only the lock holder can mend.
-        let (streamed, hasher, (ids, state)) = stream::stream_whole(
-            &mut file,
-            &verifying,
-            mark.as_ref(),
-            false,
-            || Ok((Vec::new(), make_state()?)),
-            |(ids, state), _, op| {
-                ids.push(op.id);
-                on_op(state, op)
-            },
-        )?;
-        Ok((
-            Prepared {
-                key: verifying,
-                ino: Some(ino),
-                ids,
-                ops: Vec::new(),
-                len: streamed.whole_len,
-                hasher,
-            },
-            state,
-        ))
+        active::settled(dir, || {
+            // Load the mark before reading the log: one written after could
+            // cover bytes past what we read.
+            let mark = Mark::load(dir);
+            let mut active = Active::open(dir, &verifying)?;
+            let origin = active.origin(dir, &verifying);
+            let ino = active.ino()?;
+            // Leave any trailing bytes after the last newline for the locked
+            // open: a concurrent writer may still be finishing that line, or
+            // it may be a torn/unterminated tail that only the lock holder
+            // can mend.
+            let (streamed, hasher, (ids, state)) = active.stream(
+                &verifying,
+                mark.as_ref(),
+                false,
+                || Ok((Vec::new(), make_state(&origin)?)),
+                |(ids, state), _, op| {
+                    ids.push(op.id);
+                    on_op(state, op)
+                },
+            )?;
+            Ok((
+                Prepared {
+                    key: verifying,
+                    stamp: active.stamp,
+                    base: active.start.base,
+                    ino,
+                    ids,
+                    ops: Vec::new(),
+                    len: streamed.map_or(0, |s| s.whole_len),
+                    hasher,
+                },
+                state,
+            ))
+        })
     }
 
     /// Opens (or starts) the log in `lock`'s directory under `lock`, reusing
@@ -253,7 +264,7 @@ impl OpLog {
             lock,
             key,
             Some(carried),
-            || Ok(Vec::with_capacity(prepared_ops)),
+            |_| Ok(Vec::with_capacity(prepared_ops)),
             |ops, op| {
                 ops.push(op);
                 Ok::<(), LogError>(())
@@ -265,17 +276,27 @@ impl OpLog {
 
     /// Opens (or starts) the log in `lock`'s directory under `lock`, streaming
     /// verified ops directly into `state` (reusing `prepared_state` when
-    /// `prepared` is valid, or building a fresh state via `make_state` when
-    /// reading from byte 0).
+    /// `prepared` is valid, or building a fresh state via `make_state`, from
+    /// where the active log starts, when reading it from byte 0).
     pub(crate) fn open_prepared_into<S, E: From<LogError>>(
         prepared: Option<Prepared>,
         lock: Lock,
         key: SigningKey,
         prepared_state: Option<S>,
-        mut make_state: impl FnMut() -> Result<S, E>,
+        mut make_state: impl FnMut(&Origin) -> Result<S, E>,
         mut on_op: impl FnMut(&mut S, Op) -> Result<(), E>,
     ) -> Result<(Opening, S), E> {
         let dir = lock.dir.clone();
+        let verifying = key.verifying_key();
+        // What's sealed, and a rotation left half done finished, before
+        // the active log is read.
+        let stamp = manifest::stamp(&dir);
+        let manifest = Manifest::load(&dir)?;
+        let base = match &manifest {
+            Some(m) => m.base(&verifying)?,
+            None => None,
+        };
+        rotate::settle(&dir, &verifying, manifest.as_ref(), base)?;
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -289,13 +310,15 @@ impl OpLog {
 
         let meta = file.metadata().map_err(LogError::from)?;
         let size = meta.len();
-        let verifying = key.verifying_key();
 
         // Reused only for the very file it was read from, no shorter, its
-        // first bytes hashing as they did: a log replaced, cut short or
-        // edited is read again from its start.
+        // first bytes hashing as they did, and nothing sealed since: a log
+        // replaced, cut short, edited or rotated is read again from its
+        // start.
         if let (Some(mut p), Some(mut state)) = (prepared, prepared_state)
             && p.key == verifying
+            && p.stamp == stamp
+            && p.base == base
             && ((p.len == 0 && size == 0)
                 || (p.len > 0
                     && p.ino == Some(meta.ino())
@@ -303,8 +326,8 @@ impl OpLog {
                     && prefix_matches(&mut file, p.len, &p.hasher.finalize())
                         .map_err(LogError::from)?))
         {
-            let before = p.ids.len();
-            let parent = p.ids.last().copied();
+            let before = base.map_or(0, |b| b.seq) + p.ids.len();
+            let parent = p.ids.last().copied().or(base.map(|b| b.op));
             let streamed = stream::stream_from(
                 &mut file,
                 &verifying,
@@ -312,6 +335,7 @@ impl OpLog {
                 parent,
                 &mut p.hasher,
                 true,
+                false,
                 |_, op| {
                     p.ids.push(op.id);
                     on_op(&mut state, op)
@@ -330,6 +354,8 @@ impl OpLog {
                     lock,
                     file,
                     key,
+                    stamp,
+                    base,
                     ids: p.ids,
                     ops: Vec::new(),
                     from: p.len,
@@ -344,12 +370,14 @@ impl OpLog {
         }
 
         let mark = Mark::load(&dir);
+        let origin = Origin::new(&dir, &verifying, manifest.as_ref());
         let (streamed, hasher, (ids, state)) = stream::stream_whole(
             &mut file,
             &verifying,
             mark.as_ref(),
+            base,
             true,
-            || Ok((Vec::new(), make_state()?)),
+            || Ok((Vec::new(), make_state(&origin)?)),
             |(ids, state), _, op| {
                 ids.push(op.id);
                 on_op(state, op)
@@ -362,6 +390,8 @@ impl OpLog {
                 lock,
                 file,
                 key,
+                stamp,
+                base,
                 ids,
                 ops: Vec::new(),
                 from: 0,

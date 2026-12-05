@@ -14,6 +14,10 @@
 //! It holds no lock: a line still being written is left for the next read,
 //! never mended, which is the writer's under the lock. It takes whole lines
 //! only, so what it holds always ends where a line does.
+//!
+//! It follows the active log only. A rotation since ([`super::rotate`]),
+//! which moves the manifest, is [`Next::Restart`] too: the read whole starts
+//! from the new checkpoint.
 
 use std::fs::File;
 use std::io;
@@ -25,6 +29,8 @@ use ed25519_dalek::VerifyingKey;
 use crate::id::OpId;
 use crate::op::Op;
 
+use super::active::{self, Active, Origin};
+use super::manifest;
 use super::open::prefix_matches;
 use super::stream;
 use super::verified::Mark;
@@ -33,13 +39,16 @@ use super::{Anchor, LOG_FILE, LogError, OpLog, Tail};
 /// What a reader verified of the log, to read it forward from.
 #[derive(Clone)]
 pub struct Follow {
+    /// The manifest's file as it was read, and the last op it seals.
+    pub(super) stamp: manifest::Stamp,
+    pub(super) base: Option<Anchor>,
     /// The log's file, by its inode; `None` when there was none.
     pub(super) ino: Option<u64>,
     /// Where its last whole line ends.
     pub(super) len: u64,
     /// BLAKE3 over the log's first `len` bytes, as verified.
     pub(super) hasher: blake3::Hasher,
-    /// Every op's id, in order.
+    /// The id of every op in the active log after the base, in order.
     pub(super) ids: Vec<OpId>,
     /// Whether it can be read forward from: not when the last op read was a
     /// whole one with no newline after it, which a forward read, taking
@@ -85,7 +94,7 @@ impl Follow {
         Self::start_with(
             dir,
             key,
-            || Ok(Vec::new()),
+            |_| Ok(Vec::new()),
             |ops, op| {
                 ops.push(op);
                 Ok::<(), LogError>(())
@@ -95,56 +104,48 @@ impl Follow {
 
     /// Streams the log at `dir` whole directly into a sink built by
     /// `make_state`, keeping what was read to follow it forward from without
-    /// buffering the file or every [`Op`] in memory.
+    /// buffering the file or every [`Op`] in memory: the active log's ops,
+    /// into a state made from the newest checkpoint.
     pub(crate) fn start_with<S, E: From<LogError>>(
         dir: &Path,
         key: &VerifyingKey,
-        mut make_state: impl FnMut() -> Result<S, E>,
+        mut make_state: impl FnMut(&Origin) -> Result<S, E>,
         mut on_op: impl FnMut(&mut S, Op) -> Result<(), E>,
     ) -> Result<(Self, S), E> {
-        // The mark before the log: one written after could cover bytes past
-        // what's read.
-        let mark = Mark::load(dir);
-        let mut file = match File::open(dir.join(LOG_FILE)) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let none = Self {
-                    ino: None,
-                    len: 0,
-                    hasher: blake3::Hasher::new(),
-                    ids: Vec::new(),
-                    whole: true,
-                };
-                return Ok((none, make_state()?));
-            }
-            Err(e) => return Err(LogError::from(e).into()),
-        };
-        let ino = file.metadata().map_err(LogError::from)?.ino();
-        let (streamed, hasher, (ids, state)) = stream::stream_whole(
-            &mut file,
-            key,
-            mark.as_ref(),
-            true,
-            || Ok((Vec::new(), make_state()?)),
-            |(ids, state), _, op| {
-                ids.push(op.id);
-                on_op(state, op)
-            },
-        )?;
-        let follow = Self {
-            ino: Some(ino),
-            len: streamed.whole_len,
-            hasher,
-            ids,
-            whole: streamed.tail != Tail::Unterminated,
-        };
-        Ok((follow, state))
+        active::settled(dir, || {
+            // The mark before the log: one written after could cover bytes
+            // past what's read.
+            let mark = Mark::load(dir);
+            let mut active = Active::open(dir, key)?;
+            let origin = active.origin(dir, key);
+            let ino = active.ino()?;
+            let (streamed, hasher, (ids, state)) = active.stream(
+                key,
+                mark.as_ref(),
+                true,
+                || Ok((Vec::new(), make_state(&origin)?)),
+                |(ids, state), _, op| {
+                    ids.push(op.id);
+                    on_op(state, op)
+                },
+            )?;
+            let follow = Self {
+                stamp: active.stamp,
+                base: active.start.base,
+                ino,
+                len: streamed.as_ref().map_or(0, |s| s.whole_len),
+                hasher,
+                ids,
+                whole: streamed.is_none_or(|s| s.tail != Tail::Unterminated),
+            };
+            Ok((follow, state))
+        })
     }
 
     /// Reads what was appended to the log at `dir` since this was current,
     /// once it has proved what it holds is still the log's first bytes.
     pub fn next(&self, dir: &Path, key: &VerifyingKey) -> Result<Next, LogError> {
-        if !self.whole {
+        if !self.whole || manifest::stamp(dir) != self.stamp {
             return Ok(Next::Restart);
         }
         let mut file = match File::open(dir.join(LOG_FILE)) {
@@ -171,13 +172,15 @@ impl Follow {
         // `file` is at `len` now. Stream only newly appended lines.
         let mut hasher = self.hasher.clone();
         let mut ops = Vec::new();
+        let head = self.head();
         let streamed = stream::stream_from(
             &mut file,
             key,
-            self.ids.len(),
-            self.ids.last().copied(),
+            head.map_or(0, |h| h.seq),
+            head.map(|h| h.op),
             &mut hasher,
             true,
+            false,
             |_, op| {
                 ops.push(op);
                 Ok::<(), LogError>(())
@@ -195,25 +198,40 @@ impl Follow {
         }))
     }
 
-    /// Whether what this already holds satisfies `anchor`.
-    pub(crate) fn holds_at(&self, anchor: Anchor) -> Result<(), LogError> {
-        let at = anchor
-            .seq
-            .checked_sub(1)
-            .and_then(|i| self.ids.get(i))
-            .copied();
-        anchor.found(at)
+    /// The last op it holds.
+    fn head(&self) -> Option<Anchor> {
+        match self.ids.last() {
+            Some(&op) => Some(Anchor {
+                seq: self.ops(),
+                op,
+            }),
+            None => self.base,
+        }
+    }
+
+    /// Whether what this already holds satisfies `anchor`: an op sealed
+    /// before it is read from its segment in `dir`.
+    pub(crate) fn holds_at(
+        &self,
+        dir: &Path,
+        key: &VerifyingKey,
+        anchor: Anchor,
+    ) -> Result<(), LogError> {
+        anchor.found(active::op_at(dir, key, self.base, &self.ids, anchor.seq)?)
     }
 
     /// Whether the log, with `step` after what this holds, holds `anchor`.
-    pub fn holds(&self, step: &Step, anchor: Anchor) -> Result<(), LogError> {
-        let at = anchor.seq.checked_sub(1).and_then(|i| {
-            self.ids
-                .get(i)
-                .copied()
-                .or_else(|| step.ops.get(i - self.ids.len()).map(|o| o.id))
-        });
-        anchor.found(at)
+    pub fn holds(
+        &self,
+        dir: &Path,
+        key: &VerifyingKey,
+        step: &Step,
+        anchor: Anchor,
+    ) -> Result<(), LogError> {
+        match anchor.seq.checked_sub(self.ops() + 1) {
+            Some(i) => anchor.found(step.ops.get(i).map(|o| o.id)),
+            None => self.holds_at(dir, key, anchor),
+        }
     }
 
     /// Takes `step` as read: this is current to its end.
@@ -229,9 +247,10 @@ impl Follow {
         self.whole = false;
     }
 
-    /// How many ops it holds.
+    /// How many ops it holds, those sealed before the active log's
+    /// included.
     pub fn ops(&self) -> usize {
-        self.ids.len()
+        self.base.map_or(0, |b| b.seq) + self.ids.len()
     }
 
     /// What a writer's `log` read, verified and wrote, to follow it from:
@@ -244,6 +263,8 @@ impl Follow {
         }
         let ino = log.file.metadata().ok()?.ino();
         Some(Self {
+            stamp: log.stamp,
+            base: log.base,
             ino: Some(ino),
             len: log.len,
             hasher: log.hasher,

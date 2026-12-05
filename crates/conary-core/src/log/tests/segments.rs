@@ -1,0 +1,557 @@
+//! Sealed segments, checkpoints and rotation: `log/rotate.rs`,
+//! `log/segment.rs`, `log/checkpoint.rs`, `log/manifest.rs`.
+
+use std::fs;
+use std::io::{Read, Write as _};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use super::key;
+use crate::id::{ChangeId, OpId};
+use crate::log::*;
+use crate::op::{Actor, ActorKind, Body};
+use crate::{Store, reader};
+
+fn observe(pr: u64) -> Body {
+    Body::Observe {
+        change: ChangeId::new().unwrap(),
+        repo: "o/r".parse().unwrap(),
+        pr,
+        author: Actor {
+            kind: ActorKind::Person,
+            login: "someone".into(),
+            id: None,
+            session: None,
+        },
+    }
+}
+
+/// A ledger at `dir`, its anchor copy kept, rotating every `ops` ops.
+fn ledger(dir: &Path, ops: usize) -> Store {
+    let lock = Lock::take(dir).unwrap();
+    save_anchor(&lock, None, "c0").unwrap();
+    drop(lock);
+    let mut store = Store::open(Lock::take(dir).unwrap(), key(), None).unwrap();
+    store.set_rotation(Rotation {
+        max_bytes: u64::MAX,
+        max_ops: ops,
+    });
+    store
+}
+
+fn reopen(dir: &Path) -> Store {
+    Store::open(Lock::take(dir).unwrap(), key(), None).unwrap()
+}
+
+/// Records the same op, at the same time, in every store.
+fn both(stores: [&mut Store; 2], pr: u64, at: i64) {
+    let body = observe(pr);
+    for store in stores {
+        store.record_at(body.clone(), at).unwrap();
+    }
+}
+
+fn ids(ops: &[Op]) -> Vec<OpId> {
+    ops.iter().map(|o| o.id).collect()
+}
+
+fn whole_ids(dir: &Path) -> Vec<OpId> {
+    ids(&read(dir, &key().verifying_key(), None).unwrap())
+}
+
+fn state(dir: &Path) -> String {
+    reader::read(dir, &key().verifying_key())
+        .unwrap()
+        .state_json()
+}
+
+/// The log at `dir` as one file: its segments, in name order,
+/// decompressed, then the active log. What a rollback restores.
+fn rolled_back(dir: &Path) -> Vec<u8> {
+    let mut names: Vec<PathBuf> = fs::read_dir(dir.join("segments"))
+        .map(|d| {
+            d.map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|e| e == "zst"))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    let mut bytes = Vec::new();
+    for name in names {
+        zstd::Decoder::new(fs::File::open(name).unwrap())
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+    }
+    bytes.extend(fs::read(dir.join("ops.jsonl")).unwrap_or_default());
+    bytes
+}
+
+/// Every file in the sealed directories, which must be ones the manifest
+/// names.
+fn assert_only_named(dir: &Path) {
+    let manifest = Manifest::load(dir).unwrap().unwrap();
+    let named: Vec<&str> = manifest
+        .segments
+        .iter()
+        .map(|s| s.file.as_str())
+        .chain(manifest.checkpoints.iter().map(|c| c.file.as_str()))
+        .collect();
+    for sub in ["segments", "checkpoints"] {
+        for entry in fs::read_dir(dir.join(sub)).unwrap() {
+            let name = format!("{sub}/{}", entry.unwrap().file_name().to_str().unwrap());
+            assert!(named.contains(&name.as_str()), "{name} left behind");
+        }
+    }
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+#[test]
+fn the_segments_then_the_active_log_are_the_log_byte_for_byte() {
+    let (rotated, whole) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = ledger(rotated.path(), 3);
+    let mut b = ledger(whole.path(), usize::MAX);
+    for pr in 1..=10 {
+        both([&mut a, &mut b], pr, 1000 + pr as i64);
+    }
+    let manifest = Manifest::load(rotated.path()).unwrap().unwrap();
+    let spans: Vec<_> = manifest
+        .segments
+        .iter()
+        .map(|s| (s.first_seq, s.last_seq))
+        .collect();
+    assert_eq!(spans, [(1, 3), (4, 6), (7, 9)]);
+    assert!(Manifest::load(whole.path()).unwrap().is_none());
+    let monolith = fs::read(whole.path().join("ops.jsonl")).unwrap();
+    assert_eq!(rolled_back(rotated.path()), monolith);
+
+    let ops = read(whole.path(), &key().verifying_key(), None).unwrap();
+    let mut prev = None;
+    for (s, c) in manifest.segments.iter().zip(&manifest.checkpoints) {
+        assert_eq!(s.file, format!("segments/ops-{:012}-{:012}.jsonl.zst", s.first_seq, s.last_seq));
+        assert_eq!(c.file, format!("checkpoints/ckpt-{:012}.json.zst", s.last_seq));
+        assert_eq!(s.first_op_id, ops[s.first_seq - 1].id);
+        assert_eq!(s.last_op_id, ops[s.last_seq - 1].id);
+        assert_eq!((s.min_at, s.max_at), (1000 + s.first_seq as i64, 1000 + s.last_seq as i64));
+        assert_eq!(c.header.seq, s.last_seq);
+        assert_eq!(c.header.head_op_id, s.last_op_id);
+        assert_eq!(c.header.segment_blake3, s.blake3);
+        assert_eq!(c.header.prev_checkpoint, prev);
+        prev = Some(s.last_seq);
+        assert_eq!(mode(&rotated.path().join(&s.file)), 0o644);
+        assert_eq!(mode(&rotated.path().join(&c.file)), 0o644);
+    }
+    assert_eq!(mode(&rotated.path().join("segments")), 0o755);
+    assert_eq!(mode(&rotated.path().join("checkpoints")), 0o755);
+    assert_eq!(mode(&rotated.path().join("manifest.json")), 0o644);
+
+    // Every read sees the one log.
+    assert_eq!(whole_ids(rotated.path()), ids(&ops));
+    assert_eq!(
+        ids(&read_marked(rotated.path(), &key().verifying_key(), None).unwrap()),
+        ids(&ops)
+    );
+    assert_eq!(state(rotated.path()), state(whole.path()));
+    assert_eq!(a.ledger().state_json(), state(whole.path()));
+    assert_eq!(a.head(), b.head());
+
+    // A rollback: the monolith put back, with nothing sealed beside it, is
+    // the same ledger, and a writer goes on from it.
+    let restored = tempfile::tempdir().unwrap();
+    for file in ["anchor"] {
+        fs::copy(rotated.path().join(file), restored.path().join(file)).unwrap();
+    }
+    fs::write(restored.path().join("ops.jsonl"), rolled_back(rotated.path())).unwrap();
+    assert_eq!(state(restored.path()), state(whole.path()));
+    let mut c = reopen(restored.path());
+    both([&mut b, &mut c], 11, 2000);
+    assert_eq!(
+        fs::read(restored.path().join("ops.jsonl")).unwrap(),
+        fs::read(whole.path().join("ops.jsonl")).unwrap()
+    );
+}
+
+#[test]
+fn a_rotation_stopped_at_any_step_loses_and_repeats_nothing() {
+    for step in [RotationStep::Sealed, RotationStep::Checkpointed, RotationStep::Committed, RotationStep::Unmarked] {
+        let (rotated, whole) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (dir, mono) = (rotated.path(), whole.path());
+        let mut a = ledger(dir, usize::MAX);
+        let mut b = ledger(mono, usize::MAX);
+        for pr in 1..=4 {
+            both([&mut a, &mut b], pr, pr as i64);
+        }
+        a.rotate().unwrap().unwrap();
+        for pr in 5..=8 {
+            both([&mut a, &mut b], pr, pr as i64);
+        }
+        a.crash_rotation_at(step);
+        assert!(a.rotate().is_err(), "{step:?}");
+
+        // Readers, holding no lock, see the one log before any writer
+        // finishes it.
+        assert_eq!(whole_ids(dir), whole_ids(mono), "{step:?}");
+        assert_eq!(
+            ids(&read_marked(dir, &key().verifying_key(), None).unwrap()),
+            whole_ids(mono),
+            "{step:?}"
+        );
+        assert_eq!(state(dir), state(mono), "{step:?}");
+        let (follow, _) = Follow::start(dir, &key().verifying_key()).unwrap();
+        assert_eq!(follow.ops(), 8, "{step:?}");
+        assert_eq!(
+            verify(dir, &key().verifying_key(), b.head(), true)
+                .unwrap()
+                .head,
+            b.head(),
+            "{step:?}"
+        );
+
+        // The writer that stopped goes on, as does one that starts after.
+        both([&mut a, &mut b], 9, 9);
+        assert_eq!(a.ledger().state_json(), state(mono), "{step:?}");
+        drop(a);
+        let mut again = reopen(dir);
+        let mut twice = reopen(dir);
+        both([&mut again, &mut b], 10, 10);
+        again.rotate().unwrap().unwrap();
+        assert_only_named(dir);
+        both([&mut twice, &mut b], 11, 11);
+        assert_eq!(twice.ledger().state_json(), state(mono), "{step:?}");
+        assert_eq!(rolled_back(dir), fs::read(mono.join("ops.jsonl")).unwrap(), "{step:?}");
+        assert_eq!(whole_ids(dir), whole_ids(mono), "{step:?}");
+    }
+}
+
+#[test]
+fn a_writer_cut_off_after_the_commit_is_finished_by_the_next() {
+    let (rotated, whole) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (dir, mono) = (rotated.path(), whole.path());
+    let mut a = ledger(dir, usize::MAX);
+    let mut b = ledger(mono, usize::MAX);
+    for pr in 1..=3 {
+        both([&mut a, &mut b], pr, pr as i64);
+    }
+    a.crash_rotation_at(RotationStep::Committed);
+    assert!(a.rotate().is_err());
+    drop(a);
+    // A first rotation: the active log's first op has no parent at all.
+    assert!(!fs::read(dir.join("ops.jsonl")).unwrap().is_empty());
+    assert_eq!(state(dir), state(mono));
+    let mut again = reopen(dir);
+    assert!(fs::read(dir.join("ops.jsonl")).unwrap().is_empty());
+    assert!(!dir.join("verified").exists());
+    both([&mut again, &mut b], 4, 4);
+    assert_eq!(rolled_back(dir), fs::read(mono.join("ops.jsonl")).unwrap());
+}
+
+#[test]
+fn files_a_rotation_staged_and_never_named_are_swept() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = ledger(dir.path(), usize::MAX);
+    a.record(observe(1)).unwrap();
+    a.rotate().unwrap().unwrap();
+    a.record(observe(2)).unwrap();
+    let staged = dir.path().join("segments/.ops-000000000002-000000000002.jsonl.zst.0123456789abcdef.new");
+    let orphan = dir.path().join("checkpoints/ckpt-000000000002.json.zst");
+    let kept = dir.path().join("segments/notes.txt");
+    for path in [&staged, &orphan, &kept] {
+        fs::File::create(path).unwrap().write_all(b"x").unwrap();
+    }
+    a.rotate().unwrap().unwrap();
+    assert!(!staged.exists());
+    assert!(kept.exists(), "only what a rotation makes is swept");
+    // The orphan's name was the new checkpoint's: it's the real one now.
+    checkpoint_ledger(dir.path());
+    fs::remove_file(&kept).unwrap();
+    assert_only_named(dir.path());
+}
+
+/// The newest checkpoint's ledger, verified.
+fn checkpoint_ledger(dir: &Path) -> String {
+    let manifest = Manifest::load(dir).unwrap();
+    Origin::new(dir, &key().verifying_key(), manifest.as_ref())
+        .ledger()
+        .unwrap()
+        .state_json()
+}
+
+#[test]
+fn a_checkpoint_holds_the_ledger_at_its_op() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = ledger(dir.path(), usize::MAX);
+    for pr in 1..=5 {
+        a.record(observe(pr)).unwrap();
+    }
+    let at_five = a.ledger().state_json();
+    a.rotate().unwrap().unwrap();
+    assert_eq!(checkpoint_ledger(dir.path()), at_five);
+    a.record(observe(6)).unwrap();
+    assert_eq!(checkpoint_ledger(dir.path()), at_five);
+    assert_ne!(state(dir.path()), at_five);
+    // Nothing to seal, nothing sealed.
+    a.rotate().unwrap().unwrap();
+    assert!(a.rotate().unwrap().is_none());
+    assert_eq!(Manifest::load(dir.path()).unwrap().unwrap().segments.len(), 2);
+}
+
+#[test]
+fn another_writer_catches_up_across_a_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut a = ledger(dir, usize::MAX);
+    let mut b = reopen(dir);
+    a.record(observe(1)).unwrap();
+    b.record(observe(2)).unwrap();
+    a.record(observe(3)).unwrap();
+    a.record(observe(4)).unwrap();
+    a.rotate().unwrap().unwrap();
+    a.record(observe(5)).unwrap();
+    // B's head, 2, is inside the segment: 3 and 4 are read from it, 5 from
+    // the active log.
+    b.record(observe(6)).unwrap();
+    assert_eq!(b.head().unwrap().seq, 6);
+    assert_eq!(b.ledger().state_json(), state(dir));
+    // A's head, 5, is the first op of the next segment.
+    b.rotate().unwrap().unwrap();
+    a.record(observe(7)).unwrap();
+    assert_eq!(a.ledger().state_json(), state(dir));
+    // C's head is the last op sealed, exactly.
+    let mut c = reopen(dir);
+    a.rotate().unwrap().unwrap();
+    c.record(observe(8)).unwrap();
+    assert_eq!(c.ledger().state_json(), state(dir));
+    assert_eq!(c.head().unwrap().seq, 8);
+    assert_eq!(whole_ids(dir).len(), 8);
+}
+
+#[test]
+fn a_reader_follows_the_log_across_a_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut a = ledger(dir, 2);
+    let mut r = reader::Reader::open(dir, key().verifying_key()).unwrap();
+    for pr in 1..=7 {
+        a.record(observe(pr)).unwrap();
+        assert_eq!(r.refresh().unwrap().state_json(), state(dir), "{pr}");
+    }
+    assert_eq!(Manifest::load(dir).unwrap().unwrap().segments.len(), 3);
+}
+
+#[test]
+fn a_read_at_a_time_starts_from_the_checkpoint_before_it() {
+    let (rotated, whole) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = ledger(rotated.path(), 2);
+    let mut b = ledger(whole.path(), usize::MAX);
+    // A clock that stepped back, twice.
+    let ats = [100, 300, 200, 400, 150, 500, 600, 50, 700, 800];
+    for (pr, at) in ats.iter().enumerate() {
+        both([&mut a, &mut b], pr as u64 + 1, *at);
+    }
+    let key = key().verifying_key();
+    for at in [0, 50, 99, 100, 150, 199, 200, 250, 300, 399, 400, 450, 500, 599, 600, 650, 700, 750, 800, i64::MAX] {
+        assert_eq!(
+            reader::read_at(rotated.path(), &key, at).unwrap().state_json(),
+            reader::read_at(whole.path(), &key, at).unwrap().state_json(),
+            "at {at}"
+        );
+    }
+    // The latest time reads only the active log's ops, from the newest
+    // checkpoint.
+    a.rotate().unwrap().unwrap();
+    let before = lines_read();
+    reader::read_at(rotated.path(), &key, i64::MAX).unwrap();
+    assert_eq!(lines_read() - before, 0);
+    a.record_at(observe(11), 900).unwrap();
+    let before = lines_read();
+    reader::read_at(rotated.path(), &key, i64::MAX).unwrap();
+    assert_eq!(lines_read() - before, 1);
+}
+
+#[test]
+fn an_anchor_before_the_active_log_is_found_in_its_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut a = ledger(dir, 3);
+    for pr in 1..=7 {
+        a.record(observe(pr)).unwrap();
+    }
+    let ops = read(dir, &key().verifying_key(), None).unwrap();
+    for seq in [1, 2, 3, 5, 6, 7] {
+        let anchor = Anchor {
+            seq,
+            op: ops[seq - 1].id,
+        };
+        let store = Store::open(Lock::take(dir).unwrap(), key(), Some(anchor));
+        assert!(store.is_ok(), "{seq}");
+        read(dir, &key().verifying_key(), Some(anchor)).unwrap();
+        verify(dir, &key().verifying_key(), Some(anchor), false).unwrap();
+        verify(dir, &key().verifying_key(), Some(anchor), true).unwrap();
+        let wrong = Anchor {
+            seq,
+            op: ops[seq % 7].id,
+        };
+        assert!(Store::open(Lock::take(dir).unwrap(), key(), Some(wrong)).is_err(), "{seq}");
+        assert!(verify(dir, &key().verifying_key(), Some(wrong), false).is_err(), "{seq}");
+        assert!(verify(dir, &key().verifying_key(), Some(wrong), true).is_err(), "{seq}");
+    }
+    // The anchor copy beside the log, in a segment, is checked by readers.
+    let lock = Lock::take(dir).unwrap();
+    save_anchor(&lock, Some(Anchor { seq: 2, op: ops[1].id }), "c1").unwrap();
+    drop(lock);
+    assert_eq!(state(dir), a.ledger().state_json());
+    let lock = Lock::take(dir).unwrap();
+    save_anchor(&lock, Some(Anchor { seq: 2, op: ops[2].id }), "c1").unwrap();
+    drop(lock);
+    assert!(reader::read(dir, &key().verifying_key()).is_err());
+}
+
+/// Rewrites the segment or checkpoint at `file` with its bytes changed by
+/// `edit`, compressed again.
+fn tamper(dir: &Path, file: &str, edit: impl FnOnce(&mut Vec<u8>)) {
+    let path = dir.join(file);
+    let mut bytes = Vec::new();
+    zstd::Decoder::new(fs::File::open(&path).unwrap())
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    edit(&mut bytes);
+    fs::write(&path, zstd::encode_all(bytes.as_slice(), 3).unwrap()).unwrap();
+}
+
+fn replace_first(bytes: &mut Vec<u8>, from: &str, to: &str) {
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    assert!(text.contains(from), "{from}");
+    *bytes = text.replacen(from, to, 1).into_bytes();
+}
+
+#[test]
+fn verification_finds_what_was_changed() {
+    let fresh = || {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = ledger(dir.path(), 3);
+        for pr in 1..=8 {
+            a.record(observe(pr)).unwrap();
+        }
+        let head = a.head();
+        (dir, head)
+    };
+    let key = key().verifying_key();
+    let (dir, head) = fresh();
+    let fast = verify(dir.path(), &key, head, false).unwrap();
+    assert_eq!((fast.segments, fast.ops_read, fast.head), (2, 2, head));
+    let full = verify(dir.path(), &key, head, true).unwrap();
+    assert_eq!((full.segments, full.ops_read, full.head), (2, 8, head));
+
+    // An op in a segment edited: a full verification reads it; a fast one
+    // trusts what the checkpoint signed, and the readers that trust it
+    // hash the segment before they read it.
+    let manifest = Manifest::load(dir.path()).unwrap().unwrap();
+    tamper(dir.path(), &manifest.segments[0].file, |b| {
+        replace_first(b, "\"pr\":2", "\"pr\":9")
+    });
+    assert!(verify(dir.path(), &key, head, true).is_err());
+    verify(dir.path(), &key, head, false).unwrap();
+    assert!(read_marked(dir.path(), &key, None).is_err());
+    assert!(read(dir.path(), &key, None).is_err());
+
+    // A checkpoint's state edited.
+    let (dir, head) = fresh();
+    let manifest = Manifest::load(dir.path()).unwrap().unwrap();
+    tamper(dir.path(), &manifest.checkpoints[1].file, |b| {
+        replace_first(b, "\"pr\":4", "\"pr\":9")
+    });
+    assert!(verify(dir.path(), &key, head, false).is_err());
+    assert!(verify(dir.path(), &key, head, true).is_err());
+    assert!(reader::read(dir.path(), &key).is_err());
+    // An older one's: only a full verification reads it.
+    let (dir, head) = fresh();
+    let manifest = Manifest::load(dir.path()).unwrap().unwrap();
+    tamper(dir.path(), &manifest.checkpoints[0].file, |b| {
+        replace_first(b, "\"pr\":1", "\"pr\":9")
+    });
+    verify(dir.path(), &key, head, false).unwrap();
+    assert!(verify(dir.path(), &key, head, true).is_err());
+
+    // The manifest's hash of a segment rewritten to the edited bytes': the
+    // checkpoint signed the old one.
+    let (dir, head) = fresh();
+    let path = dir.path().join("manifest.json");
+    let text = fs::read_to_string(&path).unwrap();
+    let manifest: Manifest = serde_json::from_str(&text).unwrap();
+    let edited = text.replacen(&manifest.segments[0].blake3, &"0".repeat(64), 1);
+    fs::write(&path, edited).unwrap();
+    assert!(verify(dir.path(), &key, head, false).is_err());
+    assert!(verify(dir.path(), &key, head, true).is_err());
+
+    // A segment gone.
+    let (dir, head) = fresh();
+    let manifest = Manifest::load(dir.path()).unwrap().unwrap();
+    fs::remove_file(dir.path().join(&manifest.segments[1].file)).unwrap();
+    verify(dir.path(), &key, head, false).unwrap();
+    assert!(verify(dir.path(), &key, head, true).is_err());
+
+    // The active log cut back to before the anchor.
+    let (dir, head) = fresh();
+    let log = dir.path().join("ops.jsonl");
+    let text = fs::read_to_string(&log).unwrap();
+    fs::write(&log, &text[..text.trim_end().rfind('\n').unwrap() + 1]).unwrap();
+    assert!(verify(dir.path(), &key, head, false).is_err());
+    assert!(verify(dir.path(), &key, head, true).is_err());
+}
+
+#[test]
+fn a_read_only_copy_of_a_rotated_ledger_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = ledger(dir.path(), 3);
+    for pr in 1..=8 {
+        a.record_at(observe(pr), pr as i64).unwrap();
+    }
+    let copy = tempfile::tempdir().unwrap();
+    let copied = copy.path().join("ledger");
+    fs::create_dir(&copied).unwrap();
+    for sub in ["", "segments", "checkpoints"] {
+        fs::create_dir_all(copied.join(sub)).unwrap();
+        for entry in fs::read_dir(dir.path().join(sub)).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() && entry.file_name() != "key" {
+                fs::copy(entry.path(), copied.join(sub).join(entry.file_name())).unwrap();
+            }
+        }
+    }
+    for sub in ["segments", "checkpoints", ""] {
+        fs::set_permissions(copied.join(sub), fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let key = key().verifying_key();
+    let read_back = reader::read(&copied, &key).unwrap();
+    assert_eq!(read_back.state_json(), a.ledger().state_json());
+    assert_eq!(
+        reader::read_at(&copied, &key, 4).unwrap().state_json(),
+        reader::read_at(dir.path(), &key, 4).unwrap().state_json()
+    );
+    verify(&copied, &key, a.head(), true).unwrap();
+    assert_eq!(whole_ids(&copied), whole_ids(dir.path()));
+    for sub in ["segments", "checkpoints", ""] {
+        fs::set_permissions(copied.join(sub), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn checkpoint_by_goes_by_the_latest_time_up_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = ledger(dir.path(), 2);
+    for (pr, at) in [(1, 10), (2, 50), (3, 20), (4, 30), (5, 60), (6, 70), (7, 80)] {
+        a.record_at(observe(pr), at).unwrap();
+    }
+    let manifest = Manifest::load(dir.path()).unwrap().unwrap();
+    let by = |at| manifest.checkpoint_by(at).map(|c| c.header.seq);
+    assert_eq!(by(9), None);
+    assert_eq!(by(49), None);
+    // The second segment's ops are at 20 and 30, but the first's at 50.
+    assert_eq!(by(50), Some(4));
+    assert_eq!(by(69), Some(4));
+    assert_eq!(by(70), Some(6));
+}

@@ -10,7 +10,7 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 
 use crate::id::OpId;
 use crate::ledger::{Invalid, Ledger};
-use crate::log::{self, Anchor, Follow, Lock, LogError, OpLog};
+use crate::log::{self, Anchor, Follow, Lock, LogError, OpLog, Rotation};
 
 use super::{Store, StoreError};
 
@@ -71,6 +71,7 @@ impl Opening {
             ledger: self.ledger,
             broken: None,
             overtaken: HashSet::new(),
+            rotation: Rotation::default(),
         })
     }
 }
@@ -94,13 +95,19 @@ impl Store {
         self.log.fail_next_write();
     }
 
+    /// Stops its next rotation after `step`, as a crash would.
+    #[cfg(test)]
+    pub(crate) fn crash_rotation_at(&mut self, step: log::RotationStep) {
+        self.log.crash_at(step);
+    }
+
     /// Reads, verifies and replays every complete line currently in the log at
     /// `dir` without taking the writer lock.
     pub fn prepare(dir: &Path, key: SigningKey) -> Result<Prepared, StoreError> {
         let (log, (ledger, invalid)) = OpLog::prepare_into(
             dir,
             key,
-            || Ok::<_, StoreError>((Ledger::default(), None::<(OpId, Invalid)>)),
+            |origin| Ok::<_, StoreError>((origin.ledger()?, None::<(OpId, Invalid)>)),
             |(ledger, invalid), op| {
                 if invalid.is_none() {
                     match ledger.check(&op.op.body) {
@@ -134,7 +141,7 @@ impl Store {
             lock,
             key,
             ledger_state,
-            || Ok::<_, StoreError>((Ledger::default(), None::<(OpId, Invalid)>)),
+            |origin| Ok::<_, StoreError>((origin.ledger()?, None::<(OpId, Invalid)>)),
             |(ledger, invalid), op| {
                 if invalid.is_none() {
                     match ledger.check(&op.op.body) {
