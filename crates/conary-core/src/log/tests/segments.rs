@@ -738,3 +738,79 @@ fn checkpoint_by_goes_by_the_latest_time_up_to_it() {
     assert_eq!(by(69), Some(4));
     assert_eq!(by(70), Some(6));
 }
+
+/// A ledger whose last rotation committed but stopped before it cut the
+/// active log.
+fn uncut() -> (tempfile::TempDir, Manifest) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = ledger(dir.path(), usize::MAX);
+    for pr in 1..=3 {
+        a.record(observe(pr)).unwrap();
+    }
+    a.rotate().unwrap().unwrap();
+    for pr in 4..=6 {
+        a.record(observe(pr)).unwrap();
+    }
+    a.crash_rotation_at(RotationStep::Committed);
+    assert!(a.rotate().is_err());
+    let manifest = Manifest::load(dir.path()).unwrap().unwrap();
+    (dir, manifest)
+}
+
+#[test]
+fn an_uncut_active_log_is_cut_only_beside_the_segment_holding_it() {
+    // Its segment gone: cutting would lose the ops.
+    let (dir, manifest) = uncut();
+    let active = fs::read(dir.path().join("ops.jsonl")).unwrap();
+    fs::remove_file(dir.path().join(&manifest.segments[1].file)).unwrap();
+    assert!(Store::open(Lock::take(dir.path()).unwrap(), key(), None).is_err());
+    assert_eq!(fs::read(dir.path().join("ops.jsonl")).unwrap(), active);
+
+    // Its segment damaged.
+    let (dir, manifest) = uncut();
+    tamper(dir.path(), &manifest.segments[1].file, |b| {
+        replace_first(b, "\"pr\":5", "\"pr\":9")
+    });
+    assert!(Store::open(Lock::take(dir.path()).unwrap(), key(), None).is_err());
+    assert!(!fs::read(dir.path().join("ops.jsonl")).unwrap().is_empty());
+
+    // An op after the ones sealed, as a writer that knows nothing of
+    // segments would append.
+    let (dir, _) = uncut();
+    let log = dir.path().join("ops.jsonl");
+    let mut whole = fs::read(&log).unwrap();
+    let last = whole[..whole.len() - 1]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .unwrap();
+    let line = whole[last + 1..].to_vec();
+    whole.extend(line);
+    fs::write(&log, &whole).unwrap();
+    assert!(Store::open(Lock::take(dir.path()).unwrap(), key(), None).is_err());
+    assert_eq!(fs::read(&log).unwrap(), whole);
+
+    // As it was left: cut, and nothing lost.
+    let (dir, _) = uncut();
+    let store = Store::open(Lock::take(dir.path()).unwrap(), key(), None).unwrap();
+    assert!(fs::read(dir.path().join("ops.jsonl")).unwrap().is_empty());
+    assert_eq!(store.head().unwrap().seq, 6);
+    assert_eq!(whole_ids(dir.path()).len(), 6);
+}
+
+#[test]
+fn a_manifest_whose_times_were_changed_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = ledger(dir.path(), 2);
+    for (pr, at) in [(1, 10), (2, 20), (3, 30), (4, 40), (5, 50)] {
+        a.record_at(observe(pr), at).unwrap();
+    }
+    let path = dir.path().join("manifest.json");
+    let text = fs::read_to_string(&path).unwrap();
+    // The first segment's latest time put back: a read at 15 would start
+    // from its checkpoint.
+    let edited = text.replacen("\"max_at\": 20", "\"max_at\": 15", 1);
+    assert_ne!(edited, text);
+    fs::write(&path, edited).unwrap();
+    assert!(Manifest::load(dir.path()).is_err());
+    assert!(reader::read_at(dir.path(), &key().verifying_key(), 15).is_err());
+}
