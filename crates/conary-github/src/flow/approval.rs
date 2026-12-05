@@ -23,7 +23,7 @@ pub(crate) fn required(f: &Facts) -> bool {
     let passed = f.judgment.as_ref().is_some_and(|j| {
         j.revision == f.revision
             && j.verdict == Judgment::Pass
-            && j.covers(&why, &f.context())
+            && j.covers(&why, &f.discussion())
             && (!f.judge_asked
                 || j.basis
                     .as_ref()

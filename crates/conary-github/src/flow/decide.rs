@@ -319,7 +319,7 @@ fn judgment(f: &Facts, why: &[Trigger]) -> Option<Judgment> {
         .as_ref()
         .filter(|j| j.revision == f.revision)
         .filter(|j| {
-            !matches!(j.verdict, Judgment::Pass | Judgment::Owner) || j.covers(why, &f.context())
+            !matches!(j.verdict, Judgment::Pass | Judgment::Owner) || j.covers(why, &f.discussion())
         })
         .map(|j| j.verdict)
 }

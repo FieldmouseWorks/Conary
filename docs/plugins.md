@@ -159,18 +159,30 @@ A v4 judge request says why the flow asks, and what the judgment is on:
   that the judgment is on: 64 lowercase hex digits, computed by
   `conary_github::flow::judging_context` from what GitHub shows alone.
   Every finding the reviewer posts and every answer a fix gives is on
-  GitHub, so a judge producer recomputes it with
-  `conary_github::flow::read_judging_context` over its own read of the PR.
-  It is the sha256 of the compact JSON object
-  `{"threads","reviews"}`, keys in
-  the order shown throughout. `threads` has one entry
+  GitHub, so a judge producer recomputes it over its own read of the PR:
+  `conary_github::flow::Discussion::read`, then `Discussion::digests` to
+  check a request's `context` (`read_judging_context` gives the digest
+  alone). It is the sha256 of the compact JSON object
+  `{"version","threads","reviews"}`, keys in
+  the order shown throughout, `version` the digest's encoding, 2.
+  `threads` has one entry
   per review thread on GitHub, in order of its id:
   `{"id","comments":[{"author","body"}]}`, its comments in order, `author`
-  the login (null for a deleted account) and `body` the text as it reads
-  now. Whether a thread is resolved doesn't count. `reviews` has one entry
-  per submitted review with a nonblank body that isn't an approval, in
-  order of its id: `{"id","author","body"}`, as
+  the account's numeric id (null for a deleted account, or one GitHub gives
+  no id for) and `body` the text as it reads now. An id survives a rename,
+  so renaming an account or App in the discussion asks for no new
+  judgment. Whether a thread is resolved doesn't count. `reviews` has one
+  entry per submitted review with a nonblank body that isn't an approval,
+  in order of its id: `{"id","author","body"}`, as
   `conary_github::flow::review_bodies` keeps them.
+
+  Requests and judgments from before encoding 2 carry encoding 1: the same
+  JSON without `version`, each `author` the login. Such a judgment still
+  counts for its own head while that digest matches, so it lapses when the
+  head moves, the discussion changes, or any login in it changes.
+  `Discussion::digests` takes either encoding. Upgrade judge producers no
+  later than the flow: an older producer computes encoding 1 alone, so it
+  cannot match a request on encoding 2.
 - `against` stays the description being judged, and the verdict words
   don't change.
 

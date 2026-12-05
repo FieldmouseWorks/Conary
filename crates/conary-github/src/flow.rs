@@ -68,7 +68,7 @@ pub use config::{Config, Plugins};
 pub use pass::{Pass, Report};
 
 mod judging;
-pub use judging::{judging_context, read_judging_context, review_bodies};
+pub use judging::{Discussion, judging_context, read_judging_context, review_bodies};
 
 pub(crate) mod evidence;
 pub use evidence::{

@@ -7,7 +7,7 @@ use crate::sim::{CONNECTOR, REMI, STEWARD};
 
 /// A fix's answer to the finding, posted on its thread as the flow posts
 /// one.
-fn answer(c: &Case, fix: &str) {
+pub(super) fn answer(c: &Case, fix: &str) {
     c.hub.edit_flow(REMI, 3, |s| {
         s.threads
             .get_mut("T0")
@@ -22,7 +22,7 @@ fn answer(c: &Case, fix: &str) {
 
 /// Five rounds of findings, answered: past the round limit, with the
 /// reviewer's last finding on a resolved thread, the flow asks a judge.
-fn capped() -> Case {
+pub(super) fn capped() -> Case {
     let mut c = Case::new();
     c.roles(&["primary", "secondary"]);
     for t in 1..=5 {
@@ -37,7 +37,7 @@ fn capped() -> Case {
 }
 
 /// Judged for `why` on the discussion now.
-fn on(c: &Case, why: &[Trigger]) -> Basis {
+pub(super) fn on(c: &Case, why: &[Trigger]) -> Basis {
     Basis {
         why: why.to_vec(),
         context: c.context(),
