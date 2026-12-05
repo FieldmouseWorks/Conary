@@ -16,6 +16,23 @@ pub const EXCEEDED_DEADLINE: &str = "plugin exceeded deadline";
 /// [`WaitWatch::cap`].
 pub const EXCEEDED_WAIT: &str = "plugin's wait for a machine slot reached its cap";
 
+/// How a caller signals cancellation while a plugin is running.
+pub enum Cancel<'a> {
+    /// A marker file whose appearance cancels the plugin.
+    Path(&'a Path),
+    /// A predicate checked during execution; returning `true` cancels it.
+    Check(&'a mut dyn FnMut() -> bool),
+}
+
+impl Cancel<'_> {
+    fn triggered(&mut self) -> bool {
+        match self {
+            Self::Path(path) => path.exists(),
+            Self::Check(check) => check(),
+        }
+    }
+}
+
 /// Where a plugin reports that it is waiting for a machine slot, and how the
 /// caller observes wait transitions and accumulated wait duration.
 pub struct WaitWatch<'a> {
@@ -48,6 +65,7 @@ pub struct Plugin {
     // Session observations must precede any later call's eligibility check,
     // including while a nonjudge call is running and has not reported its ID.
     calls: std::sync::Mutex<()>,
+    stderr: Option<std::fs::File>,
 }
 
 impl Plugin {
@@ -67,6 +85,27 @@ impl Plugin {
         limits: Limits,
         cancelled: Option<&Path>,
     ) -> Result<Self, Failure> {
+        Self::describe_with_cancel(path, limits, cancelled.map(Cancel::Path))
+    }
+
+    /// Negotiate long-running work under a cancellation file or callback.
+    pub fn describe_with_cancel(
+        path: &Path,
+        limits: Limits,
+        cancelled: Option<Cancel<'_>>,
+    ) -> Result<Self, Failure> {
+        Self::describe_with_stderr(path, limits, cancelled, None)
+    }
+
+    /// Negotiate long-running work under a cancellation file or callback,
+    /// optionally redirecting plugin stderr for both `describe` and subsequent
+    /// `call` invocations into `stderr` instead of inheriting the process's.
+    pub fn describe_with_stderr(
+        path: &Path,
+        limits: Limits,
+        cancelled: Option<Cancel<'_>>,
+        stderr: Option<std::fs::File>,
+    ) -> Result<Self, Failure> {
         let response = execute(
             path,
             limits,
@@ -74,6 +113,7 @@ impl Plugin {
             CONTRACT_V1,
             cancelled,
             None,
+            stderr.as_ref(),
         )?;
         valid_identity(&response.by)?;
         let Answer::Describe {
@@ -153,6 +193,7 @@ impl Plugin {
             offers,
             sessions: Sessions::default(),
             calls: std::sync::Mutex::new(()),
+            stderr,
         })
     }
 
@@ -199,6 +240,18 @@ impl Plugin {
         choice: Option<Choice>,
         context: Context,
         cancelled: Option<&Path>,
+        wait: Option<&mut WaitWatch<'_>>,
+    ) -> Result<Response, Failure> {
+        self.call_with_cancel(task, choice, context, cancelled.map(Cancel::Path), wait)
+    }
+
+    /// Like [`Self::call_watched`], accepting a cancellation file or callback.
+    pub fn call_with_cancel(
+        &self,
+        task: Task,
+        choice: Option<Choice>,
+        context: Context,
+        cancelled: Option<Cancel<'_>>,
         wait: Option<&mut WaitWatch<'_>>,
     ) -> Result<Response, Failure> {
         let _call = self
@@ -292,6 +345,7 @@ impl Plugin {
             self.contract,
             cancelled,
             wait,
+            self.stderr.as_ref(),
         ) {
             Ok(response) => {
                 if request.execution.is_some() {
@@ -451,6 +505,7 @@ impl Plugin {
                 offers: self.offers.clone(),
                 sessions,
                 calls: std::sync::Mutex::new(()),
+                stderr: self.stderr.as_ref().map(|f| f.try_clone()).transpose()?,
             };
             let response = handle.call(fixture.task.clone())?;
             sessions = handle.sessions.independent()?;
@@ -470,8 +525,9 @@ fn execute(
     limits: Limits,
     request: &Request,
     contract: &str,
-    cancelled: Option<&Path>,
+    mut cancelled: Option<Cancel<'_>>,
     mut wait: Option<&mut WaitWatch<'_>>,
+    stderr: Option<&std::fs::File>,
 ) -> Result<Response, Failure> {
     // File-backed stdio avoids deadlocks from a child that never reads stdin,
     // fills stdout before reading, or exits leaving a descendant holding a pipe.
@@ -480,11 +536,15 @@ fn execute(
     input.write_all(b"\n")?;
     input.rewind()?;
     let mut output = tempfile::tempfile()?;
+    let stderr_io = match stderr {
+        Some(file) => Stdio::from(file.try_clone()?),
+        None => Stdio::inherit(),
+    };
     let mut command = Command::new(path);
     command
         .stdin(input)
         .stdout(output.try_clone()?)
-        .stderr(Stdio::inherit());
+        .stderr(stderr_io);
     if let Some(w) = wait.as_deref() {
         let _ = std::fs::remove_file(w.marker);
         command.env(WAITING_ENV, w.marker);
@@ -507,7 +567,7 @@ fn execute(
             active = active.saturating_add(step);
         }
         let result = (|| {
-            if cancelled.is_some_and(Path::exists) {
+            if cancelled.as_mut().is_some_and(Cancel::triggered) {
                 return bad("plugin cancelled");
             }
             if active >= limits.deadline {

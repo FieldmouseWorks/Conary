@@ -223,8 +223,7 @@ fn a_stop_marker_that_doesnt_parse_is_recorded_once_counts_failed_and_is_named()
     prepared(&c, now, true);
     c.pass(now + 1, false);
     let work = work(&c, |p| matches!(p, jobs::Purpose::Proof));
-    let marker = work.path.with_extension("cancel");
-    std::fs::write(&marker, b"obsol").unwrap();
+    jobs::test_db::write_cancel_raw(&work.path, "obsol");
     let what = answer(&work.job.id, "proof");
     for pass in 2..4 {
         let three = decided(&c.pass(now + pass, false), 3);
@@ -236,7 +235,7 @@ fn a_stop_marker_that_doesnt_parse_is_recorded_once_counts_failed_and_is_named()
         );
         assert_eq!(naming(&c, "degraded", &what), 1);
     }
-    std::fs::remove_file(&marker).unwrap();
+    jobs::test_db::clear_cancel(&work.path);
     let three = decided(&c.pass(now + 4, false), 3);
     assert_eq!(three.get("degraded"), None, "{three}");
     assert_eq!(naming(&c, "restored", &what), 1);
@@ -251,16 +250,15 @@ fn an_answer_to_another_kind_of_work_is_recorded_once_counts_failed_and_is_named
     let now = jobs::now();
     prepared(&c, now, true);
     let work = work(&c, |p| matches!(p, jobs::Purpose::Prepare));
-    let path = work.path.with_extension("answer");
-    let kept = std::fs::read(&path).unwrap();
-    let mut other: Value = serde_json::from_slice(&kept).unwrap();
+    let kept = jobs::test_db::read_answer_raw(&work.path).unwrap();
+    let mut other: Value = serde_json::from_str(&kept).unwrap();
     let response = other["result"]["Ok"].as_object_mut().unwrap();
     for field in ["ready", "slot", "why"] {
         response.remove(field).unwrap();
     }
     response.insert("kind".into(), json!("proof"));
     response.insert("results".into(), json!([]));
-    std::fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
+    jobs::test_db::write_answer_raw(&work.path, &other.to_string(), "done", now);
     let what = answer(&work.job.id, "prepare");
     for pass in 1..3 {
         let three = decided(&c.pass(now + pass, false), 3);
@@ -272,7 +270,7 @@ fn an_answer_to_another_kind_of_work_is_recorded_once_counts_failed_and_is_named
         );
         assert_eq!(naming(&c, "degraded", &what), 1);
     }
-    std::fs::write(&path, &kept).unwrap();
+    jobs::test_db::write_answer_raw(&work.path, &kept, "done", now);
     let three = decided(&c.pass(now + 3, false), 3);
     assert_eq!(three.get("degraded"), None, "{three}");
     assert_eq!(naming(&c, "restored", &what), 1);

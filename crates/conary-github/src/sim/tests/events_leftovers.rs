@@ -77,7 +77,13 @@ fn a_pass_sweeps_its_repositorys_old_leftovers_and_leaves_a_live_writers() {
     let repo: conary_core::op::Repo = "o/r".parse().unwrap();
     let flow = crate::flow::persist::dir(dir.path(), &repo);
     fs::create_dir_all(&flow).unwrap();
-    for name in [".tmpOld111", ".tmpNew222", "3.json", "3-1.job", "notes"] {
+    for name in [
+        ".tmpOld111",
+        ".tmpNew222",
+        "pause",
+        "durations.json",
+        "notes",
+    ] {
         fs::write(flow.join(name), "x").unwrap();
     }
     aged(
@@ -87,7 +93,7 @@ fn a_pass_sweeps_its_repositorys_old_leftovers_and_leaves_a_live_writers() {
     let data = Data::open(dir.path(), &repo).unwrap();
     assert_eq!(
         names(&flow),
-        [".tmpNew222", "3-1.job", "3.json", "lock", "notes"]
+        [".tmpNew222", "durations.json", "lock", "notes", "pause"]
     );
     drop(data);
 }

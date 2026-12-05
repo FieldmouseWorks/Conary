@@ -32,8 +32,7 @@ fn asked(c: &Case, now: u64, t: &mut u64) -> String {
         *t += 60;
         if matches!(step(c, now + *t), Step::Judge(_)) {
             let path = c.deferred.0.borrow().last().unwrap().clone();
-            let invocation: flow::jobs::Invocation =
-                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let invocation = flow::jobs::invocation(&path).unwrap();
             let Task::Judge { context, .. } = invocation.task else {
                 panic!("not a judge");
             };
@@ -69,10 +68,9 @@ fn rewrite_fix_records(c: &Case, from: &str, to: &str) {
         if !matches!(work.purpose, flow::jobs::Purpose::Fix(_)) {
             continue;
         }
-        let path = work.path.with_extension("answer");
-        let saved = std::fs::read_to_string(&path).unwrap();
+        let saved = flow::jobs::test_db::read_answer_raw(&work.path).unwrap();
         assert!(saved.contains(from));
-        std::fs::write(&path, saved.replace(from, to)).unwrap();
+        flow::jobs::test_db::write_answer_raw(&work.path, &saved.replace(from, to), "done", 0);
         rewritten += 1;
     }
     assert!(rewritten > 0);

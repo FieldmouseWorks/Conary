@@ -551,6 +551,9 @@ mod events_recovery;
 mod events_retire;
 mod events_store;
 mod events_store_admin;
+mod events_store_v2;
+mod events_store_v2_reap_export;
+mod events_store_v2_runtime;
 mod github_http;
 
 mod events_revision;

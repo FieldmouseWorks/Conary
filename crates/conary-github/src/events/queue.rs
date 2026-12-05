@@ -124,6 +124,7 @@ enum MachinePause {
 struct Inner {
     conn: Connection,
     revision: u64,
+    last_prune_at: Option<u64>,
 }
 
 struct Shared {
@@ -155,6 +156,29 @@ impl Queue {
         // export-legacy`), so each is a leftover, whatever its age
         // (Conary#693). Only upkeep: one that can't be swept stays.
         conary_core::leftover::sweep(data, persist::is_temporary, Duration::ZERO);
+        // Validate `data/flow` is not a symlink/foreign dir, then arm the
+        // machine-pause watch before opening/importing `flow.db` so an
+        // unwatched `data/flow` fails closed with its watch error.
+        super::store::legacy_flow::check_flow_root(data)?;
+        let watcher_slot: Arc<std::sync::OnceLock<Arc<Shared>>> =
+            Arc::new(std::sync::OnceLock::new());
+        let watcher_target = Arc::clone(&watcher_slot);
+        // The machine's pause, and `cn flow db`'s nudge after a repair.
+        let pause_watch = conary_core::watch::FileWatch::watch_nested_any(
+            data,
+            "flow",
+            &["machine.pause", store::NUDGE],
+            move || {
+                if let Some(watcher_shared) = watcher_target.get() {
+                    let _inner = watcher_shared
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    watcher_shared.changed.notify_all();
+                }
+            },
+        )
+        .map_err(|e| format!("can't watch for the machine's pause: {e}"))?;
         let mut conn = store::connect(data, Open::Create)?;
         // Every pass that was running when the last conaryd stopped runs
         // again.
@@ -164,24 +188,14 @@ impl Queue {
             Ok(())
         })?;
         let shared = Arc::new(Shared {
-            inner: Mutex::new(Inner { conn, revision: 0 }),
+            inner: Mutex::new(Inner {
+                conn,
+                revision: 0,
+                last_prune_at: None,
+            }),
             changed: Condvar::new(),
         });
-        let watcher_shared = Arc::clone(&shared);
-        // The machine's pause, and `cn flow db`'s nudge after a repair.
-        let pause_watch = conary_core::watch::FileWatch::watch_nested_any(
-            data,
-            "flow",
-            &["machine.pause", store::NUDGE],
-            move || {
-                let _inner = watcher_shared
-                    .inner
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                watcher_shared.changed.notify_all();
-            },
-        )
-        .map_err(|e| format!("can't watch for the machine's pause: {e}"))?;
+        let _ = watcher_slot.set(Arc::clone(&shared));
         Ok(Self {
             shared,
             data: data.to_owned(),
@@ -221,12 +235,26 @@ impl Queue {
         let mut inner = self.shared.lock();
         self.changed_locked(&mut inner);
     }
-    /// Moves a write-ahead log grown past [`IDLE_CHECKPOINT`] into the
-    /// database and truncates it. Only upkeep: it fails nothing.
+    /// Runs automatic 14-day retention pruning (+ expired deliveries/owned
+    /// statuses + `PRAGMA incremental_vacuum`) and moves the write-ahead log
+    /// into the database and truncates it when grown past [`IDLE_CHECKPOINT`]
+    /// or daily on idle. Only upkeep: it fails nothing.
     fn upkeep(&self) {
-        if store::size(&self.data, "-wal") > IDLE_CHECKPOINT {
-            let inner = self.shared.lock();
-            _ = store::checkpoint(&inner.conn);
+        self.upkeep_at(crate::flow::jobs::now());
+    }
+    pub(crate) fn upkeep_at(&self, now: u64) {
+        let mut inner = self.shared.lock();
+        let prune_due = inner
+            .last_prune_at
+            .is_none_or(|last| now >= last.saturating_add(3600));
+        if prune_due && store::prune_retention(&mut inner.conn, &self.data, now).is_ok() {
+            inner.last_prune_at = Some(now);
+        }
+        let wal_large = store::size(&self.data, "-wal") > IDLE_CHECKPOINT;
+        let daily_due = store::daily_checkpoint_due(&inner.conn, now).unwrap_or(false);
+        if wal_large || daily_due {
+            let _ = store::checkpoint(&inner.conn);
+            let _ = store::record_checkpoint(&inner.conn, now);
         }
     }
     /// What the machine's pause lets start now, of `repos`: read afresh,

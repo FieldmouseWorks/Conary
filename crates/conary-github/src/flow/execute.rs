@@ -62,6 +62,14 @@ pub(crate) fn act<G: Write>(
         // `read::gather` already read `statuses` for this head via `ci::checks`
         // and confirmed the newest `review-settled` status by a flow author is
         // already `pending`; skip a second `statuses` GET on non-granting passes.
+        let _ = data.record_status(
+            f.number,
+            &f.revision.head,
+            false,
+            Some(next.stage),
+            text,
+            pass.now,
+        );
         super::status::Outcome::Skipped
     } else {
         match super::status::write(
@@ -70,6 +78,7 @@ pub(crate) fn act<G: Write>(
             f.number,
             &f.revision.head,
             false,
+            Some(next.stage),
             text,
             &f.settings.flow_authors,
             data,
@@ -151,7 +160,10 @@ pub(crate) fn act<G: Write>(
             }
         };
         scope()?;
-        github.stage(&repo, f.number, next.stage, &f.settings.stage_labels)?;
+        if !stage_matches(f, next.stage) {
+            github.stage(&repo, f.number, next.stage, &f.settings.stage_labels)?;
+        }
+        data.record_label_stage(f.number, next.stage, pass.now)?;
         scope()?;
         if settled {
             if next.step == Step::Merge && f.classified.class == conary_core::Class::R2 {
@@ -168,6 +180,7 @@ pub(crate) fn act<G: Write>(
                 f.number,
                 &f.revision.head,
                 true,
+                Some(next.stage),
                 &next.description,
                 &f.settings.flow_authors,
                 data,
@@ -363,6 +376,11 @@ pub(crate) fn act<G: Write>(
                     .ok_or("fix job missing")?;
                 super::publish::answers(github, f, record, data, at, pass.now)?;
                 record.jobs[at].posted = true;
+                if let Some((_, seq_s)) = record.jobs[at].job.id.split_once('-')
+                    && let Ok(seq) = seq_s.parse::<u64>()
+                {
+                    data.mark_job_posted(f.number, seq, pass.now)?;
+                }
             }
             Step::PostProof => {
                 return Err("proof output awaits independently attested GitHub evidence".into());
@@ -437,6 +455,7 @@ pub(crate) fn act<G: Write>(
                         f.number,
                         &f.revision.head,
                         false,
+                        Some(next.stage),
                         &text,
                         &f.settings.flow_authors,
                         data,
@@ -513,6 +532,7 @@ pub(crate) fn act<G: Write>(
                         f.number,
                         &f.revision.head,
                         false,
+                        None,
                         WITHDRAWN,
                         &f.settings.flow_authors,
                         data,
@@ -694,6 +714,16 @@ pub(crate) fn act<G: Write>(
     result.map_err(|error| (kind, error))
 }
 
+fn stage_matches(f: &Facts, stage: Stage) -> bool {
+    let labels = &f.settings.stage_labels;
+    let want = labels.label(stage);
+    want.is_none_or(|w| f.labels.iter().any(|l| l.eq_ignore_ascii_case(w)))
+        && f.labels
+            .iter()
+            .filter(|l| labels.owns(l))
+            .all(|l| want.is_some_and(|w| l.eq_ignore_ascii_case(w)))
+}
+
 fn wait_for_cap(next: &mut Next) {
     next.stage = Stage::None;
     next.step = Step::Wait { until: None };
@@ -788,6 +818,7 @@ pub(super) fn permission<G: Write>(
             f.number,
             &f.revision.head,
             false,
+            None,
             WITHDRAWN,
             &f.settings.flow_authors,
             data,

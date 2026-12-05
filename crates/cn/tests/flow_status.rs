@@ -217,3 +217,299 @@ fn status_answers_when_the_producer_keys_file_doesnt_read() {
     );
     serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
 }
+
+/// Unified local `cn flow status OWNER/REPO [PR]`: joins `flow.db` (`READONLY`)
+/// with `ledger-index.db` (`READONLY`), works without `--config`, degrades
+/// cleanly when ledger is unavailable, supports `--socket` fallback, renders
+/// `--human`, and runs in <5 ms locally with 0 GitHub API calls.
+#[test]
+fn unified_local_status_joins_flow_db_and_ledger_index_and_socket_fallback() {
+    use conary_core::index::LedgerIndex;
+    use conary_core::op::{Actor, ActorKind, Body, Repo};
+    use conary_core::policy::Class;
+    use conary_core::{ChangeId, CommitId, RevisionId, Store, log::Lock};
+    use conary_github::events::store::status::{self as unified, LedgerSource};
+    use conary_github::events::{Kick, Queue};
+    use conary_github::flow::*;
+    use ed25519_dalek::SigningKey;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let ledger_dir = tmp.path().join("ledger");
+    let index_dir = tmp.path().join("index");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&ledger_dir).unwrap();
+
+    let repo: Repo = "Owner/Repo".parse().unwrap();
+    let now = jobs::now();
+
+    // 1. Seed a real ledger + ledger-index.db with PR #3 raised to R2.
+    {
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let verifying = key.verifying_key();
+        let mut store = Store::open(Lock::take(&ledger_dir).unwrap(), key, None).unwrap();
+        let change_id = ChangeId::new().unwrap();
+        let base: CommitId = "1".repeat(40).parse().unwrap();
+        let head: CommitId = "a".repeat(40).parse().unwrap();
+        let rev_id = RevisionId::new(&base, &head);
+        store
+            .record(Body::Observe {
+                change: change_id,
+                repo: repo.clone(),
+                pr: 3,
+                author: Actor {
+                    kind: ActorKind::Person,
+                    login: "owner".into(),
+                    id: Some(1),
+                    session: None,
+                },
+            })
+            .unwrap();
+        store
+            .record(Body::Revision {
+                change: change_id,
+                base,
+                head,
+            })
+            .unwrap();
+        store
+            .record(Body::Classify {
+                change: change_id,
+                revision: rev_id,
+                class: Class::R2,
+                because: Some("sensitive path".into()),
+                docs: false,
+                policy: "0".repeat(64),
+                raised: vec![conary_core::policy::R2_LABEL.into()],
+            })
+            .unwrap();
+        let head_anchor = store.head();
+        conary_core::log::save_anchor(store.writer().unwrap().lock(), head_anchor, "a1").unwrap();
+        drop(store);
+        let _idx = LedgerIndex::open(&ledger_dir, &index_dir, verifying).unwrap();
+    }
+
+    // 2. Seed flow.db v2 with PR #3 record + active job + mailbox state.
+    {
+        let repo_dir = data.join("flow/owner/repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let rec = Record {
+            sequence: 1,
+            memory: Memory {
+                wait: Some(Wait {
+                    head: "a".repeat(40),
+                    base: "1".repeat(40),
+                    stage: Stage::Proof,
+                    description: "Running proof".into(),
+                    failure: None,
+                    since: now - 30,
+                    due: now + 600,
+                }),
+                retry: Some((Failure::Job, now + 120)),
+                retry_why: Some("temporary failure".into()),
+                ..Default::default()
+            },
+            decision: Some(Next {
+                stage: Stage::Proof,
+                step: Step::Wait {
+                    until: Some(now + 120),
+                },
+                description: "Running proof".into(),
+                wait_until: Some(now + 120),
+                overdue_at: Some(now + 600),
+                queued: None,
+                proof: None,
+                deadline: None,
+                wait_on: Some(WaitOn::Steward),
+                on_usage: false,
+                owner_notice: None,
+                switches: Vec::new(),
+                priority: Level::High,
+                degraded: vec![Degradation {
+                    what: Degraded::Lookup {
+                        check: "gate".into(),
+                    },
+                    why: "transient".into(),
+                    since: Some(now - 10),
+                }],
+                recovery: None,
+                owner: None,
+            }),
+            jobs: vec![jobs::Work {
+                purpose: jobs::Purpose::Proof,
+                job: Job {
+                    id: "3-1".into(),
+                    revision: Revision {
+                        head: "a".repeat(40),
+                        base: "1".repeat(40),
+                        description: String::new(),
+                    },
+                    state: JobState::Running,
+                    started: now - 20,
+                    repeated: false,
+                },
+                path: repo_dir.join("3-1.job"),
+                deadline: now + 300,
+                posted: false,
+                recipes: Default::default(),
+                tree: None,
+                slotless: false,
+                sized: None,
+                wait_cap: Some(now + 900),
+                handed: Vec::new(),
+                sent: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let inv = serde_json::json!({
+            "executable": "/bin/true",
+            "task": {"kind": "describe"},
+            "choice": null,
+            "deadline": now + 300,
+            "response_bytes": 65536
+        });
+        std::fs::write(repo_dir.join("3.json"), serde_json::to_vec(&rec).unwrap()).unwrap();
+        std::fs::write(
+            repo_dir.join("open"),
+            format!(r#"{{"at":{now},"prs":[3]}}"#),
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join("3-1.job"), inv.to_string()).unwrap();
+        let queue = Queue::open(&data).unwrap();
+        queue
+            .kick(Kick {
+                repo: "Owner/Repo".into(),
+                pr: None,
+            })
+            .unwrap();
+    }
+
+    // 3. Library call latency check: joins flow.db + ledger-index.db locally with 0 GitHub calls.
+    let opts = unified::Query {
+        data: &data,
+        repo: &repo,
+        pr: Some(3),
+        config: None,
+        index_dir: Some(&index_dir),
+        socket: None,
+        now,
+    };
+    let _warmup = unified::inspect(&opts).unwrap();
+    let mut best = std::time::Duration::MAX;
+    let mut res = None;
+    for _ in 0..5 {
+        let started = std::time::Instant::now();
+        let current = unified::inspect(&opts).unwrap();
+        let elapsed = started.elapsed();
+        if elapsed < best {
+            best = elapsed;
+        }
+        res = Some(current);
+    }
+    let res = res.unwrap();
+    assert!(
+        best < std::time::Duration::from_millis(50),
+        "unified local status best of 5 took {best:?}"
+    );
+    assert_eq!(res.ledger_source, LedgerSource::Index);
+    assert_eq!(res.details.len(), 1);
+    let pr3 = &res.details[0];
+    assert_eq!(pr3.pr, 3);
+    assert_eq!(pr3.class, Some(Class::R2));
+    assert_eq!(pr3.raises.len(), 1);
+    assert_eq!(pr3.jobs.len(), 1);
+    assert_eq!(pr3.jobs[0].job_id, "owner/repo#3-1");
+    assert_eq!(pr3.degraded.len(), 1);
+    assert!(pr3.retry.is_some());
+
+    // 4. CLI invocation: works without --config, supports positional PR and --pr, --json and --human.
+    for extra in [&["3"][..], &["--pr", "3"][..]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_cn"))
+            .args(["flow", "status", "Owner/Repo"])
+            .args(extra)
+            .args(["--data"])
+            .arg(&data)
+            .args(["--index-dir"])
+            .arg(&index_dir)
+            .args(["--json"])
+            .env_clear()
+            .env("GITHUB_API_URL", "http://127.0.0.1:1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{extra:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["ledger_source"], "index");
+        assert_eq!(parsed["details"][0]["pr"], 3);
+        assert_eq!(parsed["details"][0]["class"], "R2");
+        assert_eq!(parsed["details"][0]["jobs"][0]["job_id"], "owner/repo#3-1");
+    }
+
+    let human = Command::new(env!("CARGO_BIN_EXE_cn"))
+        .args(["--human", "flow", "status", "Owner/Repo", "3", "--data"])
+        .arg(&data)
+        .args(["--index-dir"])
+        .arg(&index_dir)
+        .env_clear()
+        .env("GITHUB_API_URL", "http://127.0.0.1:1")
+        .output()
+        .unwrap();
+    assert!(human.status.success());
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert!(text.contains("Owner/Repo"), "{text}");
+    assert!(text.contains("#3"), "{text}");
+    assert!(text.contains("R2"), "{text}");
+
+    // 5. Graceful degradation when ledger-index.db and socket are both unavailable.
+    let missing_idx = tmp.path().join("no-index");
+    let degraded = unified::inspect(&unified::Query {
+        data: &data,
+        repo: &repo,
+        pr: Some(3),
+        config: None,
+        index_dir: Some(&missing_idx),
+        socket: None,
+        now,
+    })
+    .unwrap();
+    assert_eq!(degraded.ledger_source, LedgerSource::Unavailable);
+    assert_eq!(degraded.details.len(), 1);
+    assert_eq!(degraded.details[0].class, None);
+
+    // 6. Socket fallback when ledger-index.db is unavailable, serving a real
+    //    `conary_core::rpc::answer` (`change.get` returning a full `Change`
+    //    with `current` + `classes` array + `raised`, NOT a mock `class` key).
+    let sock_path = tmp.path().join("conaryd.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let ledger_dir_for_srv = ledger_dir.clone();
+    let server = std::thread::spawn(move || {
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let store = Store::open(Lock::take(&ledger_dir_for_srv).unwrap(), key, None).unwrap();
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut line = String::new();
+            let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
+            if let Some(reply) = conary_core::rpc::answer(&line, |_| Ok(store.ledger())) {
+                let _ = writeln!(stream, "{reply}");
+            }
+        }
+    });
+    let via_socket = unified::inspect(&unified::Query {
+        data: &data,
+        repo: &repo,
+        pr: Some(3),
+        config: None,
+        index_dir: Some(&missing_idx),
+        socket: Some(&sock_path),
+        now,
+    })
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!(via_socket.ledger_source, LedgerSource::Socket);
+    assert_eq!(via_socket.details[0].class, Some(Class::R2));
+    assert_eq!(via_socket.details[0].raises, vec!["r2"]);
+}

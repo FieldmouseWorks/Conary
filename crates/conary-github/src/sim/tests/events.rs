@@ -443,10 +443,28 @@ fn a_worker_that_outlives_its_daemon_wakes_the_next_ones_pass() {
         let flow = dir.path().join("flow").join("o").join("r");
         std::fs::create_dir_all(&flow).unwrap();
         let job = flow.join("3-1.job");
-        std::fs::write(&job, b"{}").unwrap();
+        let inv = crate::flow::jobs::Invocation {
+            executable: worker.clone().into(),
+            task: conary_core::plugin::Task::Describe,
+            choice: None,
+            deadline: crate::flow::jobs::now() + 60,
+            response_bytes: 65_536,
+            wait_cap: None,
+        };
+        let inv_json = serde_json::to_vec(&inv).unwrap();
+        std::fs::write(&job, &inv_json).unwrap();
         // A finished worker's invocation, already answered, isn't watched.
-        std::fs::write(flow.join("2-1.job"), b"{}").unwrap();
-        std::fs::write(flow.join("2-1.answer"), b"{}").unwrap();
+        std::fs::write(flow.join("2-1.job"), &inv_json).unwrap();
+        std::fs::write(
+            flow.join("2-1.answer"),
+            serde_json::to_vec(&crate::flow::jobs::Completion {
+                at: 1,
+                waited: 0,
+                result: Some(Err("done".into())),
+            })
+            .unwrap(),
+        )
+        .unwrap();
         // The earlier daemon, whose reaper died with it.
         Process {
             worker: worker.clone().into(),

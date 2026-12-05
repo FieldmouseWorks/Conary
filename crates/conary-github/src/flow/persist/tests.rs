@@ -59,11 +59,24 @@ const DROPPED_MEMORY: [&str; 6] = [
     "lost_on",
 ];
 
+fn write_raw_record(root: &std::path::Path, repo: &conary_core::op::Repo, pr: u64, json: &str) {
+    crate::flow::jobs::test_db::corrupt_record(root, &repo.canonical(), pr, json);
+}
+
+fn read_raw_record(root: &std::path::Path, repo: &conary_core::op::Repo, pr: u64) -> String {
+    let (conn, _) = crate::events::store::connect_readonly(root)
+        .unwrap()
+        .unwrap();
+    crate::events::store::records::load_json(&conn, &repo.canonical(), pr)
+        .unwrap()
+        .unwrap()
+}
+
 fn fixture() -> (tempfile::TempDir, conary_core::op::Repo, Data) {
     let root = tempfile::tempdir().unwrap();
-    let repo = "owner/repo".parse().unwrap();
+    let repo: conary_core::op::Repo = "owner/repo".parse().unwrap();
     let data = Data::open(root.path(), &repo).unwrap();
-    std::fs::write(data.path(3), BASE_RECORD).unwrap();
+    write_raw_record(root.path(), &repo, 3, BASE_RECORD);
     (root, repo, data)
 }
 
@@ -97,9 +110,9 @@ fn base_records_migrate_without_resetting_state() {
         // Compare the whole record: unrelated memory, permissions, pending
         // landings, jobs, decisions, failures and counters must all survive.
         assert_eq!(serde_json::to_value(&record).unwrap(), expected);
-        assert_eq!(std::fs::read_to_string(data.path(3)).unwrap(), BASE_RECORD);
+        assert_eq!(read_raw_record(root.path(), &repo, 3), BASE_RECORD);
         data.save(4, &record).unwrap();
-        let saved: Value = serde_json::from_slice(&std::fs::read(data.path(4)).unwrap()).unwrap();
+        let saved: Value = serde_json::from_str(&read_raw_record(root.path(), &repo, 4)).unwrap();
         assert_eq!(saved, expected);
         assert_eq!(
             serde_json::to_value(data.load(4).unwrap()).unwrap(),
@@ -158,14 +171,24 @@ fn migrated_issuances_keep_high_water_marks_and_conflict_tombstones() {
 fn persisted_judgments_accept_canonical_words_and_reject_unknowns() {
     let (root, repo, data) = fixture();
     let mut value = canonical_record();
-    std::fs::write(data.path(3), serde_json::to_vec(&value).unwrap()).unwrap();
+    crate::flow::jobs::test_db::corrupt_record(
+        root.path(),
+        &repo.to_string(),
+        3,
+        &serde_json::to_string(&value).unwrap(),
+    );
     assert_eq!(serde_json::to_value(data.load(3).unwrap()).unwrap(), value);
     assert_eq!(
         serde_json::to_value(Data::read(root.path(), &repo, 3).unwrap()).unwrap(),
         value
     );
     value["memory"]["judge_issuance"][0][1][1] = json!("unknown");
-    std::fs::write(data.path(3), serde_json::to_vec(&value).unwrap()).unwrap();
+    crate::flow::jobs::test_db::corrupt_record(
+        root.path(),
+        &repo.to_string(),
+        3,
+        &serde_json::to_string(&value).unwrap(),
+    );
     assert!(data.load(3).is_err());
     assert!(Data::read(root.path(), &repo, 3).is_err());
 }
@@ -229,7 +252,7 @@ fn issuances_with_provenance_persist_in_the_contracts_words() {
         .judge_issuance
         .insert(revision.clone(), (7, Some(recorded.clone())));
     data.save(4, &record).unwrap();
-    let saved: Value = serde_json::from_slice(&std::fs::read(data.path(4)).unwrap()).unwrap();
+    let saved: Value = serde_json::from_str(&read_raw_record(root.path(), &repo, 4)).unwrap();
     let entry = saved["memory"]["judge_issuance"]
         .as_array()
         .unwrap()
@@ -257,7 +280,12 @@ fn issuances_with_provenance_take_only_the_contracts_words() {
     let mut value = canonical_record();
     let entry = json!({"verdict": "pass", "provenance": provenance()});
     value["memory"]["judge_issuance"][0][1][1] = entry.clone();
-    std::fs::write(data.path(3), serde_json::to_vec(&value).unwrap()).unwrap();
+    write_raw_record(
+        root.path(),
+        &repo,
+        3,
+        &serde_json::to_string(&value).unwrap(),
+    );
     assert_eq!(serde_json::to_value(data.load(3).unwrap()).unwrap(), value);
     // Pre-contract words were only ever saved bare; with provenance, as any
     // unknown word or field, they reject the record rather than reset it.
@@ -268,7 +296,12 @@ fn issuances_with_provenance_take_only_the_contracts_words() {
         json!({"verdict": "pass"}),
     ] {
         value["memory"]["judge_issuance"][0][1][1] = bad;
-        std::fs::write(data.path(3), serde_json::to_vec(&value).unwrap()).unwrap();
+        write_raw_record(
+            root.path(),
+            &repo,
+            3,
+            &serde_json::to_string(&value).unwrap(),
+        );
         assert!(data.load(3).is_err());
         assert!(Data::read(root.path(), &repo, 3).is_err());
     }
@@ -287,7 +320,7 @@ fn saved_judge_decisions_load_from_before_and_after_they_carried_reasons() {
     ] {
         let mut value: Value = serde_json::from_str(BASE_RECORD).unwrap();
         value["decision"]["step"] = saved;
-        std::fs::write(data.path(3), value.to_string()).unwrap();
+        write_raw_record(root.path(), &repo, 3, &value.to_string());
         let mut expected = canonical_record();
         expected["decision"]["step"] = serde_json::to_value(&step).unwrap();
         for record in [
@@ -310,7 +343,7 @@ fn saved_decisions_load_from_when_renovate_merged_its_own_prs() {
     let mut value: Value = serde_json::from_str(BASE_RECORD).unwrap();
     value["decision"]["step"] = json!("Settle");
     value["decision"]["wait_on"] = json!("Renovate");
-    std::fs::write(data.path(3), value.to_string()).unwrap();
+    write_raw_record(root.path(), &repo, 3, &value.to_string());
     let mut expected = canonical_record();
     expected["decision"]["step"] = json!("Merge");
     expected["decision"]["wait_on"] = json!("Steward");
@@ -335,7 +368,7 @@ fn saved_listings_load_from_before_they_named_their_door() {
     assert_eq!(value["decision"]["step"], json!("ListOwner"));
     value["decision"]["switches"] =
         json!([{"switch": "no_people", "step": "ListOwner", "workers": []}]);
-    std::fs::write(data.path(3), value.to_string()).unwrap();
+    write_raw_record(root.path(), &repo, 3, &value.to_string());
     for record in [
         data.load(3).unwrap(),
         Data::read(root.path(), &repo, 3).unwrap(),
@@ -364,7 +397,7 @@ fn saved_proof_plans_load_from_before_proofs_were_prepared() {
         let mut value: Value = serde_json::from_str(BASE_RECORD).unwrap();
         value["decision"]["step"] = json!("Prove");
         value["decision"]["proof"] = legacy.clone();
-        std::fs::write(data.path(3), value.to_string()).unwrap();
+        write_raw_record(root.path(), &repo, 3, &value.to_string());
         let mut expected = canonical_record();
         expected["decision"]["step"] = json!("Prove");
         for record in [
@@ -390,7 +423,7 @@ fn saved_proof_plans_load_from_before_proofs_were_prepared() {
     ] {
         let mut value = canonical_record();
         value["decision"]["proof"] = serde_json::to_value(&plan).unwrap();
-        std::fs::write(data.path(3), value.to_string()).unwrap();
+        write_raw_record(root.path(), &repo, 3, &value.to_string());
         for record in [
             data.load(3).unwrap(),
             Data::read(root.path(), &repo, 3).unwrap(),
@@ -401,7 +434,7 @@ fn saved_proof_plans_load_from_before_proofs_were_prepared() {
     }
     let mut value = canonical_record();
     value["decision"].as_object_mut().unwrap().remove("proof");
-    std::fs::write(data.path(3), value.to_string()).unwrap();
+    write_raw_record(root.path(), &repo, 3, &value.to_string());
     assert_eq!(data.load(3).unwrap().decision.unwrap().proof, None);
     // A plan that was never one still fails to load.
     for bad in [
@@ -411,7 +444,7 @@ fn saved_proof_plans_load_from_before_proofs_were_prepared() {
     ] {
         let mut value = canonical_record();
         value["decision"]["proof"] = bad;
-        std::fs::write(data.path(3), value.to_string()).unwrap();
+        write_raw_record(root.path(), &repo, 3, &value.to_string());
         assert!(data.load(3).is_err());
         assert!(Data::read(root.path(), &repo, 3).is_err());
     }

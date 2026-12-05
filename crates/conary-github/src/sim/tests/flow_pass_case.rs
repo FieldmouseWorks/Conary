@@ -19,13 +19,12 @@ impl flow::jobs::Launch for Deferred {
         &self,
         path: &Path,
     ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let invocation: flow::jobs::Invocation = serde_json::from_slice(&std::fs::read(path)?)?;
+        let invocation = flow::jobs::invocation(path)?;
         if let conary_core::plugin::Task::Fix { pr, head, .. }
         | conary_core::plugin::Task::Judge { pr, head, .. } = invocation.task
         {
-            let record: flow::Record = serde_json::from_slice(&std::fs::read(
-                path.parent().unwrap().join(format!("{pr}.json")),
-            )?)?;
+            let loc = crate::events::store::jobs::JobLoc::from_path(path).expect("db job path");
+            let record = flow::Data::read(&loc.data, &loc.repo.parse().unwrap(), pr)?;
             assert_eq!(
                 record.memory.head, head,
                 "worker must see the Memory from this decision"
@@ -208,11 +207,8 @@ impl Case {
     pub(super) fn run_worker(&self) {
         for path in self.deferred.0.borrow_mut().drain(..) {
             flow::jobs::worker(&path).unwrap();
-            let invocation: flow::jobs::Invocation =
-                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            let answer: flow::jobs::Completion =
-                serde_json::from_slice(&std::fs::read(path.with_extension("answer")).unwrap())
-                    .unwrap();
+            let invocation = flow::jobs::invocation(&path).unwrap();
+            let answer = flow::jobs::test_db::read_answer(&path);
             match (&invocation.task, &answer.result) {
                 (
                     conary_core::plugin::Task::Fix { .. },
@@ -254,8 +250,7 @@ impl Case {
     /// ready, needing a proof slot or not. Other launches stay launched.
     pub(super) fn prepared(&self, slot: bool, only: Option<u64>) {
         self.deferred.0.borrow_mut().retain(|path| {
-            let invocation: flow::jobs::Invocation =
-                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let invocation = flow::jobs::invocation(path).unwrap();
             let conary_core::plugin::Task::Prepare { .. } = invocation.task else {
                 return true;
             };
@@ -280,11 +275,7 @@ impl Case {
                     },
                 })),
             };
-            std::fs::write(
-                path.with_extension("answer"),
-                serde_json::to_vec(&completion).unwrap(),
-            )
-            .unwrap();
+            flow::jobs::test_db::write_answer(path, &completion);
             false
         });
     }

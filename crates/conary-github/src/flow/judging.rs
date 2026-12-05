@@ -213,7 +213,7 @@ pub(super) fn why(
 }
 
 fn invocation(path: &std::path::Path) -> Result<jobs::Invocation> {
-    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+    jobs::invocation(path)
 }
 
 #[cfg(test)]

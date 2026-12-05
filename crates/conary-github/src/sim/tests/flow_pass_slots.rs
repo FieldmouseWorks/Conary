@@ -101,10 +101,12 @@ fn decisions_saved_before_preparation_still_load_and_hold_no_capacity() {
         (3, json!({"Run": {"machine": {"Run": ["check"]}}})),
         (5, json!({"Evaluate": {"machine": {"Run": ["check"]}}})),
     ] {
-        let mut value: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(data.path(pr)).unwrap()).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(
+            &crate::flow::jobs::test_db::read_record_raw(c.dir.path(), REPO, pr),
+        )
+        .unwrap();
         value["decision"]["proof"] = legacy;
-        std::fs::write(data.path(pr), value.to_string()).unwrap();
+        crate::flow::jobs::test_db::corrupt_record(c.dir.path(), REPO, pr, &value.to_string());
     }
     drop(data);
     let real = c.pass(now + 1, false);
@@ -169,7 +171,7 @@ fn a_cancellation_request_keeps_its_slot_until_the_worker_answers() {
     prepared(&c, now, true);
     c.pass(now + 1, false);
     let proof = work(&c, 3, |p| matches!(p, Purpose::Proof));
-    std::fs::write(proof[0].path.with_extension("cancel"), b"obsolete\n").unwrap();
+    crate::flow::jobs::test_db::write_cancel_raw(&proof[0].path, "obsolete");
     let report = kick(&c, 5, true, now + 2);
     assert_eq!(step(&report, 0), WAITING);
 }
@@ -275,11 +277,7 @@ fn a_prepare_answer_cannot_post_or_count_a_verdict() {
             },
         })),
     };
-    std::fs::write(
-        prepare.path.with_extension("answer"),
-        serde_json::to_vec(&completion).unwrap(),
-    )
-    .unwrap();
+    crate::flow::jobs::test_db::write_answer(&prepare.path, &completion);
     for at in [now + 1, now + 900] {
         let next = c.pass(at, false)[0].next.clone().unwrap();
         assert_eq!(next.step, Step::Wait { until: None });
@@ -322,8 +320,8 @@ fn a_changed_head_or_recipe_cancels_its_prepare() {
             "{change}"
         );
         assert_eq!(
-            std::fs::read(prepare.path.with_extension("cancel")).unwrap(),
-            b"obsolete\n"
+            crate::flow::jobs::test_db::read_cancel(&prepare.path).as_deref(),
+            Some("obsolete")
         );
     }
 }
@@ -373,11 +371,7 @@ fn dry_runs_reserve_virtual_slots_only_for_proof() {
         waited: 0,
         result: Some(Err("the cache was unreachable".into())),
     };
-    std::fs::write(
-        failed.path.with_extension("answer"),
-        serde_json::to_vec(&completion).unwrap(),
-    )
-    .unwrap();
+    crate::flow::jobs::test_db::write_answer(&failed.path, &completion);
     let dry = c.pass(now + 900, true);
     assert_eq!(step(&dry, 0), (Stage::Proof, Step::Prepare));
     assert_eq!(step(&dry, 1), (Stage::Proof, Step::Prove));

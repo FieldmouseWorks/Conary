@@ -87,8 +87,7 @@ fn pass_conflict_request_uses_the_observed_base_commit() {
                 continue;
             }
             assert_eq!(reports[0].error, None);
-            let invocation: flow::jobs::Invocation =
-                serde_json::from_slice(&std::fs::read(&record.jobs[0].path).unwrap()).unwrap();
+            let invocation = flow::jobs::invocation(&record.jobs[0].path).unwrap();
             let conary_core::plugin::Task::Fix { problems, .. } = invocation.task else {
                 panic!("expected conflict fix");
             };

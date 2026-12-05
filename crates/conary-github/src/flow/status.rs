@@ -127,6 +127,7 @@ pub(crate) fn write<G: Write>(
     pr: u64,
     head: &str,
     settled: bool,
+    stage: Option<Stage>,
     text: &str,
     authors: &Accounts,
     data: &Data,
@@ -139,10 +140,14 @@ pub(crate) fn write<G: Write>(
     let state = if settled { "success" } else { "pending" };
     let statuses = github.statuses(repo, head)?;
     if crate::api::status_state_matches(&statuses, SETTLED, state, authors) {
+        let _ = data.record_status(pr, head, settled, stage, text, super::jobs::now());
         return Ok(Outcome::Skipped);
     }
     match github.status(repo, head, settled, text) {
-        Ok(()) => Ok(Outcome::Written),
+        Ok(()) => {
+            let _ = data.record_status(pr, head, settled, stage, text, super::jobs::now());
+            Ok(Outcome::Written)
+        }
         Err(e) if e.status_cap() => {
             record_cap(github, repo, pr, head, SETTLED, authors, data, record)?;
             Ok(Outcome::Capped)

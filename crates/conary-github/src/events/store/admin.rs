@@ -38,12 +38,12 @@ impl Why {
         }
         if why.is_empty() {
             return Err(FlowDbError::Refused(
-                "a change to flow.db needs a reason: --why".into(),
+                "a change to flow.db needs a reason: --reason".into(),
             ));
         }
         if !one_line(why) {
             return Err(FlowDbError::Refused(format!(
-                "--why is one line of at most {REASON} bytes"
+                "--reason is one line of at most {REASON} bytes"
             )));
         }
         Ok(Self {
@@ -59,10 +59,29 @@ impl Why {
 /// that imports replaces it with the file's, so the change would be lost.
 /// Asked inside the change's `IMMEDIATE` transaction, so an export (which
 /// writes the files inside its own) is either seen or comes after.
-fn current(data: &Path, name: &str) -> Result<()> {
-    match legacy::waiting(data)
+pub(super) fn current(data: &Path, name: &str) -> Result<()> {
+    legacy::refuse_if_exporting(data)?;
+    match legacy::waiting(data)?
         .into_iter()
         .find(|f| f.starts_with(name))
+    {
+        Some(file) => Err(FlowDbError::Refused(format!(
+            "{} waits to be imported, and replaces what flow.db holds of it when conaryd next \
+             starts: start conaryd to import it first, or change it for the conaryd it was \
+             exported for",
+            data.join(file).display()
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a change to `pr_records` or `jobs` while any exported legacy flow
+/// record or job sidecar waits in `data/flow/` to be imported.
+pub(super) fn current_flow(data: &Path) -> Result<()> {
+    legacy::refuse_if_exporting(data)?;
+    match legacy::waiting(data)?
+        .into_iter()
+        .find(|f| f.starts_with("flow/"))
     {
         Some(file) => Err(FlowDbError::Refused(format!(
             "{} waits to be imported, and replaces what flow.db holds of it when conaryd next \
@@ -102,6 +121,12 @@ pub struct Counts {
     pub status_events: u64,
     pub owned_statuses: u64,
     pub failures: u64,
+    pub pr_records: u64,
+    pub pr_records_open: u64,
+    pub pr_records_closed: u64,
+    pub jobs: u64,
+    pub jobs_running: u64,
+    pub jobs_finished: u64,
     pub audit: u64,
 }
 
@@ -146,8 +171,8 @@ pub struct Checkpoint {
 /// schema. It's never made, nor what came before it imported: conaryd
 /// does that as it starts.
 pub struct FlowDb {
-    data: PathBuf,
-    conn: Connection,
+    pub(super) data: PathBuf,
+    pub(super) conn: Connection,
 }
 
 impl FlowDb {
@@ -189,6 +214,12 @@ impl FlowDb {
             status_events: count("SELECT count(*) FROM status_events")?,
             owned_statuses: count("SELECT count(*) FROM owned_statuses")?,
             failures: count("SELECT count(*) FROM failures")?,
+            pr_records: count("SELECT count(*) FROM pr_records")?,
+            pr_records_open: count("SELECT count(*) FROM pr_records WHERE open = 1")?,
+            pr_records_closed: count("SELECT count(*) FROM pr_records WHERE open = 0")?,
+            jobs: count("SELECT count(*) FROM jobs")?,
+            jobs_running: count("SELECT count(*) FROM jobs WHERE ended_at IS NULL")?,
+            jobs_finished: count("SELECT count(*) FROM jobs WHERE ended_at IS NOT NULL")?,
             audit: count("SELECT count(*) FROM audit")?,
         };
         let state = mailbox::load(&tx)?;
@@ -208,7 +239,7 @@ impl FlowDb {
             limited: state.limited,
             machine_pause: state.machine_pause,
             legacy_imported_at: imported.and_then(|at| at.parse().ok()),
-            legacy_waiting: legacy::waiting(&self.data),
+            legacy_waiting: legacy::waiting(&self.data)?,
             db_bytes: size(&self.data, ""),
             wal_bytes: size(&self.data, "-wal"),
         })
@@ -407,7 +438,7 @@ impl FlowDb {
 
     /// Wakes a sleeping worker to look at the mailbox again. The change is
     /// made either way: one that can't be woken sees it at its next wake.
-    fn wake(&self) {
+    pub(super) fn wake(&self) {
         if let Err(e) = super::nudge(&self.data) {
             eprintln!("the change is made; a sleeping conaryd sees it at its next wake ({e})");
         }

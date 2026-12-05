@@ -281,7 +281,7 @@ fn pass_worker_has_a_deadline_even_when_it_was_never_launched() {
         results[0].next.as_ref().unwrap().step,
         Step::Wait { .. }
     ));
-    assert!(c.record().jobs[0].path.with_extension("cancel").exists());
+    assert!(flow::jobs::test_db::read_cancel(&c.record().jobs[0].path).is_some());
 }
 
 #[test]
@@ -319,7 +319,7 @@ fn pass_proof_names_the_tree_and_canned_output_never_grants_permission() {
     let now = flow::jobs::now();
     let tree = crate::branches::Branches::tree(&c.hub, REPO, &head(3)).unwrap();
     let invocation = |at: usize| -> flow::jobs::Invocation {
-        serde_json::from_slice(&std::fs::read(&c.record().jobs[at].path).unwrap()).unwrap()
+        flow::jobs::invocation(&c.record().jobs[at].path).unwrap()
     };
     let report = c.pass(now, false);
     assert_eq!(report[0].next.as_ref().unwrap().step, Step::Prepare);
