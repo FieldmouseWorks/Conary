@@ -224,3 +224,144 @@ fn export_legacy_round_trips_job_log_tail_losslessly_including_force() {
         "stale 3-2.log must be removed under --force when log_tail is cleared"
     );
 }
+
+#[test]
+fn interrupted_export_marker_refuses_import_and_mutations_until_forced_export_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let queue = Queue::open(data).unwrap();
+    let repo: conary_core::op::Repo = "owner/repo".parse().unwrap();
+    let ds = Data::open(data, &repo).unwrap();
+    let now = jobs::now();
+    let jp = ds.job_path(3, 1);
+    let rec = sample_record(3, 1, jp.clone(), now);
+    save_work(
+        &ds,
+        "owner/repo",
+        3,
+        &rec,
+        &rec.jobs[0],
+        &sample_invocation(now + 60),
+    );
+    drop(ds);
+    drop(queue);
+
+    // Simulate a crashed mid-write `export-legacy --force`: partial legacy file
+    // on disk alongside `<data>/flow/.exporting`.
+    let repo_dir = data.join("flow/owner/repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::write(repo_dir.join("open"), r#"{"at":1,"prs":[99]}"#).unwrap();
+    let marker = data.join("flow/.exporting");
+    std::fs::write(&marker, b"exporting\n").unwrap();
+
+    // 1. `Queue::open` (import) must refuse loudly rather than importing mixed state.
+    let err = Queue::open(data)
+        .err()
+        .expect("import must refuse .exporting");
+    assert!(
+        err.to_string().contains(".exporting"),
+        "expected .exporting refusal, got: {err}"
+    );
+    assert!(
+        marker.exists(),
+        ".exporting marker must remain after refused import"
+    );
+
+    // 2. `cn flow db` mutations and plain `export-legacy` (without --force) must refuse.
+    let why = Why::new("operator", "test").unwrap();
+    let mut db = FlowDb::open(data).unwrap();
+    assert!(
+        db.prune_records(14, &why).unwrap_err().refused(),
+        "flow mutations must refuse while .exporting exists"
+    );
+    assert!(
+        db.clear_deliveries(&why).unwrap_err().refused(),
+        "delivery mutations must refuse while .exporting exists"
+    );
+    assert!(
+        db.export_legacy(false, &why).unwrap_err().refused(),
+        "plain export-legacy must refuse while .exporting exists"
+    );
+
+    // 3. Re-running `export-legacy --force` recovers cleanly and clears `.exporting`.
+    db.export_legacy(true, &why).unwrap();
+    assert!(
+        !marker.exists(),
+        "successful export-legacy --force must remove .exporting"
+    );
+    drop(db);
+
+    // 4. Subsequent `Queue::open` succeeds cleanly with PR #3 intact and no resurrected PR #99.
+    let _q = Queue::open(data).unwrap();
+    let db = FlowDb::open(data).unwrap();
+    let prs: Vec<u64> = db
+        .list_records(Some("owner/repo"), true)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.pr)
+        .collect();
+    assert_eq!(prs, vec![3]);
+}
+
+#[test]
+fn delete_job_and_prune_jobs_never_leave_dangling_work_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let queue = Queue::open(data).unwrap();
+    let repo: conary_core::op::Repo = "owner/repo".parse().unwrap();
+    let ds = Data::open(data, &repo).unwrap();
+    let now = 20_000_000u64;
+    let old_job = now - RETENTION - 10;
+    let recent_close = now - 5 * 86_400;
+
+    for pr in [10u64, 11] {
+        let jp = ds.job_path(pr, 1);
+        let rec = sample_record(pr, 1, jp.clone(), old_job);
+        save_work(
+            &ds,
+            "owner/repo",
+            pr,
+            &rec,
+            &rec.jobs[0],
+            &sample_invocation(old_job + 60),
+        );
+        jobs::test_db::write_answer(&jp, &sample_completion(old_job, 0));
+    }
+    drop(ds);
+    drop(queue);
+
+    {
+        let conn = Connection::open(store::path(data)).unwrap();
+        conn.execute(
+            "UPDATE pr_records SET open = 0, closed_at = ?1 WHERE pr IN (10, 11)",
+            rusqlite::params![recent_close as i64],
+        )
+        .unwrap();
+    }
+
+    let why = Why::new("operator", "cleanup").unwrap();
+    let mut db = FlowDb::open(data).unwrap();
+
+    // 1. `prune_jobs` must NOT prune jobs still referenced by retained PR records.
+    assert_eq!(
+        db.prune_jobs(14, &why).unwrap(),
+        0,
+        "prune_jobs must skip jobs still referenced by existing pr_records"
+    );
+    assert!(db.show_job("owner/repo#10-1").is_ok());
+    assert!(db.show_job("owner/repo#11-1").is_ok());
+
+    // 2. `delete_job` removes the matching `Work` entry from PR #10's `Record.jobs`.
+    db.delete_job("owner/repo#10-1", &why).unwrap();
+    assert!(db.show_job("owner/repo#10-1").unwrap_err().refused());
+
+    // 3. Reopening PR #10 leaves zero dangling `Work` entries for `observe::hydrate`.
+    db.reopen_record("owner/repo", 10, &why).unwrap();
+    let detail = db.show_record("owner/repo", 10).unwrap();
+    let record: crate::flow::Record = serde_json::from_value(detail.record).unwrap();
+    assert!(
+        record.jobs.is_empty(),
+        "deleted job 10-1 must be removed from PR #10's Record.jobs: {:?}",
+        record.jobs
+    );
+}

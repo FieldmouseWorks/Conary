@@ -244,6 +244,7 @@ pub(super) fn import_in(
     touched_dirs: &mut BTreeSet<PathBuf>,
     now: u64,
 ) -> Result<Option<String>> {
+    super::legacy::refuse_if_exporting(data)?;
     let discovered = discover(data)?;
     if discovered.is_empty() {
         return Ok(None);
@@ -572,8 +573,22 @@ fn write_raw(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Writes exact bytes atomically to `path` without altering trailing newlines.
-fn write_exact(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn write_exact(path: &Path, bytes: &[u8]) -> Result<()> {
     write_bytes(path, bytes, false)
+}
+
+/// Validates pre-existing legacy flow files before `export` writes `.exporting`
+/// or modifies live files.
+pub(super) fn precheck_export(data: &Path, force: bool) -> Result<()> {
+    if !force {
+        check_flow_root(data)?;
+        return Ok(());
+    }
+    for item in discover(data)? {
+        check(&item.dir.join(&item.base_name))?;
+        check(&item.dir.join(format!("{}.importing", item.base_name)))?;
+    }
+    Ok(())
 }
 
 fn write_bytes(path: &Path, bytes: &[u8], ensure_newline: bool) -> Result<()> {

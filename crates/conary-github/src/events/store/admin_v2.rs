@@ -275,7 +275,7 @@ impl FlowDb {
             .into_iter()
             .next()
         {
-            let record =
+            let mut record =
                 records::parse_record(&row.summary.repo, row.summary.pr, &raw.record_json)?;
             if let Some(reason) = record.uncleaned_reason() {
                 return Err(FlowDbError::Refused(format!(
@@ -288,6 +288,23 @@ impl FlowDb {
                     "job {} belongs to open PR {}#{}: wait for the PR to close and finish cleanup first",
                     row.summary.job_id, row.summary.repo, row.summary.pr
                 )));
+            }
+            let mut removed_ids = Vec::new();
+            record.jobs.retain(|work| {
+                if jobs::work_matches_job(work, &row.summary.repo, row.summary.pr, row.summary.seq)
+                {
+                    removed_ids.push(work.job.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            let mut stopping_changed = false;
+            for id in &removed_ids {
+                stopping_changed |= record.memory.stopping.remove(id);
+            }
+            if !removed_ids.is_empty() || stopping_changed {
+                records::save(&tx, &row.summary.repo, row.summary.pr, &record, now)?;
             }
         }
         jobs::delete(&tx, &row.summary.repo, row.summary.pr, row.summary.seq)?;

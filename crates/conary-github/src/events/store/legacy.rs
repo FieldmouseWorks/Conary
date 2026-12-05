@@ -41,6 +41,32 @@ pub const EVENTS: &str = "events.json";
 /// The deliveries' file.
 pub const DELIVERIES: &str = "deliveries.json";
 
+/// Marker written and fsynced before any legacy export modifies live files,
+/// and removed only after every exported file, stale cleanup, and audit commit
+/// has succeeded and synced. Its presence indicates an interrupted export.
+pub(super) const EXPORTING: &str = "flow/.exporting";
+
+fn exporting_path(data: &Path) -> PathBuf {
+    data.join("flow").join(".exporting")
+}
+
+/// Refuses loudly if an incomplete legacy export marker (`flow/.exporting`)
+/// exists (or if `<data>/flow` or `.exporting` is a symlink/foreign-owned).
+pub(super) fn refuse_if_exporting(data: &Path) -> Result<()> {
+    if !legacy_flow::check_flow_root(data)? {
+        return Ok(());
+    }
+    let marker = exporting_path(data);
+    if check(&marker)? {
+        return Err(FlowDbError::Refused(format!(
+            "incomplete legacy export marker {} is present: re-run `cn flow export-legacy --force` \
+             to complete it before starting conaryd or mutating flow.db",
+            marker.display()
+        )));
+    }
+    Ok(())
+}
+
 /// The mailbox as a conaryd before `flow.db` kept it in `events.json`:
 /// its fields, names, defaults and order exactly as that conaryd reads and
 /// writes them. A field it doesn't know (an older conaryd's `active`) is
@@ -118,6 +144,9 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
 /// symlinks, special files, or foreign-owned directories/files loudly.
 pub(crate) fn waiting(data: &Path) -> Result<Vec<String>> {
     let mut out = Vec::new();
+    if legacy_flow::check_flow_root(data)? && check(&exporting_path(data))? {
+        out.push(EXPORTING.to_owned());
+    }
     for name in [EVENTS, DELIVERIES]
         .into_iter()
         .flat_map(|name| [name.to_owned(), format!("{name}.importing")])
@@ -161,6 +190,7 @@ pub(super) struct Moved {
 /// records/job sidecars) into the database, as the module says. Nothing when
 /// there are none.
 pub(crate) fn import(data: &Path, conn: &mut Connection) -> Result<()> {
+    refuse_if_exporting(data)?;
     if waiting(data)?.is_empty() {
         return Ok(());
     }
@@ -367,6 +397,10 @@ pub(crate) fn export(
     why: &Why,
 ) -> Result<Exported> {
     let _lock = WorkerLock::take(data)?;
+    let marker = exporting_path(data);
+    if legacy_flow::check_flow_root(data)? {
+        check(&marker)?;
+    }
     let there = waiting(data)?;
     if !there.is_empty() && !force {
         return Err(FlowDbError::Refused(format!(
@@ -391,6 +425,11 @@ pub(crate) fn export(
     for stale in &stale_importing {
         check(stale)?;
     }
+    legacy_flow::precheck_export(data, force)?;
+    // Write and fsync `.exporting` BEFORE modifying any live legacy file so an
+    // interrupted export is refused by import and mutations until `--force`
+    // completes cleanly.
+    legacy_flow::write_exact(&marker, b"exporting\n")?;
     let repos = mailbox.pending.len() + mailbox.running.len() + mailbox.waits.len();
     // Under the worker's lock, as every writer of the data directory's
     // temporaries is.
@@ -422,6 +461,8 @@ pub(crate) fn export(
         ),
     )?;
     tx.commit()?;
+    fs::remove_file(&marker)?;
+    sync_dir(&data.join("flow"))?;
     Ok(Exported {
         events: events_path,
         deliveries: deliveries_path,

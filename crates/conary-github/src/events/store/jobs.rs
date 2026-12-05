@@ -583,10 +583,33 @@ pub(crate) fn has_active_for_pr(conn: &Connection, repo: &str, pr: u64) -> Resul
     Ok(active.is_some())
 }
 
+/// Whether a [`crate::flow::jobs::Work`] entry in `Record.jobs` refers to the
+/// `jobs` row `(repo, pr, seq)`.
+pub(crate) fn work_matches_job(
+    work: &crate::flow::jobs::Work,
+    repo: &str,
+    pr: u64,
+    seq: u64,
+) -> bool {
+    let expected_id = format!("{pr}-{seq}");
+    let expected_file = format!("{pr}-{seq}.job");
+    work.job.id == expected_id
+        || work.path.file_name().and_then(|n| n.to_str()) == Some(expected_file.as_str())
+        || JobLoc::from_path(&work.path).is_some_and(|loc| {
+            loc.repo.eq_ignore_ascii_case(repo) && loc.pr == pr && loc.seq == seq
+        })
+}
+
+enum PrJobPolicy {
+    NoRecord,
+    SkipAll,
+    Clean(Vec<crate::flow::jobs::Work>),
+}
+
 /// Deletes finished jobs with `ended_at <= cutoff` that have no live `.running`
-/// worker lock and do not belong to an open, uncleaned, or unreadable PR
-/// record. Never deletes active/unreaped jobs (`ended_at IS NULL` or
-/// `answer_json IS NULL`). Uses `INDEX jobs_ended_at`.
+/// worker lock and are not referenced by any open, uncleaned, unreadable, or
+/// retained PR record. Never deletes active/unreaped jobs (`ended_at IS NULL`
+/// or `answer_json IS NULL`). Uses `INDEX jobs_ended_at`.
 pub(crate) fn prune(conn: &Connection, data: &Path, cutoff: u64) -> Result<usize> {
     let mut stmt = conn.prepare(
         "SELECT repo, pr, seq
@@ -614,7 +637,7 @@ pub(crate) fn prune(conn: &Connection, data: &Path, cutoff: u64) -> Result<usize
     drop(rows);
     drop(stmt);
 
-    let mut clean_cache = std::collections::BTreeMap::<(String, u64), bool>::new();
+    let mut policy_cache = std::collections::BTreeMap::<(String, u64), PrJobPolicy>::new();
     let mut pruned = 0;
     for (repo, pr, seq) in candidates {
         let path = data
@@ -624,20 +647,25 @@ pub(crate) fn prune(conn: &Connection, data: &Path, cutoff: u64) -> Result<usize
         if crate::flow::jobs::running_flock_held(&path) {
             continue;
         }
-        let pr_clean = match clean_cache.get(&(repo.clone(), pr)) {
-            Some(&clean) => clean,
-            None => {
-                let clean = match super::records::load_json(conn, &repo, pr)? {
-                    None => true,
-                    Some(raw) => super::records::parse_record(&repo, pr, &raw)
-                        .is_ok_and(|rec| rec.is_clean()),
-                };
-                clean_cache.insert((repo.clone(), pr), clean);
-                clean
+        let key = (repo.clone(), pr);
+        let policy = policy_cache.entry(key).or_insert_with(|| {
+            match super::records::load_json(conn, &repo, pr) {
+                Ok(None) => PrJobPolicy::NoRecord,
+                Ok(Some(raw)) => match super::records::parse_record(&repo, pr, &raw) {
+                    Ok(rec) if rec.is_clean() => PrJobPolicy::Clean(rec.jobs),
+                    _ => PrJobPolicy::SkipAll,
+                },
+                Err(_) => PrJobPolicy::SkipAll,
             }
-        };
-        if !pr_clean {
-            continue;
+        });
+        match policy {
+            PrJobPolicy::NoRecord => {}
+            PrJobPolicy::SkipAll => continue,
+            PrJobPolicy::Clean(works) => {
+                if works.iter().any(|w| work_matches_job(w, &repo, pr, seq)) {
+                    continue;
+                }
+            }
         }
         if delete(conn, &repo, pr, seq)? {
             crate::flow::jobs::reap_stale_running(&path);
