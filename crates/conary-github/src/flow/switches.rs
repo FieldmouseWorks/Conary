@@ -139,10 +139,6 @@ pub(crate) struct Open {
 fn open_path(root: &Path, repo: &Repo) -> PathBuf {
     persist::dir(root, repo).join("open")
 }
-/// Save the open PRs a pass read.
-pub(crate) fn opened(root: &Path, repo: &Repo, open: &Open) -> Result<()> {
-    persist::save(&open_path(root, repo), open)
-}
 
 /// A repository's switches in effect, with what each one holds.
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -258,16 +254,50 @@ pub struct Held {
 /// has seen it yet. Holds, waits and owner notices are as the last pass
 /// decided them.
 pub fn status(root: &Path, repo: &Repo, config: &Config, now: u64) -> Result<Status> {
+    status_for(root, repo, Some(config), None, now)
+}
+
+/// Internal helper supporting optional config and optional PR filter (used by
+/// both [`status`] and unified local `cn flow status`).
+pub(crate) fn status_for(
+    root: &Path,
+    repo: &Repo,
+    config: Option<&Config>,
+    only_pr: Option<u64>,
+    now: u64,
+) -> Result<Status> {
     let pause = super::pause::read(root, repo)?;
-    let open: Option<Open> = match std::fs::read(open_path(root, repo)) {
+    let legacy_open: Option<Open> = match std::fs::read(open_path(root, repo)) {
         Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
+    let (read_at, pr_numbers): (Option<u64>, BTreeSet<u64>) = if let Some((conn, version)) =
+        crate::events::store::connect_readonly(root)?
+        && version >= 2
+    {
+        let db_at = crate::events::store::records::repo_last_pass_at(&conn, &repo.canonical())?;
+        let mut prs: BTreeSet<u64> =
+            crate::events::store::records::open_prs(&conn, &repo.canonical(), only_pr)?
+                .into_iter()
+                .collect();
+        if let Some(o) = &legacy_open {
+            prs.extend(o.prs.iter().copied());
+        }
+        (db_at.or_else(|| legacy_open.as_ref().map(|o| o.at)), prs)
+    } else {
+        (
+            legacy_open.as_ref().map(|o| o.at),
+            legacy_open.map_or_else(BTreeSet::new, |o| o.prs),
+        )
+    };
     let mut prs = Vec::new();
     let mut watched = Vec::new();
     let mut degraded = Vec::new();
-    for &pr in open.iter().flat_map(|o| &o.prs) {
+    for pr in pr_numbers
+        .into_iter()
+        .filter(|pr| only_pr.is_none_or(|only| only == *pr))
+    {
         let mut found = |what, e: &super::persist::Error| {
             degraded.push(DegradedPr {
                 pr,
@@ -371,36 +401,45 @@ pub fn status(root: &Path, repo: &Repo, config: &Config, now: u64) -> Result<Sta
             }
         }
     }
-    let plugins = &config.plugins;
-    let configured = [
-        ("fix", &plugins.fix),
-        ("judge", &plugins.judge),
-        ("proof", &plugins.proof),
-        ("job", &plugins.job),
-    ];
-    let settings = &config.settings;
-    let off = configured
-        .into_iter()
-        .filter(|(_, path)| path.is_none())
-        .map(|(kind, _)| Switch::NoPlugin { kind: kind.into() })
-        .chain((!settings.train).then_some(Switch::TrainOff))
-        .chain(settings.people.is_empty().then_some(Switch::NoPeople))
-        .chain(
-            config
-                .evidence
-                .as_ref()
-                .is_none_or(|e| e.require.is_empty())
-                .then_some(Switch::NoEvidence),
-        );
-    for switch in holds.into_iter().chain(off) {
-        switches.push(InEffect {
-            prs: saved(&switch),
-            switch,
-        });
+    if let Some(config) = config {
+        let plugins = &config.plugins;
+        let configured = [
+            ("fix", &plugins.fix),
+            ("judge", &plugins.judge),
+            ("proof", &plugins.proof),
+            ("job", &plugins.job),
+        ];
+        let settings = &config.settings;
+        let off = configured
+            .into_iter()
+            .filter(|(_, path)| path.is_none())
+            .map(|(kind, _)| Switch::NoPlugin { kind: kind.into() })
+            .chain((!settings.train).then_some(Switch::TrainOff))
+            .chain(settings.people.is_empty().then_some(Switch::NoPeople))
+            .chain(
+                config
+                    .evidence
+                    .as_ref()
+                    .is_none_or(|e| e.require.is_empty())
+                    .then_some(Switch::NoEvidence),
+            );
+        for switch in holds.into_iter().chain(off) {
+            switches.push(InEffect {
+                prs: saved(&switch),
+                switch,
+            });
+        }
+    } else {
+        for switch in holds {
+            switches.push(InEffect {
+                prs: saved(&switch),
+                switch,
+            });
+        }
     }
     Ok(Status {
         repo: repo.clone(),
-        read_at: open.map(|o| o.at),
+        read_at,
         switches,
         degraded,
         prs: watched,

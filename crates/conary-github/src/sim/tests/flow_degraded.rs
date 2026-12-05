@@ -44,13 +44,6 @@ pub(super) fn decided(reports: &[Report], pr: u64) -> Value {
     }
     next
 }
-fn record_path(c: &Case, pr: u64) -> std::path::PathBuf {
-    c.dir
-        .path()
-        .join("flow")
-        .join(REPO.to_lowercase())
-        .join(format!("{pr}.json"))
-}
 
 /// An unreadable proof ownership record: main reserved every slot for it
 /// and failed its own PR with an error, with nothing in the ledger, and
@@ -61,9 +54,8 @@ fn an_unreadable_record_is_recorded_once_counts_failed_and_is_named() {
     let now = jobs::now();
     // Both PRs are in the ledger, and each is ready to prove, needing a slot.
     prepared(&c, now, true);
-    let path = record_path(&c, 3);
-    let kept = std::fs::read(&path).unwrap();
-    std::fs::write(&path, b"{\"memory\": not json").unwrap();
+    let kept = jobs::test_db::read_record_raw(c.dir.path(), REPO, 3);
+    jobs::test_db::corrupt_record(c.dir.path(), REPO, 3, "{\"memory\": not json");
     for pass in 0..2 {
         let reports = c.pass(now + 1 + pass, false);
         let three = decided(&reports, 3);
@@ -89,7 +81,10 @@ fn an_unreadable_record_is_recorded_once_counts_failed_and_is_named() {
         );
         // Recorded once while it lasts, never written over.
         assert_eq!(ops(&c, "degraded").len(), 1);
-        assert_eq!(std::fs::read(&path).unwrap(), b"{\"memory\": not json");
+        assert_eq!(
+            jobs::test_db::read_record_raw(c.dir.path(), REPO, 3),
+            "{\"memory\": not json"
+        );
     }
     let op = &ops(&c, "degraded")[0];
     let body = op.pointer("/op/body").or(op.pointer("/body")).unwrap();
@@ -116,7 +111,7 @@ fn an_unreadable_record_is_recorded_once_counts_failed_and_is_named() {
     assert_eq!(ops(&c, "degraded").len(), 1);
     // Read again: a dry run names nothing and writes nothing, and a real
     // pass's later op clears it, and the first stays.
-    std::fs::write(&path, &kept).unwrap();
+    jobs::test_db::corrupt_record(c.dir.path(), REPO, 3, &kept);
     let three = decided(&c.pass(now + 4, true), 3);
     assert_eq!(three.get("degraded"), None, "{three}");
     assert!(ops(&c, "restored").is_empty());
@@ -178,8 +173,7 @@ fn an_unreadable_answer_is_recorded_once_counts_failed_and_is_named() {
         .into_iter()
         .find(|w| matches!(w.purpose, jobs::Purpose::Proof))
         .unwrap();
-    let answer = work.path.with_extension("answer");
-    std::fs::write(&answer, b"corrupt completion").unwrap();
+    jobs::test_db::write_answer_raw(&work.path, "corrupt completion", "failed", now + 1);
     for pass in 2..4 {
         let three = decided(&c.pass(now + pass, false), 3);
         assert_eq!(three["step"], json!({"Wait": {"until": null}}), "{three}");
@@ -195,7 +189,7 @@ fn an_unreadable_answer_is_recorded_once_counts_failed_and_is_named() {
         );
         assert_eq!(ops(&c, "degraded").len(), 1);
     }
-    std::fs::remove_file(&answer).unwrap();
+    jobs::test_db::clear_answer(&work.path);
     let three = decided(&c.pass(now + 4, true), 3);
     assert_eq!(three.get("degraded"), None, "{three}");
     assert!(ops(&c, "restored").is_empty());
@@ -222,8 +216,9 @@ fn posted_answer(c: &mut Case, seated: bool, now: u64) -> std::path::PathBuf {
         let reports = c.pass(now, false);
         assert_eq!(step(&reports, 0).1, Step::JoinTrain, "{reports:?}");
     }
+    let data = Data::open(c.dir.path(), &REPO.parse().unwrap()).unwrap();
     let mut record = c.record();
-    let path = c.dir.path().join("3-90.job");
+    let path = data.job_path(3, 90);
     record.jobs.push(jobs::Work {
         purpose: jobs::Purpose::Fix(Kind::Findings),
         job: Job {
@@ -244,10 +239,8 @@ fn posted_answer(c: &mut Case, seated: bool, now: u64) -> std::path::PathBuf {
         handed: vec![],
         sent: Default::default(),
     });
-    let file = record_path(c, 3);
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(file, serde_json::to_vec(&record).unwrap()).unwrap();
-    let answer = path.with_extension("answer");
+    data.save(3, &record).unwrap();
+    drop(data);
     let completion = jobs::Completion {
         at: now,
         waited: 0,
@@ -264,8 +257,8 @@ fn posted_answer(c: &mut Case, seated: bool, now: u64) -> std::path::PathBuf {
             },
         })),
     };
-    std::fs::write(&answer, serde_json::to_vec(&completion).unwrap()).unwrap();
-    answer
+    jobs::test_db::write_answer(&path, &completion);
+    path
 }
 
 /// A seated PR whose posted worker's answer doesn't read: it
@@ -276,7 +269,7 @@ fn a_seated_pr_with_an_unreadable_answer_is_granted_nothing() {
     let mut c = Case::new();
     let now = jobs::now();
     let answer = posted_answer(&mut c, true, now);
-    std::fs::write(&answer, b"corrupt completion").unwrap();
+    jobs::test_db::write_answer_raw(&answer, "corrupt completion", "failed", now);
     let before = granted(&c);
     let reports = c.pass(now + 1, false);
     assert_eq!(granted(&c), before, "permission published: {reports:?}");
@@ -302,8 +295,12 @@ fn an_answer_that_stops_reading_during_the_pass_is_granted_nothing() {
             let now = jobs::now();
             let answer = posted_answer(&mut c, seated, now);
             let before = granted(&c);
+            if seated && on == Call::FlowStage {
+                // PR 3 already carries `waiting: train`; clear it so FlowStage writes.
+                c.hub.label(REPO, 3, &[]);
+            }
             c.hub.race(crate::sim::On::from(on), move |_| {
-                std::fs::write(&answer, b"corrupt completion").unwrap();
+                jobs::test_db::write_answer_raw(&answer, "corrupt completion", "failed", now);
             });
             let reports = c.pass(now + 1, false);
             let case = format!("{on:?} seated {seated}: {reports:?}");

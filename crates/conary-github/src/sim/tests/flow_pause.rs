@@ -31,7 +31,8 @@ fn proofs(c: &Case, pr: u64) -> Vec<crate::flow::jobs::Work> {
     work(c, pr, |p| matches!(p, Purpose::Proof))
 }
 fn marker(work: &crate::flow::jobs::Work) -> Vec<u8> {
-    std::fs::read(work.path.with_extension("cancel")).unwrap()
+    let reason = crate::flow::jobs::test_db::read_cancel(&work.path).unwrap();
+    format!("{reason}\n").into_bytes()
 }
 /// What a stopped worker leaves, without the strikes, retries or lost jobs
 /// of a failure.
@@ -275,6 +276,10 @@ fn grant_races(mode: &str, scope: Scope) {
             // skips the unchanged pending status (Conary#689), so its writes
             // are FlowStage and FlowStatus(Landing), both tested above/below.
             continue;
+        }
+        if mode == "seated" && on == On::from(Call::FlowStage) {
+            // PR 3 already carries `waiting: train`; clear it so FlowStage writes.
+            c.hub.label(REPO, 3, &[]);
         }
         c.hub.race(on.clone(), write_pause);
         let reports = c.pass(now + 1, false);
@@ -678,8 +683,7 @@ fn repository_pause_cancels_workers_after_the_pr_leaves_open() {
         saved.jobs.push(completed.clone());
         data.save(3, &saved).unwrap();
         drop(data);
-        let answer = completed.path.with_extension("answer");
-        let bytes = serde_json::to_vec(&crate::flow::jobs::Completion {
+        let completion = crate::flow::jobs::Completion {
             at: now,
             waited: 0,
             result: Some(Ok(conary_core::plugin::Response {
@@ -694,9 +698,9 @@ fn repository_pause_cancels_workers_after_the_pr_leaves_open() {
                     answers: Some(vec![]),
                 },
             })),
-        })
-        .unwrap();
-        std::fs::write(&answer, &bytes).unwrap();
+        };
+        let bytes = serde_json::to_string(&completion).unwrap();
+        crate::flow::jobs::test_db::write_answer(&completed.path, &completion);
         c.hub.edit_pull(REPO, 3, |p| {
             p["state"] = json!("closed");
             if merged {
@@ -713,8 +717,11 @@ fn repository_pause_cancels_workers_after_the_pr_leaves_open() {
                 work.purpose
             );
         }
-        assert!(!completed.path.with_extension("cancel").exists());
-        assert_eq!(std::fs::read(&answer).unwrap(), bytes);
+        assert!(crate::flow::jobs::test_db::read_cancel(&completed.path).is_none());
+        assert_eq!(
+            crate::flow::jobs::test_db::read_answer_raw(&completed.path).unwrap(),
+            bytes
+        );
         c.run_worker();
         c.pass(now + 2, false);
         no_failure(&c, 3);
@@ -741,9 +748,9 @@ fn completion_during_cleanup(cleanup: &str) {
                     pause(&c, "workers can exit during cleanup");
                 }
                 let finish = move |_: &crate::sim::Hub| {
-                    assert!(exiting.path.with_extension("cancel").exists());
+                    assert!(crate::flow::jobs::test_db::read_cancel(&exiting.path).is_some());
                     crate::flow::jobs::worker(&exiting.path).unwrap();
-                    assert!(exiting.path.with_extension("answer").exists());
+                    assert!(crate::flow::jobs::test_db::read_answer_raw(&exiting.path).is_some());
                 };
                 let on = if call == Call::FlowStatus {
                     On::from(call).mark(Mark::Waiting)
@@ -857,6 +864,10 @@ fn permission_still_rechecks_exiting_cancelled_workers() {
                     Mark::Waiting
                 })
             } else {
+                if mode == "seated" {
+                    // PR 3 already carries `waiting: train`; clear it so FlowStage writes.
+                    c.hub.label(REPO, 3, &[]);
+                }
                 On::from(call)
             };
             c.hub.race(on, finish);

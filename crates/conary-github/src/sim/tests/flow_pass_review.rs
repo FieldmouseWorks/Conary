@@ -281,8 +281,7 @@ fn pass_copies_live_choices_into_a_fresh_judge_invocation() {
         .iter()
         .find(|w| matches!(w.purpose, crate::flow::jobs::Purpose::Judge))
         .unwrap();
-    let invocation: crate::flow::jobs::Invocation =
-        serde_json::from_slice(&std::fs::read(&work.path).unwrap()).unwrap();
+    let invocation = crate::flow::jobs::invocation(&work.path).unwrap();
     assert_eq!(invocation.choice, Some(choice));
     let Task::Judge { reviewers, .. } = &invocation.task else {
         panic!("not a judge");
@@ -552,8 +551,7 @@ fn conflict_requests_pin_the_observed_base_commit() {
         .iter()
         .find(|w| matches!(w.purpose, crate::flow::jobs::Purpose::Fix(Kind::Conflict)))
         .unwrap();
-    let invocation: crate::flow::jobs::Invocation =
-        serde_json::from_slice(&std::fs::read(&work.path).unwrap()).unwrap();
+    let invocation = crate::flow::jobs::invocation(&work.path).unwrap();
     assert!(
         matches!(invocation.task,conary_core::plugin::Task::Fix{problems,..}
         if problems.iter().any(|p|matches!(p,conary_core::plugin::Problem::Conflict{base,..} if base==TRUNK)))

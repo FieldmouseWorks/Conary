@@ -150,6 +150,7 @@ pub(crate) fn cleanup<G: Write>(
             pr,
             &head,
             false,
+            None,
             crate::ingest::CLEANUP,
             authors,
             data,

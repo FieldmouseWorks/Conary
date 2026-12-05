@@ -38,12 +38,20 @@ use conary_core::private;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 pub(crate) mod admin;
+mod admin_v2;
 pub(crate) mod deliveries;
+pub(crate) mod jobs;
 pub(crate) mod legacy;
+pub(crate) mod legacy_flow;
 pub(crate) mod mailbox;
+pub(crate) mod records;
+pub mod status;
 
 pub use admin::{AuditEntry, Checkpoint, Counts, FlowDb, Status, Why};
+pub use jobs::{JobDetail, JobSummary, LOG_TAIL_MAX};
 pub use legacy::{Exported, LegacyDeliveries, LegacyMailbox};
+pub use records::{PrRecordDetail, PrRecordSummary};
+pub use status::{LedgerSource, UnifiedStatus};
 
 /// The database's file, in the flow's data directory.
 pub const DB: &str = "flow.db";
@@ -51,7 +59,15 @@ pub const DB: &str = "flow.db";
 /// The schema this build reads and writes, kept as the database's
 /// `user_version`. A newer one is refused; an older one is brought up to
 /// it, step by step.
-pub const SCHEMA: i64 = 1;
+pub const SCHEMA: i64 = 2;
+
+/// How long closed PR records and finished jobs are kept before automatic
+/// pruning (14 days, in seconds).
+pub const RETENTION: u64 = 14 * 86_400;
+
+/// How often an idle owning worker runs a `wal_checkpoint(TRUNCATE)` even
+/// when the WAL hasn't crossed the size threshold (daily, in seconds).
+pub const IDLE_CHECKPOINT_INTERVAL: u64 = 86_400;
 
 /// How long a writer waits for another before its change fails.
 pub const BUSY: Duration = Duration::from_secs(5);
@@ -69,7 +85,7 @@ pub const LOCK: &str = "events.lock";
 pub const NUDGE: &str = "mailbox.nudge";
 
 /// The tables of [`SCHEMA`].
-const TABLES: [&str; 9] = [
+const TABLES: [&str; 11] = [
     "schema_meta",
     "deliveries",
     "mailbox_repos",
@@ -79,6 +95,8 @@ const TABLES: [&str; 9] = [
     "owned_statuses",
     "failures",
     "audit",
+    "pr_records",
+    "jobs",
 ];
 
 /// Why the flow's database couldn't do what was asked.
@@ -245,6 +263,41 @@ pub(crate) fn connect(data: &Path, how: Open) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Opens an existing `flow.db` in `data` for read-write without running
+/// legacy import (fast path for workers and per-job helpers once `flow.db`
+/// already exists at [`SCHEMA`]). Still enforces ownership and schema checks.
+pub(crate) fn connect_existing_rw(data: &Path) -> Result<Connection> {
+    connect(data, Open::Existing)
+}
+
+/// Opens `flow.db` in `data` read-only (`SQLITE_OPEN_READ_ONLY`, `query_only`),
+/// returning `Ok(None)` when the database doesn't exist yet. Never creates,
+/// migrates, or writes anything on disk. Refuses symlinks and schemas newer
+/// than [`SCHEMA`].
+pub(crate) fn connect_readonly(data: &Path) -> Result<Option<(Connection, i64)>> {
+    let path = data.join(DB);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(FlowDbError::Refused(format!(
+            "{} must be a regular file, not a symlink",
+            path.display()
+        )));
+    }
+    let conn = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(BUSY)?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    newer(&conn, &path)?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    Ok(Some((conn, version)))
+}
+
 /// Refuses a database whose schema is newer than this build's.
 fn newer(conn: &Connection, path: &Path) -> Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -281,6 +334,9 @@ fn migrate(conn: &mut Connection, path: &Path) -> Result<()> {
                     )));
                 }
                 tx.execute_batch(SCHEMA_1)?;
+            }
+            1 => {
+                tx.execute_batch(SCHEMA_2)?;
             }
             other => {
                 return Err(FlowDbError::Refused(format!(
@@ -326,6 +382,76 @@ pub(crate) fn give_back(conn: &Connection) -> rusqlite::Result<()> {
     let mut vacuum = conn.prepare("PRAGMA incremental_vacuum")?;
     let mut freed = vacuum.query([])?;
     while freed.next()?.is_some() {}
+    Ok(())
+}
+
+/// Counts of rows removed by automatic retention pruning.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pruned {
+    pub pr_records: usize,
+    pub jobs: usize,
+    pub deliveries: usize,
+    pub owned_statuses: usize,
+}
+
+impl Pruned {
+    pub fn total(&self) -> usize {
+        self.pr_records + self.jobs + self.deliveries + self.owned_statuses
+    }
+}
+
+/// Automatically prunes closed `pr_records` older than [`RETENTION`],
+/// finished `jobs` older than [`RETENTION`] (never open PRs or active jobs),
+/// and expired `deliveries` and `owned_statuses`, then runs
+/// `PRAGMA incremental_vacuum` when anything was removed.
+pub(crate) fn prune_retention(conn: &mut Connection, data: &Path, now: u64) -> Result<Pruned> {
+    let cutoff = now.saturating_sub(RETENTION);
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let pr_records = records::prune(&tx, data, cutoff)?;
+    let jobs = jobs::prune(&tx, data, cutoff)?;
+    let deliveries = tx.execute(
+        "DELETE FROM deliveries WHERE expires_at <= ?1",
+        [int(now, "time")?],
+    )?;
+    let owned_statuses = tx.execute(
+        "DELETE FROM owned_statuses WHERE expires_at <= ?1",
+        [int(now, "time")?],
+    )?;
+    tx.commit()?;
+    let pruned = Pruned {
+        pr_records,
+        jobs,
+        deliveries,
+        owned_statuses,
+    };
+    if pruned.total() > 0 {
+        give_back(conn)?;
+    }
+    Ok(pruned)
+}
+
+/// Whether the periodic daily-on-idle checkpoint is due at `now`.
+pub(crate) fn daily_checkpoint_due(conn: &Connection, now: u64) -> Result<bool> {
+    let last: Option<String> = conn
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = 'last_checkpoint_at'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(last) = last.and_then(|v| v.parse::<u64>().ok()) else {
+        return Ok(true);
+    };
+    Ok(now >= last.saturating_add(IDLE_CHECKPOINT_INTERVAL))
+}
+
+/// Records when the last idle checkpoint ran, in `schema_meta`.
+pub(crate) fn record_checkpoint(conn: &Connection, now: u64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO schema_meta (key, value) VALUES ('last_checkpoint_at', ?1)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        [now.to_string()],
+    )?;
     Ok(())
 }
 
@@ -454,4 +580,52 @@ const SCHEMA_1: &str = "
     CREATE TRIGGER audit_undeleted BEFORE DELETE ON audit BEGIN
         SELECT RAISE(ABORT, 'the flow audit is append-only');
     END;
+";
+
+/// The additive v1 -> v2 migration: per-PR records (`pr_records`) and
+/// worker job records (`jobs`), leaving every v1 table and column untouched
+/// for expand-and-contract compatibility.
+const SCHEMA_2: &str = "
+    CREATE TABLE pr_records (
+        repo TEXT NOT NULL COLLATE NOCASE,
+        pr INTEGER NOT NULL CHECK (pr >= 0),
+        open INTEGER NOT NULL DEFAULT 1 CHECK (open IN (0, 1)),
+        closed_at INTEGER,
+        sequence INTEGER NOT NULL DEFAULT 0 CHECK (sequence >= 0),
+        record_json TEXT NOT NULL,
+        decision_json TEXT,
+        last_pass_at INTEGER,
+        last_status_head TEXT,
+        last_status_settled INTEGER CHECK (last_status_settled IS NULL OR last_status_settled IN (0, 1)),
+        last_status_stage TEXT,
+        last_status_desc TEXT,
+        last_label_stage TEXT,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (repo, pr)
+    ) WITHOUT ROWID;
+    CREATE INDEX pr_records_repo_open ON pr_records (repo, open);
+    CREATE INDEX pr_records_open_closed_at ON pr_records (open, closed_at);
+    CREATE TABLE jobs (
+        repo TEXT NOT NULL COLLATE NOCASE,
+        pr INTEGER NOT NULL CHECK (pr >= 0),
+        seq INTEGER NOT NULL CHECK (seq >= 0),
+        job_id TEXT NOT NULL UNIQUE,
+        purpose TEXT NOT NULL,
+        state TEXT NOT NULL,
+        started_at INTEGER NOT NULL,
+        ended_at INTEGER,
+        deadline INTEGER NOT NULL,
+        wait_cap INTEGER,
+        waited INTEGER NOT NULL DEFAULT 0 CHECK (waited >= 0),
+        waiting_since INTEGER,
+        posted INTEGER NOT NULL DEFAULT 0 CHECK (posted IN (0, 1)),
+        request_json TEXT NOT NULL,
+        answer_json TEXT,
+        cancel_reason TEXT,
+        log_tail TEXT,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (repo, pr, seq)
+    ) WITHOUT ROWID;
+    CREATE INDEX jobs_repo_state ON jobs (repo, state);
+    CREATE INDEX jobs_ended_at ON jobs (ended_at);
 ";

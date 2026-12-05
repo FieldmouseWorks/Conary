@@ -30,6 +30,7 @@ use sha2::{Digest, Sha256};
 
 use super::admin::{self, Why};
 use super::deliveries::LIFETIME;
+use super::legacy_flow;
 use super::mailbox::{self, OWNED_LIFETIME, Recovery, State};
 use super::{FlowDbError, Result, WorkerLock, int};
 use crate::flow::{Pause, persist};
@@ -39,6 +40,32 @@ pub const EVENTS: &str = "events.json";
 
 /// The deliveries' file.
 pub const DELIVERIES: &str = "deliveries.json";
+
+/// Marker written and fsynced before any legacy export modifies live files,
+/// and removed only after every exported file, stale cleanup, and audit commit
+/// has succeeded and synced. Its presence indicates an interrupted export.
+pub(super) const EXPORTING: &str = "flow/.exporting";
+
+fn exporting_path(data: &Path) -> PathBuf {
+    data.join("flow").join(".exporting")
+}
+
+/// Refuses loudly if an incomplete legacy export marker (`flow/.exporting`)
+/// exists (or if `<data>/flow` or `.exporting` is a symlink/foreign-owned).
+pub(super) fn refuse_if_exporting(data: &Path) -> Result<()> {
+    if !legacy_flow::check_flow_root(data)? {
+        return Ok(());
+    }
+    let marker = exporting_path(data);
+    if check(&marker)? {
+        return Err(FlowDbError::Refused(format!(
+            "incomplete legacy export marker {} is present: re-run `cn flow export-legacy --force` \
+             to complete it before starting conaryd or mutating flow.db",
+            marker.display()
+        )));
+    }
+    Ok(())
+}
 
 /// The mailbox as a conaryd before `flow.db` kept it in `events.json`:
 /// its fields, names, defaults and order exactly as that conaryd reads and
@@ -101,7 +128,7 @@ impl LegacyMailbox {
 }
 
 /// The `schema_meta` key of the digest of the last import of `name`.
-fn digest_key(name: &str) -> String {
+pub(super) fn digest_key(name: &str) -> String {
     format!("legacy_{name}_sha256")
 }
 
@@ -112,18 +139,29 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// The legacy files waiting in `data` to be imported at the next open.
-pub(crate) fn waiting(data: &Path) -> Vec<String> {
-    [EVENTS, DELIVERIES]
+/// The legacy files waiting in `data` (both v1 mailbox/deliveries and v2
+/// flow PR records/job sidecars) to be imported at the next open. Refuses
+/// symlinks, special files, or foreign-owned directories/files loudly.
+pub(crate) fn waiting(data: &Path) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    if legacy_flow::check_flow_root(data)? && check(&exporting_path(data))? {
+        out.push(EXPORTING.to_owned());
+    }
+    for name in [EVENTS, DELIVERIES]
         .into_iter()
         .flat_map(|name| [name.to_owned(), format!("{name}.importing")])
-        .filter(|name| fs::symlink_metadata(data.join(name)).is_ok())
-        .collect()
+    {
+        if check(&data.join(&name))? {
+            out.push(name);
+        }
+    }
+    out.extend(legacy_flow::waiting(data)?);
+    Ok(out)
 }
 
 /// Whether a legacy file at `path` is one this uid may import: a regular
 /// file, not a symlink, of its own.
-fn check(path: &Path) -> Result<bool> {
+pub(super) fn check(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink()
@@ -143,20 +181,24 @@ fn check(path: &Path) -> Result<bool> {
 }
 
 /// A rename this import made, to undo if it doesn't commit.
-struct Moved {
-    from: PathBuf,
-    to: PathBuf,
+pub(super) struct Moved {
+    pub(super) from: PathBuf,
+    pub(super) to: PathBuf,
 }
 
-/// Imports the legacy files in `data` into the database, as the module
-/// says. Nothing when there are none.
+/// Imports the legacy files in `data` (v1 mailbox/deliveries and v2 flow PR
+/// records/job sidecars) into the database, as the module says. Nothing when
+/// there are none.
 pub(crate) fn import(data: &Path, conn: &mut Connection) -> Result<()> {
-    if waiting(data).is_empty() {
+    refuse_if_exporting(data)?;
+    if waiting(data)?.is_empty() {
         return Ok(());
     }
     let mut moved = Vec::new();
     let mut staged = Vec::new();
-    let done = import_in(data, conn, &mut moved, &mut staged);
+    let mut touched_dirs = BTreeSet::new();
+    touched_dirs.insert(data.to_path_buf());
+    let done = import_in(data, conn, &mut moved, &mut staged, &mut touched_dirs);
     if let Err(e) = done {
         // Put back what was renamed, newest first, unless a file has come
         // in its place since.
@@ -165,11 +207,15 @@ pub(crate) fn import(data: &Path, conn: &mut Connection) -> Result<()> {
         }
         return Err(e);
     }
-    sync_dir(data)?;
+    for dir in &touched_dirs {
+        sync_dir(dir)?;
+    }
     for (importing, migrated) in staged {
         aside(&importing, &migrated)?;
     }
-    sync_dir(data)?;
+    for dir in &touched_dirs {
+        sync_dir(dir)?;
+    }
     Ok(())
 }
 
@@ -178,8 +224,10 @@ fn import_in(
     conn: &mut Connection,
     moved: &mut Vec<Moved>,
     staged: &mut Vec<(PathBuf, PathBuf)>,
+    touched_dirs: &mut BTreeSet<PathBuf>,
 ) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = crate::flow::jobs::now();
     let mut details = Vec::new();
     for name in [EVENTS, DELIVERIES] {
         let live = data.join(name);
@@ -232,8 +280,11 @@ fn import_in(
         }
         staged.push((importing, migrated));
     }
+    if let Some(flow_detail) = legacy_flow::import_in(data, &tx, moved, staged, touched_dirs, now)?
+    {
+        details.push(flow_detail);
+    }
     if !details.is_empty() {
-        let now = crate::flow::jobs::now();
         tx.execute(
             "INSERT INTO schema_meta (key, value) VALUES ('legacy_imported_at', ?1)
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -241,7 +292,7 @@ fn import_in(
         )?;
         let why = Why::new(
             &format!("flow (uid {})", conary_core::private::euid()),
-            "the mailbox kept before flow.db, imported as flow.db is opened",
+            "the flow state kept before flow.db, imported as flow.db is opened",
         )?;
         admin::audit(&tx, now, &why, "import-legacy", &details.join("; "))?;
     }
@@ -297,7 +348,7 @@ fn replace_deliveries(conn: &Connection, deliveries: &LegacyDeliveries) -> Resul
 
 /// Moves `from` to `to`, or to `to` with `.1`, `.2` and on after it when
 /// that's taken: never over a file.
-fn aside(from: &Path, to: &Path) -> Result<()> {
+pub(super) fn aside(from: &Path, to: &Path) -> Result<()> {
     for n in 0u32.. {
         let target = match n {
             0 => to.to_path_buf(),
@@ -331,12 +382,14 @@ pub struct Exported {
     pub deliveries: PathBuf,
     pub repos: usize,
     pub delivery_count: usize,
+    pub pr_records: usize,
+    pub jobs: usize,
 }
 
-/// Writes `events.json` and `deliveries.json` in `data` from `conn`, each
-/// whole and renamed into place, for a conaryd from before `flow.db`.
-/// Refused while a worker runs the mailbox, and over legacy files already
-/// there unless `force`.
+/// Writes `events.json`, `deliveries.json`, and active v2 flow PR records and
+/// job sidecars in `data` from `conn`, each whole and renamed into place, for
+/// a conaryd from before `flow.db` (or `flow.db` v1). Refused while a worker
+/// runs the mailbox, and over legacy files already there unless `force`.
 pub(crate) fn export(
     data: &Path,
     conn: &mut Connection,
@@ -344,7 +397,11 @@ pub(crate) fn export(
     why: &Why,
 ) -> Result<Exported> {
     let _lock = WorkerLock::take(data)?;
-    let there = waiting(data);
+    let marker = exporting_path(data);
+    if legacy_flow::check_flow_root(data)? {
+        check(&marker)?;
+    }
+    let there = waiting(data)?;
     if !there.is_empty() && !force {
         return Err(FlowDbError::Refused(format!(
             "{} already has {}: --force writes over them",
@@ -353,33 +410,66 @@ pub(crate) fn export(
         )));
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = crate::flow::jobs::now();
     let mailbox = LegacyMailbox::of(mailbox::load(&tx)?, mailbox::owned_all(&tx)?);
     let deliveries = all_deliveries(&tx)?;
     let (events_path, deliveries_path) = (data.join(EVENTS), data.join(DELIVERIES));
+    let stale_importing: Vec<PathBuf> = if force {
+        [EVENTS, DELIVERIES]
+            .into_iter()
+            .map(|name| data.join(format!("{name}.importing")))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for stale in &stale_importing {
+        check(stale)?;
+    }
+    legacy_flow::precheck_export(data, force)?;
+    // Write and fsync `.exporting` BEFORE modifying any live legacy file so an
+    // interrupted export is refused by import and mutations until `--force`
+    // completes cleanly.
+    legacy_flow::write_exact(&marker, b"exporting\n")?;
     let repos = mailbox.pending.len() + mailbox.running.len() + mailbox.waits.len();
     // Under the worker's lock, as every writer of the data directory's
     // temporaries is.
     persist::save(&events_path, &mailbox).map_err(|e| FlowDbError::Io(io::Error::other(e)))?;
     persist::save(&deliveries_path, &deliveries)
         .map_err(|e| FlowDbError::Io(io::Error::other(e)))?;
+    let mut removed_importing = false;
+    for stale in &stale_importing {
+        match fs::remove_file(stale) {
+            Ok(()) => removed_importing = true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if removed_importing {
+        sync_dir(data)?;
+    }
+    let (pr_records, jobs) = legacy_flow::export_in(data, &tx, now, force)?;
     admin::audit(
         &tx,
-        crate::flow::jobs::now(),
+        now,
         why,
         "export-legacy",
         &format!(
-            "{} pending, {} running, {} deliveries",
+            "{} pending, {} running, {} deliveries, {pr_records} PR records, {jobs} jobs",
             mailbox.pending.len(),
             mailbox.running.len(),
             deliveries.len()
         ),
     )?;
     tx.commit()?;
+    fs::remove_file(&marker)?;
+    sync_dir(&data.join("flow"))?;
     Ok(Exported {
         events: events_path,
         deliveries: deliveries_path,
         repos,
         delivery_count: deliveries.len(),
+        pr_records,
+        jobs,
     })
 }
 

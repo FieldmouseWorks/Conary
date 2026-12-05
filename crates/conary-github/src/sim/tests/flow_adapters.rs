@@ -117,8 +117,7 @@ fn neutral_conary_reviewer_adapter_asks_reads_hands_findings_and_lands() {
         Step::HandFix(Kind::Findings)
     );
     let inv_path = c.deferred.0.borrow()[0].clone();
-    let inv: flow::jobs::Invocation =
-        serde_json::from_slice(&std::fs::read(&inv_path).unwrap()).unwrap();
+    let inv = flow::jobs::invocation(&inv_path).unwrap();
     let Task::Fix { problems, .. } = inv.task else {
         panic!("expected Fix task");
     };

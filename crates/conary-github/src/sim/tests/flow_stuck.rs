@@ -346,8 +346,7 @@ fn repeated_wakes_start_one_stuck_role_job_for_a_loop() {
     assert_eq!(handed(&n), Some(Stuck::RoundLimit), "{n:?}");
     let jobs = stuck_jobs(&c);
     assert_eq!(jobs.len(), 1);
-    let invocation: flow::jobs::Invocation =
-        serde_json::from_slice(&std::fs::read(&jobs[0].path).unwrap()).unwrap();
+    let invocation = flow::jobs::invocation(&jobs[0].path).unwrap();
     let Task::Job {
         workdir, prompt, ..
     } = invocation.task
@@ -439,11 +438,7 @@ fn answer_next(
             },
         })),
     };
-    std::fs::write(
-        work.path.with_extension("answer"),
-        serde_json::to_vec(&completion).unwrap(),
-    )
-    .unwrap();
+    flow::jobs::test_db::write_answer(&work.path, &completion);
     c.deferred.0.borrow_mut().retain(|p| *p != work.path);
 }
 
@@ -580,8 +575,7 @@ fn a_stall_no_recovery_brought_back_goes_to_the_stuck_role_once() {
     );
     let jobs = stuck_jobs(&c);
     assert_eq!(jobs.len(), 1);
-    let invocation: flow::jobs::Invocation =
-        serde_json::from_slice(&std::fs::read(&jobs[0].path).unwrap()).unwrap();
+    let invocation = flow::jobs::invocation(&jobs[0].path).unwrap();
     let Task::Job { prompt, .. } = invocation.task else {
         panic!("not a job");
     };

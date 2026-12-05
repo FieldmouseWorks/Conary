@@ -157,6 +157,47 @@ pub fn identity(path: &Path) -> Option<(u64, u64)> {
         .map(|m| (m.dev(), m.ino()))
 }
 
+/// Which file standard input refers to, if it's a regular file: its device
+/// and inode. Used by flow workers to tell whether their launcher already
+/// holds the `.running` flock on stdin.
+pub fn stdin_identity() -> Option<(u64, u64)> {
+    let stat = rustix::fs::fstat(io::stdin()).ok()?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
+        return None;
+    }
+    Some((stat.st_dev, stat.st_ino))
+}
+
+/// Reads up to the last `max_bytes` from standard error without disturbing its
+/// file offset, when stderr is a readable regular file (such as the unnamed
+/// tempfile attached by a flow worker launcher). Returns `None` if stderr is a
+/// pipe, terminal, write-only file, or unreadable.
+pub fn stderr_tail(max_bytes: usize) -> Option<Vec<u8>> {
+    let stderr = io::stderr();
+    let stat = rustix::fs::fstat(&stderr).ok()?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
+        return None;
+    }
+    let len = u64::try_from(stat.st_size).ok()?;
+    if len == 0 || max_bytes == 0 {
+        return Some(Vec::new());
+    }
+    let start = len.saturating_sub(max_bytes as u64);
+    let want = usize::try_from(len.saturating_sub(start)).ok()?;
+    let mut buf = vec![0u8; want];
+    let mut done = 0usize;
+    while done < want {
+        match rustix::io::pread(&stderr, &mut buf[done..], start + done as u64) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return None,
+        }
+    }
+    buf.truncate(done);
+    Some(buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

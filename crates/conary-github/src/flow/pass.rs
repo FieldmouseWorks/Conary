@@ -1,6 +1,7 @@
 //! The shared pass entry for CLI passes and event kicks.
-use super::jobs::{self, Launch, Purpose};
-use super::persist::{self, Result};
+mod start;
+use super::jobs::Launch;
+use super::persist::Result;
 use super::*;
 use conary_core::op::Repo;
 use conary_core::{Policy, Store};
@@ -64,9 +65,12 @@ impl Pass<'_> {
         // may give it again unchanged ([`renews`]); withdrawn before the
         // train steps if it doesn't.
         let mut held_over = std::collections::BTreeSet::new();
+        let mut errored_recovery = std::collections::BTreeSet::new();
+        let mut checked_open = Vec::new();
         if let Some(data) = &data {
             super::retire::remember(data, &self.config.settings)?;
-            for pr in data.records()? {
+            checked_open = data.open_records(only)?;
+            for &pr in &checked_open {
                 let result: Result<()> = (|| {
                     let mut record = data.load(pr)?;
                     if !record.dispatches.is_empty() {
@@ -150,6 +154,7 @@ impl Pass<'_> {
                     if super::degraded::passes(&*error) {
                         passing.insert(pr);
                     }
+                    errored_recovery.insert(pr);
                     recovery.push((pr, error.to_string()));
                 }
             }
@@ -175,24 +180,18 @@ impl Pass<'_> {
                 });
                 halt(github)?;
                 if let Err(error) = result {
+                    errored_recovery.insert(pr);
                     recovery.push((pr, format!("stopping its deferred runs: {error}")));
                 }
             }
+            let open_prs: std::collections::BTreeSet<u64> =
+                pulls.iter().map(|p| p.number).collect();
+            data.reconcile_open_set(&open_prs, &checked_open, &errored_recovery, self.now)?;
         }
         // Proof slots, train joins and dry runs' virtual slots go in line.
         pulls.sort_by_key(|p| {
             super::Rank::of(&self.config.settings, &self.config.trusted_authors, p)
         });
-        if !self.dry_run {
-            super::switches::opened(
-                self.root,
-                repo,
-                &super::switches::Open {
-                    at: self.now,
-                    prs: pulls.iter().map(|p| p.number).collect(),
-                },
-            )?;
-        }
         // The repository's timed proofs, read once: each decision sizes its
         // proof's deadline from them, and a real pass adds what it timed.
         let mut durations = super::durations::read(self.root, repo).map_err(|e| e.to_string());
@@ -583,6 +582,7 @@ impl Pass<'_> {
                     // changed has it put back, alone: the label grants
                     // nothing, but the tools that read the labels act on it.
                     let effect = if renewed && labelled(&facts) {
+                        data.record_label_stage(pr, Stage::Train, self.now)?;
                         Ok(Vec::new())
                     } else if renewed {
                         github
@@ -592,7 +592,10 @@ impl Pass<'_> {
                                 Stage::Train,
                                 &facts.settings.stage_labels,
                             )
-                            .map(|()| Vec::new())
+                            .map(|()| {
+                                let _ = data.record_label_stage(pr, Stage::Train, self.now);
+                                Vec::new()
+                            })
                             .map_err(|e| (Failure::Status, Box::new(e) as super::persist::Error))
                     } else {
                         let acted = super::execute::act(
@@ -700,6 +703,7 @@ impl Pass<'_> {
                 record.decision = Some(next.clone());
                 if let Some(data) = &data {
                     data.save(pr, &record)?;
+                    data.record_pass_at(pr, self.now)?;
                 }
                 occupancy.observed(self.root, &facts, &next, self.now, self.dry_run)?;
                 if stepping && report.error.is_none() && grants(&next, &facts) {
@@ -827,91 +831,6 @@ impl Pass<'_> {
             "job" => self.config.plugins.job.as_deref(),
             _ => None,
         }
-    }
-    pub(crate) fn start(
-        &self,
-        facts: &Facts,
-        purpose: Purpose,
-        task: conary_core::plugin::Task,
-        handed: Vec<Option<String>>,
-        record: &mut Record,
-        data: &Data,
-    ) -> Result<()> {
-        let kind = match purpose {
-            Purpose::Fix(_) => "fix",
-            Purpose::Judge => "judge",
-            Purpose::Stuck(_) => "job",
-            // A proof's preparation is the proof plugin's to answer.
-            Purpose::Proof | Purpose::Prepare => "proof",
-        };
-        // Paused since its decision: nothing is saved or launched.
-        super::pause::effect(self.root, &facts.repo, facts.number)?;
-        let executable = self
-            .path(kind)
-            .ok_or("plugin is not configured")?
-            .to_path_buf();
-        let id = job_id(facts, record)?;
-        record.sequence += 1;
-        let path = data.job_path(facts.number, record.sequence);
-        // A proof's deadline is sized from its own history; its
-        // preparation's is `proof_timeout`.
-        let sized = matches!(purpose, Purpose::Proof).then(|| super::durations::sized(facts));
-        let timeout = match (&purpose, &sized) {
-            (_, Some(sized)) => sized.seconds,
-            (Purpose::Prepare, _) => facts.settings.proof_timeout,
-            _ => facts.settings.job_timeout,
-        };
-        let deadline = self.now.saturating_add(timeout);
-        // Waiting for a machine slot is free up to `proof_timeout` in all,
-        // fixed now as its deadline is.
-        let wait_cap = Some(facts.settings.proof_timeout);
-        let tree = match &task {
-            conary_core::plugin::Task::Prepare { tree, .. }
-            | conary_core::plugin::Task::Proof { tree, .. } => Some(tree.clone()),
-            _ => None,
-        };
-        let choice = task
-            .kind()
-            .and_then(|kind| self.config.execution.get(&kind))
-            .cloned();
-        persist::save(
-            &path,
-            &jobs::Invocation {
-                executable,
-                task,
-                choice,
-                deadline,
-                response_bytes: 1_048_576,
-                wait_cap,
-            },
-        )?;
-        // Only a proof its preparation said needs no slot holds none.
-        let slotless = matches!(purpose, Purpose::Proof) && !super::proofs::needs_slot(facts);
-        record.jobs.push(jobs::Work {
-            purpose,
-            slotless,
-            sized,
-            wait_cap,
-            job: Job {
-                id,
-                revision: facts.revision.clone(),
-                state: JobState::Running,
-                started: self.now,
-                repeated: false,
-            },
-            path: path.clone(),
-            deadline,
-            posted: false,
-            recipes: super::proofs::selected(facts),
-            tree,
-            handed,
-            sent: Default::default(),
-        });
-        // Persist ownership before spawning. A crash in this window times out;
-        // it never starts the same fix twice.
-        data.save(facts.number, record)?;
-        self.launcher.launch(&path)?;
-        Ok(())
     }
 }
 /// The id the next job [`Pass::start`] starts on the PR gets.

@@ -2,4 +2,4 @@
 //! `conary-plugin` crate.
 mod runner;
 pub use conary_plugin::*;
-pub use runner::{EXCEEDED_DEADLINE, EXCEEDED_WAIT, Limits, Plugin, WaitWatch};
+pub use runner::{Cancel, EXCEEDED_DEADLINE, EXCEEDED_WAIT, Limits, Plugin, WaitWatch};

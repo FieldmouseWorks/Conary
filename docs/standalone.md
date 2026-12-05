@@ -232,53 +232,87 @@ appended op's hash chain and signature.
 
 ## The flow's database
 
-`conaryd`'s flow keeps its mailbox (the repositories whose passes are
-pending or running, their waits, failures and recoveries, GitHub's rate-limit
-hold and the machine's pause) and the webhook deliveries it has taken, for a
-day each, in one private SQLite WAL database, `flow.db`. It's the flow's
-working state, not a cache: it has no `CACHEDIR.TAG`, nothing rebuilds it,
-and it's backed up with the rest of `data`. A stopped `conaryd` can leave
-changes it committed in `flow.db-wal`: copy that with `flow.db`, or run
-`cn flow db checkpoint` first, after which `flow.db` alone holds them. The
-per-PR records under `data/flow/` stay files.
+`conaryd`'s flow keeps its operational state in one private SQLite WAL
+database, `flow.db` (`user_version = 2`):
 
-- **Where:** `flow.db`, with its `-wal` and `-shm`, in the events
-  configuration's `data`. `conaryd` makes the directory mode `0700`; one
-  already there must belong to `conaryd`'s user and not be writable by group
-  or others. The database and its sidecars are mode `0600`. A symlink in
-  place of any of them, or one of another user's, is refused. The running
-  `conaryd` holds `events.lock` beside it, so one `conaryd`, of this version
-  or an earlier one, works a data directory at a time.
+- the mailbox (repositories whose passes are pending or running, their waits,
+  failures and recoveries, GitHub's rate-limit hold and the machine's pause),
+- webhook deliveries and owned status markers (kept for 24 hours),
+- per-PR flow records (`pr_records`, with only open PRs loaded on each pass),
+  and
+- worker job records (`jobs`, holding each job's request, answer, cancellation
+  reason, slot-wait state, and `log_tail` capped at 64 KiB instead of lingering
+  `.job`/`.answer`/`.cancel`/`.wait`/`.log` sidecar files).
+
+It's the flow's working state, not a cache: it has no `CACHEDIR.TAG`, nothing
+rebuilds it, and it's backed up with the rest of `data`. A stopped `conaryd`
+can leave changes it committed in `flow.db-wal`: copy that with `flow.db`, or
+run `cn flow db checkpoint --reason "..."` first, after which `flow.db` alone
+holds them.
+
+- **Where and what stays on disk:** `flow.db`, with its `-wal` and `-shm`, in
+  the events configuration's `data`. `conaryd` makes the directory mode `0700`;
+  one already there must belong to `conaryd`'s user and not be writable by
+  group or others. The database and its sidecars are mode `0600`. A symlink in
+  place of any of them, or one of another user's, is refused. Three things stay
+  files beside `flow.db`:
+  - `events.lock`, so one `conaryd` works a data directory at a time;
+  - pause files (`data/flow/machine.pause` and `data/flow/<owner>/<repo>/pause`),
+    so `cn flow pause` stops landing immediately without touching `conaryd` or
+    SQLite; and
+  - ephemeral kernel-`flock`ed `.running` lock files **only while a worker
+    process is alive** (removed immediately on worker exit/reap so zero sidecar
+    files linger once a job finishes).
+- **Retention and compaction:** automatic upkeep prunes deliveries and owned
+  statuses older than 24 hours, closed `pr_records` older than 14 days (when no
+  active jobs remain), and finished `jobs` older than 14 days (for non-open
+  PRs), followed by `PRAGMA incremental_vacuum` and a daily-on-idle
+  `wal_checkpoint(TRUNCATE)`. Open PRs and active or unreaped jobs are never
+  pruned.
 - **Refused, never rebuilt:** a database from a newer `conaryd` (its
-  `user_version`), one that isn't the flow's, or one missing a table fails
-  the start, the database left as it was. Restore it from a backup, or move it
+  `user_version`), one that isn't the flow's, or one missing a table fails the
+  start, the database left as it was. Restore it from a backup, or move it
   aside with its `-wal` and `-shm` for `conaryd` to start an empty one: its
   repositories' passes run again at their next event.
-- **Repair:** `cn flow db` looks into it and repairs it by hand, while
+- **Unified local status:** `cn flow status OWNER/REPO [PR]` (or `--pr N`,
+  `--json`, `--human`, `--socket`, optional `--config`) joins `flow.db`
+  (`READONLY`) with `ledger-index.db` (`READONLY`, falling back to `conaryd`'s
+  Unix socket and degrading cleanly when unavailable) locally in milliseconds
+  with zero GitHub API calls, showing stage, next step, wait/retry countdowns,
+  class and raises, train seat/candidate state, active and recent jobs, and any
+  degraded paths.
+- **Repair:** `cn flow db` looks into `flow.db` and repairs it by hand, while
   `conaryd` runs: `status`, `mailbox show [--repo OWNER/REPO]`,
   `mailbox clear-recovery OWNER/REPO`, `mailbox clear-limit`,
   `mailbox unstick-running OWNER/REPO` (refused while `conaryd` runs, as it
   does this for every repository as it starts), `deliveries prune`,
-  `deliveries clear`, `checkpoint` (moves the log into the database and
-  truncates it) and `audit [--limit N]`. Every change needs `--why`, is one
-  transaction, and is recorded with who made it in the database's
-  append-only audit table. Clearing a recovery or the limit wakes a sleeping
-  `conaryd` at once. It opens the database `--data` or `--events-config`
-  names and refuses to make one; a refusal exits `65`:
+  `deliveries clear`, `records` (`list`, `show`, `reopen`, `delete`, `prune`),
+  `jobs` (`list`, `show`, `cancel`, `delete`, `prune`), `checkpoint` (moves the
+  log into the database and truncates it) and `audit [--limit N]`. Every change
+  needs `--reason`, runs in one transaction, and is recorded with who made it
+  in the database's append-only audit table. Clearing a recovery or the limit
+  wakes a sleeping `conaryd` at once. It opens the database `--data` or
+  `--events-config` names and refuses to make one; a refusal exits `65`:
 
   ```sh
   sudo -u conary /usr/local/bin/cn flow db --events-config /etc/conary/events.json status
-  sudo -u conary /usr/local/bin/cn flow db --events-config /etc/conary/events.json mailbox clear-recovery example/project --why "token fixed"
+  sudo -u conary /usr/local/bin/cn flow db --events-config /etc/conary/events.json mailbox clear-recovery example/project --reason "token fixed"
+  sudo -u conary /usr/local/bin/cn flow db --events-config /etc/conary/events.json records list --repo example/project
+  sudo -u conary /usr/local/bin/cn flow db --events-config /etc/conary/events.json jobs list --repo example/project
   ```
 
 - **Before it:** a `conaryd` from before kept the mailbox in
-  `data/events.json` (a file of its own, not the events configuration) and
-  the deliveries in `data/deliveries.json`. As it starts, `conaryd` imports
-  each one there into the database once and renames it
-  `<name>.migrated` (`.migrated.1` and on, when that's taken); a file that
-  doesn't read fails the start and stays as it was.
-- **Rolling back:** stop `conaryd`, write both files back into `data` from
-  the database, then start the earlier `conaryd`:
+  `data/events.json` (a file of its own, not the events configuration),
+  deliveries in `data/deliveries.json`, and per-PR records and job sidecars
+  under `data/flow/<owner>/<repo>/` (`<pr>.json`, `open`, `.job`, `.answer`,
+  `.cancel`, `.wait`, `.log`). On first open, `conaryd` upgrades `v1 -> v2`
+  transactionally (leaving v1 tables untouched), imports any legacy files into
+  `flow.db` once, and renames each imported file to `<name>.migrated`
+  (`.migrated.1` and on, when taken); a corrupt file rolls back all renames,
+  fails the start loudly, and stays untouched.
+- **Rolling back:** stop `conaryd`, write the legacy mailbox, deliveries, open
+  PR records, and active job sidecars back into `data` from `flow.db`, then
+  start the earlier `conaryd`:
 
   ```sh
   sudo -u conary /usr/local/bin/cn flow export-legacy --events-config /etc/conary/events.json

@@ -320,7 +320,7 @@ fn corrupt_proof_answers_are_one_unknown_holder_and_do_not_break_other_prs() {
     let record = c.record();
     let work = &record.jobs[1];
     assert!(matches!(work.purpose, jobs::Purpose::Proof));
-    std::fs::write(work.path.with_extension("answer"), b"corrupt completion").unwrap();
+    jobs::test_db::write_answer_raw(&work.path, "corrupt completion", "failed", jobs::now());
     another(&c);
     for dry in [true, false] {
         let reports = run(&c, Some(5), dry);
@@ -364,5 +364,5 @@ fn excluded_prs_can_cancel_obsolete_work_without_a_scope_mismatch() {
         report[0].next.as_ref().unwrap().step,
         Step::StopJob(_)
     ));
-    assert!(path.with_extension("cancel").exists());
+    assert!(jobs::test_db::read_cancel(&path).is_some());
 }

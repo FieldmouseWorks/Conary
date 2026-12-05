@@ -343,7 +343,7 @@ fn an_unlisted_repo_with_per_repo_flow_config_falls_back_to_started_config() {
     let repo: conary_core::op::Repo = REPO.parse().unwrap();
     std::fs::remove_file(crate::flow::persist::dir(root, &repo).join("retire.json")).unwrap();
 
-    let events_path = root.join("events.json");
+    let events_path = root.join("events-config.json");
     let write_events = |repos: serde_json::Value, flow_config: serde_json::Value| {
         let doc = json!({
             "listen": "127.0.0.1:8090",
@@ -385,7 +385,7 @@ fn an_unlisted_repo_reconciles_pending_landing_when_anchor_repo_is_cleared_live(
 
     let fixture = each_retire_fixture();
     let root = fixture.case.dir.path();
-    let events_path = root.join("events.json");
+    let events_path = root.join("events-config.json");
     let write_events =
         |repos: serde_json::Value, flow_config: serde_json::Value, anchor_repo: Option<&str>| {
             let doc = json!({
@@ -449,7 +449,7 @@ fn an_unlisted_repo_reconciles_pending_landing_using_remembered_anchor_after_res
     assert!(after_flow.flow.is_some());
     assert_eq!(after_flow.anchor_repo.as_deref(), Some(EACH_ANCHOR));
 
-    let events_path = root.join("events.json");
+    let events_path = root.join("events-config.json");
     let doc = json!({
         "listen": "127.0.0.1:8090",
         "secret_path": fixture.secret_path,
@@ -520,7 +520,7 @@ fn a_legacy_retire_state_with_string_accounts_falls_back_for_reconciliation_and_
     assert!(reanchored.flow.as_ref().unwrap().flow_authors.has_legacy());
     crate::flow::remember_anchor(root, &repo, EACH_ANCHOR).unwrap();
 
-    let events_path = root.join("events.json");
+    let events_path = root.join("events-config.json");
     let write_events = |repos: serde_json::Value, flow_config: serde_json::Value| {
         let doc = json!({
             "listen": "127.0.0.1:8090",
