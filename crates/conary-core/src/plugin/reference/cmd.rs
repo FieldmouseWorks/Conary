@@ -19,7 +19,10 @@ use super::super::{
     Kind, Model, Next, Offers, Problem, REPOSITORY, Request, Response, Sandbox, Task, WAITING_ENV,
     valid_identity, version,
 };
-use super::{fresh_session, read_request, run_stdio_with, supported_versions, write_response};
+use super::{
+    CaptureMode, MAX_CMD_STDOUT_BYTES, fresh_session, read_request, run_bounded, run_stdio_with,
+    supported_versions, write_response,
+};
 use serde::Deserialize;
 use std::io::{Read, Seek, Write};
 use std::path::Path;
@@ -576,13 +579,21 @@ fn run_wrapped_command(
         }
     }
 
-    let out = cmd
-        .output()
-        .map_err(|e| Failure(format!("failed to run command '{program}': {e}")))?;
+    let out = run_bounded(
+        &mut cmd,
+        CaptureMode::Prefix(MAX_CMD_STDOUT_BYTES),
+        CaptureMode::Tail(0),
+    )
+    .map_err(|e| Failure(format!("failed to run command '{program}': {e}")))?;
     if !out.status.success() {
         return Err(Failure(format!(
             "wrapped command '{program}' exited unsuccessfully ({})",
             out.status
+        )));
+    }
+    if out.stdout_truncated {
+        return Err(Failure(format!(
+            "wrapped command '{program}' stdout exceeded {MAX_CMD_STDOUT_BYTES} bytes"
         )));
     }
     Ok(out.stdout)

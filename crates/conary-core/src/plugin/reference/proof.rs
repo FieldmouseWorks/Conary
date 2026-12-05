@@ -14,7 +14,10 @@ use super::super::{
     Answer, Capabilities, CheckResult, Executed, Failure, Identity, Kind, REPOSITORY, Request,
     Response, Sandbox, Task, Verdict, WAITING_ENV, valid_git_oid, version,
 };
-use super::{fresh_session, read_request, run_stdio_with, supported_versions, write_response};
+use super::{
+    BoundedOutput, CaptureMode, MAX_CAPTURE_BYTES, fresh_session, read_request, run_bounded,
+    run_stdio_with, supported_versions, write_response,
+};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -374,6 +377,15 @@ fn git_command() -> Command {
     cmd
 }
 
+fn run_git(cmd: &mut Command, action: &str) -> Result<BoundedOutput, Failure> {
+    run_bounded(
+        cmd,
+        CaptureMode::Tail(MAX_CAPTURE_BYTES),
+        CaptureMode::Tail(MAX_CAPTURE_BYTES),
+    )
+    .map_err(|e| Failure(format!("failed to run {action}: {e}")))
+}
+
 fn ensure_commit_present(entry: &RepoProofConfig, head: &str) -> Result<bool, Failure> {
     if commit_exists(&entry.checkout, head)? {
         return Ok(true);
@@ -381,12 +393,11 @@ fn ensure_commit_present(entry: &RepoProofConfig, head: &str) -> Result<bool, Fa
     if !entry.fetch {
         return Ok(false);
     }
-    let out = git_command()
-        .arg("-C")
+    let mut cmd = git_command();
+    cmd.arg("-C")
         .arg(&entry.checkout)
-        .args(["fetch", "--no-tags", "origin", head])
-        .output()
-        .map_err(|e| Failure(format!("failed to run git fetch: {e}")))?;
+        .args(["fetch", "--no-tags", "origin", head]);
+    let out = run_git(&mut cmd, "git fetch")?;
     if !out.status.success() {
         eprintln!(
             "conary-proof-plugin: git fetch origin {head} failed: {}",
@@ -399,23 +410,21 @@ fn ensure_commit_present(entry: &RepoProofConfig, head: &str) -> Result<bool, Fa
 
 fn commit_exists(checkout: &Path, head: &str) -> Result<bool, Failure> {
     let spec = format!("{head}^{{commit}}");
-    let out = git_command()
-        .arg("-C")
+    let mut cmd = git_command();
+    cmd.arg("-C")
         .arg(checkout)
-        .args(["rev-parse", "--verify", "--quiet", &spec])
-        .output()
-        .map_err(|e| Failure(format!("failed to run git rev-parse: {e}")))?;
+        .args(["rev-parse", "--verify", "--quiet", &spec]);
+    let out = run_git(&mut cmd, "git rev-parse")?;
     Ok(out.status.success())
 }
 
 fn verify_commit_tree(checkout: &Path, head: &str, expected_tree: &str) -> Result<(), Failure> {
     let spec = format!("{head}^{{tree}}");
-    let out = git_command()
-        .arg("-C")
+    let mut cmd = git_command();
+    cmd.arg("-C")
         .arg(checkout)
-        .args(["rev-parse", "--verify", "--quiet", &spec])
-        .output()
-        .map_err(|e| Failure(format!("failed to resolve commit tree: {e}")))?;
+        .args(["rev-parse", "--verify", "--quiet", &spec]);
+    let out = run_git(&mut cmd, "git rev-parse")?;
     if !out.status.success() {
         return Err(Failure(format!(
             "failed to resolve tree for commit {head}: {}",
@@ -451,7 +460,9 @@ impl Drop for MaterializedTree {
                 .arg(checkout)
                 .args(["worktree", "remove", "--force"])
                 .arg(&self.workdir)
-                .output();
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
     }
 }
@@ -463,14 +474,13 @@ fn materialize_worktree(
 ) -> Result<MaterializedTree, Failure> {
     let temp = tempfile::tempdir()?;
     let workdir = temp.path().join("work");
-    let out = git_command()
-        .arg("-C")
+    let mut cmd = git_command();
+    cmd.arg("-C")
         .arg(checkout)
         .args(["worktree", "add", "--detach"])
         .arg(&workdir)
-        .arg(head)
-        .output()
-        .map_err(|e| Failure(format!("failed to create detached git worktree: {e}")))?;
+        .arg(head);
+    let out = run_git(&mut cmd, "git worktree add")?;
     if !out.status.success() {
         return Err(Failure(format!(
             "git worktree add failed: {}",
@@ -487,24 +497,24 @@ fn materialize_worktree(
 }
 
 fn materialize_tree_only(checkout: &Path, tree: &str) -> Result<MaterializedTree, Failure> {
-    let kind = git_command()
+    let mut kind_cmd = git_command();
+    kind_cmd
         .arg("-C")
         .arg(checkout)
-        .args(["cat-file", "-t", tree])
-        .output()
-        .map_err(|e| Failure(format!("failed to inspect git tree {tree}: {e}")))?;
+        .args(["cat-file", "-t", tree]);
+    let kind = run_git(&mut kind_cmd, "git cat-file")?;
     if !kind.status.success() || String::from_utf8_lossy(&kind.stdout).trim() != "tree" {
         return Err(Failure(format!(
             "tree {tree} is not present in checkout {}",
             checkout.display()
         )));
     }
-    let git_dir_out = git_command()
+    let mut git_dir_cmd = git_command();
+    git_dir_cmd
         .arg("-C")
         .arg(checkout)
-        .args(["rev-parse", "--path-format=absolute", "--git-dir"])
-        .output()
-        .map_err(|e| Failure(format!("failed to resolve git-dir: {e}")))?;
+        .args(["rev-parse", "--path-format=absolute", "--git-dir"]);
+    let git_dir_out = run_git(&mut git_dir_cmd, "git rev-parse --git-dir")?;
     if !git_dir_out.status.success() {
         return Err(Failure(format!(
             "failed to resolve git-dir for {}: {}",
@@ -518,28 +528,28 @@ fn materialize_tree_only(checkout: &Path, tree: &str) -> Result<MaterializedTree
     std::fs::create_dir(&workdir)?;
     let index_file = temp.path().join("index");
 
-    let read = git_command()
+    let mut read_cmd = git_command();
+    read_cmd
         .arg("--git-dir")
         .arg(&git_dir)
         .args(["read-tree", tree])
-        .env("GIT_INDEX_FILE", &index_file)
-        .output()
-        .map_err(|e| Failure(format!("failed to run git read-tree: {e}")))?;
+        .env("GIT_INDEX_FILE", &index_file);
+    let read = run_git(&mut read_cmd, "git read-tree")?;
     if !read.status.success() {
         return Err(Failure(format!(
             "git read-tree failed: {}",
             String::from_utf8_lossy(&read.stderr).trim()
         )));
     }
-    let populate = git_command()
+    let mut populate_cmd = git_command();
+    populate_cmd
         .arg("--git-dir")
         .arg(&git_dir)
         .arg("--work-tree")
         .arg(&workdir)
         .args(["checkout-index", "-a", "-f"])
-        .env("GIT_INDEX_FILE", &index_file)
-        .output()
-        .map_err(|e| Failure(format!("failed to run git checkout-index: {e}")))?;
+        .env("GIT_INDEX_FILE", &index_file);
+    let populate = run_git(&mut populate_cmd, "git checkout-index")?;
     if !populate.status.success() {
         return Err(Failure(format!(
             "git checkout-index failed: {}",
@@ -577,17 +587,30 @@ fn run_check_command(
     for var in GIT_ENV_STRIP {
         cmd.env_remove(var);
     }
-    let out = cmd.output().map_err(|e| {
+    let out = run_bounded(
+        &mut cmd,
+        CaptureMode::Tail(MAX_CAPTURE_BYTES),
+        CaptureMode::Tail(MAX_CAPTURE_BYTES),
+    )
+    .map_err(|e| {
         Failure(format!(
             "failed to spawn check '{check}' with '{shell}': {e}"
         ))
     })?;
 
     if !out.stderr.is_empty() {
-        eprintln!(
-            "conary-proof-plugin [{check}] stderr:\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        if out.stderr_truncated {
+            eprintln!(
+                "conary-proof-plugin [{check}] stderr (truncated to last {} bytes):\n{}",
+                out.stderr.len(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        } else {
+            eprintln!(
+                "conary-proof-plugin [{check}] stderr:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
     if out.status.success() {
         Ok((Verdict::Pass, format!("check '{check}' passed (exit 0)")))

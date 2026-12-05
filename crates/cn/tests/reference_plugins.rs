@@ -5,9 +5,9 @@ use conary_core::plugin::{
     Answer, Choice, Context, Finding, FixResult, Identity, Judgment, Kind, Limits, Plugin, Problem,
     Sandbox, Severity, Task, Trigger, Verdict, WaitWatch,
 };
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 fn limits() -> Limits {
@@ -28,10 +28,29 @@ fn cn_plugin_check(path: &Path) -> Output {
 
 fn write_executable(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    std::fs::write(&path, body).unwrap();
-    let mut perms = std::fs::metadata(&path).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&path, perms).unwrap();
+    // Write and chmod the script in a short-lived child so this test process
+    // never holds a writable fd across another thread's fork() (ETXTBSY).
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 0755 \"$1\"", "--"])
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(body.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "failed to create {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
     path
 }
 
@@ -803,4 +822,129 @@ fn cmd_plugin_requires_reported_model_when_models_offered_and_request_selects_no
         response.execution.expect("v5 execution").model.as_deref(),
         Some("second-model")
     );
+}
+
+#[test]
+fn proof_plugin_bounds_large_stdout_and_stderr_without_deadlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir(&repo_dir).unwrap();
+    git(&repo_dir, &["init"]);
+    git(&repo_dir, &["config", "user.name", "Test Operator"]);
+    git(&repo_dir, &["config", "user.email", "test@example.invalid"]);
+
+    std::fs::write(repo_dir.join("file.txt"), "ok\n").unwrap();
+    git(&repo_dir, &["add", "file.txt"]);
+    git(&repo_dir, &["commit", "-m", "initial"]);
+    let head = git(&repo_dir, &["rev-parse", "HEAD"]);
+    let tree = git(&repo_dir, &["rev-parse", "HEAD^{tree}"]);
+
+    // Emit >2 MiB on both stdout and stderr concurrently, then fail with a known tail line.
+    let noisy_cmd = "(yes stdout-noise-line-0123456789 | head -c 2200000; printf 'stdout-end\\n') & \
+                     (yes stderr-noise-line-9876543210 | head -c 2200000 >&2; printf 'final-diagnostic-line\\n' >&2); \
+                     wait; exit 1";
+    let cfg_path = dir.path().join("proof.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_vec(&serde_json::json!({
+            "repos": {
+                "acme/widget": {
+                    "checkout": repo_dir,
+                    "checks": { "noisy": noisy_cmd }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_conary-proof-plugin");
+    let wrapper = write_executable(
+        dir.path(),
+        "proof-noisy-wrapper.sh",
+        &format!(
+            "#!/bin/sh\nexport CONARY_PROOF_CONFIG={}\nexec {}\n",
+            sh_quote(&cfg_path.display().to_string()),
+            sh_quote(bin),
+        ),
+    );
+
+    let stderr_path = dir.path().join("plugin.stderr");
+    let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+    let plugin = Plugin::describe_with_stderr(&wrapper, limits(), None, Some(stderr_file)).unwrap();
+    let response = plugin
+        .call(Task::Proof {
+            repo: "acme/widget".into(),
+            head,
+            tree,
+            checks: vec!["noisy".into()],
+        })
+        .unwrap();
+    match response.answer {
+        Answer::Proof { results, .. } => {
+            assert_eq!(results.len(), 1);
+            assert!(matches!(results[0].verdict, Verdict::Fail));
+            assert!(
+                results[0].why.contains("final-diagnostic-line"),
+                "{}",
+                results[0].why
+            );
+        }
+        other => panic!("unexpected proof answer: {other:?}"),
+    }
+
+    let captured_stderr = std::fs::read(&stderr_path).unwrap();
+    assert!(
+        captured_stderr.len() <= 64 * 1024 + 512,
+        "plugin stderr was not bounded: {} bytes",
+        captured_stderr.len()
+    );
+    let stderr_text = String::from_utf8_lossy(&captured_stderr);
+    assert!(
+        stderr_text.contains("truncated to last"),
+        "expected truncation notice in stderr"
+    );
+    assert!(stderr_text.contains("final-diagnostic-line"));
+}
+
+#[test]
+fn cmd_plugin_rejects_oversized_wrapped_command_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let huge = write_executable(
+        dir.path(),
+        "huge-stdout.sh",
+        "#!/bin/sh\nyes 0123456789abcdef | head -c 1200000\n",
+    );
+    let bin = env!("CARGO_BIN_EXE_conary-cmd-plugin");
+    let wrapper = write_executable(
+        dir.path(),
+        "cmd-huge-wrapper.sh",
+        &format!(
+            "#!/bin/sh\nexport CONARY_CMD_JUDGE={}\nexec {}\n",
+            sh_quote(&huge.display().to_string()),
+            sh_quote(bin),
+        ),
+    );
+    let stderr_path = dir.path().join("cmd.stderr");
+    let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+    let plugin = Plugin::describe_with_stderr(&wrapper, limits(), None, Some(stderr_file)).unwrap();
+    assert!(
+        plugin
+            .call(Task::Judge {
+                repo: "acme/widget".into(),
+                pr: 42,
+                head: "2".repeat(40),
+                against: "criteria".into(),
+                author: Identity {
+                    engine: "author-engine".into(),
+                    session: Some("author-session".into()),
+                },
+                reviewers: vec![],
+                why: vec![Trigger::Asked],
+                context: "a".repeat(64),
+            })
+            .is_err()
+    );
+    let stderr_text = std::fs::read_to_string(&stderr_path).unwrap();
+    assert!(stderr_text.contains("stdout exceeded"), "{stderr_text}");
 }

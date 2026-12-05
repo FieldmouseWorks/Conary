@@ -11,7 +11,127 @@ pub mod cmd;
 pub mod proof;
 
 use super::{CONTRACTS, Failure, Request, Response, version};
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+use std::process::{Command, ExitStatus};
+
+/// Maximum bytes retained per stream when capturing diagnostic or Git output.
+pub(crate) const MAX_CAPTURE_BYTES: usize = 64 * 1024;
+/// Maximum stdout bytes accepted from a wrapped `conary-cmd-plugin` command.
+pub(crate) const MAX_CMD_STDOUT_BYTES: usize = 1024 * 1024;
+const PIPE_CHUNK_BYTES: usize = 8192;
+
+/// How a bounded pipe reader retains bytes while draining the child to EOF.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CaptureMode {
+    /// Keep at most the last `usize` bytes (for logs and failure tails).
+    Tail(usize),
+    /// Keep at most the first `usize` bytes (for structured payloads with a hard cap).
+    Prefix(usize),
+}
+
+/// Output captured from a subprocess with strictly bounded memory per stream.
+pub(crate) struct BoundedOutput {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) stdout_truncated: bool,
+    pub(crate) stderr_truncated: bool,
+}
+
+/// Spawns `cmd`, drains any piped stdout and stderr concurrently with bounded
+/// retention so the child cannot deadlock on a full pipe or exhaust memory,
+/// and waits for the child to exit.
+pub(crate) fn run_bounded(
+    cmd: &mut Command,
+    stdout_mode: CaptureMode,
+    stderr_mode: CaptureMode,
+) -> io::Result<BoundedOutput> {
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let (stdout_res, stderr_res) = std::thread::scope(|scope| {
+        let stdout_handle =
+            stdout_pipe.map(|pipe| scope.spawn(move || drain_bounded(pipe, stdout_mode)));
+        let stderr_res = match stderr_pipe {
+            Some(pipe) => drain_bounded(pipe, stderr_mode),
+            None => Ok((Vec::new(), false)),
+        };
+        let stdout_res = match stdout_handle {
+            Some(handle) => handle
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("stdout reader thread panicked"))),
+            None => Ok((Vec::new(), false)),
+        };
+        (stdout_res, stderr_res)
+    });
+
+    let status = child.wait()?;
+    let (stdout, stdout_truncated) = stdout_res?;
+    let (stderr, stderr_truncated) = stderr_res?;
+    Ok(BoundedOutput {
+        status,
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+    })
+}
+
+fn drain_bounded(mut reader: impl Read, mode: CaptureMode) -> io::Result<(Vec<u8>, bool)> {
+    let mut chunk = [0u8; PIPE_CHUNK_BYTES];
+    match mode {
+        CaptureMode::Tail(max_bytes) => {
+            let mut buf = VecDeque::new();
+            let mut truncated = false;
+            loop {
+                let n = reader.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                if max_bytes == 0 {
+                    truncated = true;
+                    continue;
+                }
+                if n >= max_bytes {
+                    buf.clear();
+                    buf.extend(&chunk[n - max_bytes..n]);
+                    truncated = true;
+                } else {
+                    let excess = (buf.len() + n).saturating_sub(max_bytes);
+                    if excess > 0 {
+                        buf.drain(..excess);
+                        truncated = true;
+                    }
+                    buf.extend(&chunk[..n]);
+                }
+            }
+            Ok((buf.into_iter().collect(), truncated))
+        }
+        CaptureMode::Prefix(max_bytes) => {
+            let mut buf = Vec::new();
+            let mut truncated = false;
+            loop {
+                let n = reader.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                let remaining = max_bytes.saturating_sub(buf.len());
+                if remaining > 0 {
+                    let take = n.min(remaining);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Ok((buf, truncated))
+        }
+    }
+}
 
 /// Reads one `conary-plugin` JSON request from `reader` and verifies its
 /// contract string is known.
@@ -87,5 +207,54 @@ pub(crate) fn run_stdio_with(
             eprintln!("{err}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+
+    #[test]
+    fn run_bounded_drains_large_stdout_and_stderr_concurrently_without_deadlock() {
+        let mut cmd = Command::new("/bin/sh");
+        // Emit >2 MiB on both stdout and stderr concurrently, ending with known markers.
+        cmd.args([
+            "-c",
+            "yes 1234567890abcdef1234567890abcdef | head -c 2200000; printf 'OUT_TAIL\\n'; \
+             yes fedcba0987654321fedcba0987654321 | head -c 2200000 >&2; printf 'ERR_TAIL\\n' >&2",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        let out = run_bounded(
+            &mut cmd,
+            CaptureMode::Tail(MAX_CAPTURE_BYTES),
+            CaptureMode::Tail(MAX_CAPTURE_BYTES),
+        )
+        .unwrap();
+        assert!(out.status.success());
+        assert!(out.stdout_truncated);
+        assert!(out.stderr_truncated);
+        assert_eq!(out.stdout.len(), MAX_CAPTURE_BYTES);
+        assert_eq!(out.stderr.len(), MAX_CAPTURE_BYTES);
+        assert!(out.stdout.ends_with(b"OUT_TAIL\n"));
+        assert!(out.stderr.ends_with(b"ERR_TAIL\n"));
+    }
+
+    #[test]
+    fn run_bounded_prefix_enforces_hard_cap_and_marks_truncation() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf 'HEAD:'; yes x | head -c 65536"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let out = run_bounded(&mut cmd, CaptureMode::Prefix(1024), CaptureMode::Tail(0)).unwrap();
+        assert!(out.status.success());
+        assert!(out.stdout_truncated);
+        assert_eq!(out.stdout.len(), 1024);
+        assert!(out.stdout.starts_with(b"HEAD:"));
     }
 }
