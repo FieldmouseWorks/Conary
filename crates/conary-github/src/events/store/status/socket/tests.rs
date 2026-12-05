@@ -130,6 +130,29 @@ fn asks_share_one_connection_until_a_line_answers_none_of_them() {
     assert_eq!(prs, [3, 4, 5]);
 }
 
+/// A daemon taking no more connections, its backlog full, answers nothing,
+/// and no ask waits for room in it.
+#[test]
+fn a_daemon_whose_backlog_is_full_answers_nothing() {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("conaryd.sock");
+    let fd = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    rustix::net::bind(&fd, &SocketAddrUnix::new(&path).unwrap()).unwrap();
+    // Room for one connection waiting to be accepted: this one, never
+    // accepted.
+    rustix::net::listen(&fd, 0).unwrap();
+    let _listener = UnixListener::from(fd);
+    let _waiting = UnixStream::connect(&path).unwrap();
+    assert_eq!(ask(&path, &[3, 4]), [None, None]);
+}
+
 /// No daemon at the path: every ask goes unanswered, at once.
 #[test]
 fn no_daemon_answers_nothing() {

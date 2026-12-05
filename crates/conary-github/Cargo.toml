@@ -21,6 +21,8 @@ ed25519-dalek = "3.0.0"
 jiff = { version = "1.0.1", default-features = false, features = ["std"] }
 regex = "1.13.1"
 ring = "0.17.14"
+# conaryd's socket connected without waiting: std's connect blocks unbounded on a full backlog.
+rustix = { version = "1.1.6", features = ["net"] }
 rusqlite = "0.43.0"
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }

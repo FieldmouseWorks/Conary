@@ -61,12 +61,12 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::E
 ///
 /// Each ask has `budget` in all to be written and answered: a deadline, not
 /// a timeout per read, so a reply dribbled out a byte at a time runs out
-/// too. The first ask that ends short of a reply to it (no connection, a
-/// write or read that fails or runs out of time, the connection closed, a
-/// line that isn't the reply to that request) closes the connection and
-/// ends the asking: a daemon that stalls costs one budget in all, not one
-/// per PR. A reply that is an error, or whose change doesn't read, ends
-/// only its own ask.
+/// too. The first ask that ends short of a reply to it (no connection, none
+/// waited for either; a write or read that fails or runs out of time; the
+/// connection closed; a line that isn't the reply to that request) closes
+/// the connection and ends the asking: a daemon that stalls costs one
+/// budget in all, not one per PR. A reply that is an error, or whose change
+/// doesn't read, ends only its own ask.
 pub(super) struct Daemon<'a> {
     path: &'a Path,
     budget: Duration,
@@ -130,7 +130,7 @@ impl<'a> Daemon<'a> {
     fn call(&mut self, method: &str, params: Value) -> Option<Reply> {
         let deadline = Instant::now() + self.budget;
         if matches!(self.conn, Conn::Unopened) {
-            self.conn = match UnixStream::connect(self.path) {
+            self.conn = match connect(self.path) {
                 Ok(stream) => Conn::Open(BufReader::new(stream), 1),
                 Err(_) => Conn::Gone,
             };
@@ -155,6 +155,24 @@ impl<'a> Daemon<'a> {
             }
         }
     }
+}
+
+/// A connection to `path`, made without waiting: a daemon whose backlog is
+/// full is taking no connections, and a blocking connect would wait on it
+/// with no bound. The connection itself blocks, each wait bounded by a
+/// timeout.
+fn connect(path: &Path) -> io::Result<UnixStream> {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    let fd = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?;
+    rustix::net::connect(&fd, &SocketAddrUnix::new(path)?)?;
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
 }
 
 /// Writes `request` as one line and reads the line answering it, both by
