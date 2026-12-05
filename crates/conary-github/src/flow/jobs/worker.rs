@@ -13,24 +13,40 @@ use super::{
 };
 use crate::events::store::{self, jobs as job_store};
 
+/// How this worker holds the ephemeral `.running` lock file.
+enum RunningLock {
+    /// Inherited on stdin from `Process::launch` (flock held on stdin fd).
+    Inherited { path: PathBuf, id: (u64, u64) },
+    /// Acquired directly by this worker process.
+    Owned { file: std::fs::File, path: PathBuf },
+}
+
 /// Guard that unlocks an ephemeral `.running` lock file on drop, and removes
-/// it only once the worker has persisted a terminal answer in `flow.db`.
+/// it while still holding the flock once the worker has persisted a terminal
+/// answer (`answer_json IS NOT NULL` in `flow.db`, or `.answer` on disk).
 struct RunningGuard {
-    handle: Option<(std::fs::File, PathBuf)>,
+    lock: Option<RunningLock>,
     finished: bool,
 }
 
 impl RunningGuard {
     fn none() -> Self {
         Self {
-            handle: None,
+            lock: None,
+            finished: false,
+        }
+    }
+
+    fn inherited(path: PathBuf, id: (u64, u64)) -> Self {
+        Self {
+            lock: Some(RunningLock::Inherited { path, id }),
             finished: false,
         }
     }
 
     fn owned(file: std::fs::File, path: PathBuf) -> Self {
         Self {
-            handle: Some((file, path)),
+            lock: Some(RunningLock::Owned { file, path }),
             finished: false,
         }
     }
@@ -42,11 +58,24 @@ impl RunningGuard {
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
-        if let Some((file, path)) = self.handle.take() {
-            let _ = file.unlock();
-            if self.finished {
-                let _ = std::fs::remove_file(path);
+        match self.lock.take() {
+            Some(RunningLock::Owned { file, path }) => {
+                // Unlink before releasing the flock so a concurrent launcher
+                // cannot race with removal.
+                if self.finished {
+                    let _ = std::fs::remove_file(path);
+                }
+                let _ = file.unlock();
             }
+            Some(RunningLock::Inherited { path, id }) => {
+                // Stdin still holds the flock on inode `id`; verify `path`
+                // still names that exact inode before unlinking so a
+                // replacement file is never removed.
+                if self.finished && conary_core::private::identity(&path) == Some(id) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            None => {}
         }
     }
 }
@@ -81,14 +110,17 @@ fn collect_worker_log_tail(plugin_log: &mut std::fs::File, error: Option<&str>) 
 pub(super) fn run_db(loc: &job_store::JobLoc, path: &Path) -> Result<()> {
     let running_path = path.with_extension("running");
     // If launched by `Process::launch`, stdin already holds the exclusive
-    // flock on `.running` and the launcher's reaper removes it on exit.
+    // flock on `.running`; unlink it after committing a terminal answer so
+    // one-shot passes (`cn flow pass`) that exit early leave no stale lock.
     // Otherwise (direct CLI/test invocation), acquire an ephemeral `.running`
-    // flock here and remove it on exit so zero files linger.
+    // flock here and unlink it on terminal answer.
     let mut running_guard = match (
         conary_core::private::stdin_identity(),
         conary_core::private::identity(&running_path),
     ) {
-        (Some(stdin_id), Some(run_id)) if stdin_id == run_id => RunningGuard::none(),
+        (Some(stdin_id), Some(run_id)) if stdin_id == run_id => {
+            RunningGuard::inherited(running_path, stdin_id)
+        }
         _ => {
             if let Some(parent) = running_path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -290,8 +322,19 @@ fn run_db_inner(
 /// Standalone file-based worker execution (used when invoked outside a
 /// `flow.db` data directory).
 pub(super) fn run_file(path: &Path) -> Result<()> {
+    let running_path = path.with_extension("running");
+    let mut running_guard = match (
+        conary_core::private::stdin_identity(),
+        conary_core::private::identity(&running_path),
+    ) {
+        (Some(stdin_id), Some(run_id)) if stdin_id == run_id => {
+            RunningGuard::inherited(running_path, stdin_id)
+        }
+        _ => RunningGuard::none(),
+    };
     let _lock = persist::LocalLock::take(&path.with_extension("lock"))?;
     if path.with_extension("answer").exists() {
+        running_guard.mark_finished();
         return Ok(());
     }
     let invocation: Invocation = serde_json::from_slice(&std::fs::read(path)?)?;
@@ -384,5 +427,7 @@ pub(super) fn run_file(path: &Path) -> Result<()> {
             waited,
             result: Some(result),
         },
-    )
+    )?;
+    running_guard.mark_finished();
+    Ok(())
 }

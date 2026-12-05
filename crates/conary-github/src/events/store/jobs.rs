@@ -640,6 +640,7 @@ pub(crate) fn prune(conn: &Connection, data: &Path, cutoff: u64) -> Result<usize
             continue;
         }
         if delete(conn, &repo, pr, seq)? {
+            crate::flow::jobs::reap_stale_running(&path);
             pruned += 1;
         }
     }

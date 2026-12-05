@@ -429,22 +429,29 @@ pub(crate) fn prune(conn: &Connection, data: &Path, cutoff: u64) -> Result<usize
         if !record.is_clean() {
             continue;
         }
-        let held_in_db = jobs::for_pr(conn, &repo, pr)?.into_iter().any(|job| {
-            let path = data
-                .join("flow")
-                .join(&repo)
-                .join(format!("{}-{}.job", job.summary.pr, job.summary.seq));
-            crate::flow::jobs::running_flock_held(&path)
-        });
-        if held_in_db
-            || record
-                .jobs
-                .iter()
-                .any(|work| crate::flow::jobs::running_flock_held(&work.path))
+        let mut job_paths: Vec<std::path::PathBuf> = jobs::for_pr(conn, &repo, pr)?
+            .into_iter()
+            .map(|job| {
+                data.join("flow")
+                    .join(&repo)
+                    .join(format!("{}-{}.job", job.summary.pr, job.summary.seq))
+            })
+            .collect();
+        for work in &record.jobs {
+            if !job_paths.contains(&work.path) {
+                job_paths.push(work.path.clone());
+            }
+        }
+        if job_paths
+            .iter()
+            .any(|path| crate::flow::jobs::running_flock_held(path))
         {
             continue;
         }
         if delete(conn, &repo, pr)? {
+            for path in &job_paths {
+                crate::flow::jobs::reap_stale_running(path);
+            }
             pruned += 1;
         }
     }

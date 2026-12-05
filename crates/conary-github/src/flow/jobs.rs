@@ -507,8 +507,10 @@ pub(crate) fn running_flock_held(path: &Path) -> bool {
 }
 
 /// Removes a stale unlocked `.running` file left behind by a crashed worker
-/// whose parent daemon also died.
-fn reap_stale_running(path: &Path) {
+/// or a one-shot pass whose launcher exited before reaping it. Unlinks while
+/// holding the flock so a concurrent launcher cannot race.
+pub(crate) fn reap_stale_running(path: &Path) {
+    use std::os::unix::fs::MetadataExt;
     let running_path = path.with_extension("running");
     let Ok(file) = std::fs::OpenOptions::new()
         .read(true)
@@ -518,8 +520,12 @@ fn reap_stale_running(path: &Path) {
         return;
     };
     if file.try_lock().is_ok() {
+        if let Ok(meta) = file.metadata()
+            && conary_core::private::identity(&running_path) == Some((meta.dev(), meta.ino()))
+        {
+            let _ = std::fs::remove_file(&running_path);
+        }
         let _ = file.unlock();
-        let _ = std::fs::remove_file(&running_path);
     }
 }
 

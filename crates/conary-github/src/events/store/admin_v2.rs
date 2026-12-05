@@ -82,6 +82,7 @@ impl FlowDb {
                 "{repo}#{pr} still has an active job: cancel or wait for it first"
             )));
         }
+        let mut reap_paths = Vec::new();
         for job in jobs::for_pr(&tx, &repo, pr)? {
             let path = self
                 .data
@@ -94,6 +95,7 @@ impl FlowDb {
                     job.summary.job_id
                 )));
             }
+            reap_paths.push(path);
         }
         let record = records::parse_record(&repo, pr, &raw.record_json)?;
         if let Some(reason) = record.uncleaned_reason() {
@@ -113,10 +115,16 @@ impl FlowDb {
                     work.job.id
                 )));
             }
+            if !reap_paths.contains(&work.path) {
+                reap_paths.push(work.path.clone());
+            }
         }
         records::delete(&tx, &repo, pr)?;
         audit(&tx, now, why, "delete-record", &format!("{repo}#{pr}"))?;
         tx.commit()?;
+        for path in &reap_paths {
+            crate::flow::jobs::reap_stale_running(path);
+        }
         give_back(&self.conn)?;
         Ok(())
     }
@@ -285,6 +293,7 @@ impl FlowDb {
         jobs::delete(&tx, &row.summary.repo, row.summary.pr, row.summary.seq)?;
         audit(&tx, now, why, "delete-job", &row.summary.job_id)?;
         tx.commit()?;
+        crate::flow::jobs::reap_stale_running(&path);
         give_back(&self.conn)?;
         Ok(())
     }

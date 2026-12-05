@@ -566,8 +566,17 @@ pub(super) fn import_in(
 }
 
 /// Writes raw bytes atomically to `path` via `persist::temporary` + persist +
-/// parent dir fsync.
+/// parent dir fsync, appending a trailing newline if absent.
 fn write_raw(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_bytes(path, bytes, true)
+}
+
+/// Writes exact bytes atomically to `path` without altering trailing newlines.
+fn write_exact(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_bytes(path, bytes, false)
+}
+
+fn write_bytes(path: &Path, bytes: &[u8], ensure_newline: bool) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| FlowDbError::Refused("export path has no parent".into()))?;
@@ -577,7 +586,7 @@ fn write_raw(path: &Path, bytes: &[u8]) -> Result<()> {
         .create(parent)?;
     let mut temp = persist::temporary(parent)?;
     temp.write_all(bytes)?;
-    if !bytes.ends_with(b"\n") {
+    if ensure_newline && !bytes.ends_with(b"\n") {
         temp.write_all(b"\n")?;
     }
     temp.as_file().sync_all()?;
@@ -587,8 +596,8 @@ fn write_raw(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Exports active/open PR records (`<owner>/<repo>/<pr>.json`, `open`) and
-/// active job sidecars (`.job`, `.answer`, `.cancel`, `.wait`) from `flow.db`
-/// so a rollback to `N-1` works losslessly.
+/// active job sidecars (`.job`, `.answer`, `.cancel`, `.wait`, `.log`) from
+/// `flow.db` so a rollback to `N-1` works losslessly.
 ///
 /// Under `force`, any pre-existing legacy flow files (`open`, `<pr>.json`,
 /// `.job`, `.answer`, `.cancel`, `.wait`, `.log`, and `.importing` variants)
@@ -660,6 +669,11 @@ pub(crate) fn export_in(
             let wait_path = dir.join(format!("{stem}.wait"));
             persist::save(&wait_path, &wait).map_err(|e| FlowDbError::Io(io::Error::other(e)))?;
             written.insert(wait_path);
+        }
+        if let Some(log_tail) = job.log_tail.as_deref().filter(|t| !t.is_empty()) {
+            let log_path = dir.join(format!("{stem}.log"));
+            write_exact(&log_path, log_tail.as_bytes())?;
+            written.insert(log_path);
         }
     }
 
