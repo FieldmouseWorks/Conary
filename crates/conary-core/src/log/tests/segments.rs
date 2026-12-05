@@ -1011,7 +1011,6 @@ fn an_older_checkpoint_edited_or_from_another_log_is_refused() {
             seq: 2,
             op: claimed,
         };
-        assert!(Manifest::load(dir, &key).is_err(), "{case}");
         assert!(
             Store::open(Lock::take(dir).unwrap(), super::key(), Some(claimed)).is_err(),
             "{case}: the anchor was taken"
@@ -1020,5 +1019,6 @@ fn an_older_checkpoint_edited_or_from_another_log_is_refused() {
             verify(dir, &key, &[claimed], false).is_err(),
             "{case}: the anchor was taken"
         );
+        assert!(Manifest::load(dir, &key).is_err(), "{case}");
     }
 }
