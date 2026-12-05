@@ -59,7 +59,7 @@ impl Why {
 /// that imports replaces it with the file's, so the change would be lost.
 /// Asked inside the change's `IMMEDIATE` transaction, so an export (which
 /// writes the files inside its own) is either seen or comes after.
-fn current(data: &Path, name: &str) -> Result<()> {
+pub(super) fn current(data: &Path, name: &str) -> Result<()> {
     match legacy::waiting(data)?
         .into_iter()
         .find(|f| f.starts_with(name))

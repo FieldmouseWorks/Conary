@@ -2,8 +2,10 @@
 
 use rusqlite::TransactionBehavior;
 
-use super::admin::{FlowDb, Why, audit, current_flow};
+use super::admin::{FlowDb, Why, audit, current, current_flow};
 use super::jobs::{self, JobDetail, JobSummary};
+use super::legacy::EVENTS;
+use super::mailbox;
 use super::records::{self, PrRecordDetail, PrRecordSummary};
 use super::{FlowDbError, Result, give_back};
 
@@ -27,15 +29,17 @@ impl FlowDb {
         })
     }
 
-    /// Reopens a closed PR record (`open = 1, closed_at = NULL`) so the next
-    /// pass visits it again. Refuses if missing, already open, unreadable, or
-    /// legacy flow files are waiting to be imported.
+    /// Reopens a closed PR record (`open = 1, closed_at = NULL`) and marks its
+    /// repository pending in `mailbox_repos` so an idle `conaryd` wakes and
+    /// visits it immediately. Refuses if missing, already open, unreadable, or
+    /// legacy mailbox/flow files are waiting to be imported.
     pub fn reopen_record(&mut self, repo: &str, pr: u64, why: &Why) -> Result<()> {
         let repo = repo.to_lowercase();
         let now = crate::flow::jobs::now();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        current(&self.data, EVENTS)?;
         current_flow(&self.data)?;
         let Some(raw) = records::load_rows(&tx, &repo, Some(pr))?.into_iter().next() else {
             return Err(FlowDbError::Refused(format!(
@@ -49,6 +53,7 @@ impl FlowDb {
         }
         let _ = records::parse_record(&repo, pr, &raw.record_json)?;
         records::mark_open(&tx, &repo, pr, now)?;
+        mailbox::kick(&tx, &repo)?;
         audit(&tx, now, why, "reopen-record", &format!("{repo}#{pr}"))?;
         tx.commit()?;
         self.wake();
@@ -182,14 +187,17 @@ impl FlowDb {
         })
     }
 
-    /// Requests cancellation of an active job (`cancel_reason = 'operator'`).
-    /// Refuses if missing, already answered/ended, already cancelled, or legacy
-    /// flow files wait to be imported.
+    /// Requests cancellation of an active job (`cancel_reason = 'operator'`)
+    /// and marks its repository pending in `mailbox_repos` so `conaryd` wakes
+    /// and observes the stop even if the worker already died. Refuses if
+    /// missing, already answered/ended, already cancelled, or legacy
+    /// mailbox/flow files wait to be imported.
     pub fn cancel_job(&mut self, job_id: &str, why: &Why) -> Result<()> {
         let now = crate::flow::jobs::now();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        current(&self.data, EVENTS)?;
         current_flow(&self.data)?;
         let Some(row) = jobs::load_by_id(&tx, job_id)? else {
             return Err(FlowDbError::Refused(format!(
@@ -216,6 +224,7 @@ impl FlowDb {
             "operator",
             now,
         )?;
+        mailbox::kick(&tx, &row.summary.repo)?;
         audit(&tx, now, why, "cancel-job", &row.summary.job_id)?;
         tx.commit()?;
         self.wake();

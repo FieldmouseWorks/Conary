@@ -886,3 +886,66 @@ fn worker_error_without_answer_persists_log_tail() {
         "log_tail must contain worker error details"
     );
 }
+
+/// `reopen_record` and `cancel_job` both mark the affected repo pending in
+/// `mailbox_repos` inside their transaction before nudging `conaryd`, so an
+/// idle `Queue::take` picks the repo up immediately instead of going back to
+/// sleep.
+#[test]
+fn reopen_record_and_cancel_job_queue_repo_for_idle_take() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let queue = Queue::open(data).unwrap();
+    let now = jobs::now();
+
+    let repo_a: conary_core::op::Repo = "owner/repo".parse().unwrap();
+    let ds_a = Data::open(data, &repo_a).unwrap();
+    ds_a.save(4, &flow::Record::default()).unwrap();
+    drop(ds_a);
+
+    let repo_b: conary_core::op::Repo = "owner/other".parse().unwrap();
+    let ds_b = Data::open(data, &repo_b).unwrap();
+    let j5 = ds_b.job_path(5, 1);
+    let r5 = sample_record(5, 1, j5, now);
+    save_work(
+        &ds_b,
+        "owner/other",
+        5,
+        &r5,
+        &r5.jobs[0],
+        &sample_invocation(now + 60),
+    );
+    drop(ds_b);
+
+    {
+        let conn = Connection::open(store::path(data)).unwrap();
+        conn.execute(
+            "UPDATE pr_records SET open = 0, closed_at = ?1 WHERE repo = 'owner/repo' AND pr = 4",
+            rusqlite::params![now as i64],
+        )
+        .unwrap();
+    }
+
+    // Mailbox is completely idle before admin mutations.
+    assert!(queue.take(now).unwrap().is_none());
+
+    let mut db = FlowDb::open(data).unwrap();
+    let why = store::Why::new("operator", "recheck").unwrap();
+    db.reopen_record("owner/repo", 4, &why).unwrap();
+
+    let work_a = queue
+        .take(now)
+        .unwrap()
+        .expect("idle Queue::take must pick up reopened repo immediately");
+    assert_eq!(work_a.repo, "owner/repo");
+    queue.finish(&work_a, &[], now).unwrap();
+    assert!(queue.take(now).unwrap().is_none());
+
+    db.cancel_job("owner/other#5-1", &why).unwrap();
+    let work_b = queue
+        .take(now)
+        .unwrap()
+        .expect("idle Queue::take must pick up repo with cancelled job immediately");
+    assert_eq!(work_b.repo, "owner/other");
+    queue.finish(&work_b, &[], now).unwrap();
+}
