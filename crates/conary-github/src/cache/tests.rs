@@ -812,15 +812,23 @@ fn opens_at_once_each_get_a_working_cache() {
                 .run(|c| c.pragma_update(None, "user_version", other))
                 .unwrap();
         }
+        let barrier = std::sync::Barrier::new(8);
         std::thread::scope(|s| {
+            let barrier = &barrier;
             let opened: Vec<_> = (0..8)
                 .map(|i| {
                     let dir = dir.path();
                     s.spawn(move || {
-                        let cache = Cache::open(dir).map_err(|e| format!("{e}"))?;
+                        barrier.wait();
+                        let t0 = std::time::Instant::now();
+                        let cache = Cache::open(dir).map_err(|e| {
+                            format!("open({other:?}) after {:?}: {e}", t0.elapsed())
+                        })?;
                         let etags = cache.etags(Scope::Ledger);
                         let url = format!("https://x/{i}");
-                        etags.put(&url, "\"1\"", b"1").map_err(|e| format!("{e}"))?;
+                        etags
+                            .put(&url, "\"1\"", b"1")
+                            .map_err(|e| format!("put({other:?}) after {:?}: {e}", t0.elapsed()))?;
                         etags.get(&url).ok_or("not kept".to_owned())
                     })
                 })
@@ -831,6 +839,72 @@ fn opens_at_once_each_get_a_working_cache() {
         });
         let cache = open(dir.path());
         assert_eq!(sql::<i64>(&cache, "PRAGMA user_version"), SCHEMA);
+    }
+}
+
+/// Concurrent opens into an already-tagged directory (empty DB, rollback-journal
+/// DB needing WAL + schema rebuild + VACUUM, or corrupt DB needing recreation)
+/// never hit `SQLITE_BUSY` / `"database is locked"` when threads arrive together.
+#[test]
+fn opens_at_once_behind_barrier_serialize_init_and_healing() {
+    #[derive(Clone, Copy, Debug)]
+    enum Initial {
+        EmptyTagged,
+        LegacyDeleteJournal,
+        Corrupt,
+    }
+    for initial in [
+        Initial::EmptyTagged,
+        Initial::LegacyDeleteJournal,
+        Initial::Corrupt,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(TAG), TAGGED).unwrap();
+        match initial {
+            Initial::EmptyTagged => {}
+            Initial::LegacyDeleteJournal => {
+                let conn = Connection::open(dir.path().join(DB)).unwrap();
+                conn.pragma_update(None, "auto_vacuum", "NONE").unwrap();
+                conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+                conn.execute_batch("CREATE TABLE old_t (x INTEGER); INSERT INTO old_t VALUES (1);")
+                    .unwrap();
+            }
+            Initial::Corrupt => {
+                fs::write(dir.path().join(DB), b"not a sqlite database".repeat(128)).unwrap();
+            }
+        }
+        let n = 16;
+        let barrier = std::sync::Barrier::new(n);
+        std::thread::scope(|s| {
+            let barrier = &barrier;
+            let opened: Vec<_> = (0..n)
+                .map(|i| {
+                    let dir = dir.path();
+                    s.spawn(move || {
+                        barrier.wait();
+                        let t0 = std::time::Instant::now();
+                        let cache = Cache::open(dir).map_err(|e| {
+                            format!("{initial:?} thread {i} open after {:?}: {e}", t0.elapsed())
+                        })?;
+                        let etags = cache.etags(Scope::Ledger);
+                        let url = format!("https://x/{i}");
+                        etags.put(&url, "\"1\"", b"1").map_err(|e| {
+                            format!("{initial:?} thread {i} put after {:?}: {e}", t0.elapsed())
+                        })?;
+                        etags
+                            .get(&url)
+                            .ok_or_else(|| format!("{initial:?} thread {i} not kept"))
+                    })
+                })
+                .collect();
+            for o in opened {
+                o.join().unwrap().unwrap();
+            }
+        });
+        let cache = open(dir.path());
+        assert_eq!(sql::<i64>(&cache, "PRAGMA user_version"), SCHEMA);
+        assert_eq!(sql::<i64>(&cache, "PRAGMA auto_vacuum"), 2);
+        assert_eq!(sql::<String>(&cache, "PRAGMA journal_mode"), "wal");
     }
 }
 
