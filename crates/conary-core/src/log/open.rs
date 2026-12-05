@@ -32,7 +32,9 @@ use super::manifest::{self, Manifest};
 use super::stream::prefix_hasher;
 use super::verified::{self, Mark};
 use super::write::mend;
-use super::{Anchor, Follow, LOG_FILE, Lock, LogError, OpLog, Tail, active, rotate, stream, sync_dir};
+use super::{
+    Anchor, Follow, LOG_FILE, Lock, LogError, OpLog, Tail, active, rotate, stream, sync_dir,
+};
 
 /// Whether the first `len` bytes of `file` hash to `expected` under BLAKE3.
 /// Leaves `file` positioned at `len` when it returns `Ok(true)`.

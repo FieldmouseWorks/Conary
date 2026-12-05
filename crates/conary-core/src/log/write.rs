@@ -304,4 +304,3 @@ impl OpLog {
         self.file.sync_data()
     }
 }
-

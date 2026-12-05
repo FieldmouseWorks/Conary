@@ -134,9 +134,7 @@ impl Manifest {
                     s.file
                 )));
             }
-            if s.file != segment_name(s.first_seq, s.last_seq)
-                || c.file != checkpoint_name(h.seq)
-            {
+            if s.file != segment_name(s.first_seq, s.last_seq) || c.file != checkpoint_name(h.seq) {
                 return Err(corrupt(format!("{} or {} is misnamed", s.file, c.file)));
             }
             if h.seq != s.last_seq

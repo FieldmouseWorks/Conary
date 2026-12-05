@@ -163,12 +163,22 @@ fn rebuild_once(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     clear_tables(&tx)?;
     let mut indexer = Indexer::new(&tx, None)?;
-    active::sealed_after(ledger_dir, key, active.manifest.as_ref(), None, |seq, op| {
-        indexer.take(seq, op)
-    })?;
+    active::sealed_after(
+        ledger_dir,
+        key,
+        active.manifest.as_ref(),
+        None,
+        |seq, op| indexer.take(seq, op),
+    )?;
     let (streamed, hasher) = indexer.take_active(&mut active, key, mark.as_ref())?;
     let base = active.start.base;
-    indexer.finish(key, stamp, anchor, base, streamed.as_ref().map(|s| (s, hasher)))??;
+    indexer.finish(
+        key,
+        stamp,
+        anchor,
+        base,
+        streamed.as_ref().map(|s| (s, hasher)),
+    )??;
     tx.commit()?;
     Ok(())
 }

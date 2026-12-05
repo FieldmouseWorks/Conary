@@ -16,12 +16,20 @@ fn observe(pr: u64) -> Body {
 
 fn assert_indexes(index: &LedgerIndex, store: &Store, case: &str) {
     assert_equivalent(store.ledger(), index, &["o/r"], &["1"]);
-    let status = admin::status(index.index_dir(), index.ledger_dir(), &key().verifying_key());
+    let status = admin::status(
+        index.index_dir(),
+        index.ledger_dir(),
+        &key().verifying_key(),
+    );
     let head = store.head().map(|h| h.seq as u64);
     assert_eq!(status.freshness, Freshness::Fresh, "{case}");
     assert_eq!(status.head_seq, head, "{case}");
     assert_eq!(status.ops, head, "{case}");
-    let verified = admin::verify(index.index_dir(), index.ledger_dir(), &key().verifying_key());
+    let verified = admin::verify(
+        index.index_dir(),
+        index.ledger_dir(),
+        &key().verifying_key(),
+    );
     assert!(verified.ok, "{case}: {verified:?}");
 }
 

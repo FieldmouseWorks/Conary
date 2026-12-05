@@ -131,11 +131,23 @@ fn the_segments_then_the_active_log_are_the_log_byte_for_byte() {
     let ops = read(whole.path(), &key().verifying_key(), None).unwrap();
     let mut prev = None;
     for (s, c) in manifest.segments.iter().zip(&manifest.checkpoints) {
-        assert_eq!(s.file, format!("segments/ops-{:012}-{:012}.jsonl.zst", s.first_seq, s.last_seq));
-        assert_eq!(c.file, format!("checkpoints/ckpt-{:012}.json.zst", s.last_seq));
+        assert_eq!(
+            s.file,
+            format!(
+                "segments/ops-{:012}-{:012}.jsonl.zst",
+                s.first_seq, s.last_seq
+            )
+        );
+        assert_eq!(
+            c.file,
+            format!("checkpoints/ckpt-{:012}.json.zst", s.last_seq)
+        );
         assert_eq!(s.first_op_id, ops[s.first_seq - 1].id);
         assert_eq!(s.last_op_id, ops[s.last_seq - 1].id);
-        assert_eq!((s.min_at, s.max_at), (1000 + s.first_seq as i64, 1000 + s.last_seq as i64));
+        assert_eq!(
+            (s.min_at, s.max_at),
+            (1000 + s.first_seq as i64, 1000 + s.last_seq as i64)
+        );
         assert_eq!(c.header.seq, s.last_seq);
         assert_eq!(c.header.head_op_id, s.last_op_id);
         assert_eq!(c.header.segment_blake3, s.blake3);
@@ -164,7 +176,11 @@ fn the_segments_then_the_active_log_are_the_log_byte_for_byte() {
     for file in ["anchor"] {
         fs::copy(rotated.path().join(file), restored.path().join(file)).unwrap();
     }
-    fs::write(restored.path().join("ops.jsonl"), rolled_back(rotated.path())).unwrap();
+    fs::write(
+        restored.path().join("ops.jsonl"),
+        rolled_back(rotated.path()),
+    )
+    .unwrap();
     assert_eq!(state(restored.path()), state(whole.path()));
     let mut c = reopen(restored.path());
     both([&mut b, &mut c], 11, 2000);
@@ -301,15 +317,26 @@ fn a_read_a_rotation_overtakes_reads_again() {
     assert_eq!(read(dir, &key, load_anchor(dir).unwrap()).unwrap().len(), n);
     assert!(fired());
     let (n, _) = overtaken(dir);
-    assert_eq!(read_marked(dir, &key, load_anchor(dir).unwrap()).unwrap().len(), n);
+    assert_eq!(
+        read_marked(dir, &key, load_anchor(dir).unwrap())
+            .unwrap()
+            .len(),
+        n
+    );
     assert!(fired());
     let (_, want) = overtaken(dir);
-    assert_eq!(reader::read_at(dir, &key, i64::MAX).unwrap().state_json(), want);
+    assert_eq!(
+        reader::read_at(dir, &key, i64::MAX).unwrap().state_json(),
+        want
+    );
     assert!(fired());
     let (n, _) = overtaken(dir);
     let anchor = load_anchor(dir).unwrap();
     let verified = verify(dir, &key, anchor.as_slice(), false).unwrap();
-    assert_eq!((verified.head.map(|h| h.seq), verified.head), (Some(n), anchor));
+    assert_eq!(
+        (verified.head.map(|h| h.seq), verified.head),
+        (Some(n), anchor)
+    );
     assert!(fired());
     let (n, want) = overtaken(dir);
     let (follow, ledger) = reader::whole(dir, &key).unwrap();
@@ -346,7 +373,9 @@ fn files_a_rotation_staged_and_never_named_are_swept() {
     a.record(observe(1)).unwrap();
     a.rotate().unwrap().unwrap();
     a.record(observe(2)).unwrap();
-    let staged = dir.path().join("segments/.ops-000000000002-000000000002.jsonl.zst.0123456789abcdef.new");
+    let staged = dir
+        .path()
+        .join("segments/.ops-000000000002-000000000002.jsonl.zst.0123456789abcdef.new");
     let orphan = dir.path().join("checkpoints/ckpt-000000000002.json.zst");
     let kept = dir.path().join("segments/notes.txt");
     for path in [&staged, &orphan, &kept] {
@@ -386,7 +415,10 @@ fn a_checkpoint_holds_the_ledger_at_its_op() {
     // Nothing to seal, nothing sealed.
     a.rotate().unwrap().unwrap();
     assert!(a.rotate().unwrap().is_none());
-    assert_eq!(Manifest::load(dir.path()).unwrap().unwrap().segments.len(), 2);
+    assert_eq!(
+        Manifest::load(dir.path()).unwrap().unwrap().segments.len(),
+        2
+    );
 }
 
 #[test]
@@ -443,10 +475,35 @@ fn a_read_at_a_time_starts_from_the_checkpoint_before_it() {
         both([&mut a, &mut b], pr as u64 + 1, *at);
     }
     let key = key().verifying_key();
-    for at in [0, 50, 99, 100, 150, 199, 200, 250, 300, 399, 400, 450, 500, 599, 600, 650, 700, 750, 800, i64::MAX] {
+    for at in [
+        0,
+        50,
+        99,
+        100,
+        150,
+        199,
+        200,
+        250,
+        300,
+        399,
+        400,
+        450,
+        500,
+        599,
+        600,
+        650,
+        700,
+        750,
+        800,
+        i64::MAX,
+    ] {
         assert_eq!(
-            reader::read_at(rotated.path(), &key, at).unwrap().state_json(),
-            reader::read_at(whole.path(), &key, at).unwrap().state_json(),
+            reader::read_at(rotated.path(), &key, at)
+                .unwrap()
+                .state_json(),
+            reader::read_at(whole.path(), &key, at)
+                .unwrap()
+                .state_json(),
             "at {at}"
         );
     }
@@ -485,17 +542,42 @@ fn an_anchor_before_the_active_log_is_found_in_its_segment() {
             seq,
             op: ops[seq % 7].id,
         };
-        assert!(Store::open(Lock::take(dir).unwrap(), key(), Some(wrong)).is_err(), "{seq}");
-        assert!(verify(dir, &key().verifying_key(), &[wrong], false).is_err(), "{seq}");
-        assert!(verify(dir, &key().verifying_key(), &[wrong], true).is_err(), "{seq}");
+        assert!(
+            Store::open(Lock::take(dir).unwrap(), key(), Some(wrong)).is_err(),
+            "{seq}"
+        );
+        assert!(
+            verify(dir, &key().verifying_key(), &[wrong], false).is_err(),
+            "{seq}"
+        );
+        assert!(
+            verify(dir, &key().verifying_key(), &[wrong], true).is_err(),
+            "{seq}"
+        );
     }
     // The anchor copy beside the log, in a segment, is checked by readers.
     let lock = Lock::take(dir).unwrap();
-    save_anchor(&lock, Some(Anchor { seq: 2, op: ops[1].id }), "c1").unwrap();
+    save_anchor(
+        &lock,
+        Some(Anchor {
+            seq: 2,
+            op: ops[1].id,
+        }),
+        "c1",
+    )
+    .unwrap();
     drop(lock);
     assert_eq!(state(dir), a.ledger().state_json());
     let lock = Lock::take(dir).unwrap();
-    save_anchor(&lock, Some(Anchor { seq: 2, op: ops[2].id }), "c1").unwrap();
+    save_anchor(
+        &lock,
+        Some(Anchor {
+            seq: 2,
+            op: ops[2].id,
+        }),
+        "c1",
+    )
+    .unwrap();
     drop(lock);
     assert!(reader::read(dir, &key().verifying_key()).is_err());
 }
@@ -634,7 +716,15 @@ fn a_read_only_copy_of_a_rotated_ledger_reads() {
 fn checkpoint_by_goes_by_the_latest_time_up_to_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut a = ledger(dir.path(), 2);
-    for (pr, at) in [(1, 10), (2, 50), (3, 20), (4, 30), (5, 60), (6, 70), (7, 80)] {
+    for (pr, at) in [
+        (1, 10),
+        (2, 50),
+        (3, 20),
+        (4, 30),
+        (5, 60),
+        (6, 70),
+        (7, 80),
+    ] {
         a.record_at(observe(pr), at).unwrap();
     }
     let manifest = Manifest::load(dir.path()).unwrap().unwrap();

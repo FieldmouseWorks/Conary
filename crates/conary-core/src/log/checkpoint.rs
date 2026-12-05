@@ -164,8 +164,8 @@ fn open(
     let mut reader = BufReader::new(zstd::Decoder::new(file)?);
     let mut line = Vec::new();
     reader.read_until(b'\n', &mut line)?;
-    let header: Header = serde_json::from_slice(&line)
-        .map_err(|e| bad(format!("its header doesn't read: {e}")))?;
+    let header: Header =
+        serde_json::from_slice(&line).map_err(|e| bad(format!("its header doesn't read: {e}")))?;
     if header != sealed.header {
         return Err(bad("its header isn't the one the manifest names".into()));
     }

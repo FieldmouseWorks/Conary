@@ -27,7 +27,9 @@ use crate::op::Op;
 
 use super::manifest::{self, CHECKPOINTS_DIR, MANIFEST_FILE, Manifest, SEGMENTS_DIR, Sealed};
 use super::verified::MARK_FILE;
-use super::{Anchor, LOG_FILE, LogError, OpLog, Writer, active, checkpoint, segment, stream, sync_dir};
+use super::{
+    Anchor, LOG_FILE, LogError, OpLog, Writer, active, checkpoint, segment, stream, sync_dir,
+};
 
 /// When a writer rotates the active log: once it holds this many bytes, or
 /// this many ops, whichever comes first.
@@ -213,7 +215,11 @@ pub(crate) fn settle(
     let (Some(base), Some(manifest)) = (base, manifest) else {
         return Ok(());
     };
-    let mut file = match OpenOptions::new().read(true).write(true).open(dir.join(LOG_FILE)) {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join(LOG_FILE))
+    {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),

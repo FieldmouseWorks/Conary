@@ -197,11 +197,7 @@ impl Ledger {
                 .collect(),
             outside: snapshot.outside,
             trains: snapshot.trains.into_iter().collect(),
-            candidates: snapshot
-                .candidates
-                .into_iter()
-                .map(|c| (c.id, c))
-                .collect(),
+            candidates: snapshot.candidates.into_iter().map(|c| (c.id, c)).collect(),
             head: snapshot.head,
         }
     }
