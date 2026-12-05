@@ -60,7 +60,9 @@ fn the_index_catches_up_across_rotations_without_a_rebuild() {
         }
     }
     assert_eq!(rebuilds(), built, "every catch-up was incremental");
-    let manifest = log::Manifest::load(&ledger_dir, &key().verifying_key()).unwrap().unwrap();
+    let manifest = log::Manifest::load(&ledger_dir, &key().verifying_key())
+        .unwrap()
+        .unwrap();
     assert!(manifest.segments.len() >= 10);
 
     // Built cold, from the segments and the active log.

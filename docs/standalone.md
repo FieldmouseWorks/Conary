@@ -217,8 +217,9 @@ ops, under the ledger's lock: its bytes are compressed, unchanged, into
 `segments/ops-<first_seq>-<last_seq>.jsonl.zst`, the whole ledger as it
 stood at its last op is written to `checkpoints/ckpt-<last_seq>.json.zst`,
 signed by the ledger's key (its `format_version`, `seq`, `head_op_id`,
-`prev_checkpoint`, the segment's BLAKE3 and time span, and the state's
-BLAKE3), and `manifest.json` naming both is renamed into place. Then the
+`prev_checkpoint` and that checkpoint's BLAKE3, the segment's BLAKE3 and
+time span, and the state's BLAKE3), and `manifest.json` naming both is
+renamed into place. Then the
 active log is started again after them. The sealed files are mode `0644` in
 `0755` directories, `manifest.json` `0644`, whatever the umask. Rotating
 adds no op, so `refs/conary/anchor` doesn't move.
@@ -245,11 +246,13 @@ adds no op, so `refs/conary/anchor` doesn't move.
   log holds no op and a sealed file seals ops past what the manifest names,
   `manifest.json` is missing or older than it, and the ledger is refused,
   for reads and writes alike, until it's restored.
-- **Readers** (`cn`, `conaryd`, the ledger index) start from the newest
-  checkpoint, its signature and state hash checked, and read the active log
-  after it; `cn at` starts from the newest checkpoint before its time. A
-  read that a rotation overtakes reads again. The ledger directory can be
-  read-only to them.
+- **Readers** (`cn`, `conaryd`, the ledger index) trust nothing in
+  `manifest.json`, which isn't signed, until every checkpoint it names
+  verifies against `key.pub`, each naming the one before it by its BLAKE3.
+  They start from the newest checkpoint, its state hash checked, and read
+  the active log after it; `cn at` starts from the newest checkpoint before
+  its time. A read that a rotation overtakes reads again. The ledger
+  directory can be read-only to them.
 - **Verifying:** `cn verify` checks the anchor's tip on GitHub against the
   log: every checkpoint's signature, the newest one's state, and every op
   after it, each signature checked. `cn verify --full` checks every move on

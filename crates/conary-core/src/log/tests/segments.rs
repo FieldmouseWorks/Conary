@@ -85,7 +85,9 @@ fn rolled_back(dir: &Path) -> Vec<u8> {
 
 /// The files in the sealed directories the manifest doesn't name, sorted.
 fn unnamed(dir: &Path) -> Vec<String> {
-    let manifest = Manifest::load(dir, &super::key().verifying_key()).unwrap().unwrap();
+    let manifest = Manifest::load(dir, &super::key().verifying_key())
+        .unwrap()
+        .unwrap();
     let named: Vec<&str> = manifest
         .segments
         .iter()
@@ -134,14 +136,20 @@ fn the_segments_then_the_active_log_are_the_log_byte_for_byte() {
     for pr in 1..=10 {
         both([&mut a, &mut b], pr, 1000 + pr as i64);
     }
-    let manifest = Manifest::load(rotated.path(), &super::key().verifying_key()).unwrap().unwrap();
+    let manifest = Manifest::load(rotated.path(), &super::key().verifying_key())
+        .unwrap()
+        .unwrap();
     let spans: Vec<_> = manifest
         .segments
         .iter()
         .map(|s| (s.first_seq, s.last_seq))
         .collect();
     assert_eq!(spans, [(1, 3), (4, 6), (7, 9)]);
-    assert!(Manifest::load(whole.path(), &super::key().verifying_key()).unwrap().is_none());
+    assert!(
+        Manifest::load(whole.path(), &super::key().verifying_key())
+            .unwrap()
+            .is_none()
+    );
     let monolith = fs::read(whole.path().join("ops.jsonl")).unwrap();
     assert_eq!(rolled_back(rotated.path()), monolith);
 
@@ -541,7 +549,11 @@ fn a_checkpoint_holds_the_ledger_at_its_op() {
     a.rotate().unwrap().unwrap();
     assert!(a.rotate().unwrap().is_none());
     assert_eq!(
-        Manifest::load(dir.path(), &super::key().verifying_key()).unwrap().unwrap().segments.len(),
+        Manifest::load(dir.path(), &super::key().verifying_key())
+            .unwrap()
+            .unwrap()
+            .segments
+            .len(),
         2
     );
 }
@@ -586,7 +598,14 @@ fn a_reader_follows_the_log_across_a_rotation() {
         a.record(observe(pr)).unwrap();
         assert_eq!(r.refresh().unwrap().state_json(), state(dir), "{pr}");
     }
-    assert_eq!(Manifest::load(dir, &super::key().verifying_key()).unwrap().unwrap().segments.len(), 3);
+    assert_eq!(
+        Manifest::load(dir, &super::key().verifying_key())
+            .unwrap()
+            .unwrap()
+            .segments
+            .len(),
+        3
+    );
 }
 
 #[test]
@@ -747,7 +766,9 @@ fn verification_finds_what_was_changed() {
     // An op in a segment edited: a full verification reads it; a fast one
     // trusts what the checkpoint signed, and the readers that trust it
     // hash the segment before they read it.
-    let manifest = Manifest::load(dir.path(), &super::key().verifying_key()).unwrap().unwrap();
+    let manifest = Manifest::load(dir.path(), &super::key().verifying_key())
+        .unwrap()
+        .unwrap();
     tamper(dir.path(), &manifest.segments[0].file, |b| {
         replace_first(b, "\"pr\":2", "\"pr\":9")
     });
@@ -758,7 +779,9 @@ fn verification_finds_what_was_changed() {
 
     // A checkpoint's state edited.
     let (dir, head) = fresh();
-    let manifest = Manifest::load(dir.path(), &super::key().verifying_key()).unwrap().unwrap();
+    let manifest = Manifest::load(dir.path(), &super::key().verifying_key())
+        .unwrap()
+        .unwrap();
     tamper(dir.path(), &manifest.checkpoints[1].file, |b| {
         replace_first(b, "\"pr\":4", "\"pr\":9")
     });
@@ -767,7 +790,9 @@ fn verification_finds_what_was_changed() {
     assert!(reader::read(dir.path(), &key).is_err());
     // An older one's: only a full verification reads it.
     let (dir, head) = fresh();
-    let manifest = Manifest::load(dir.path(), &super::key().verifying_key()).unwrap().unwrap();
+    let manifest = Manifest::load(dir.path(), &super::key().verifying_key())
+        .unwrap()
+        .unwrap();
     tamper(dir.path(), &manifest.checkpoints[0].file, |b| {
         replace_first(b, "\"pr\":1", "\"pr\":9")
     });
@@ -787,7 +812,9 @@ fn verification_finds_what_was_changed() {
 
     // A segment gone.
     let (dir, head) = fresh();
-    let manifest = Manifest::load(dir.path(), &super::key().verifying_key()).unwrap().unwrap();
+    let manifest = Manifest::load(dir.path(), &super::key().verifying_key())
+        .unwrap()
+        .unwrap();
     fs::remove_file(dir.path().join(&manifest.segments[1].file)).unwrap();
     verify(dir.path(), &key, head.as_slice(), false).unwrap();
     assert!(verify(dir.path(), &key, head.as_slice(), true).is_err());
@@ -852,7 +879,9 @@ fn checkpoint_by_goes_by_the_latest_time_up_to_it() {
     ] {
         a.record_at(observe(pr), at).unwrap();
     }
-    let manifest = Manifest::load(dir.path(), &super::key().verifying_key()).unwrap().unwrap();
+    let manifest = Manifest::load(dir.path(), &super::key().verifying_key())
+        .unwrap()
+        .unwrap();
     let by = |at| manifest.checkpoint_by(at).map(|c| c.header.seq);
     assert_eq!(by(9), None);
     assert_eq!(by(49), None);
@@ -876,7 +905,9 @@ fn uncut() -> (tempfile::TempDir, Manifest) {
     }
     a.crash_rotation_at(RotationStep::Committed);
     assert!(a.rotate().is_err());
-    let manifest = Manifest::load(dir.path(), &super::key().verifying_key()).unwrap().unwrap();
+    let manifest = Manifest::load(dir.path(), &super::key().verifying_key())
+        .unwrap()
+        .unwrap();
     (dir, manifest)
 }
 
@@ -999,8 +1030,16 @@ fn an_older_checkpoint_edited_or_from_another_log_is_refused() {
     };
     for (case, manifest, claimed) in [
         ("its head edited", edited, outside),
-        ("signed by another key", spliced(&other_key), head(&other_key)),
-        ("signed by this key, in another log", spliced(&same_key), outside),
+        (
+            "signed by another key",
+            spliced(&other_key),
+            head(&other_key),
+        ),
+        (
+            "signed by this key, in another log",
+            spliced(&same_key),
+            outside,
+        ),
     ] {
         fs::write(
             dir.join("manifest.json"),
