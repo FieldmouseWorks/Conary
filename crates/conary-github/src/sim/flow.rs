@@ -403,6 +403,17 @@ impl Hub {
         comment["body"] = json!(body);
         comment["updated_at"] = json!("2030-01-01T00:00:00Z");
     }
+    pub(crate) fn delete_flow_comment(&self, repo: &str, pr: u64, index: usize) {
+        let mut world = self.world.borrow_mut();
+        let comments = world
+            .repos
+            .get_mut(repo)
+            .unwrap()
+            .comments
+            .get_mut(&pr)
+            .unwrap();
+        comments.remove(index);
+    }
 }
 
 impl Hub {

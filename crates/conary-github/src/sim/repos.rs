@@ -240,6 +240,26 @@ impl Hub {
         self.edit_pull(repo, number, |p| p["head"]["sha"] = json!(sha));
     }
 
+    /// Merges PR `number`'s base branch into its head, as GitHub's update
+    /// of a PR's branch does: a merge GitHub makes, of the head and the
+    /// base's tip, holding their three-way merge and `edits`, the lines a
+    /// merge by hand changes besides. The new head, on the PR.
+    pub(crate) fn update_branch(&self, repo: &str, number: u64, edits: &[&str]) -> String {
+        let head = self.head_of(repo, number);
+        let base = self.pull_json(repo, number)["base"]["ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let tip = self.branch_at(repo, &base).unwrap();
+        let mut merged = self.world.borrow().three_way(&head, &tip).unwrap();
+        merged.extend(edits.iter().map(|e| (*e).to_owned()));
+        let sha = self.next_sha();
+        self.commit_as(&sha, &[head, tip], merged);
+        self.by_github(&sha);
+        self.edit_pull(repo, number, |p| p["head"]["sha"] = json!(sha));
+        sha
+    }
+
     /// PR `number` now targets `base`.
     pub(crate) fn retarget(&self, repo: &str, number: u64, base: &str) {
         self.edit_pull(repo, number, |p| p["base"]["ref"] = json!(base));

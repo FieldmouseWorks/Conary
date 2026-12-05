@@ -378,13 +378,17 @@ impl Case {
             .attest(id, &testing::file(&statement, &testing::token(&claims)));
     }
     pub(super) fn negative(&self, head: &str, result: &str) -> u64 {
+        self.negative_from(TRUNK, head, result)
+    }
+    /// [`Self::negative`], for `head` against the base branch at `tip`.
+    pub(super) fn negative_from(&self, tip: &str, head: &str, result: &str) -> u64 {
         let id = self.hub.run_id();
         self.hub.add_check(
             head,
             json!({"id":id,"name":"negative","status":"completed",
             "conclusion":if result=="pass" {"failure"} else {"success"}}),
         );
-        let base = crate::api::Source::merge_base(&self.hub, REPO, TRUNK, head).unwrap();
+        let base = crate::api::Source::merge_base(&self.hub, REPO, tip, head).unwrap();
         let statement = testing::negative_statement(&base, head, result);
         let claims = testing::claims(REPO, head, id, &statement);
         self.hub
@@ -392,6 +396,10 @@ impl Case {
         id
     }
     pub(super) fn good_ci(&self, head: &str) {
+        self.good_ci_from(TRUNK, head);
+    }
+    /// [`Self::good_ci`], for `head` against the base branch at `tip`.
+    pub(super) fn good_ci_from(&self, tip: &str, head: &str) {
         self.hub.ci(head, &[("check", "success")]);
         for run in self.hub.checks_on(head) {
             // Hub's generic convenience method signs for its default repo;
@@ -399,7 +407,7 @@ impl Case {
             self.hub.forget_artifacts(Some(run.id));
             self.attest_run(head, run.id, None);
         }
-        self.negative(head, "none");
+        self.negative_from(tip, head, "none");
     }
     /// A producer's judgment, judged for every reason on what GitHub shows
     /// now with no worker answers. Returns what it was judged on.

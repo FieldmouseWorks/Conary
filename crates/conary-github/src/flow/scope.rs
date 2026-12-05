@@ -66,13 +66,14 @@ fn validate<G: Write>(
     } else {
         super::observe::hydrate(&mut fresh, record, pass.now, true)?;
     }
-    super::observe::issuances(&mut fresh, &record.memory);
+    // Raised first: the class decides whether a judgment carries.
+    let mut memory = record.memory.clone();
+    super::ledger::raised(&mut fresh, &mut memory, ledger);
+    super::observe::issuances(&mut fresh, &memory);
     fresh.dispatches.clone_from(&record.dispatches);
     super::deferred::hydrate(github, &mut fresh, pass.config.evidence.as_ref(), pass.now)?;
     super::uncertain::hydrate(github, &mut fresh, pass.config.evidence.as_ref());
     super::proved::hydrate_kept(&mut fresh, pass.config.evidence.as_ref(), &record.proved);
-    let mut memory = record.memory.clone();
-    super::ledger::raised(&mut fresh, &mut memory, ledger);
     if fresh.changes_requested && !f.changes_requested {
         return Err(Box::new(super::degraded::Changed(
             "Review changes were requested before permission was used",
@@ -111,6 +112,7 @@ fn validate<G: Write>(
         || fresh.owner_approved != f.owner_approved
         || fresh.judgment != f.judgment
         || fresh.judgment_generation != f.judgment_generation
+        || fresh.carried != f.carried
         || fresh.discussion() != f.discussion()
         || fresh.major != f.major
         || fresh.major_generation != f.major_generation

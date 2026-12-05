@@ -429,6 +429,8 @@ mod flow_markers;
 mod flow_judged;
 // A judgment's discussion digest across account renames and its versions.
 mod flow_judged_renamed;
+// A judge's verdict carried to a head whose own change didn't move.
+mod flow_carry;
 
 mod flow_gates;
 
@@ -482,6 +484,8 @@ mod flow_pass_case;
 mod flow_pass_ask;
 
 mod flow_pass_review;
+// A carried judgment's evidence: its receipt on the head it judged.
+mod flow_pass_carry;
 
 mod flow_pass_service;
 

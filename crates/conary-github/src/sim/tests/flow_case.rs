@@ -139,7 +139,12 @@ impl Case {
     }
     /// A producer's v3 judgment of the current revision, judged on `basis`.
     pub fn judge_on(&mut self, verdict: Judgment, basis: Basis) {
-        self.issue(|key, scope, generation| {
+        self.judge_of(&self.scope(), verdict, basis);
+    }
+    /// A producer's v3 judgment of `revision`, the PR's now or an earlier
+    /// one, judged on `basis`.
+    pub fn judge_of(&mut self, revision: &Revision, verdict: Judgment, basis: Basis) {
+        self.issue_of(revision, |key, scope, generation| {
             key.judgment_by(
                 REMI,
                 3,
@@ -161,15 +166,24 @@ impl Case {
             .filter(|c| c.user.as_ref().is_none_or(|u| u.login != CONNECTOR))
             .count() as u64
     }
-    /// Post a sealed judgment at the next generation.
+    /// Post a sealed judgment of the current revision at the next
+    /// generation.
     fn issue(&mut self, seal: impl FnOnce(&SealKey, &Revision, u64) -> String) {
+        self.issue_of(&self.scope(), seal);
+    }
+    /// Post a sealed judgment of `revision` at the next generation.
+    pub fn issue_of(
+        &mut self,
+        revision: &Revision,
+        seal: impl FnOnce(&SealKey, &Revision, u64) -> String,
+    ) {
         let key = SealKey::from_hex(&"a".repeat(64)).unwrap();
         self.settings.judge_key = Some(key.clone());
         self.settings
             .verdict_authors
             .insert(crate::sim::account("owner"));
         let generation = self.issued() + 1;
-        let marker = seal(&key, &self.scope(), generation);
+        let marker = seal(&key, revision, generation);
         self.hub.flow_comment(REMI, 3, "owner", &marker);
     }
     pub fn sweep(&mut self, verdict: &str) {

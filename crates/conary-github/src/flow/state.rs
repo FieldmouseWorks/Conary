@@ -71,6 +71,7 @@ pub fn next(f: &Facts, memory: &Memory, now: u64) -> (Next, Memory) {
         raised.judgment.as_ref().map(Judged::result),
     )
     .map(|result| Judged::from_result(raised.revision.clone(), result));
+    super::carry::resolve(&mut raised, &mut m.judge_issuance);
     judge_answered(&mut raised, &mut m);
     raised.major = issuance(
         &mut m.major_issuance,
