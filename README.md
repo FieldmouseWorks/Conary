@@ -68,6 +68,21 @@ GitHub nothing for it until `cn flow resume --all`.
 
 Where it's going, what's done and what's next are in the Canon's roadmap.
 
+### Standalone modes
+
+Conary runs on standard Linux without Nix in two tiers
+([details](docs/standalone.md#two-tier-standalone-model)):
+
+- **Tier 1 (zero plugins):** the ledger (`cn init`/`sync`/`ingest`/`verify`),
+  `cn why`, `cn search`, `cn class`, `cn undo`, `cn attest`, gate reuse, and
+  the merge train work with no plugins configured; any omitted flow plugin step
+  waits with no plugin configured.
+- **Tier 2 (full automated flow):** configure
+  [`conary-plugin v5`](docs/plugins.md) executables for `fix`, `judge`, `proof`,
+  and optionally `job` — either your own executables or Conary's distro-agnostic
+  reference plugins (`conary-proof-plugin` and `conary-cmd-plugin`, documented
+  in [docs/plugins.md](docs/plugins.md#standalone-reference-plugins)).
+
 ## Trying it
 
 Conary records its own PRs, so this repository is the quickest look. With a
@@ -159,7 +174,9 @@ token, on stdin, may hand the machine something
 ([a job's own token](docs/ci-attestation.md#a-jobs-own-token)).
 
 `cn plugin check PATH` checks an executable against the versioned
-[plugin contract](docs/plugins.md), with a copyable Rust example.
+[plugin contract](docs/plugins.md), alongside the copyable Rust example
+(`conary-example-plugin`) and the standalone reference plugins
+(`conary-proof-plugin`, `conary-cmd-plugin`).
 
 `cn lessons check` checks the [lessons register](docs/lessons.toml) as the
 gate does, and `cn lessons exit M6` is the lessons part of a milestone's exit
