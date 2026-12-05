@@ -9,7 +9,7 @@ use ed25519_dalek::SigningKey;
 
 use crate::id::{ChangeId, CommitId, OpId};
 use crate::ledger::{Invalid, Ledger};
-use crate::log::{self, Anchor, Lock, LogError, OpLog};
+use crate::log::{self, Anchor, Lock, LogError, OpLog, Rotation, Sealed};
 use crate::op::{Body, Repo};
 
 mod open;
@@ -64,6 +64,8 @@ pub struct Store {
     broken: Option<(OpId, Invalid)>,
     /// What other writers recorded about since [`Store::reading`].
     overtaken: HashSet<About>,
+    /// When a writer rotates the active log ([`Store::writer`]).
+    rotation: Rotation,
 }
 
 /// What an op says something of, as far as another's can make it out of
@@ -121,20 +123,45 @@ impl Store {
 
     /// Takes the writer lock, waiting for any other writer, and applies what
     /// other writers appended since: a batch of writes, until it's dropped.
+    /// An active log that has reached its size ([`Store::set_rotation`]) is
+    /// rotated first.
     pub fn writer(&mut self) -> Result<Writer<'_>, StoreError> {
         self.whole()?;
-        let (log, ops) = self.log.writer()?;
+        let (mut log, ops) = self.log.writer()?;
         Self::catch_up(
             &mut self.ledger,
             &mut self.broken,
             &mut self.overtaken,
             &ops,
         )?;
+        if log.due(self.rotation) {
+            log.rotate(&self.ledger.state_json())?;
+        }
         Ok(Writer {
             log,
             ledger: &mut self.ledger,
             overtaken: &self.overtaken,
         })
+    }
+
+    /// When the active log is rotated: by default once it holds 64 MiB or
+    /// 100,000 ops.
+    pub fn set_rotation(&mut self, rotation: Rotation) {
+        self.rotation = rotation;
+    }
+
+    /// Rotates the active log now, under the lock, whatever its size:
+    /// `None` when it holds no op to seal.
+    pub fn rotate(&mut self) -> Result<Option<Sealed>, StoreError> {
+        self.whole()?;
+        let (mut log, ops) = self.log.writer()?;
+        Self::catch_up(
+            &mut self.ledger,
+            &mut self.broken,
+            &mut self.overtaken,
+            &ops,
+        )?;
+        Ok(log.rotate(&self.ledger.state_json())?)
     }
 
     /// The ledger as the log holds it now: what other writers appended since
@@ -260,6 +287,12 @@ impl Writer<'_> {
     /// Whether the log holds `anchor`.
     pub fn check(&self, anchor: Anchor) -> Result<(), LogError> {
         self.log.check(anchor)
+    }
+
+    /// Whether the log holds every one of `anchors`: each sealed segment
+    /// that holds any read once.
+    pub fn check_all(&self, anchors: &[Anchor]) -> Result<(), LogError> {
+        self.log.check_all(anchors)
     }
 
     /// Records one op, now.

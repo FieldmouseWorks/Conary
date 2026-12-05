@@ -6,6 +6,8 @@ use super::key;
 use crate::id::ChangeId;
 use crate::log::verified::Mark;
 use crate::log::*;
+use crate::op::Body;
+use ed25519_dalek::Signer;
 
 thread_local! {
     /// How many ops' signatures this thread checked.

@@ -20,7 +20,6 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 
 use conary_core::Store;
 use conary_core::log::{self, Anchor, Checked, Lock, LogError};
-use conary_core::op::Op;
 use conary_core::store::{Prepared, StoreError};
 
 use crate::api::ApiError;
@@ -239,13 +238,6 @@ fn checkpoints(
 
 /// Refuses `ops`, a whole log, unless it holds every one of the ref's
 /// `checkpoints`.
-fn check_held(ops: &[Op], checkpoints: &[Anchor]) -> Result<(), AnchorError> {
-    for a in checkpoints {
-        a.check(ops)?;
-    }
-    Ok(())
-}
-
 /// Keeps `tip` as the move the ref was last checked at, once the log is found
 /// to hold it and before `lock`, which the ref was read under, is let go: a
 /// ref put back behind it is then refused to every writer. A copy that already
@@ -289,12 +281,13 @@ pub fn init(
             // Setting up again is how a ledger is recovered, so it takes
             // nothing from the box but the log and checks every move.
             let held = checkpoints(anchors, repo, &tip, &remote, None)?;
-            check_held(&log::read(dir, &remote.key, remote.anchor)?, &held)?;
+            let all: Vec<Anchor> = held.into_iter().chain(remote.anchor).collect();
+            log::verify(dir, &remote.key, &all, true)?;
             (remote, tip.commit)
         }
         None => {
             let key = log::load_or_create_key(key_path)?.verifying_key();
-            if !log::read(dir, &key, None)?.is_empty() {
+            if log::verify(dir, &key, &[], true)?.head.is_some() {
                 return Err(AnchorError::Lost(format!(
                     "{repo} has no {REF}, but the log has ops"
                 )));
@@ -359,9 +352,7 @@ pub fn open_from(
     let checked = log::load_checked(dir)?;
     let held = checkpoints(anchors, repo, &kept, &remote, checked.at.as_deref())?;
     let opening = Store::open_prepared(prepared.take(), lock, key)?;
-    for a in &held {
-        opening.check(*a)?;
-    }
+    opening.check_all(&held)?;
     if let Some(a) = remote.anchor {
         opening.check(a).map_err(StoreError::Log)?;
     }
@@ -435,12 +426,11 @@ fn check(
     let checked = log::load_checked(writer.lock().dir())?;
     let (tip, remote) = fetch(anchors, repo)?.ok_or_else(|| not_set_up(repo))?;
     same_ledger(repo, &remote, key)?;
-    for a in checkpoints(anchors, repo, &tip, &remote, checked.at.as_deref())?
+    let held: Vec<Anchor> = checkpoints(anchors, repo, &tip, &remote, checked.at.as_deref())?
         .into_iter()
         .chain(remote.anchor)
-    {
-        writer.check(a)?;
-    }
+        .collect();
+    writer.check_all(&held)?;
     // Before the move, which can fail.
     keep(writer.lock(), &checked, &tip, &remote)?;
     Ok((tip, remote))
@@ -449,20 +439,40 @@ fn check(
 /// Checks the log at `dir` against the anchor on GitHub: the remote check,
 /// on demand, for anyone who can read the log. It takes nothing from the
 /// box but the log: every move since the ledger was set up is checked, so a
-/// copy beside the log rewritten with the log can't shorten it. The anchor
-/// is read before the log, so a writer at work can only have added to the
-/// log since.
+/// copy beside the log rewritten with the log can't shorten it, and every
+/// op, sealed or not, is read and verified ([`log::verify`], in full). The
+/// anchor is read before the log, so a writer at work can only have added
+/// to the log since.
 pub fn verify(
     dir: &Path,
     key: &VerifyingKey,
     anchors: &dyn Anchors,
     repo: &str,
 ) -> Result<Option<Anchor>, AnchorError> {
+    verify_log(dir, key, anchors, repo, true).map(|(anchor, _)| anchor)
+}
+
+/// [`verify`], or, not `full`, the quick check: the ref's tip only, and of
+/// the log the newest checkpoint and the active log after it, each op's
+/// signature checked, with any sealed op the tip names read from its
+/// segment. Returns the tip's anchor and what was read.
+pub fn verify_log(
+    dir: &Path,
+    key: &VerifyingKey,
+    anchors: &dyn Anchors,
+    repo: &str,
+    full: bool,
+) -> Result<(Option<Anchor>, log::Verified), AnchorError> {
     let (tip, remote) = fetch(anchors, repo)?.ok_or_else(|| not_set_up(repo))?;
     same_ledger(repo, &remote, key)?;
-    let held = checkpoints(anchors, repo, &tip, &remote, None)?;
-    check_held(&log::read(dir, key, remote.anchor)?, &held)?;
-    Ok(remote.anchor)
+    let held = if full {
+        checkpoints(anchors, repo, &tip, &remote, None)?
+    } else {
+        Vec::new()
+    };
+    let all: Vec<Anchor> = held.into_iter().chain(remote.anchor).collect();
+    let verified = log::verify(dir, key, &all, full)?;
+    Ok((remote.anchor, verified))
 }
 
 #[cfg(test)]

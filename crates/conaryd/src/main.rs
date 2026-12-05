@@ -40,7 +40,7 @@ struct Cli {
     #[arg(long, env = "CONARY_CACHE_DIR")]
     cache_dir: Option<PathBuf>,
     /// Dedicated directory for `ledger-index.db`, the rebuildable SQLite WAL
-    /// index over `ops.jsonl` (default: `$CACHE_DIRECTORY/ledger-index` or a
+    /// index over the op log (default: `$CACHE_DIRECTORY/ledger-index` or a
     /// per-consumer cache directory).
     #[arg(long, env = "CONARY_INDEX_DIR")]
     index_dir: Option<PathBuf>,

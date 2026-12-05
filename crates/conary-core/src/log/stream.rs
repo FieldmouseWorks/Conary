@@ -15,7 +15,7 @@ use crate::id::OpId;
 use crate::op::Op;
 
 use super::verified::Mark;
-use super::{LogError, Tail, is_cut_short, verify_line};
+use super::{Anchor, LogError, Tail, is_cut_short, verify_line};
 
 /// Buffer capacity for streaming log reads and prefix hashing (64 KiB).
 pub(crate) const BUF_SIZE: usize = 64 * 1024;
@@ -114,7 +114,9 @@ fn check_mark(
 }
 
 /// Streams and verifies lines from the current position of `file` (at offset
-/// `from`, after `before` ops whose last id is `parent`).
+/// `from`, after `before` ops whose last id is `parent`). With `marked`, no
+/// line's signature is checked: its caller vouches for these exact bytes
+/// otherwise, as a sealed segment's signed hash does.
 ///
 /// When `include_tail` is `false`, any trailing bytes without a final `\n` are
 /// ignored (for unlocked `prepare`, where a concurrent writer may still be
@@ -125,13 +127,15 @@ fn check_mark(
 ///
 /// `hasher` is updated with every complete `\n`-terminated line read from
 /// `from` (and NOT with torn or unterminated trailing bytes).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_from<E: From<LogError>>(
-    file: &mut File,
+    file: impl Read,
     key: &VerifyingKey,
     before: usize,
     parent: Option<OpId>,
     hasher: &mut blake3::Hasher,
     include_tail: bool,
+    marked: bool,
     mut sink: impl FnMut(usize, Op) -> Result<(), E>,
 ) -> Result<Streamed, E> {
     let mut reader = BufReader::with_capacity(BUF_SIZE, file);
@@ -162,7 +166,7 @@ pub(crate) fn stream_from<E: From<LogError>>(
             whole_len += n as u64;
             let raw = &line[..line.len() - 1];
             let seq = before + count + 1;
-            let op = verify_line(seq, raw, last, key, false)?;
+            let op = verify_line(seq, raw, last, key, marked)?;
             last = Some(op.id);
             count += 1;
             sink(seq, op)?;
@@ -203,8 +207,9 @@ pub(crate) fn stream_from<E: From<LogError>>(
     }
 }
 
-/// Streams and verifies an entire log file from byte 0, honoring `mark` when
-/// its signed BLAKE3 prefix matches the exact bytes read.
+/// Streams and verifies an entire log file from byte 0, its first line the
+/// op after `start`, honoring `mark` when its signed BLAKE3 prefix matches
+/// the exact bytes read.
 ///
 /// `make_state` builds the sink's state (called once in the normal case, and a
 /// second time without `mark` only if the marked prefix changed mid-read,
@@ -213,6 +218,7 @@ pub(crate) fn stream_whole<S, E: From<LogError>>(
     file: &mut File,
     key: &VerifyingKey,
     mark: Option<&Mark>,
+    start: Option<Anchor>,
     include_tail: bool,
     mut make_state: impl FnMut() -> Result<S, E>,
     mut on_op: impl FnMut(&mut S, usize, Op) -> Result<(), E>,
@@ -223,6 +229,7 @@ pub(crate) fn stream_whole<S, E: From<LogError>>(
         match stream_whole_marked(
             file,
             key,
+            start,
             marked_len,
             &expected_hash,
             include_tail,
@@ -240,18 +247,28 @@ pub(crate) fn stream_whole<S, E: From<LogError>>(
     file.seek(SeekFrom::Start(0)).map_err(LogError::from)?;
     let mut hasher = blake3::Hasher::new();
     let mut state = make_state()?;
-    let streamed = stream_from(file, key, 0, None, &mut hasher, include_tail, |seq, op| {
-        on_op(&mut state, seq, op)
-    })?;
+    let (before, parent) = start.map_or((0, None), |s| (s.seq, Some(s.op)));
+    let streamed = stream_from(
+        &mut *file,
+        key,
+        before,
+        parent,
+        &mut hasher,
+        include_tail,
+        false,
+        |seq, op| on_op(&mut state, seq, op),
+    )?;
     Ok((streamed, hasher, state))
 }
 
 /// Attempts a single marked streaming pass from byte 0, re-confirming that the
 /// exact bytes read in `0..marked_len` still hash to `expected_hash`. Returns
 /// `Ok(None)` if the prefix differed or ended short of `marked_len`.
+#[allow(clippy::too_many_arguments)]
 fn stream_whole_marked<S, E: From<LogError>>(
     file: &mut File,
     key: &VerifyingKey,
+    start: Option<Anchor>,
     marked_len: u64,
     expected_hash: &blake3::Hash,
     include_tail: bool,
@@ -265,7 +282,7 @@ fn stream_whole_marked<S, E: From<LogError>>(
     let mut whole_len: u64 = 0;
     let mut total_len: u64 = 0;
     let mut count: usize = 0;
-    let mut last: Option<OpId> = None;
+    let (before, mut last) = start.map_or((0, None), |s| (s.seq, Some(s.op)));
     let mut mark_confirmed = false;
 
     loop {
@@ -306,7 +323,7 @@ fn stream_whole_marked<S, E: From<LogError>>(
                 hasher.update(&line);
             }
             let raw = &line[..line.len() - 1];
-            let seq = count + 1;
+            let seq = before + count + 1;
             let marked = whole_len <= marked_len;
             let op = verify_line(seq, raw, last, key, marked)?;
             last = Some(op.id);
@@ -348,7 +365,7 @@ fn stream_whole_marked<S, E: From<LogError>>(
                     state,
                 )));
             }
-            let seq = count + 1;
+            let seq = before + count + 1;
             let op = verify_line(seq, &line, last, key, false)?;
             last = Some(op.id);
             count += 1;

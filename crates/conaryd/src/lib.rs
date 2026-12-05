@@ -406,7 +406,7 @@ impl Shared {
 
     /// Answers one parsed JSON-RPC call: live calls use [`LedgerIndex`]
     /// directly when indexed (zero in-memory [`Ledger`]), and `at` calls
-    /// stream `ops.jsonl` up to `at`.
+    /// read the op log from the newest checkpoint before `at`.
     pub fn answer_rpc(
         &self,
         at: Option<i64>,
@@ -651,7 +651,7 @@ fn connection(stream: &UnixStream, reader: &Shared, limits: Limits) -> io::Resul
             continue;
         }
         // Live calls refresh and query `LedgerIndex` directly (or the shared
-        // snapshot in memory mode); `at` calls stream `ops.jsonl` up to `at`.
+        // snapshot in memory mode); `at` calls read the op log up to `at`.
         if let Some(response) = rpc::answer_with(&text, |at, method, params| {
             reader.answer_rpc(at, method, params)
         }) {

@@ -105,7 +105,8 @@ account's id is `gh api users/LOGIN --jq .id` (an App's bot is
     cn log --human
     cn why -C ~/src/burrow flake.nix:1 --human
     cn at 1762300800000 log --human    # as the ledger stood then (ms since the epoch)
-    cn verify    # the log against the anchor on GitHub, all of its history
+    cn verify    # the log against the anchor on GitHub; --full, all of its history
+    cn ledger segments --human    # the log's sealed segments (docs/standalone.md)
 
 Each write also brings the repository's notes up to date, and `cn why` in a
 clone with no ledger beside it answers from them.

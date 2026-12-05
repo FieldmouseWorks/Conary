@@ -7,16 +7,14 @@ use std::time::Duration;
 
 use ed25519_dalek::VerifyingKey;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize};
 
-use crate::id::{CandidateId, CommitId, OpId, RevisionId};
-use crate::ledger::{Landing, Status};
+use crate::id::OpId;
+use crate::ledger::Status;
 use crate::log;
-use crate::op::Authority;
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
 /// Any mismatch (lower or higher) triggers a clean rebuild from `ops.jsonl`.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Busy timeout for SQLite WAL contention (5 seconds).
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -33,11 +31,12 @@ pub(crate) struct FileStamp {
     pub ctime_nsec: i64,
 }
 
-/// Combined stamp of `ops.jsonl` and `anchor`.
+/// Combined stamp of `ops.jsonl`, `anchor` and `manifest.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Stamp {
     pub log: Option<FileStamp>,
     pub anchor: Option<FileStamp>,
+    pub manifest: Option<FileStamp>,
 }
 
 pub(crate) fn stamp(ledger_dir: &Path) -> Stamp {
@@ -52,6 +51,7 @@ pub(crate) fn stamp(ledger_dir: &Path) -> Stamp {
     Stamp {
         log: read(log::log_path(ledger_dir)),
         anchor: read(log::anchor_path(ledger_dir)),
+        manifest: read(log::manifest_path(ledger_dir)),
     }
 }
 
@@ -71,6 +71,10 @@ pub(crate) struct Meta {
     pub log_whole: bool,
     /// BLAKE3 digest over bytes `0..log_len` of `ops.jsonl`.
     pub prefix_blake3: [u8; 32],
+    /// The last op sealed, which `ops.jsonl`'s first comes after: `0` and
+    /// `None` before the first rotation.
+    pub base_seq: u64,
+    pub base_op_id: Option<OpId>,
     pub head_seq: u64,
     pub head_op_id: Option<OpId>,
     pub anchor_seq: Option<u64>,
@@ -78,46 +82,7 @@ pub(crate) struct Meta {
     pub complete: bool,
 }
 
-/// Lossless JSON storage representation of [`Landing`], preserving
-/// `landed_at` (which is `#[serde(skip)]` on [`Landing`]'s external JSON).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct StoredLanding {
-    pub revision: RevisionId,
-    pub before: CommitId,
-    pub after: CommitId,
-    pub by: Authority,
-    pub at: i64,
-    pub landed_at: Option<i64>,
-    pub candidate: Option<CandidateId>,
-}
-
-impl From<&Landing> for StoredLanding {
-    fn from(l: &Landing) -> Self {
-        Self {
-            revision: l.revision,
-            before: l.before.clone(),
-            after: l.after.clone(),
-            by: l.by.clone(),
-            at: l.at,
-            landed_at: l.landed_at,
-            candidate: l.candidate,
-        }
-    }
-}
-
-impl From<StoredLanding> for Landing {
-    fn from(s: StoredLanding) -> Self {
-        Self {
-            revision: s.revision,
-            before: s.before,
-            after: s.after,
-            by: s.by,
-            at: s.at,
-            landed_at: s.landed_at,
-            candidate: s.candidate,
-        }
-    }
-}
+pub(crate) use crate::ledger::snapshot::StoredLanding;
 
 pub(crate) fn status_str(status: Status) -> &'static str {
     match status {
@@ -139,7 +104,7 @@ pub(crate) fn apply_pragmas(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Tables required in a valid v1 schema.
+/// Tables required in a valid schema.
 const REQUIRED_TABLES: [&str; 11] = [
     "meta",
     "ops",
@@ -210,7 +175,9 @@ pub(crate) fn read_meta(conn: &Connection) -> rusqlite::Result<Option<Meta>> {
                     log_ino, log_file_len, log_ctime, log_ctime_nsec,
                     anchor_ino, anchor_len, anchor_ctime, anchor_ctime_nsec,
                     log_len, log_whole, prefix_blake3,
-                    head_seq, head_op_id, anchor_seq, anchor_op_id, complete
+                    head_seq, head_op_id, anchor_seq, anchor_op_id, complete,
+                    manifest_ino, manifest_len, manifest_ctime, manifest_ctime_nsec,
+                    base_seq, base_op_id
              FROM meta WHERE id = 1",
             [],
             |r| {
@@ -231,6 +198,9 @@ pub(crate) fn read_meta(conn: &Connection) -> rusqlite::Result<Option<Meta>> {
                 let anchor_seq: Option<i64> = r.get(14)?;
                 let anchor_op_id: Option<String> = r.get(15)?;
                 let complete: i64 = r.get(16)?;
+                let manifest_cols: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) =
+                    (r.get(17)?, r.get(18)?, r.get(19)?, r.get(20)?);
+                let base: (i64, Option<String>) = (r.get(21)?, r.get(22)?);
                 Ok((
                     verifying_key,
                     (log_ino, log_file_len, log_ctime, log_ctime_nsec),
@@ -243,6 +213,8 @@ pub(crate) fn read_meta(conn: &Connection) -> rusqlite::Result<Option<Meta>> {
                     anchor_seq,
                     anchor_op_id,
                     complete,
+                    manifest_cols,
+                    base,
                 ))
             },
         )
@@ -259,6 +231,8 @@ pub(crate) fn read_meta(conn: &Connection) -> rusqlite::Result<Option<Meta>> {
         anchor_seq,
         anchor_op_id,
         complete,
+        manifest_cols,
+        (base_seq, base_op_id),
     )) = row
     else {
         return Ok(None);
@@ -287,15 +261,21 @@ pub(crate) fn read_meta(conn: &Connection) -> rusqlite::Result<Option<Meta>> {
     let Some(anchor_op_id) = parse_op(anchor_op_id) else {
         return Ok(None);
     };
+    let Some(base_op_id) = parse_op(base_op_id) else {
+        return Ok(None);
+    };
     Ok(Some(Meta {
         verifying_key,
         stamp: Stamp {
             log: to_stamp(log_cols),
             anchor: to_stamp(anchor_cols),
+            manifest: to_stamp(manifest_cols),
         },
         log_len: u64::try_from(log_len).unwrap_or(0),
         log_whole: log_whole != 0,
         prefix_blake3,
+        base_seq: u64::try_from(base_seq).unwrap_or(0),
+        base_op_id,
         head_seq: u64::try_from(head_seq).unwrap_or(0),
         head_op_id,
         anchor_seq: anchor_seq.and_then(|s| u64::try_from(s).ok()),
@@ -324,15 +304,28 @@ pub(crate) fn write_meta(conn: &Connection, meta: &Meta) -> rusqlite::Result<()>
         ),
         None => (None, None, None, None),
     };
+    let (manifest_ino, manifest_len, manifest_ctime, manifest_ctime_nsec) =
+        match meta.stamp.manifest {
+            Some(s) => (
+                Some(s.ino as i64),
+                Some(s.len as i64),
+                Some(s.ctime),
+                Some(s.ctime_nsec),
+            ),
+            None => (None, None, None, None),
+        };
     conn.execute(
         "INSERT INTO meta (
             id, verifying_key,
             log_ino, log_file_len, log_ctime, log_ctime_nsec,
             anchor_ino, anchor_len, anchor_ctime, anchor_ctime_nsec,
             log_len, log_whole, prefix_blake3,
-            head_seq, head_op_id, anchor_seq, anchor_op_id, complete
+            head_seq, head_op_id, anchor_seq, anchor_op_id, complete,
+            manifest_ino, manifest_len, manifest_ctime, manifest_ctime_nsec,
+            base_seq, base_op_id
         ) VALUES (
-            1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
+            1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+            ?18, ?19, ?20, ?21, ?22, ?23
         ) ON CONFLICT(id) DO UPDATE SET
             verifying_key = excluded.verifying_key,
             log_ino = excluded.log_ino,
@@ -350,7 +343,13 @@ pub(crate) fn write_meta(conn: &Connection, meta: &Meta) -> rusqlite::Result<()>
             head_op_id = excluded.head_op_id,
             anchor_seq = excluded.anchor_seq,
             anchor_op_id = excluded.anchor_op_id,
-            complete = excluded.complete",
+            complete = excluded.complete,
+            manifest_ino = excluded.manifest_ino,
+            manifest_len = excluded.manifest_len,
+            manifest_ctime = excluded.manifest_ctime,
+            manifest_ctime_nsec = excluded.manifest_ctime_nsec,
+            base_seq = excluded.base_seq,
+            base_op_id = excluded.base_op_id",
         params![
             meta.verifying_key,
             log_ino,
@@ -369,6 +368,12 @@ pub(crate) fn write_meta(conn: &Connection, meta: &Meta) -> rusqlite::Result<()>
             meta.anchor_seq.map(|s| s as i64),
             meta.anchor_op_id.map(|id| id.to_string()),
             i64::from(meta.complete),
+            manifest_ino,
+            manifest_len,
+            manifest_ctime,
+            manifest_ctime_nsec,
+            meta.base_seq as i64,
+            meta.base_op_id.map(|id| id.to_string()),
         ],
     )?;
     Ok(())
@@ -393,7 +398,13 @@ CREATE TABLE meta (
     head_op_id TEXT,
     anchor_seq INTEGER,
     anchor_op_id TEXT,
-    complete INTEGER NOT NULL CHECK (complete IN (0, 1))
+    complete INTEGER NOT NULL CHECK (complete IN (0, 1)),
+    manifest_ino INTEGER,
+    manifest_len INTEGER,
+    manifest_ctime INTEGER,
+    manifest_ctime_nsec INTEGER,
+    base_seq INTEGER NOT NULL,
+    base_op_id TEXT
 );
 
 CREATE TABLE ops (

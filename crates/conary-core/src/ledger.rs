@@ -13,6 +13,7 @@ use crate::policy::Class;
 
 mod degraded;
 mod intent;
+pub(crate) mod snapshot;
 mod train;
 mod undo;
 
@@ -20,14 +21,14 @@ pub use degraded::Degradation;
 pub use train::{Candidate, CandidateEvidence, Held, Plan, State, Train};
 pub use undo::Undo;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Intent {
     pub summary: String,
     pub body: String,
     pub task: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Revision {
     pub id: RevisionId,
     pub base: CommitId,
@@ -35,7 +36,7 @@ pub struct Revision {
     pub at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evidence {
     pub revision: RevisionId,
     pub kind: CheckKind,

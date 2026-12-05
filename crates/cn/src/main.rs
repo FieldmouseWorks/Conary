@@ -29,6 +29,7 @@ mod cache_cmd;
 mod exit;
 mod flow;
 mod index_cmd;
+mod ledger_cmd;
 mod lessons;
 mod plugin;
 mod reuse;
@@ -58,7 +59,7 @@ struct Cli {
     #[arg(long, global = true, env = "CONARY_CACHE_DIR")]
     cache_dir: Option<PathBuf>,
     /// Dedicated directory for `ledger-index.db`, the rebuildable SQLite WAL
-    /// index over `ops.jsonl`.
+    /// index over the op log.
     #[arg(long, global = true, env = "CONARY_INDEX_DIR")]
     index_dir: Option<PathBuf>,
     #[command(subcommand)]
@@ -204,17 +205,28 @@ enum Command {
     #[command(flatten)]
     Query(Query),
     /// Answer a query as the ledger stood at a time: from the ops its log
-    /// held then, the whole log verified as ever.
+    /// held then, replayed from the newest checkpoint before it.
     At {
         /// In milliseconds since the Unix epoch.
         time: i64,
         #[command(subcommand)]
         query: AtQuery,
     },
-    /// Check the log against its anchor on GitHub, all of its history.
+    /// Check the log against its anchor on GitHub: the ref's tip, every
+    /// checkpoint's signature, the newest one's state, and every op after
+    /// it. `--full` checks every move on the ref and every sealed segment
+    /// too, op by op.
     Verify {
         #[command(flatten)]
         remote: Remote,
+        /// Read every sealed segment and every move on the ref.
+        #[arg(long)]
+        full: bool,
+    },
+    /// The op log's sealed segments, and rotating it by hand.
+    Ledger {
+        #[command(subcommand)]
+        command: ledger_cmd::LedgerCommand,
     },
     /// Open the PR that reverts a landed change's landing, as trunk is now,
     /// and record it as the change's undo; or, by session or time, one PR
@@ -500,24 +512,30 @@ fn run(cli: &Cli) -> Result<()> {
                 );
             }
         }
-        Command::Verify { remote } => {
+        Command::Verify { remote, full } => {
             let ledger = cli.ledger();
             let key = log::load_public_key(&log::public_path(&log::key_path(&ledger)))?;
             let api = Api::new(&remote.api, tokens(remote)?);
-            let anchor = anchor::verify(&ledger, &key, &api, &remote.anchor_repo)?;
+            let (anchor, read) =
+                anchor::verify_log(&ledger, &key, &api, &remote.anchor_repo, *full)?;
             let seq = anchor.map_or(0, |a| a.seq);
             if cli.human {
                 println!(
-                    "the log holds op {seq}, the anchor on {}",
-                    remote.anchor_repo
+                    "the log holds op {seq}, the anchor on {}; {} ops read, {} segments{}",
+                    remote.anchor_repo,
+                    read.ops_read,
+                    read.segments,
+                    if *full { ", all read" } else { "" }
                 );
             } else {
                 println!(
                     "{}",
-                    json!({"anchored": anchor.map(|a| a.to_string()), "ops": seq})
+                    json!({"anchored": anchor.map(|a| a.to_string()), "ops": seq,
+                           "full": full, "segments": read.segments, "read": read.ops_read})
                 );
             }
         }
+        Command::Ledger { command } => ledger_cmd::run(cli, command)?,
         Command::Query(q) => query(cli, q, None)?,
         Command::At { time, query: q } => match q {
             AtQuery::Query(q) => query(cli, q, Some(*time))?,

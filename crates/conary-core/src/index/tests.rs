@@ -20,6 +20,7 @@ use super::*;
 
 mod eviction;
 mod hardening;
+mod segments;
 
 fn key() -> SigningKey {
     SigningKey::from_bytes(&[7; 32])
@@ -629,6 +630,24 @@ fn differential_all_op_types_cold_and_incremental() {
         &["FieldmouseWorks/Conary", "other/repo"],
         &[&"d".repeat(40), &"f".repeat(40), &"9".repeat(40)],
     );
+
+    // Sealed into a segment: the ledger read back from its signed
+    // checkpoint is the one its ops replay to, and answers every query as
+    // the index does, caught up across the rotation or built cold from it.
+    store.rotate().unwrap().unwrap();
+    let restored = crate::reader::read(&ledger_dir, &key().verifying_key()).unwrap();
+    assert_eq!(restored.state_json(), store.ledger().state_json());
+    index.refresh().unwrap();
+    let cold =
+        LedgerIndex::open(&ledger_dir, &dir.path().join("cold"), key().verifying_key()).unwrap();
+    for index in [&index, &cold] {
+        assert_equivalent(
+            &restored,
+            index,
+            &["FieldmouseWorks/Conary", "other/repo"],
+            &[&"d".repeat(40), &"f".repeat(40), &"9".repeat(40)],
+        );
+    }
 }
 
 #[test]

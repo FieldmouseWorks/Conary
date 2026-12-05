@@ -1,7 +1,9 @@
-//! The op log (burrow's `docs/CANON.md`): one append-only file,
-//! one operation per line, each hash-chained to the one before it and signed
-//! by the ledger's key. It's the ledger's source of truth; everything else is
-//! rebuilt by replaying it.
+//! The op log (burrow's `docs/CANON.md`): append-only, one operation per
+//! line, each hash-chained to the one before it and signed by the ledger's
+//! key. It's the ledger's source of truth; everything else is rebuilt by
+//! replaying it. Its older ops are sealed in compressed segments, each with
+//! a signed checkpoint of the ledger at its last op ([`rotate`]); the rest
+//! are in the active log, `ops.jsonl`.
 //!
 //! A line is `{"id":…,"sig":…,"op":{…}}`. The id is the hash of the `op`
 //! bytes exactly as written, so verifying a line never depends on how a
@@ -9,26 +11,41 @@
 //! same bytes: `verified` says how a later read knows.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::id::OpId;
-use crate::op::{Body, Op, Unsigned};
+use crate::op::{Op, Unsigned};
 
+pub(crate) mod active;
+mod checkpoint;
 mod follow;
 mod lock;
+mod manifest;
 mod open;
+mod rotate;
+mod segment;
 pub(crate) mod stream;
 mod verified;
+mod verify;
+mod write;
+pub use active::Origin;
+pub use checkpoint::Header;
 pub use follow::{Follow, Next, Step};
 pub use lock::{LOCK_WAIT, Lock};
+pub use manifest::{Manifest, Sealed, Segment};
 pub use open::{Opening, Prepared};
+pub use rotate::Rotation;
+#[cfg(test)]
+pub(crate) use rotate::Step as RotationStep;
 pub(crate) use verified::Mark;
+pub use verify::{Verified, verify};
+pub use write::{OpLog, Writer};
 
 const LOG_FILE: &str = "ops.jsonl";
 const LOCK_FILE: &str = "lock";
@@ -63,6 +80,12 @@ pub enum LogError {
     /// Another writer held the lock for all of [`LOCK_WAIT`] (or the wait
     /// asked): this writer gave up rather than queue behind it for ever.
     Busy(std::time::Duration),
+    /// A sealed file, `what` (the manifest, a segment or a checkpoint),
+    /// doesn't verify: the log is refused whole, as for a bad line.
+    Sealed {
+        what: String,
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for LogError {
@@ -88,6 +111,7 @@ impl std::fmt::Display for LogError {
                 "{}: no signing key; `cn init` makes a new ledger's, and a ledger that has one needs it back",
                 path.display()
             ),
+            Self::Sealed { what, reason } => write!(f, "op log {what}: {reason}"),
         }
     }
 }
@@ -222,13 +246,14 @@ fn key_replacement(path: &Path, suffix: u64) -> PathBuf {
 fn is_replacement_target(file: &str) -> bool {
     file == ANCHOR_FILE
         || file == verified::MARK_FILE
+        || file == manifest::MANIFEST_FILE
         || file.strip_prefix(KEY_FILE) == Some(PUBLIC_SUFFIX)
         || file.strip_prefix('.') == Some(KEY_FILE)
 }
 
 /// Whether `name` is one [`replace`] or [`create_key`] writes in the ledger
 /// directory: one of the ledger's own staged basenames (`anchor`, `verified`,
-/// `key.pub`, `.key`), a dot, sixteen lowercase hex digits, and `.new`.
+/// `manifest.json`, `key.pub`, `.key`), a dot, sixteen lowercase hex digits, and `.new`.
 fn is_replacement(name: &str) -> bool {
     name.strip_suffix(".new")
         .and_then(|rest| rest.rsplit_once('.'))
@@ -440,92 +465,64 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Every op in the log at `dir`, each signature verified against the
 /// ledger's public key, and the log against the newest anchor its caller
-/// holds, when there is one. It trusts nothing beside the log: it's the read
-/// for setting a ledger up and for auditing one. A reader takes no lock: a
-/// write still in progress is only a torn last line, which it leaves out.
+/// holds, when there is one: every sealed segment read whole, each held to
+/// the hash its checkpoint signed, then the active log. It trusts nothing
+/// beside the log: it's the read for setting a ledger up and for auditing
+/// one. A reader takes no lock: a write still in progress is only a torn
+/// last line, which it leaves out, and a rotation under it is read again.
 pub fn read(dir: &Path, key: &VerifyingKey, anchor: Option<Anchor>) -> Result<Vec<Op>, LogError> {
-    read_past(dir, key, anchor, None)
+    read_past(dir, key, anchor, false)
 }
 
 /// The same ops, for everyday use: a signature a writer already verified,
-/// in bytes unchanged since, isn't verified again.
+/// in bytes unchanged since, isn't verified again, nor is one in a segment
+/// whose bytes hash as its checkpoint signed.
 pub fn read_marked(
     dir: &Path,
     key: &VerifyingKey,
     anchor: Option<Anchor>,
 ) -> Result<Vec<Op>, LogError> {
-    let mark = Mark::load(dir);
-    read_past(dir, key, anchor, mark.as_ref())
+    read_past(dir, key, anchor, true)
 }
 
 fn read_past(
     dir: &Path,
     key: &VerifyingKey,
     anchor: Option<Anchor>,
-    mark: Option<&Mark>,
+    trusting: bool,
 ) -> Result<Vec<Op>, LogError> {
-    let ops = match File::open(dir.join(LOG_FILE)) {
-        Ok(mut file) => {
-            stream::stream_whole(
-                &mut file,
-                key,
-                mark,
-                true,
-                || Ok(Vec::new()),
-                |ops, _, op| {
-                    ops.push(op);
-                    Ok::<(), LogError>(())
-                },
-            )?
-            .2
+    let ops = active::settled(dir, || {
+        // The mark before the log: one written after could cover bytes past
+        // what's read.
+        let mark = if trusting { Mark::load(dir) } else { None };
+        let mut active = active::Active::open(dir, key)?;
+        let mut ops = Vec::new();
+        if let Some(manifest) = &active.manifest {
+            let signatures = if trusting {
+                segment::Signatures::Sealed
+            } else {
+                segment::Signatures::Each
+            };
+            segment::stream(dir, key, manifest, 0, None, signatures, |_, op| {
+                ops.push(op);
+                Ok::<(), LogError>(())
+            })?;
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(e.into()),
-    };
+        let (_, _, tail) = active.stream(
+            key,
+            mark.as_ref(),
+            true,
+            || Ok(Vec::new()),
+            |tail, _, op| {
+                tail.push(op);
+                Ok::<(), LogError>(())
+            },
+        )?;
+        ops.extend(tail);
+        Ok::<_, LogError>(ops)
+    })?;
     anchor.map_or(Ok(()), |a| a.check(&ops))?;
     Ok(ops)
-}
-
-/// Streams every verified op in the log at `dir`, honoring the verified mark
-/// and checking the anchor kept beside the log without buffering the file or
-/// all ops in memory.
-pub(crate) fn stream_anchored<S, E: From<LogError>>(
-    dir: &Path,
-    key: &VerifyingKey,
-    mut make_state: impl FnMut() -> Result<S, E>,
-    mut on_op: impl FnMut(&mut S, usize, Op) -> Result<(), E>,
-) -> Result<S, E> {
-    let anchor = load_anchor(dir)?;
-    let mark = Mark::load(dir);
-    let mut file = match File::open(dir.join(LOG_FILE)) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if let Some(a) = anchor {
-                a.found(None)?;
-            }
-            return make_state();
-        }
-        Err(e) => return Err(LogError::from(e).into()),
-    };
-    let (_, _, (state, saw_anchor)) = stream::stream_whole(
-        &mut file,
-        key,
-        mark.as_ref(),
-        true,
-        || Ok((make_state()?, None::<OpId>)),
-        |(state, saw_anchor), seq, op| {
-            if let Some(a) = anchor
-                && seq == a.seq
-            {
-                *saw_anchor = Some(op.id);
-            }
-            on_op(state, seq, op)
-        },
-    )?;
-    if let Some(a) = anchor {
-        a.found(saw_anchor)?;
-    }
-    Ok(state)
 }
 
 const NO_OPS: &str = "none";
@@ -610,6 +607,11 @@ pub fn log_path(dir: &Path) -> PathBuf {
     dir.join(LOG_FILE)
 }
 
+/// The manifest of what's sealed of the log in the ledger at `dir`.
+pub fn manifest_path(dir: &Path) -> PathBuf {
+    dir.join(manifest::MANIFEST_FILE)
+}
+
 /// The anchor copy's file in the ledger at `dir`.
 pub fn anchor_path(dir: &Path) -> PathBuf {
     dir.join(ANCHOR_FILE)
@@ -624,262 +626,6 @@ pub fn has_anchor(dir: &Path) -> bool {
 pub fn read_anchored(dir: &Path, key: &VerifyingKey) -> Result<Vec<Op>, LogError> {
     let anchor = load_anchor(dir)?;
     read_marked(dir, key, anchor)
-}
-
-/// The log, open for appending. It holds its directory's [`Lock`] only
-/// while it writes ([`OpLog::writer`]), so other writers append between its
-/// writes, and each time it takes the lock back it reads what they appended.
-pub struct OpLog {
-    file: File,
-    dir: PathBuf,
-    key: SigningKey,
-    /// Every op's id, in order: what an anchor is checked against without
-    /// reading the log again.
-    ids: Vec<OpId>,
-    /// The bytes of the file read and verified: where another writer's ops
-    /// start.
-    len: u64,
-    /// BLAKE3 over those `len` bytes, kept in step from the bytes read,
-    /// verified and written, never from the file read again: what a reader
-    /// following the log goes on from ([`Follow`]).
-    hasher: blake3::Hasher,
-    /// The lock, while its caller holds it across writes ([`OpLog::hold`]).
-    held: Option<Lock>,
-    poisoned: bool,
-    #[cfg(test)]
-    fail_next_write: bool,
-}
-
-/// Makes the file end on a whole line after verifying `total_len` bytes from
-/// `from` on, and returns where it ends.
-fn mend(file: &mut File, from: u64, total_len: u64, tail: Tail) -> io::Result<u64> {
-    let end = from + total_len;
-    match tail {
-        Tail::Whole => Ok(end),
-        Tail::Unterminated => {
-            file.write_all(b"\n")?;
-            file.sync_data()?;
-            Ok(end + 1)
-        }
-        Tail::Torn { at } => {
-            // Never a recorded op: its append didn't finish, so nobody
-            // was told it happened. Cutting it keeps the next line whole.
-            let at = from + at;
-            file.set_len(at)?;
-            file.sync_all()?;
-            Ok(at)
-        }
-    }
-}
-
-impl OpLog {
-    /// Opens (or starts) the log in `lock`'s directory, verifies every op in
-    /// it against `key` and, when there is one, the newest anchor its caller
-    /// holds, and returns them with the log ready to append after them.
-    /// Nothing in the file changes until it has verified. What verified is
-    /// marked, so the next open checks only the signatures after it. The lock
-    /// is let go once it's open: each write takes it again.
-    pub fn open(
-        lock: Lock,
-        key: SigningKey,
-        anchor: Option<Anchor>,
-    ) -> Result<(Self, Vec<Op>), LogError> {
-        let opening = Self::open_prepared(None, lock, key)?;
-        if let Some(a) = anchor {
-            opening.check(a)?;
-        }
-        opening.finish()
-    }
-
-    pub fn verifying_key(&self) -> VerifyingKey {
-        self.key.verifying_key()
-    }
-
-    /// The ledger's directory.
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    /// The last op written, to anchor the log at.
-    pub fn head(&self) -> Option<Anchor> {
-        self.ids.last().map(|&op| Anchor {
-            seq: self.ids.len(),
-            op,
-        })
-    }
-
-    /// Takes the lock again, waiting for any other writer, and returns the
-    /// ops other writers appended since this log last held it, verified as
-    /// the ones after its head: only the bytes past what it read before are
-    /// read, so a write never costs a read of the whole log. A log cut
-    /// shorter than that, or whose next line isn't the op after the head, is
-    /// refused. An append of this log's own that failed is reconciled here,
-    /// the way opening the log reconciles one.
-    pub fn writer(&mut self) -> Result<(Writer<'_>, Vec<Op>), LogError> {
-        let lock = match self.held {
-            Some(_) => None,
-            None => Some(Lock::again(&self.dir)?),
-        };
-        let ops = self.catch_up()?;
-        Ok((Writer { log: self, lock }, ops))
-    }
-
-    /// Takes the lock as [`OpLog::writer`] does and keeps it, every write
-    /// made under it, until [`OpLog::release`] or the log is dropped. Held
-    /// already, it reads nothing new. When what was appended can't be read,
-    /// a lock this call took is let go.
-    pub fn hold(&mut self) -> Result<Vec<Op>, LogError> {
-        let took = self.held.is_none();
-        if took {
-            self.held = Some(Lock::again(&self.dir)?);
-        }
-        let ops = self.catch_up();
-        if ops.is_err() && took {
-            self.held = None;
-        }
-        ops
-    }
-
-    /// Lets the lock [`OpLog::hold`] took go.
-    pub fn release(&mut self) {
-        self.held = None;
-    }
-
-    /// Whether it holds the lock ([`OpLog::hold`]).
-    pub fn holds(&self) -> bool {
-        self.held.is_some()
-    }
-
-    fn catch_up(&mut self) -> Result<Vec<Op>, LogError> {
-        let size = self.file.metadata()?.len();
-        if size < self.len
-            && let Some(head) = self.head()
-        {
-            return Err(LogError::Unanchored(head));
-        }
-        if size == self.len {
-            self.poisoned = false;
-            return Ok(Vec::new());
-        }
-        // Another writer's ops, before any is acknowledged: it may have
-        // failed to sync them.
-        self.file.sync_all()?;
-        self.file.seek(SeekFrom::Start(self.len))?;
-        let head = self.head();
-        let mut hasher = self.hasher.clone();
-        let mut ops = Vec::new();
-        let streamed = stream::stream_from(
-            &mut self.file,
-            &self.key.verifying_key(),
-            self.ids.len(),
-            head.map(|h| h.op),
-            &mut hasher,
-            true,
-            |_, op| {
-                ops.push(op);
-                Ok::<(), LogError>(())
-            },
-        )?;
-        self.len = mend(&mut self.file, self.len, streamed.total_len, streamed.tail)?;
-        // As the file holds them now, mended.
-        if streamed.tail == Tail::Unterminated {
-            hasher.update(&streamed.unterminated);
-            hasher.update(b"\n");
-        }
-        self.hasher = hasher;
-        self.ids.extend(ops.iter().map(|o| o.id));
-        self.poisoned = false;
-        Ok(ops)
-    }
-}
-
-/// The log under its lock: what [`OpLog::writer`] returns. The lock goes
-/// when it's dropped, unless the log holds it ([`OpLog::hold`]).
-pub struct Writer<'a> {
-    log: &'a mut OpLog,
-    /// The lock this writer took; none while the log holds its own.
-    lock: Option<Lock>,
-}
-
-impl Writer<'_> {
-    pub fn lock(&self) -> &Lock {
-        self.lock
-            .as_ref()
-            .or(self.log.held.as_ref())
-            .expect("a writer has the lock or its log holds it")
-    }
-
-    /// The last op written, to anchor the log at.
-    pub fn head(&self) -> Option<Anchor> {
-        self.log.head()
-    }
-
-    /// Whether its log holds the lock across writes ([`OpLog::hold`]),
-    /// rather than this writer for its own.
-    pub fn held(&self) -> bool {
-        self.lock.is_none()
-    }
-
-    /// Whether the log holds `anchor`, as it stands under this lock.
-    pub fn check(&self, anchor: Anchor) -> Result<(), LogError> {
-        anchor.found(
-            anchor
-                .seq
-                .checked_sub(1)
-                .and_then(|i| self.log.ids.get(i))
-                .copied(),
-        )
-    }
-
-    /// Appends one op after the last, signed, and returns it once it's on
-    /// disk.
-    pub fn append(&mut self, body: Body, at: i64) -> Result<Op, LogError> {
-        let log = &mut *self.log;
-        if log.poisoned {
-            return Err(LogError::Poisoned);
-        }
-        let op = Unsigned {
-            parent: log.ids.last().copied(),
-            at,
-            body,
-        };
-        let json = serde_json::to_string(&op).map_err(|e| LogError::Io(io::Error::other(e)))?;
-        let id = OpId::of(json.as_bytes());
-        let sig = log.key.sign(id.as_bytes());
-        let line = format!(
-            "{{\"id\":\"{id}\",\"sig\":\"{}\",\"op\":{json}}}\n",
-            hex(&sig.to_bytes())
-        );
-        if let Err(e) = log.write_line(line.as_bytes()) {
-            // The line may be on disk whole, in part or not at all, and only
-            // reading it again, under the lock, can tell which.
-            log.poisoned = true;
-            return Err(e.into());
-        }
-        log.ids.push(id);
-        log.len += line.len() as u64;
-        log.hasher.update(line.as_bytes());
-        Ok(Op { id, op })
-    }
-}
-
-impl OpLog {
-    /// Fails its next append partway, as a full disk would.
-    #[cfg(test)]
-    pub(crate) fn fail_next_write(&mut self) {
-        self.fail_next_write = true;
-    }
-
-    fn write_line(&mut self, line: &[u8]) -> io::Result<()> {
-        #[cfg(test)]
-        if std::mem::take(&mut self.fail_next_write) {
-            // Half the line reaches the file, then the write fails.
-            self.file.write_all(&line[..line.len() / 2])?;
-            return Err(io::Error::other("injected"));
-        }
-        self.file.write_all(line)?;
-        self.file.sync_data()
-    }
 }
 
 #[cfg(test)]
