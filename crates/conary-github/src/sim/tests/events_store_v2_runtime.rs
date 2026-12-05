@@ -211,6 +211,69 @@ fn open_pr_only_loading_and_noop_github_write_suppression() {
     assert_eq!(c.hub.count(Call::FlowStage), stages_after_1 + 1);
 }
 
+/// Every `review-settled` status write records and updates `last_status_stage`
+/// across stage transitions (including `pending` -> `pending` and `pending` ->
+/// `success`), so `cn flow status` always reports the stage of the last status.
+#[test]
+fn status_writes_record_and_update_last_status_stage_across_transitions() {
+    let mut c = Case::new();
+    c.config.settings.train = true;
+    let repo: conary_core::op::Repo = REPO.parse().unwrap();
+    let now = jobs::now();
+
+    let inspect = |at: u64| {
+        store::status::inspect(&store::status::Query {
+            data: c.dir.path(),
+            repo: &repo,
+            pr: Some(3),
+            config: Some(&c.config),
+            index_dir: None,
+            socket: None,
+            now: at,
+        })
+        .unwrap()
+    };
+
+    // Pass 1: PR #3 waits on review -> writes pending `review-settled` with stage "review".
+    let r1 = c.pass(now, false);
+    assert_eq!(r1[0].error, None);
+    let s1 = inspect(now);
+    let st1 = s1.details[0]
+        .last_status
+        .as_ref()
+        .expect("last_status recorded on pass 1");
+    assert_eq!(st1.settled, Some(false));
+    assert_eq!(st1.stage.as_deref(), Some("review"));
+
+    // Pass 2: clean review, required check in progress -> stage transitions to "proof".
+    c.clean_review();
+    c.hub.put_checks(
+        &head(3),
+        serde_json::json!([{"id": 1, "name": "check", "status": "in_progress", "conclusion": null}]),
+    );
+    let r2 = c.pass(now + 10, false);
+    assert_eq!(r2[0].error, None);
+    let s2 = inspect(now + 10);
+    let st2 = s2.details[0]
+        .last_status
+        .as_ref()
+        .expect("last_status recorded on pass 2");
+    assert_eq!(st2.settled, Some(false));
+    assert_eq!(st2.stage.as_deref(), Some("proof"));
+
+    // Pass 3: CI passes -> joins train and writes `review-settled` = success with stage "train".
+    c.good_ci(&head(3));
+    let r3 = c.pass(now + 20, false);
+    assert_eq!(r3[0].error, None);
+    let s3 = inspect(now + 20);
+    let st3 = s3.details[0]
+        .last_status
+        .as_ref()
+        .expect("last_status recorded on pass 3");
+    assert_eq!(st3.settled, Some(true));
+    assert_eq!(st3.stage.as_deref(), Some("train"));
+}
+
 /// Worker execution against `flow.db` v2:
 /// - holds an ephemeral kernel-`flock`ed `.running` file while alive,
 /// - leaves ZERO `.job`/`.answer`/`.cancel`/`.wait`/`.log`/`.running`/`.waiting`

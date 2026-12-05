@@ -297,13 +297,13 @@ pub fn inspect(q: &Query<'_>) -> Result<UnifiedStatus> {
                     .and_then(|j| serde_json::from_str(j).ok())
             });
 
-        let (change_opt, socket_class) = if let Some(idx) = &ro_index {
+        let (change_opt, socket_info) = if let Some(idx) = &ro_index {
             (idx.by_pr(q.repo, pr).ok().flatten(), None)
         } else if let Some(sock) = q.socket {
             match query_socket_pr(sock, q.repo, pr) {
                 Some(info) => {
                     ledger_source = LedgerSource::Socket;
-                    (None, Some(info))
+                    (None, info)
                 }
                 None => (None, None),
             }
@@ -317,11 +317,13 @@ pub fn inspect(q: &Query<'_>) -> Result<UnifiedStatus> {
             .unwrap_or_default();
         if let Some(c) = &change_opt {
             raises.extend(c.raised().iter().cloned());
+        } else if let Some(info) = &socket_info {
+            raises.extend(info.raises.iter().cloned());
         }
         let class = change_opt
             .as_ref()
             .and_then(|c| c.current.and_then(|rev| c.class_of(rev)).map(|cl| cl.class))
-            .or(socket_class);
+            .or_else(|| socket_info.as_ref().and_then(|info| info.class));
 
         let head = parsed_record
             .as_ref()
@@ -332,7 +334,8 @@ pub fn inspect(q: &Query<'_>) -> Result<UnifiedStatus> {
                     .as_ref()
                     .and_then(|c| c.current.and_then(|rev| c.revision(rev)))
                     .map(|r| r.head.to_string())
-            });
+            })
+            .or_else(|| socket_info.as_ref().and_then(|info| info.head.clone()));
 
         let pr_train = match (&ro_index, &ledger_train, &change_opt) {
             (Some(idx), Some(t), Some(c)) => build_pr_train(idx, t, c, head.as_deref()),
@@ -546,9 +549,39 @@ fn build_retry(
     })
 }
 
+#[derive(serde::Deserialize)]
+struct SocketRevision {
+    id: conary_core::RevisionId,
+    head: conary_core::CommitId,
+}
+
+#[derive(serde::Deserialize)]
+struct SocketChange {
+    #[serde(default)]
+    revisions: Vec<SocketRevision>,
+    current: Option<conary_core::RevisionId>,
+    #[serde(default)]
+    classes: Vec<conary_core::ledger::Classed>,
+}
+
+#[derive(serde::Deserialize)]
+struct SocketRpcResponse {
+    result: Option<serde_json::Value>,
+    error: Option<serde_json::Value>,
+}
+
+struct SocketChangeInfo {
+    class: Option<Class>,
+    raises: Vec<String>,
+    head: Option<String>,
+}
+
 /// Best-effort single JSON-RPC `change.get` call to `conaryd`'s Unix socket
-/// when `ledger-index.db` isn't directly readable. Degrades cleanly to `None`.
-fn query_socket_pr(socket: &Path, repo: &Repo, pr: u64) -> Option<Class> {
+/// when `ledger-index.db` isn't directly readable. Returns:
+/// - `None` if the socket is unreachable or returned a malformed/error reply,
+/// - `Some(None)` if `conaryd` answered `result: null` (PR not yet in ledger),
+/// - `Some(Some(info))` parsed from the real serialized `conary_core::ledger::Change`.
+fn query_socket_pr(socket: &Path, repo: &Repo, pr: u64) -> Option<Option<SocketChangeInfo>> {
     let mut stream = UnixStream::connect(socket).ok()?;
     let timeout = Duration::from_millis(250);
     let _ = stream.set_read_timeout(Some(timeout));
@@ -563,7 +596,33 @@ fn query_socket_pr(socket: &Path, repo: &Repo, pr: u64) -> Option<Class> {
     let mut line = String::new();
     let mut reader = BufReader::new(stream);
     reader.read_line(&mut line).ok()?;
-    let resp: serde_json::Value = serde_json::from_str(&line).ok()?;
-    let class_str = resp["result"]["class"].as_str()?;
-    serde_json::from_value(serde_json::Value::String(class_str.to_owned())).ok()
+    let resp: SocketRpcResponse = serde_json::from_str(&line).ok()?;
+    if resp.error.is_some() {
+        return None;
+    }
+    let result = resp.result?;
+    if result.is_null() {
+        return Some(None);
+    }
+    let change: SocketChange = serde_json::from_value(result).ok()?;
+    let class = change
+        .current
+        .and_then(|rev| change.classes.iter().rev().find(|c| c.revision == rev))
+        .map(|cl| cl.class);
+    let raises = conary_core::policy::raises(
+        change
+            .classes
+            .iter()
+            .flat_map(|k| &k.raised)
+            .map(String::as_str),
+    );
+    let head = change
+        .current
+        .and_then(|rev| change.revisions.iter().find(|r| r.id == rev))
+        .map(|r| r.head.to_string());
+    Some(Some(SocketChangeInfo {
+        class,
+        raises,
+        head,
+    }))
 }

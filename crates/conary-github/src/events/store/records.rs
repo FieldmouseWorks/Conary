@@ -344,7 +344,7 @@ pub(crate) fn record_status(
         "UPDATE pr_records
          SET last_status_head = ?3,
              last_status_settled = ?4,
-             last_status_stage = COALESCE(?5, last_status_stage),
+             last_status_stage = ?5,
              last_status_desc = ?6,
              updated_at = ?7
          WHERE repo = ?1 AND pr = ?2",
