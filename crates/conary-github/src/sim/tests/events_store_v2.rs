@@ -659,3 +659,245 @@ fn corrupt_legacy_flow_file_rolls_back_all_renames_and_fails_loudly() {
         );
     }
 }
+
+/// `export-legacy --force` when a repo drops to zero open PRs and zero active
+/// jobs replaces the legacy `open` file with an empty open set, removes stale
+/// `<pr>.json` and job sidecars (plus stale `.importing` files), leaves pause
+/// files, `*.migrated*`, `events.lock`, `.running`, and `mailbox.nudge`
+/// untouched, and never resurrects closed PRs on re-import.
+#[test]
+fn export_legacy_force_replaces_empty_open_set_and_removes_stale_files_preserving_guarded_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let repo: conary_core::op::Repo = "owner/repo".parse().unwrap();
+    let now = 60_000;
+
+    {
+        let _queue = Queue::open(data).unwrap();
+    }
+    let ds = Data::open(data, &repo).unwrap();
+    let j1 = ds.job_path(3, 1);
+    let rec3 = sample_record(3, 1, j1.clone(), now);
+    save_work(
+        &ds,
+        "owner/repo",
+        3,
+        &rec3,
+        &rec3.jobs[0],
+        &sample_invocation(now + 600),
+    );
+    drop(ds);
+    jobs::test_db::write_cancel_raw(&j1, "paused");
+    jobs::test_db::write_wait(
+        &j1,
+        &Wait {
+            waited: 10,
+            waiting_since: Some(now + 5),
+        },
+    );
+
+    // First export writes open=[3], 3.json, 3-1.job, 3-1.cancel, 3-1.wait.
+    let mut db = FlowDb::open(data).unwrap();
+    let first = db.export_legacy(false, &why("first export")).unwrap();
+    assert_eq!(first.pr_records, 1);
+    assert_eq!(first.jobs, 1);
+    drop(db);
+
+    let repo_dir = data.join("flow/owner/repo");
+    assert!(repo_dir.join("3.json").exists());
+    assert!(repo_dir.join("open").exists());
+    assert!(repo_dir.join("3-1.job").exists());
+    assert!(repo_dir.join("3-1.cancel").exists());
+    assert!(repo_dir.join("3-1.wait").exists());
+
+    // Place guarded files that MUST NOT be disturbed, plus stale .log / .importing.
+    let repo_pause = repo_dir.join("pause");
+    let machine_pause = data.join("flow/machine.pause");
+    let migrated_backup = repo_dir.join("3.json.migrated");
+    let running_lock = repo_dir.join("3-1.running");
+    let nudge = data.join("flow").join(store::NUDGE);
+    let events_lock = data.join(store::LOCK);
+    std::fs::write(
+        &repo_pause,
+        b"{\"scope\":\"repository\",\"reason\":\"keep\",\"at\":1}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &machine_pause,
+        b"{\"scope\":\"machine\",\"reason\":\"keep\",\"at\":2}\n",
+    )
+    .unwrap();
+    std::fs::write(&migrated_backup, b"backup-bytes").unwrap();
+    std::fs::write(&running_lock, b"").unwrap();
+    std::fs::write(&nudge, b"").unwrap();
+    std::fs::write(repo_dir.join("3-1.log"), b"stale log\n").unwrap();
+    std::fs::write(data.join("events.json.importing"), b"{}").unwrap();
+    assert!(events_lock.exists());
+
+    // Finish job 3-1 and close PR #3 directly in flow.db (simulating state after
+    // the first export).
+    jobs::test_db::write_answer(&j1, &sample_completion(now + 30, 10));
+    {
+        let conn = Connection::open(store::path(data)).unwrap();
+        conn.execute(
+            "UPDATE pr_records SET open = 0, closed_at = ?1 WHERE repo = 'owner/repo' AND pr = 3",
+            rusqlite::params![(now + 40) as i64],
+        )
+        .unwrap();
+    }
+
+    // Re-export with --force: now 0 open PRs and 0 exportable jobs.
+    let mut db = FlowDb::open(data).unwrap();
+    let second = db.export_legacy(true, &why("force after close")).unwrap();
+    assert_eq!(second.pr_records, 0);
+    assert_eq!(second.jobs, 0);
+    drop(db);
+
+    // `open` is cleanly replaced with an empty PR list, and stale PR/job files are gone.
+    let open_after: flow::switches::Open =
+        serde_json::from_slice(&std::fs::read(repo_dir.join("open")).unwrap()).unwrap();
+    assert!(
+        open_after.prs.is_empty(),
+        "stale open set must be replaced with empty: {open_after:?}"
+    );
+    for stale in [
+        repo_dir.join("3.json"),
+        repo_dir.join("3-1.job"),
+        repo_dir.join("3-1.answer"),
+        repo_dir.join("3-1.cancel"),
+        repo_dir.join("3-1.wait"),
+        repo_dir.join("3-1.log"),
+        data.join("events.json.importing"),
+    ] {
+        assert!(
+            !stale.exists(),
+            "stale file must be removed: {}",
+            stale.display()
+        );
+    }
+
+    // Guarded files MUST stay untouched.
+    assert!(repo_pause.exists(), "repo pause file must remain");
+    assert!(machine_pause.exists(), "machine pause file must remain");
+    assert_eq!(std::fs::read(&migrated_backup).unwrap(), b"backup-bytes");
+    assert!(running_lock.exists(), ".running file must remain");
+    assert!(nudge.exists(), "mailbox.nudge must remain");
+    assert!(events_lock.exists(), "events.lock must remain");
+
+    // Re-opening flow.db imports the replaced legacy files and resurrects 0 PRs.
+    let _queue = Queue::open(data).unwrap();
+    let db = FlowDb::open(data).unwrap();
+    let detail = db.show_record("owner/repo", 3).unwrap();
+    assert!(
+        !detail.summary.open,
+        "PR #3 must stay closed after re-import"
+    );
+    assert!(
+        db.list_records(Some("owner/repo"), false)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// `export-legacy --force` when a repo drops from 2 open PRs to 1 open PR
+/// removes the closed PR's stale `.json` and job sidecars and updates `open`
+/// to hold only the remaining open PR.
+#[test]
+fn export_legacy_force_shrinks_open_set_from_two_prs_to_one_and_removes_closed_pr_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let repo: conary_core::op::Repo = "owner/repo".parse().unwrap();
+    let now = 70_000;
+
+    {
+        let _queue = Queue::open(data).unwrap();
+    }
+    let ds = Data::open(data, &repo).unwrap();
+    let j3 = ds.job_path(3, 1);
+    let j5 = ds.job_path(5, 1);
+    let rec3 = sample_record(3, 1, j3.clone(), now);
+    let rec5 = sample_record(5, 1, j5.clone(), now + 1);
+    save_work(
+        &ds,
+        "owner/repo",
+        3,
+        &rec3,
+        &rec3.jobs[0],
+        &sample_invocation(now + 600),
+    );
+    save_work(
+        &ds,
+        "owner/repo",
+        5,
+        &rec5,
+        &rec5.jobs[0],
+        &sample_invocation(now + 600),
+    );
+    drop(ds);
+    jobs::test_db::write_wait(
+        &j5,
+        &Wait {
+            waited: 20,
+            waiting_since: Some(now + 5),
+        },
+    );
+
+    // Export both PRs (#3 and #5).
+    let mut db = FlowDb::open(data).unwrap();
+    let first = db.export_legacy(false, &why("two open")).unwrap();
+    assert_eq!(first.pr_records, 2);
+    assert_eq!(first.jobs, 2);
+    drop(db);
+
+    let repo_dir = data.join("flow/owner/repo");
+    assert!(repo_dir.join("3.json").exists());
+    assert!(repo_dir.join("5.json").exists());
+    assert!(repo_dir.join("5-1.job").exists());
+    assert!(repo_dir.join("5-1.wait").exists());
+
+    // Finish job 5-1 and close PR #5; keep PR #3 open.
+    jobs::test_db::write_answer(&j5, &sample_completion(now + 25, 20));
+    {
+        let conn = Connection::open(store::path(data)).unwrap();
+        conn.execute(
+            "UPDATE pr_records SET open = 0, closed_at = ?1 WHERE repo = 'owner/repo' AND pr = 5",
+            rusqlite::params![(now + 30) as i64],
+        )
+        .unwrap();
+    }
+
+    // Re-export with --force: only PR #3 and job 3-1 remain.
+    let mut db = FlowDb::open(data).unwrap();
+    let second = db.export_legacy(true, &why("one open")).unwrap();
+    assert_eq!(second.pr_records, 1);
+    assert_eq!(second.jobs, 1);
+    drop(db);
+
+    let open_after: flow::switches::Open =
+        serde_json::from_slice(&std::fs::read(repo_dir.join("open")).unwrap()).unwrap();
+    assert_eq!(
+        open_after.prs.into_iter().collect::<Vec<_>>(),
+        vec![3],
+        "open set must contain only PR #3"
+    );
+    assert!(repo_dir.join("3.json").exists());
+    assert!(repo_dir.join("3-1.job").exists());
+    for stale in ["5.json", "5-1.job", "5-1.answer", "5-1.wait"] {
+        assert!(
+            !repo_dir.join(stale).exists(),
+            "stale closed-PR file {stale} must be removed"
+        );
+    }
+
+    // Re-import keeps PR #3 open and PR #5 closed.
+    let _queue = Queue::open(data).unwrap();
+    let db = FlowDb::open(data).unwrap();
+    let open_prs: Vec<u64> = db
+        .list_records(Some("owner/repo"), false)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.pr)
+        .collect();
+    assert_eq!(open_prs, vec![3]);
+    assert!(!db.show_record("owner/repo", 5).unwrap().summary.open);
+}

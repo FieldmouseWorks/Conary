@@ -483,6 +483,28 @@ pub(super) fn import_in(
         imported_jobs += 1;
     }
 
+    // Reconcile any previously-open PRs that a fresh legacy `open` file now
+    // omits (e.g. closed during rollback before returning to v2), as long as
+    // they have no active jobs or pending cleanup/landing work.
+    for (repo, open) in &open_files {
+        for pr in records::open_prs(tx, repo, None)? {
+            if open.prs.contains(&pr) {
+                continue;
+            }
+            let has_active_job = jobs::has_active_for_pr(tx, repo, pr)?;
+            let has_work = records::load(tx, repo, pr)?.is_some_and(|r| {
+                !r.live.is_empty()
+                    || !r.cleanup.is_empty()
+                    || r.landing.is_some()
+                    || !r.pending.is_empty()
+                    || !r.dispatches.is_empty()
+            });
+            if !has_active_job && !has_work {
+                records::mark_closed(tx, repo, pr, open.at, now)?;
+            }
+        }
+    }
+
     for (key, digest) in digest_updates {
         tx.execute(
             "INSERT INTO schema_meta (key, value) VALUES (?1, ?2)
@@ -520,49 +542,101 @@ fn write_raw(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Exports active/open PR records (`<owner>/<repo>/<pr>.json`, `open`) and
 /// active job sidecars (`.job`, `.answer`, `.cancel`, `.wait`) from `flow.db`
 /// so a rollback to `N-1` works losslessly.
-pub(crate) fn export_in(data: &Path, tx: &Connection, now: u64) -> Result<(usize, usize)> {
+///
+/// Under `force`, any pre-existing legacy flow files (`open`, `<pr>.json`,
+/// `.job`, `.answer`, `.cancel`, `.wait`, `.log`, and `.importing` variants)
+/// not in the newly exported set are removed, and any repo that previously had
+/// legacy files but now has zero open PRs gets an empty `open` set so neither
+/// `N-1` nor a later import can resurrect closed PRs or stale jobs. Guarded
+/// files (`pause`, `machine.pause`, `*.migrated*`, `events.lock`, `*.running`,
+/// `mailbox.nudge`) are never touched.
+pub(crate) fn export_in(
+    data: &Path,
+    tx: &Connection,
+    now: u64,
+    force: bool,
+) -> Result<(usize, usize)> {
+    let pre_existing = if force { discover(data)? } else { Vec::new() };
+    // Refuse symlinks or foreign-owned legacy files before modifying disk.
+    for item in &pre_existing {
+        check(&item.dir.join(&item.base_name))?;
+        check(&item.dir.join(format!("{}.importing", item.base_name)))?;
+    }
+
+    let mut written: BTreeSet<PathBuf> = BTreeSet::new();
     let open_records = records::load_all_open(tx)?;
     let mut by_repo: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     for (repo, pr, record_json) in &open_records {
-        let dir = data.join("flow").join(repo);
-        write_raw(&dir.join(format!("{pr}.json")), record_json.as_bytes())?;
+        let path = data.join("flow").join(repo).join(format!("{pr}.json"));
+        write_raw(&path, record_json.as_bytes())?;
+        written.insert(path);
         by_repo.entry(repo.clone()).or_default().insert(*pr);
+    }
+    for item in &pre_existing {
+        by_repo.entry(item.repo.clone()).or_default();
     }
     for (repo, prs) in &by_repo {
         let dir = data.join("flow").join(repo);
+        DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
         let at = records::repo_last_pass_at(tx, repo)?.unwrap_or(now);
         let open = switches::Open {
             at,
             prs: prs.clone(),
         };
-        persist::save(&dir.join("open"), &open)
-            .map_err(|e| FlowDbError::Io(io::Error::other(e)))?;
+        let path = dir.join("open");
+        persist::save(&path, &open).map_err(|e| FlowDbError::Io(io::Error::other(e)))?;
+        written.insert(path);
     }
 
     let export_jobs = jobs::load_exportable(tx)?;
     for job in &export_jobs {
         let dir = data.join("flow").join(&job.summary.repo);
         let stem = format!("{}-{}", job.summary.pr, job.summary.seq);
-        write_raw(
-            &dir.join(format!("{stem}.job")),
-            job.request_json.as_bytes(),
-        )?;
+        let job_path = dir.join(format!("{stem}.job"));
+        write_raw(&job_path, job.request_json.as_bytes())?;
+        written.insert(job_path);
         if let Some(answer_json) = &job.answer_json {
-            write_raw(&dir.join(format!("{stem}.answer")), answer_json.as_bytes())?;
+            let answer_path = dir.join(format!("{stem}.answer"));
+            write_raw(&answer_path, answer_json.as_bytes())?;
+            written.insert(answer_path);
         }
         if let Some(reason) = &job.summary.cancel_reason {
-            write_raw(
-                &dir.join(format!("{stem}.cancel")),
-                jobs::legacy_cancel_marker(reason),
-            )?;
+            let cancel_path = dir.join(format!("{stem}.cancel"));
+            write_raw(&cancel_path, jobs::legacy_cancel_marker(reason))?;
+            written.insert(cancel_path);
         }
         if job.summary.waited > 0 || job.summary.waiting_since.is_some() {
             let wait = Wait {
                 waited: job.summary.waited,
                 waiting_since: job.summary.waiting_since,
             };
-            persist::save(&dir.join(format!("{stem}.wait")), &wait)
-                .map_err(|e| FlowDbError::Io(io::Error::other(e)))?;
+            let wait_path = dir.join(format!("{stem}.wait"));
+            persist::save(&wait_path, &wait).map_err(|e| FlowDbError::Io(io::Error::other(e)))?;
+            written.insert(wait_path);
+        }
+    }
+
+    if force {
+        let mut dirs_to_sync: BTreeSet<PathBuf> = BTreeSet::new();
+        for item in &pre_existing {
+            for candidate in [
+                item.dir.join(&item.base_name),
+                item.dir.join(format!("{}.importing", item.base_name)),
+            ] {
+                if written.contains(&candidate) {
+                    continue;
+                }
+                match fs::remove_file(&candidate) {
+                    Ok(()) => {
+                        dirs_to_sync.insert(item.dir.clone());
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        for dir in &dirs_to_sync {
+            fs::File::open(dir)?.sync_all()?;
         }
     }
 

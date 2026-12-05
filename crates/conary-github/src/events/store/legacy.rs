@@ -375,13 +375,35 @@ pub(crate) fn export(
     let mailbox = LegacyMailbox::of(mailbox::load(&tx)?, mailbox::owned_all(&tx)?);
     let deliveries = all_deliveries(&tx)?;
     let (events_path, deliveries_path) = (data.join(EVENTS), data.join(DELIVERIES));
+    let stale_importing: Vec<PathBuf> = if force {
+        [EVENTS, DELIVERIES]
+            .into_iter()
+            .map(|name| data.join(format!("{name}.importing")))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for stale in &stale_importing {
+        check(stale)?;
+    }
     let repos = mailbox.pending.len() + mailbox.running.len() + mailbox.waits.len();
     // Under the worker's lock, as every writer of the data directory's
     // temporaries is.
     persist::save(&events_path, &mailbox).map_err(|e| FlowDbError::Io(io::Error::other(e)))?;
     persist::save(&deliveries_path, &deliveries)
         .map_err(|e| FlowDbError::Io(io::Error::other(e)))?;
-    let (pr_records, jobs) = legacy_flow::export_in(data, &tx, now)?;
+    let mut removed_importing = false;
+    for stale in &stale_importing {
+        match fs::remove_file(stale) {
+            Ok(()) => removed_importing = true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if removed_importing {
+        sync_dir(data)?;
+    }
+    let (pr_records, jobs) = legacy_flow::export_in(data, &tx, now, force)?;
     admin::audit(
         &tx,
         now,
