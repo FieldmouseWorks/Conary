@@ -10,7 +10,7 @@
 //! database (older or newer alike, for safe rollback) is removed and rebuilt
 //! cleanly from `ops.jsonl` via streaming `BufReader` verification.
 
-use std::fs::{self, DirBuilder, Permissions};
+use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ use std::sync::{Mutex, PoisonError};
 
 use ed25519_dalek::VerifyingKey;
 use rusqlite::{Connection, ErrorCode};
+use rustix::fs::{Access, Mode, OFlags};
 use serde_json::Value;
 
 use crate::id::{CandidateId, ChangeId, RevisionId};
@@ -40,6 +41,10 @@ pub use schema::SCHEMA_VERSION;
 
 /// The index database filename inside its dedicated index directory.
 pub const DB: &str = "ledger-index.db";
+
+/// Cross-process advisory lockfile serializing index creation, rebuilds,
+/// catch-up writes, and clears inside an index directory.
+const LOCK: &str = "ledger-index.lock";
 
 /// Cache directory tag (<https://bford.info/cachedir/>).
 pub const TAG: &str = "CACHEDIR.TAG";
@@ -123,8 +128,9 @@ impl From<rusqlite::Error> for IndexError {
 ///
 /// 1. Explicit `given` (`--index-dir` / `CONARY_INDEX_DIR`), if set.
 /// 2. Systemd `$CACHE_DIRECTORY/ledger-index`, if `CACHE_DIRECTORY` is set.
-/// 3. `ledger_dir/index` when `ledger_dir` exists, is owned by the current UID,
-///    and either `ledger_dir/index` already exists as a writable directory or
+/// 3. `ledger_dir/index` when `ledger_dir` exists, is owned by the current
+///    effective UID, and either `ledger_dir/index` already exists as a
+///    non-symlink writable directory owned by the current effective UID or
 ///    `ledger_dir` itself is writable so `ledger_dir/index` can be created
 ///    (avoids cross-UID WAL `-shm` sharing while staying self-contained in
 ///    writable same-UID setups and test directories).
@@ -138,10 +144,10 @@ pub fn resolve_dir(given: Option<&Path>, ledger_dir: &Path) -> PathBuf {
     if let Some(cache_dir) = env_first_path("CACHE_DIRECTORY") {
         return cache_dir.join("ledger-index");
     }
-    let uid = rustix::process::getuid().as_raw();
-    if fs::metadata(ledger_dir).is_ok_and(|m| m.uid() == uid) {
+    let euid = rustix::process::geteuid().as_raw();
+    if fs::metadata(ledger_dir).is_ok_and(|m| m.uid() == euid) {
         let local = ledger_dir.join("index");
-        if can_use_local_index(ledger_dir, &local) {
+        if can_use_local_index(ledger_dir, &local, euid) {
             return local;
         }
     }
@@ -154,18 +160,27 @@ pub fn resolve_dir(given: Option<&Path>, ledger_dir: &Path) -> PathBuf {
     ledger_dir.join("index")
 }
 
-fn can_use_local_index(ledger_dir: &Path, local: &Path) -> bool {
-    let check_dir = match fs::metadata(local) {
-        Ok(meta) if meta.is_dir() => local,
-        Ok(_) => return false,
+fn can_use_local_index(ledger_dir: &Path, local: &Path, euid: u32) -> bool {
+    let check_dir = match fs::symlink_metadata(local) {
+        Ok(meta) => {
+            if !is_owned_local_index_dir(
+                meta.file_type().is_symlink(),
+                meta.is_dir(),
+                meta.uid(),
+                euid,
+            ) {
+                return false;
+            }
+            local
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => ledger_dir,
         Err(_) => return false,
     };
-    rustix::fs::access(
-        check_dir,
-        rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
-    )
-    .is_ok()
+    rustix::fs::access(check_dir, Access::WRITE_OK | Access::EXEC_OK).is_ok()
+}
+
+fn is_owned_local_index_dir(is_symlink: bool, is_dir: bool, uid: u32, euid: u32) -> bool {
+    !is_symlink && is_dir && uid == euid
 }
 
 fn env_first_path(var: &str) -> Option<PathBuf> {
@@ -207,16 +222,14 @@ impl LedgerIndex {
         key: VerifyingKey,
     ) -> Result<Self, IndexError> {
         prepare_index_dir(index_dir, ledger_dir)?;
-        let db_path = index_dir.join(DB);
-        let db = connect_or_recreate(&db_path)?;
-        let index = Self {
+        let _flock = IndexLock::acquire(index_dir)?;
+        let db = open_and_sync_locked(ledger_dir, index_dir, &key)?;
+        Ok(Self {
             ledger_dir: ledger_dir.to_path_buf(),
             index_dir: index_dir.to_path_buf(),
             key,
             db: Mutex::new(db),
-        };
-        index.refresh()?;
-        Ok(index)
+        })
     }
 
     /// The ledger directory this index mirrors.
@@ -261,7 +274,9 @@ impl LedgerIndex {
         index_dir: &Path,
         key: VerifyingKey,
     ) -> Result<IndexStatus, IndexError> {
-        let fresh = build_fresh_db(ledger_dir, index_dir, &key)?;
+        prepare_index_dir(index_dir, ledger_dir)?;
+        let _flock = IndexLock::acquire(index_dir)?;
+        let fresh = build_fresh_db_locked(ledger_dir, index_dir, &key)?;
         drop(fresh);
         Ok(admin::status(index_dir, ledger_dir, &key))
     }
@@ -270,9 +285,12 @@ impl LedgerIndex {
     /// from `ops.jsonl`.
     pub fn rebuild(&self) -> Result<IndexStatus, IndexError> {
         let mut db = self.lock();
+        prepare_index_dir(&self.index_dir, &self.ledger_dir)?;
+        let _flock = IndexLock::acquire(&self.index_dir)?;
         // Close existing connection by replacing it with a freshly created DB.
-        let fresh = build_fresh_db(&self.ledger_dir, &self.index_dir, &self.key)?;
+        let fresh = build_fresh_db_locked(&self.ledger_dir, &self.index_dir, &self.key)?;
         *db = fresh;
+        drop(_flock);
         drop(db);
         Ok(admin::status(&self.index_dir, &self.ledger_dir, &self.key))
     }
@@ -382,11 +400,11 @@ impl LedgerIndex {
         let mut db = self.lock();
         match f(&db.conn) {
             Err(IndexError::Sqlite(e)) if is_db_damaged(&e) => {
-                self.recreate_and_rebuild(&mut db)?;
+                self.recover_and_sync(&mut db)?;
                 f(&db.conn)
             }
             Err(IndexError::CorruptIndex(_)) => {
-                self.recreate_and_rebuild(&mut db)?;
+                self.recover_and_sync(&mut db)?;
                 f(&db.conn)
             }
             other => other,
@@ -395,48 +413,34 @@ impl LedgerIndex {
 
     fn refresh_locked(&self, db: &mut Db) -> Result<(), IndexError> {
         let db_path = self.path();
-        if db.file != file_identity(&db_path) {
-            *db = connect_or_recreate(&db_path)?;
-        }
-
         let key_hex = schema::verifying_key_hex(&self.key);
-        let healthy_meta = match check_healthy_meta(&db.conn, &key_hex) {
-            Ok(meta) => meta,
-            Err(e) if is_db_damaged(&e) => {
-                return self.recreate_and_rebuild(db);
-            }
-            Err(e) => return Err(e.into()),
-        };
-
-        let Some(meta) = healthy_meta else {
-            return self.recreate_and_rebuild(db);
-        };
-
-        // Take stamp before reading ops.jsonl or anchor (matches Reader::refresh).
-        let now_stamp = schema::stamp(&self.ledger_dir);
-        if now_stamp == meta.stamp {
+        // Lock-free fast path when our open handle is already on the current
+        // inode, has healthy metadata, and matches ops.jsonl's stamp.
+        if db.file == file_identity(&db_path)
+            && let Ok(Some(meta)) = check_healthy_meta(&db.conn, &key_hex)
+            && schema::stamp(&self.ledger_dir) == meta.stamp
+        {
             return Ok(());
         }
 
-        match apply::try_incremental(&mut db.conn, &self.ledger_dir, &self.key, now_stamp, &meta) {
-            Ok(apply::Incremental::Applied) => Ok(()),
-            Ok(apply::Incremental::NeedsRebuild) => {
-                match apply::rebuild_full(&mut db.conn, &self.ledger_dir, &self.key, now_stamp) {
-                    Ok(()) => Ok(()),
-                    Err(IndexError::Sqlite(e)) if is_db_damaged(&e) => {
-                        self.recreate_and_rebuild(db)
-                    }
-                    Err(e) => Err(e),
-                }
-            }
-            Err(IndexError::Sqlite(e)) if is_db_damaged(&e) => self.recreate_and_rebuild(db),
-            Err(IndexError::CorruptIndex(_)) => self.recreate_and_rebuild(db),
-            Err(e) => Err(e),
+        prepare_index_dir(&self.index_dir, &self.ledger_dir)?;
+        let _flock = IndexLock::acquire(&self.index_dir)?;
+        if db.file != file_identity(&db_path) {
+            *db = open_and_sync_locked(&self.ledger_dir, &self.index_dir, &self.key)?;
+            return Ok(());
         }
+        sync_existing_locked(&self.ledger_dir, &self.index_dir, &self.key, db)
     }
 
-    fn recreate_and_rebuild(&self, db: &mut Db) -> Result<(), IndexError> {
-        *db = build_fresh_db(&self.ledger_dir, &self.index_dir, &self.key)?;
+    fn recover_and_sync(&self, db: &mut Db) -> Result<(), IndexError> {
+        prepare_index_dir(&self.index_dir, &self.ledger_dir)?;
+        let _flock = IndexLock::acquire(&self.index_dir)?;
+        let db_path = self.path();
+        if db.file != file_identity(&db_path) {
+            *db = open_and_sync_locked(&self.ledger_dir, &self.index_dir, &self.key)?;
+            return Ok(());
+        }
+        *db = build_fresh_db_locked(&self.ledger_dir, &self.index_dir, &self.key)?;
         Ok(())
     }
 }
@@ -497,21 +501,120 @@ fn check_healthy_meta(conn: &Connection, key_hex: &str) -> rusqlite::Result<Opti
     Ok(Some(meta))
 }
 
+/// Cross-process advisory exclusive lock on `<index_dir>/ledger-index.lock`.
+///
+/// Serializes first-time DB creation, recreation, rebuilds, incremental
+/// catch-up mutations, and `clear()`. Each acquisition opens a fresh file
+/// description so Linux `flock(2)` serializes both sibling threads in the same
+/// process and independent processes.
+pub(crate) struct IndexLock {
+    file: File,
+}
+
+impl IndexLock {
+    pub(crate) fn acquire(index_dir: &Path) -> io::Result<Self> {
+        let lock_path = index_dir.join(LOCK);
+        let fd = rustix::fs::open(
+            &lock_path,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(io::Error::from)?;
+        let file = File::from(fd);
+        file.lock()?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn check_index_dir_metadata(
+    index_dir: &Path,
+    is_symlink: bool,
+    is_dir: bool,
+    uid: u32,
+    mode: u32,
+    euid: u32,
+    is_ledger_root: bool,
+) -> io::Result<bool> {
+    if is_symlink {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "index directory {} must not be a symlink",
+                index_dir.display()
+            ),
+        ));
+    }
+    if !is_dir {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("index path {} is not a directory", index_dir.display()),
+        ));
+    }
+    if uid != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "index directory {} is owned by uid {uid}, not current uid {euid}",
+                index_dir.display()
+            ),
+        ));
+    }
+    Ok(!is_ledger_root && (mode & 0o777 != 0o700))
+}
+
 fn prepare_index_dir(index_dir: &Path, ledger_dir: &Path) -> io::Result<()> {
+    // Reject an existing symlink or non-directory before DirBuilder::create
+    // follows symlinks to an existing target directory.
+    match fs::symlink_metadata(index_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "index directory {} must not be a symlink",
+                        index_dir.display()
+                    ),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("index path {} is not a directory", index_dir.display()),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(index_dir)?;
-    let meta = fs::metadata(index_dir)?;
-    let uid = rustix::process::getuid().as_raw();
-    if meta.uid() == uid
-        && meta.permissions().mode() & 0o777 != 0o700
-        && !same_dir(index_dir, ledger_dir)
-    {
+
+    let meta = fs::symlink_metadata(index_dir)?;
+    let euid = rustix::process::geteuid().as_raw();
+    let is_ledger_root = same_dir(index_dir, ledger_dir);
+    let needs_chmod = check_index_dir_metadata(
+        index_dir,
+        meta.file_type().is_symlink(),
+        meta.is_dir(),
+        meta.uid(),
+        meta.permissions().mode(),
+        euid,
+        is_ledger_root,
+    )?;
+    if needs_chmod {
         fs::set_permissions(index_dir, Permissions::from_mode(0o700))?;
     }
     // Never write CACHEDIR.TAG into the ledger root itself.
-    if !same_dir(index_dir, ledger_dir)
+    if !is_ledger_root
         && !log::log_path(index_dir).exists()
         && !log::anchor_path(index_dir).exists()
         && !log::key_path(index_dir).exists()
@@ -576,33 +679,91 @@ fn is_db_damaged(e: &rusqlite::Error) -> bool {
     )
 }
 
-fn build_fresh_db(
+/// Opens `ledger-index.db` under `IndexLock` and brings it up to date with
+/// `ops.jsonl`, reusing an already-fresh DB built by a concurrent opener.
+fn open_and_sync_locked(
     ledger_dir: &Path,
     index_dir: &Path,
     key: &VerifyingKey,
 ) -> Result<Db, IndexError> {
-    prepare_index_dir(index_dir, ledger_dir)?;
+    let db_path = index_dir.join(DB);
+    if !db_path.is_file() {
+        return build_fresh_db_locked(ledger_dir, index_dir, key);
+    }
+    match open_existing(&db_path) {
+        Ok(mut db) => {
+            sync_existing_locked(ledger_dir, index_dir, key, &mut db)?;
+            Ok(db)
+        }
+        Err(e) if is_db_damaged(&e) => build_fresh_db_locked(ledger_dir, index_dir, key),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Syncs an open DB handle under `IndexLock`, checking freshness first so
+/// concurrent waiters reuse work already completed by an earlier holder.
+fn sync_existing_locked(
+    ledger_dir: &Path,
+    index_dir: &Path,
+    key: &VerifyingKey,
+    db: &mut Db,
+) -> Result<(), IndexError> {
+    let key_hex = schema::verifying_key_hex(key);
+    let healthy_meta = match check_healthy_meta(&db.conn, &key_hex) {
+        Ok(meta) => meta,
+        Err(e) if is_db_damaged(&e) => {
+            *db = build_fresh_db_locked(ledger_dir, index_dir, key)?;
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    let Some(meta) = healthy_meta else {
+        *db = build_fresh_db_locked(ledger_dir, index_dir, key)?;
+        return Ok(());
+    };
+
+    // Take stamp before reading ops.jsonl or anchor (matches Reader::refresh).
+    let now_stamp = schema::stamp(ledger_dir);
+    if now_stamp == meta.stamp {
+        return Ok(());
+    }
+
+    match apply::try_incremental(&mut db.conn, ledger_dir, key, now_stamp, &meta) {
+        Ok(apply::Incremental::Applied) => Ok(()),
+        Ok(apply::Incremental::NeedsRebuild) => {
+            match apply::rebuild_full(&mut db.conn, ledger_dir, key, now_stamp) {
+                Ok(()) => Ok(()),
+                Err(IndexError::Sqlite(e)) if is_db_damaged(&e) => {
+                    *db = build_fresh_db_locked(ledger_dir, index_dir, key)?;
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        }
+        Err(IndexError::Sqlite(e)) if is_db_damaged(&e) => {
+            *db = build_fresh_db_locked(ledger_dir, index_dir, key)?;
+            Ok(())
+        }
+        Err(IndexError::CorruptIndex(_)) => {
+            *db = build_fresh_db_locked(ledger_dir, index_dir, key)?;
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn build_fresh_db_locked(
+    ledger_dir: &Path,
+    index_dir: &Path,
+    key: &VerifyingKey,
+) -> Result<Db, IndexError> {
     let db_path = index_dir.join(DB);
     let now_stamp = schema::stamp(ledger_dir);
     remove_db_files(&db_path)?;
     let mut fresh = create_fresh_db(&db_path)?;
     apply::rebuild_full(&mut fresh.conn, ledger_dir, key, now_stamp)?;
     Ok(fresh)
-}
-
-fn connect_or_recreate(path: &Path) -> Result<Db, IndexError> {
-    if !path.is_file() {
-        remove_db_files(path)?;
-        return create_fresh_db(path);
-    }
-    match open_existing(path) {
-        Ok(db) => Ok(db),
-        Err(e) if is_db_damaged(&e) => {
-            remove_db_files(path)?;
-            create_fresh_db(path)
-        }
-        Err(e) => Err(e.into()),
-    }
 }
 
 fn open_existing(path: &Path) -> rusqlite::Result<Db> {

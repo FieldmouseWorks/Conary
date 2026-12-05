@@ -16,7 +16,7 @@ use super::apply::check_anchor_in_db;
 use super::schema::{
     BUSY_TIMEOUT, SCHEMA_VERSION, has_current_schema, read_meta, stamp, verifying_key_hex,
 };
-use super::{DB, IndexError, remove_db_files};
+use super::{DB, IndexError, IndexLock, remove_db_files};
 
 /// Freshness state of `ledger-index.db` relative to `ops.jsonl` and `anchor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -425,8 +425,19 @@ fn verify_head(
 }
 
 /// Removes `ledger-index.db` and its WAL/SHM/journal sidecars from `index_dir`.
+///
+/// Serializes against concurrent `open()` / `refresh()` / `rebuild()` via
+/// `ledger-index.lock`, leaving the lockfile itself in place so sibling callers
+/// always synchronize on the same inode.
 pub fn clear(index_dir: &Path) -> Result<IndexCleared, IndexError> {
     let path = index_dir.join(DB);
+    if !index_dir.exists() {
+        return Ok(IndexCleared {
+            path,
+            removed: false,
+        });
+    }
+    let _flock = IndexLock::acquire(index_dir)?;
     let removed = remove_db_files(&path)?;
     Ok(IndexCleared { path, removed })
 }
