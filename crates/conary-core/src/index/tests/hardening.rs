@@ -375,3 +375,56 @@ fn preplanted_symlink_hardlink_loose_db_and_sidecars_are_rejected_and_rebuilt() 
     assert_eq!(fs::read(&shm_target).unwrap(), b"shm-sentinel");
     assert_eq!(fs::read(&tag_target).unwrap(), b"tag-sentinel");
 }
+
+#[test]
+fn preplanted_fifo_lockfile_is_rejected_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger_dir = dir.path().join("ledger");
+    let index_dir = dir.path().join("fifo-index");
+    let _store = setup_store(&ledger_dir);
+    let public = key().verifying_key();
+
+    fs::create_dir_all(&index_dir).unwrap();
+    let lock_path = index_dir.join(LOCK);
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &lock_path,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        0,
+    )
+    .unwrap();
+
+    // 1. Readerless FIFO: O_WRONLY | O_NONBLOCK fails immediately with ENXIO (no hang).
+    let open_err = LedgerIndex::open(&ledger_dir, &index_dir, public)
+        .err()
+        .expect("LedgerIndex::open must fail on preplanted FIFO lockfile");
+    assert!(matches!(open_err, IndexError::Io(_)), "got {open_err:?}");
+
+    let clear_err = clear(&index_dir).expect_err("clear must fail on preplanted FIFO lockfile");
+    assert!(matches!(clear_err, IndexError::Io(_)), "got {clear_err:?}");
+
+    // 2. FIFO with an open reader: open succeeds nonblocking, then fstat rejects
+    //    the non-regular file immediately with PermissionDenied.
+    let reader_fd = rustix::fs::open(
+        &lock_path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
+    let _reader = fs::File::from(reader_fd);
+
+    let open_err = LedgerIndex::open(&ledger_dir, &index_dir, public)
+        .err()
+        .expect("LedgerIndex::open must reject FIFO lockfile even with an active reader");
+    assert!(
+        matches!(open_err, IndexError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+        "expected PermissionDenied, got {open_err:?}"
+    );
+    let clear_err =
+        clear(&index_dir).expect_err("clear must reject FIFO lockfile even with an active reader");
+    assert!(
+        matches!(clear_err, IndexError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+        "expected PermissionDenied, got {clear_err:?}"
+    );
+}

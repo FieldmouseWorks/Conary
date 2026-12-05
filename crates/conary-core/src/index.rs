@@ -528,7 +528,7 @@ impl IndexLock {
         let lock_path = index_dir.join(LOCK);
         let fd = rustix::fs::open(
             &lock_path,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::RUSR | Mode::WUSR,
         )
         .map_err(io::Error::from)?;
