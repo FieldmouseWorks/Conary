@@ -511,7 +511,8 @@ fn real_process_worker_leaves_zero_sidecar_files_and_caps_log_tail_at_64kib() {
              exit 0\n\
              ;;\n\
          esac\n\
-         python3 -c 'import sys; sys.stderr.write(\"Z\" * 90000 + \"END-TAIL\\n\")'\n\
+         head -c 90000 /dev/zero | tr '\\0' 'Z' >&2\n\
+         printf 'END-TAIL\\n' >&2\n\
          touch '{}'\n\
          while [ ! -f '{}' ]; do sleep 0.02; done\n\
          printf '%s\\n' '{fix_resp}'\n",
