@@ -133,8 +133,8 @@ fn a_repository_whose_api_hangs_delays_only_its_own_pass() {
     assert_eq!(recovery.attempts, 1);
     assert!(started.elapsed() >= CALL_FOR, "{:?}", started.elapsed());
     assert_eq!(github.hanging(), 0);
-    assert_eq!(queue.recovery(HANGING), Some(recovery));
-    assert_eq!(queue.recovery(ANSWERING), None);
+    assert_eq!(queue.recovery(HANGING).unwrap(), Some(recovery));
+    assert_eq!(queue.recovery(ANSWERING).unwrap(), None);
 }
 
 #[test]
@@ -225,13 +225,19 @@ fn every_pass_running_as_conaryd_stopped_runs_again() {
     queue.take(1).unwrap().unwrap();
     queue.take(1).unwrap().unwrap();
     drop(queue);
-    let mailbox = || -> Value {
-        serde_json::from_slice(&std::fs::read(dir.path().join("events.json")).unwrap()).unwrap()
-    };
-    assert_eq!(mailbox()["running"], json!(["a/x", "o/r"]));
-    // An earlier conaryd reads no repository running, and kicks each it
-    // lists as it starts: the mailbox has no `active` for it to misread.
-    assert_eq!(mailbox().get("active"), None);
+    let mut db = crate::events::store::FlowDb::open(dir.path()).unwrap();
+    let running: Vec<String> = db.mailbox(None).unwrap().running.into_iter().collect();
+    assert_eq!(running, ["a/x", "o/r"]);
+    // An earlier conaryd, handed the mailbox, reads no repository running,
+    // and kicks each it lists as it starts: the mailbox has no `active`
+    // for it to misread.
+    let why = crate::events::store::Why::new("test", "hand it back").unwrap();
+    db.export_legacy(false, &why).unwrap();
+    drop(db);
+    let mailbox: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("events.json")).unwrap()).unwrap();
+    assert_eq!(mailbox["running"], json!(["a/x", "o/r"]));
+    assert_eq!(mailbox.get("active"), None);
     let queue = Queue::open(dir.path()).unwrap();
     let mut ran = vec![];
     while let Some(work) = queue.take(1).unwrap() {

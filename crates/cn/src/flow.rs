@@ -6,6 +6,8 @@ use conary_github::flow::{self, Config, Pass, Pause, Scope, jobs, pause, schema}
 use conary_github::{Api, Tokens, anchor};
 use std::path::PathBuf;
 
+mod db;
+
 #[derive(clap::Subcommand)]
 pub enum FlowCommand {
     /// Read, decide and act once on the repository's open pull requests.
@@ -32,6 +34,15 @@ pub enum FlowCommand {
     /// data directory and the configuration alone: no GitHub, conaryd, token
     /// or lock.
     Status(StatusArgs),
+    /// The flow's operational database, `flow.db` in conaryd's data
+    /// directory: its webhook deliveries and mailbox, to look into and
+    /// repair by hand while conaryd runs, each change audited with its
+    /// reason.
+    Db(db::DbArgs),
+    /// Write `events.json` and `deliveries.json` from `flow.db`, every
+    /// field, for a conaryd from before it to run on: stop conaryd first.
+    /// A conaryd with `flow.db` imports them again as it starts.
+    ExportLegacy(db::ExportArgs),
 }
 /// A repository, or with `--all` (or a quoted `'*'`) the whole machine.
 #[derive(clap::Args)]
@@ -148,6 +159,8 @@ pub(crate) fn resolve_data(
 pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
     let args = match command {
         FlowCommand::Settings(args) => return settings(args),
+        FlowCommand::Db(args) => return db::run(cli, args),
+        FlowCommand::ExportLegacy(args) => return db::export(cli, args),
         FlowCommand::Pause(args) => {
             let data = resolve_data(
                 args.target.data.as_deref(),

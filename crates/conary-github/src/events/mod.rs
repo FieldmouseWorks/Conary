@@ -1,17 +1,20 @@
-//! Authenticated event ingress and durable, coalesced flow work.
+//! Authenticated event ingress and durable, coalesced flow work, kept in
+//! the data directory's `flow.db` ([`store`]).
 mod queue;
 mod runtime;
-use crate::flow::persist::{self, Result};
+pub mod store;
+use crate::flow::persist::Result;
 pub use queue::{Panicked, Queue, Ran, Recovery, Work};
 use ring::hmac;
 pub use runtime::{FlowConfig, Live, Runtime};
 pub(crate) use runtime::{repo_names, repos};
+use rusqlite::Connection;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::path::Path;
+use store::{Open, deliveries, mailbox};
 
 pub const MAX_BODY: usize = 1 << 20;
-const DELIVERY_LIFETIME: u64 = 86400;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Kick {
@@ -144,24 +147,30 @@ pub type Listed = Box<dyn Fn() -> Result<Vec<String>> + Send>;
 pub struct Receiver {
     secret: Vec<u8>,
     repos: Listed,
-    deliveries: BTreeMap<String, u64>,
-    path: PathBuf,
+    db: Connection,
+    /// Deliveries to record before expired ones are next pruned, by the
+    /// clock deliveries are taken at: none as it opens, so its first
+    /// delivery prunes.
+    until_prune: u32,
 }
 impl Receiver {
+    /// The listener for the flow whose data directory is `data`: its
+    /// `flow.db` made there when it's missing, with what came before it
+    /// imported.
     pub fn open(secret: Vec<u8>, repos: Listed, data: &Path) -> Result<Self> {
         if secret.is_empty() {
             return Err("webhook secret is empty".into());
         }
-        std::fs::create_dir_all(data)?;
-        let path = data.join("deliveries.json");
         Ok(Self {
             secret,
             repos,
-            deliveries: persist::load(&path)?,
-            path,
+            db: store::connect(data, Open::Create)?,
+            until_prune: 0,
         })
     }
     /// Only fixed status codes escape ingress; payloads and credentials never do.
+    /// A delivery is recorded in the transaction that queues its kicks, so
+    /// it's recorded if and only if they are.
     pub fn receive(
         &mut self,
         signature: Option<&str>,
@@ -180,32 +189,52 @@ impl Receiver {
         if delivery.is_empty() || delivery.len() > 256 {
             return 400;
         }
-        self.deliveries
-            .retain(|_, at| now < at.saturating_add(DELIVERY_LIFETIME));
-        if self.deliveries.contains_key(delivery) {
-            return 202;
+        match deliveries::seen(&self.db, delivery, now) {
+            Ok(true) => return 202,
+            Ok(false) => {}
+            Err(_) => return 503,
         }
-        let Ok(value) = serde_json::from_slice(body) else {
+        let Ok(value) = serde_json::from_slice::<Value>(body) else {
             return 400;
         };
         let Ok(repos) = (self.repos)() else {
             return 503;
         };
         let repos = repos.into_iter().map(|r| r.to_lowercase()).collect();
-        for kick in kicks(event, &value, &repos) {
-            let queued = if event == "status" && value["id"].as_u64().is_some() {
-                queue.status(&kick.repo, value["id"].as_u64().expect("checked above"))
-            } else {
-                queue.kick(kick)
-            };
-            if queued.is_err() {
-                return 503;
+        let kicks = kicks(event, &value, &repos);
+        let status = value["id"].as_u64().filter(|_| event == "status");
+        let recorded = deliveries::deliver(&mut self.db, delivery, now, |conn| {
+            for kick in &kicks {
+                match status {
+                    Some(id) => mailbox::status(conn, &kick.repo, id)?,
+                    None => mailbox::kick(conn, &kick.repo)?,
+                }
             }
+            Ok(())
+        });
+        match recorded {
+            Ok(true) => {
+                queue.changed();
+                if self.until_prune == 0 {
+                    self.until_prune = deliveries::PRUNE_EVERY;
+                    // Only upkeep: the next batch tries again.
+                    _ = deliveries::prune(&self.db, now);
+                }
+                self.until_prune -= 1;
+                202
+            }
+            Ok(false) => 202,
+            Err(_) => 503,
         }
-        self.deliveries.insert(delivery.to_owned(), now);
-        if persist::save(&self.path, &self.deliveries).is_err() {
-            return 503;
-        }
-        202
+    }
+}
+
+impl Drop for Receiver {
+    /// Dropped, it moves the write-ahead log into the database and
+    /// truncates it. Only upkeep: it fails nothing. conaryd ends on a
+    /// signal, which drops nothing: what it committed stays in the log,
+    /// read at the next open.
+    fn drop(&mut self) {
+        _ = store::checkpoint(&self.db);
     }
 }

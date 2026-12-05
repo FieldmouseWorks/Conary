@@ -60,7 +60,13 @@ pub struct Audit {
 }
 
 /// The longest reason kept.
-const REASON: usize = 1000;
+pub(crate) const REASON: usize = 1000;
+
+/// Whether `reason`, trimmed, is one line of at most [`REASON`] bytes:
+/// what an audit row keeps, here and in `flow.db`.
+pub(crate) fn one_line(reason: &str) -> bool {
+    reason.len() <= REASON && !reason.chars().any(char::is_control)
+}
 
 impl Audit {
     /// `actor`'s change, for `reason`: refused when either is blank, or
@@ -78,7 +84,7 @@ impl Audit {
                 "a change to the cache needs a reason: --reason".into(),
             ));
         }
-        if reason.len() > REASON || reason.chars().any(char::is_control) {
+        if !one_line(reason) {
             return Err(CacheError::Refused(format!(
                 "a reason is one line of at most {REASON} bytes"
             )));

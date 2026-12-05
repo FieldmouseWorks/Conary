@@ -233,7 +233,7 @@ impl Live {
                     "conaryd: a flow pass of {repo} failed ({} in a row); it runs again at {}, its kicks and bookings kept",
                     recovery.attempts, recovery.at
                 );
-                if let Some(until) = queue.limited(flow::jobs::now()) {
+                if let Ok(Some(until)) = queue.limited(flow::jobs::now()) {
                     eprintln!(
                         "conaryd: GitHub's rate limit holds every repository's passes until {until}"
                     );

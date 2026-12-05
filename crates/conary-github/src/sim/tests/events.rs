@@ -5,7 +5,7 @@ use crate::flow::{Level, Next, Report, Stage, Step};
 use ring::hmac;
 use serde_json::json;
 
-fn signature(secret: &[u8], body: &[u8]) -> String {
+pub(super) fn signature(secret: &[u8], body: &[u8]) -> String {
     let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, secret), body);
     format!(
         "sha256={}",

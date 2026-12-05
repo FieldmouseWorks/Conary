@@ -16,6 +16,7 @@ pub mod notes;
 pub mod op;
 pub mod plugin;
 pub mod policy;
+pub mod private;
 pub mod reader;
 pub mod rpc;
 pub mod store;

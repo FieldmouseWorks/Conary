@@ -61,7 +61,7 @@ fn a_pass_failing_before_reports_books_recovery_instead_of_stopping() {
             }
         }
     );
-    assert_eq!(queue.recovery("o/r").map(|r| r.at), Some(70));
+    assert_eq!(queue.recovery("o/r").unwrap().map(|r| r.at), Some(70));
     assert_eq!(queue.run_one(|| 69, unavailable).unwrap(), Ran::Idle);
     assert_eq!(queue.take(70).unwrap().unwrap().repo, "o/r");
 }
@@ -101,7 +101,11 @@ fn a_slow_failed_pass_backs_off_in_full_from_when_it_failed_across_restart() {
     );
     drop(queue);
     let queue = Queue::open(dir.path()).unwrap();
-    assert_eq!(queue.recovery("o/r"), Some(first), "kept across restart");
+    assert_eq!(
+        queue.recovery("o/r").unwrap(),
+        Some(first),
+        "kept across restart"
+    );
     assert_eq!(queue.run_one(|| clock.get(), slow(0)).unwrap(), Ran::Idle);
     clock.set(first.at);
     let ran = queue.run_one(|| clock.get(), slow(200)).unwrap();
@@ -118,7 +122,11 @@ fn a_slow_failed_pass_backs_off_in_full_from_when_it_failed_across_restart() {
     );
     drop(queue);
     let queue = Queue::open(dir.path()).unwrap();
-    assert_eq!(queue.recovery("o/r"), Some(second), "kept across restart");
+    assert_eq!(
+        queue.recovery("o/r").unwrap(),
+        Some(second),
+        "kept across restart"
+    );
     clock.set(second.at - 1);
     assert_eq!(queue.run_one(|| clock.get(), slow(0)).unwrap(), Ran::Idle);
     clock.set(second.at);
@@ -149,7 +157,7 @@ fn retries_back_off_to_a_bound_and_a_finished_pass_resets_them() {
     }
     let work = queue.take(now).unwrap().unwrap();
     queue.finish(&work, &[], now).unwrap();
-    assert_eq!(queue.recovery("o/r"), None);
+    assert_eq!(queue.recovery("o/r").unwrap(), None);
     assert!(queue.take(now + 100_000).unwrap().is_none(), "no scan");
     kick(&queue, "o/r");
     let work = queue.take(now).unwrap().unwrap();
@@ -221,7 +229,7 @@ fn recovery_kicks_and_bookings_survive_restart() {
     drop(queue);
     let queue = Queue::open(dir.path()).unwrap();
     assert_eq!(
-        queue.recovery("o/r"),
+        queue.recovery("o/r").unwrap(),
         Some(Recovery {
             at: 70,
             attempts: 1
@@ -318,7 +326,10 @@ fn the_worker_books_a_failed_pass_and_goes_on_serving() {
     let mut first = [next(), next()];
     first.sort();
     assert_eq!(first, ["failed a/x", "passed o/r"]);
-    assert!(queue.recovery("a/x").is_some(), "a/x's recovery is booked");
+    assert!(
+        queue.recovery("a/x").unwrap().is_some(),
+        "a/x's recovery is booked"
+    );
     kick(&queue, "a/x");
     kick(&queue, "o/r");
     assert_eq!(next(), "passed o/r", "the worker is still serving");

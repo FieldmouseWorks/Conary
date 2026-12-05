@@ -141,7 +141,7 @@ impl From<Which> for Table {
 
 /// Who's changing the cache: the login the environment names, and the uid
 /// this runs as, which it can't choose.
-fn actor() -> String {
+pub(crate) fn actor() -> String {
     let login = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "?".into());

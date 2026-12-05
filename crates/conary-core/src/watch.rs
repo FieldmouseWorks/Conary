@@ -35,9 +35,9 @@ mod imp {
         parent_wd: i32,
         dir_wd: Option<i32>,
         child_path: PathBuf,
-        target_path: PathBuf,
+        target_paths: Vec<PathBuf>,
         child_name: Vec<u8>,
-        target_name: Vec<u8>,
+        target_names: Vec<Vec<u8>>,
     }
 
     impl Target {
@@ -58,7 +58,7 @@ mod imp {
                             && let Ok(Some(new_wd)) = arm_child(&inot, &self.child_path)
                         {
                             self.dir_wd = Some(new_wd);
-                            return self.target_path.exists();
+                            return self.target_paths.iter().any(|p| p.exists());
                         }
                     } else if flags.intersects(ReadFlags::DELETE | ReadFlags::MOVED_FROM) {
                         if let Some(old_wd) = self.dir_wd.take() {
@@ -79,7 +79,7 @@ mod imp {
                     self.dir_wd = arm_child(&inot, &self.child_path).ok().flatten();
                     return true;
                 }
-                if name == Some(self.target_name.as_slice()) {
+                if name.is_some_and(|n| self.target_names.iter().any(|t| t == n)) {
                     return true;
                 }
             }
@@ -165,7 +165,7 @@ mod imp {
     pub(super) fn spawn(
         parent: &Path,
         child_dir: &str,
-        file_name: &str,
+        file_names: &[&str],
         on_change: impl Fn() + Send + 'static,
     ) -> io::Result<Watcher> {
         let inot =
@@ -176,16 +176,16 @@ mod imp {
 
         let parent_wd = arm_parent(&inot, parent)?;
         let child_path = parent.join(child_dir);
-        let target_path = child_path.join(file_name);
+        let target_paths = file_names.iter().map(|n| child_path.join(n)).collect();
         let dir_wd = arm_child(&inot, &child_path)?;
 
         let target = Target {
             parent_wd,
             dir_wd,
             child_path,
-            target_path,
+            target_paths,
             child_name: child_dir.as_bytes().to_vec(),
-            target_name: file_name.as_bytes().to_vec(),
+            target_names: file_names.iter().map(|n| n.as_bytes().to_vec()).collect(),
         };
 
         let thread = std::thread::Builder::new()
@@ -209,7 +209,7 @@ mod imp {
     pub(super) fn spawn(
         _parent: &Path,
         _child_dir: &str,
-        _file_name: &str,
+        _file_names: &[&str],
         _on_change: impl Fn() + Send + 'static,
     ) -> io::Result<Watcher> {
         Ok(Watcher)
@@ -231,7 +231,17 @@ impl FileWatch {
         file_name: &str,
         on_change: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
-        let _inner = imp::spawn(parent, child_dir, file_name, on_change)?;
+        Self::watch_nested_any(parent, child_dir, &[file_name], on_change)
+    }
+
+    /// [`Self::watch_nested`], for any of `file_names` in `child_dir`.
+    pub fn watch_nested_any(
+        parent: &Path,
+        child_dir: &str,
+        file_names: &[&str],
+        on_change: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
+        let _inner = imp::spawn(parent, child_dir, file_names, on_change)?;
         Ok(Self { _inner })
     }
 }
@@ -285,6 +295,33 @@ mod tests {
         fs::write(flow.join("ignored.json"), b"{}").unwrap();
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
 
+        drop(watch);
+    }
+
+    #[test]
+    fn watches_each_of_several_names_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path();
+        let flow = parent.join("flow");
+        fs::create_dir(&flow).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let watch = FileWatch::watch_nested_any(
+            parent,
+            "flow",
+            &["machine.pause", "mailbox.nudge"],
+            move || {
+                let _ = tx.send(());
+            },
+        )
+        .unwrap();
+        fs::write(flow.join("other"), b"x").unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        for name in ["mailbox.nudge", "machine.pause"] {
+            fs::write(flow.join(name), b"x").unwrap();
+            rx.recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|_| panic!("{name} did not notify"));
+            while rx.try_recv().is_ok() {}
+        }
         drop(watch);
     }
 }

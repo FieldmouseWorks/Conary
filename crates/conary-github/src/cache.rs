@@ -54,6 +54,7 @@ pub use admin::{
     Audit, AuditEntry, CacheError, Cleared, EtagEntry, EtagStats, MergeBaseEntry, Pruned, Stats,
     Table,
 };
+pub(crate) use admin::{REASON, one_line};
 pub use bases::MergeBases;
 pub use etags::{Etags, Scope};
 

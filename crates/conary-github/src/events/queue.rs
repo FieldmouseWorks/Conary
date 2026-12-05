@@ -1,48 +1,25 @@
 //! A durable mailbox: the repositories whose passes run, one pass at a time
-//! each, and each one's dirty bit.
+//! each, and each one's dirty bit, kept in the data directory's `flow.db`
+//! ([`super::store`]). Every change reads it whole and writes what changed in
+//! one transaction, so `cn flow db` may repair it beside a running worker.
 use super::Kick;
+pub use super::store::mailbox::Recovery;
+use super::store::mailbox::{self, State};
+use super::store::{self, Open, WorkerLock};
 use crate::flow::{
     Next, Report,
     persist::{self, Result},
 };
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use rusqlite::Connection;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct State {
-    pending: BTreeSet<String>,
-    // The repositories whose passes are running, one pass each. An earlier
-    // conaryd's `active`, the one it ran, is read as no field, and the
-    // `running` written here is no field to it: either one, starting, kicks
-    // every repository it lists.
-    #[serde(default)]
-    running: BTreeSet<String>,
-    #[serde(default)]
-    status_events: BTreeMap<String, BTreeSet<u64>>,
-    #[serde(default)]
-    owned_statuses: BTreeMap<String, BTreeMap<u64, u64>>,
-    #[serde(default)]
-    failures: BTreeMap<String, BTreeMap<u64, u32>>,
-    // One home for a PR's next unconsumed booking, replaced by each pass.
-    waits: BTreeMap<String, BTreeMap<u64, u64>>,
-    // A repo whose whole pass failed, until a pass of it finishes.
-    #[serde(default)]
-    recovery: BTreeMap<String, Recovery>,
-    // Until when GitHub's rate limit, met by a pass, holds every repository:
-    // all of them ask GitHub with one token command's tokens, and every
-    // pass also asks the anchor's repository.
-    #[serde(default)]
-    limited: Option<u64>,
-    // Last machine pause acted on by a take, so a newly written machine pause
-    // promotes every vacating (or running) repo once to drain it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    machine_pause: Option<crate::flow::Pause>,
-    #[serde(skip)]
-    revision: u64,
-}
+/// A write-ahead log past this many bytes is moved into the database and
+/// truncated as the worker goes idle.
+const IDLE_CHECKPOINT: u64 = 1 << 20;
+
 /// What the machine's pause lets start, read from the flow's data
 /// directory at each look at the mailbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,13 +97,6 @@ impl State {
 pub struct Work {
     pub repo: String,
 }
-/// A repository's booked retry after its whole pass failed: when it runs
-/// again, and how many of its passes in a row have failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Recovery {
-    pub at: u64,
-    pub attempts: u32,
-}
 /// What [`Queue::run_one`] did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Ran {
@@ -149,54 +119,71 @@ enum MachinePause {
     Unreadable,
 }
 
+/// The worker's connection, and how many changes this process made to the
+/// mailbox: under one lock, which the sleeper's condvar waits on.
+struct Inner {
+    conn: Connection,
+    revision: u64,
+}
+
 struct Shared {
-    state: Mutex<State>,
+    inner: Mutex<Inner>,
     changed: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap()
+    }
 }
 
 pub struct Queue {
     shared: Arc<Shared>,
-    path: PathBuf,
     /// The flow's data directory, the passes' root, where the machine's
     /// pause is.
     data: PathBuf,
     _pause_watch: conary_core::watch::FileWatch,
-    _lock: persist::LocalLock,
+    _lock: WorkerLock,
 }
 impl Queue {
     pub fn open(data: &Path) -> Result<Self> {
-        std::fs::create_dir_all(data)?;
-        let lock = persist::LocalLock::take(&data.join("events.lock"))?;
-        // A write of the mailbox or the delivery record stopped before its
-        // rename (a restart is enough) left its temporary here. Every writer
-        // of this directory is this process's, under this lock, so each is a
-        // leftover, whatever its age (Conary#693). Only upkeep: one that
-        // can't be swept stays.
+        store::prepare_dir(data, Open::Create)?;
+        let lock = WorkerLock::take(data)?;
+        // A write in the data directory stopped before its rename (a
+        // restart is enough) left its temporary here. Every writer of this
+        // directory's temporaries takes this lock (`cn flow
+        // export-legacy`), so each is a leftover, whatever its age
+        // (Conary#693). Only upkeep: one that can't be swept stays.
         conary_core::leftover::sweep(data, persist::is_temporary, Duration::ZERO);
-        let path = data.join("events.json");
-        let mut state: State = persist::load(&path)?;
+        let mut conn = store::connect(data, Open::Create)?;
         // Every pass that was running when the last conaryd stopped runs
         // again.
-        let running = std::mem::take(&mut state.running);
-        state.pending.extend(running);
-        persist::save(&path, &state)?;
+        mailbox::change::<_, persist::Error>(&mut conn, |s, _| {
+            let running = std::mem::take(&mut s.running);
+            s.pending.extend(running);
+            Ok(())
+        })?;
         let shared = Arc::new(Shared {
-            state: Mutex::new(state),
+            inner: Mutex::new(Inner { conn, revision: 0 }),
             changed: Condvar::new(),
         });
         let watcher_shared = Arc::clone(&shared);
-        let pause_watch =
-            conary_core::watch::FileWatch::watch_nested(data, "flow", "machine.pause", move || {
-                let _state = watcher_shared
-                    .state
+        // The machine's pause, and `cn flow db`'s nudge after a repair.
+        let pause_watch = conary_core::watch::FileWatch::watch_nested_any(
+            data,
+            "flow",
+            &["machine.pause", store::NUDGE],
+            move || {
+                let _inner = watcher_shared
+                    .inner
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 watcher_shared.changed.notify_all();
-            })
-            .map_err(|e| format!("can't watch for the machine's pause: {e}"))?;
+            },
+        )
+        .map_err(|e| format!("can't watch for the machine's pause: {e}"))?;
         Ok(Self {
             shared,
-            path,
             data: data.to_owned(),
             _pause_watch: pause_watch,
             _lock: lock,
@@ -206,20 +193,41 @@ impl Queue {
     pub(crate) fn duplicate_lock(&self) -> std::fs::File {
         self._lock.duplicate()
     }
+    /// The mailbox as the database holds it now.
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> super::store::LegacyMailbox {
+        let mut inner = self.shared.lock();
+        let state = mailbox::read(&mut inner.conn).unwrap();
+        super::store::LegacyMailbox::of(state, mailbox::owned_all(&inner.conn).unwrap())
+    }
     fn change<T>(&self, f: impl FnOnce(&mut State) -> T) -> Result<T> {
-        self.try_change(|s| Ok(f(s)))
+        self.try_change(|s, _| Ok(f(s)))
     }
     /// [`Self::change`], unless `f` refuses: then nothing is saved or
-    /// changed.
-    fn try_change<T>(&self, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
-        let mut state = self.shared.state.lock().unwrap();
-        let mut next = state.clone();
-        let result = f(&mut next)?;
-        next.revision = state.revision.wrapping_add(1);
-        persist::save(&self.path, &next)?;
-        *state = next;
-        self.shared.changed.notify_all();
+    /// changed. `f` is given the transaction, for what isn't in [`State`].
+    fn try_change<T>(&self, f: impl FnOnce(&mut State, &Connection) -> Result<T>) -> Result<T> {
+        let mut inner = self.shared.lock();
+        let result = mailbox::change(&mut inner.conn, f)?;
+        self.changed_locked(&mut inner);
         Ok(result)
+    }
+    fn changed_locked(&self, inner: &mut Inner) {
+        inner.revision = inner.revision.wrapping_add(1);
+        self.shared.changed.notify_all();
+    }
+    /// Another connection of this process changed the mailbox (the
+    /// webhook listener's): a sleeping worker looks again.
+    pub(crate) fn changed(&self) {
+        let mut inner = self.shared.lock();
+        self.changed_locked(&mut inner);
+    }
+    /// Moves a write-ahead log grown past [`IDLE_CHECKPOINT`] into the
+    /// database and truncates it. Only upkeep: it fails nothing.
+    fn upkeep(&self) {
+        if store::size(&self.data, "-wal") > IDLE_CHECKPOINT {
+            let inner = self.shared.lock();
+            _ = store::checkpoint(&inner.conn);
+        }
     }
     /// What the machine's pause lets start now, of `repos`: read afresh,
     /// under the state's lock, so a kick that comes with a resume can't
@@ -275,12 +283,10 @@ impl Queue {
                 .insert(id);
         })
     }
+    /// Records that the flow posted `repo`'s status `id` at `now`: its
+    /// event is its own echo for a day ([`mailbox::own`]).
     pub fn own_status(&self, repo: &str, id: u64, now: u64) -> Result<()> {
-        self.change(|s| {
-            let owned = s.owned_statuses.entry(repo.to_lowercase()).or_default();
-            owned.retain(|_, at| now < at.saturating_add(86400));
-            owned.insert(id, now);
-        })
+        self.try_change(|_, conn| Ok(mailbox::own(conn, repo, id, now)?))
     }
     /// Nonblocking form, also used by deterministic clock tests. It takes
     /// a pending repo with no pass running, while other repos' passes run.
@@ -292,7 +298,7 @@ impl Queue {
     /// start ([`crate::flow::pause::vacating`]); the rest keep their kicks,
     /// status events, bookings and recovery, as a held repo does.
     pub fn take(&self, now: u64) -> Result<Option<Work>> {
-        self.change(|s| {
+        self.try_change(|s, conn| {
             let (pause, gate) = self.inspect_gate(s.all_repos());
             match pause {
                 MachinePause::None => s.machine_pause = None,
@@ -323,11 +329,11 @@ impl Queue {
                     s.status_events.insert(repo, ids); // Its response IDs are still coming.
                     continue;
                 }
-                let owned = s.owned_statuses.get(&repo);
-                if ids
-                    .iter()
-                    .any(|id| owned.is_none_or(|owned| !owned.contains_key(id)))
-                {
+                let mut echoes = true;
+                for id in &ids {
+                    echoes &= mailbox::owned(conn, &repo, *id)?;
+                }
+                if !echoes {
                     s.pending.insert(repo);
                 }
             }
@@ -346,14 +352,16 @@ impl Queue {
                     s.pending.insert(repo.clone());
                 }
             }
-            let repo = s.pending.iter().find(|r| s.may_start(r, &held)).cloned()?;
+            let Some(repo) = s.pending.iter().find(|r| s.may_start(r, &held)).cloned() else {
+                return Ok(None);
+            };
             s.pending.remove(&repo);
             s.running.insert(repo.clone());
-            Some(Work { repo })
+            Ok(Some(Work { repo }))
         })
     }
     pub fn finish(&self, work: &Work, reports: &[Report], now: u64) -> Result<()> {
-        self.try_change(|s| {
+        self.try_change(|s, _| {
             ran(s, work)?;
             s.recovery.remove(&work.repo);
             let waits = s.waits.entry(work.repo.clone()).or_default();
@@ -389,7 +397,7 @@ impl Queue {
     /// carries a wait, a minute when GitHub names none. A failure with no
     /// `limit` holds its own repository by its backoff alone.
     pub fn fail(&self, work: &Work, now: u64, limit: Option<u64>) -> Result<Recovery> {
-        self.try_change(|s| {
+        self.try_change(|s, _| {
             ran(s, work)?;
             let until = limit.map(|seconds| now.saturating_add(seconds));
             if let Some(until) = until {
@@ -406,23 +414,19 @@ impl Queue {
     }
     /// Until when GitHub's rate limit holds every repository, if it does
     /// at `now`.
-    pub fn limited(&self, now: u64) -> Option<u64> {
-        self.shared
-            .state
-            .lock()
-            .unwrap()
+    pub fn limited(&self, now: u64) -> Result<Option<u64>> {
+        let mut inner = self.shared.lock();
+        Ok(mailbox::read(&mut inner.conn)?
             .limited
-            .filter(|until| *until > now)
+            .filter(|until| *until > now))
     }
     /// A repo's booked recovery, if its last pass failed.
-    pub fn recovery(&self, repo: &str) -> Option<Recovery> {
-        self.shared
-            .state
-            .lock()
-            .unwrap()
+    pub fn recovery(&self, repo: &str) -> Result<Option<Recovery>> {
+        let mut inner = self.shared.lock();
+        Ok(mailbox::read(&mut inner.conn)?
             .recovery
-            .get(repo)
-            .copied()
+            .get(&repo.to_lowercase())
+            .copied())
     }
     /// Dispatch one mailbox entry through the supplied shared pass entry.
     /// A failed pass books its repo's recovery; only the mailbox's own
@@ -489,6 +493,7 @@ impl Queue {
                 }
                 let started = crate::flow::jobs::now();
                 let Some(work) = self.take(started)? else {
+                    self.upkeep();
                     self.sleep(|| broken.lock().unwrap().is_some());
                     continue;
                 };
@@ -508,7 +513,7 @@ impl Queue {
                         *broken.lock().unwrap() = Some(e);
                         // Under the state's lock, so the sleeper either
                         // sees it or is already waiting to be woken.
-                        let _state = self.shared.state.lock().unwrap();
+                        let _inner = self.shared.lock();
                         self.shared.changed.notify_all();
                     }
                 });
@@ -522,12 +527,17 @@ impl Queue {
     /// [`Self::wait`], or not at all once `stop` says so. `stop` is asked
     /// under the state's lock.
     fn sleep(&self, stop: impl Fn() -> bool) {
-        let mut state = self.shared.state.lock().unwrap();
-        let initial_revision = state.revision;
+        let mut inner = self.shared.lock();
+        let initial_revision = inner.revision;
         loop {
-            if stop() || state.revision != initial_revision {
+            if stop() || inner.revision != initial_revision {
                 return;
             }
+            // Read afresh at each look: `cn flow db` may have changed it.
+            // One that doesn't read wakes the worker, whose take meets it.
+            let Ok(state) = mailbox::read(&mut inner.conn) else {
+                return;
+            };
             let all = state.all_repos();
             let (pause, gate) = self.inspect_gate(all.clone());
             let new_pause_needs_pass = matches!(
@@ -576,18 +586,28 @@ impl Queue {
                     let (next, waited) = self
                         .shared
                         .changed
-                        .wait_timeout(state, Duration::from_secs(at.saturating_sub(now)))
+                        .wait_timeout(inner, Duration::from_secs(at.saturating_sub(now)))
                         .unwrap();
-                    state = next;
+                    inner = next;
                     if waited.timed_out() {
                         return;
                     }
                 }
                 None => {
-                    state = self.shared.changed.wait(state).unwrap();
+                    inner = self.shared.changed.wait(inner).unwrap();
                 }
             }
         }
+    }
+}
+impl Drop for Queue {
+    /// Dropped, it moves the write-ahead log into the database and
+    /// truncates it. Only upkeep: it fails nothing. conaryd ends on a
+    /// signal, which drops nothing: what it committed stays in the log,
+    /// read at the next open.
+    fn drop(&mut self) {
+        let inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        _ = store::checkpoint(&inner.conn);
     }
 }
 /// Marks `work`'s pass as ended: an error, saving nothing, if it wasn't
