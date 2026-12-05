@@ -46,7 +46,9 @@ fn daemon_with(dir: &Path, socket: &Path, limits: Limits) -> Store {
     observe(&mut store, 1);
     let ledger = std::sync::Arc::new(conaryd::Shared::opened(dir, public).unwrap());
     let bound = conaryd::bind(socket).unwrap();
-    thread::spawn(move || conaryd::serve(&bound.listener, ledger, limits));
+    // Served until the test ends: nothing asks its stop.
+    let stop = conaryd::signal::Stop::new().unwrap();
+    thread::spawn(move || conaryd::serve(&bound.listener, ledger, limits, &stop));
     store
 }
 
@@ -235,7 +237,8 @@ fn webhook_http_queues_before_a_pass_and_refuses_bad_requests() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let incoming = Arc::clone(&queue);
-    thread::spawn(move || conaryd::webhook::serve(listener, receiver, incoming).unwrap());
+    let stop = conaryd::signal::Stop::new().unwrap();
+    thread::spawn(move || conaryd::webhook::serve(listener, receiver, incoming, &stop).unwrap());
     let request = |method: &str, signature: &str, length: usize, body: &str| {
         let mut stream = TcpStream::connect(addr).unwrap();
         stream

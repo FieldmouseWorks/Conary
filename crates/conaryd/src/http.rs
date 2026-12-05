@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
+use crate::signal::Stop;
+
 /// The most a request's head (its request line and headers) may take.
 pub const MAX_HEAD: usize = 16384;
 /// How long a request has to arrive, its body included.
@@ -30,27 +32,32 @@ pub struct Request {
 
 /// Serves every connection to `listener` with `handle`, each on its own
 /// thread, at most `most` at once: one more is closed unanswered. Returns
-/// only when accepting fails.
-pub fn serve<F>(listener: TcpListener, most: usize, handle: F) -> io::Result<()>
+/// when accepting fails, or once `stop` is asked: it takes no more, and
+/// returns when each connection it took is answered (within [`BUDGET`] and
+/// [`STALL`], and `handle`'s own time), so what `handle` holds drops then.
+pub fn serve<F>(listener: TcpListener, most: usize, stop: &Stop, handle: F) -> io::Result<()>
 where
-    F: Fn(TcpStream) + Send + Sync + 'static,
+    F: Fn(TcpStream) + Sync,
 {
-    let handle = Arc::new(handle);
+    listener.set_nonblocking(true)?;
+    let handle = &handle;
     let open = Arc::new(AtomicUsize::new(0));
-    for stream in listener.incoming() {
-        let stream = stream?;
-        let Some(slot) = super::Slot::take(&open, most) else {
-            continue;
-        };
-        let handle = Arc::clone(&handle);
-        std::thread::Builder::new().spawn(move || {
-            let _slot = slot;
-            let _ = stream.set_read_timeout(Some(STALL));
-            let _ = stream.set_write_timeout(Some(STALL));
-            handle(stream);
-        })?;
-    }
-    Ok(())
+    std::thread::scope(|scope| {
+        while let Some(stream) = stop.accept(&listener)? {
+            let Some(slot) = super::Slot::take(&open, most) else {
+                continue;
+            };
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _slot = slot;
+                let _ = stream.set_read_timeout(Some(STALL));
+                let _ = stream.set_write_timeout(Some(STALL));
+                // A handler that panics loses its connection alone: the
+                // scope would carry the panic to the listener's stop.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(stream)));
+            })?;
+        }
+        Ok(())
+    })
 }
 
 /// Reads one POST from `stream` within the time budget: a head of at most

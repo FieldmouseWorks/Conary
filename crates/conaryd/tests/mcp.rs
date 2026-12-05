@@ -88,7 +88,9 @@ fn daemon(root: &Path, socket: &Path) -> (PathBuf, Store) {
     }
     let ledger = std::sync::Arc::new(conaryd::Shared::opened(&ledger, public).unwrap());
     let bound = conaryd::bind(socket).unwrap();
-    thread::spawn(move || conaryd::serve(&bound.listener, ledger, Limits::default()));
+    // Served until the test ends: nothing asks its stop.
+    let stop = conaryd::signal::Stop::new().unwrap();
+    thread::spawn(move || conaryd::serve(&bound.listener, ledger, Limits::default(), &stop));
     (work, store)
 }
 

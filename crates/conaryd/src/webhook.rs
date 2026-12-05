@@ -5,10 +5,19 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
 use crate::http;
+use crate::signal::Stop;
 
-pub fn serve(listener: TcpListener, receiver: Receiver, queue: Arc<Queue>) -> io::Result<()> {
+/// Takes deliveries on `listener` into `queue` until `stop` is asked and
+/// those it took are answered ([`http::serve`]). `receiver` drops as it
+/// returns, moving `flow.db`'s write-ahead log into it.
+pub fn serve(
+    listener: TcpListener,
+    receiver: Receiver,
+    queue: Arc<Queue>,
+    stop: &Stop,
+) -> io::Result<()> {
     let receiver = Mutex::new(receiver);
-    http::serve(listener, 64, move |mut stream| {
+    http::serve(listener, 64, stop, move |mut stream| {
         let status = request(&mut stream, &receiver, &queue).unwrap_or(400);
         let _ = http::respond(&mut stream, status, None);
     })

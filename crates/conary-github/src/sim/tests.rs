@@ -551,6 +551,7 @@ mod events_limit;
 mod events_pause;
 mod events_recovery;
 mod events_retire;
+mod events_stop;
 mod events_store;
 mod events_store_admin;
 mod events_store_v2;

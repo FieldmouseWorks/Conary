@@ -49,8 +49,10 @@ fn the_listener_hands_each_request_to_the_lookup_and_refuses_what_isnt_one() {
     let addr = listener.local_addr().unwrap();
     let seen: Seen = Arc::default();
     let kept = Arc::clone(&seen);
+    // Served until the test ends: nothing asks its stop.
+    let stop = conaryd::signal::Stop::new().unwrap();
     thread::spawn(move || {
-        conaryd::reuse::serve(listener, move |auth, body| {
+        conaryd::reuse::serve(listener, &stop, move |auth, body| {
             kept.lock()
                 .unwrap()
                 .push((auth.map(str::to_owned), body.to_vec()));

@@ -13,6 +13,7 @@ use crate::flow::{
 use rusqlite::Connection;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -125,11 +126,16 @@ struct Inner {
     conn: Connection,
     revision: u64,
     last_prune_at: Option<u64>,
+    /// [`Queue::close`]d: it takes no change after.
+    closed: bool,
 }
 
 struct Shared {
     inner: Mutex<Inner>,
     changed: Condvar,
+    /// [`Queue::stop`]ped: no pass starts after. Set under `inner`'s lock,
+    /// so a sleeping worker sees it or is woken by it.
+    stopping: AtomicBool,
 }
 
 impl Shared {
@@ -192,8 +198,10 @@ impl Queue {
                 conn,
                 revision: 0,
                 last_prune_at: None,
+                closed: false,
             }),
             changed: Condvar::new(),
+            stopping: AtomicBool::new(false),
         });
         let _ = watcher_slot.set(Arc::clone(&shared));
         Ok(Self {
@@ -221,6 +229,9 @@ impl Queue {
     /// changed. `f` is given the transaction, for what isn't in [`State`].
     fn try_change<T>(&self, f: impl FnOnce(&mut State, &Connection) -> Result<T>) -> Result<T> {
         let mut inner = self.shared.lock();
+        if inner.closed {
+            return Err("the flow's mailbox is closed: conaryd is stopping".into());
+        }
         let result = mailbox::change(&mut inner.conn, f)?;
         self.changed_locked(&mut inner);
         Ok(result)
@@ -324,9 +335,15 @@ impl Queue {
     ///
     /// While the machine is paused, only a repo with work to take off may
     /// start ([`crate::flow::pause::vacating`]); the rest keep their kicks,
-    /// status events, bookings and recovery, as a held repo does.
+    /// status events, bookings and recovery, as a held repo does. Once
+    /// [`Self::stop`]ped, it takes none.
     pub fn take(&self, now: u64) -> Result<Option<Work>> {
         self.try_change(|s, conn| {
+            // Under the state's lock, as `stop` sets it: a pass taken
+            // before it is one the stop lets end.
+            if self.shared.stopping.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
             let (pause, gate) = self.inspect_gate(s.all_repos());
             match pause {
                 MachinePause::None => s.machine_pause = None,
@@ -500,24 +517,28 @@ impl Queue {
             }
         }
     }
-    /// Runs every pass as it comes due, for as long as the mailbox can be
-    /// written: a failed pass is booked, never fatal. Each repo's pass runs
-    /// on a thread of its own as soon as it's due, whatever other repos'
-    /// passes are doing, and a repo's next pass waits for its last.
+    /// Runs every pass as it comes due, until [`Self::stop`]: then it
+    /// starts no more, and returns once the passes running end, their
+    /// bookings made. A failed pass is booked, never fatal. Each repo's
+    /// pass runs on a thread of its own as soon as it's due, whatever other
+    /// repos' passes are doing, and a repo's next pass waits for its last.
     /// `failed` hears of each failed pass, for the log. A mailbox that
-    /// can't be written, or a panic past a pass, stops the worker once the
-    /// passes running end.
+    /// can't be written, or a panic past a pass, stops the worker with its
+    /// error once the passes running end, stopped or not.
     pub fn work(
         &self,
         pass: impl Fn(&Work) -> Result<Vec<Report>> + Sync,
         failed: impl Fn(&str, Recovery) + Sync,
-    ) -> Result<std::convert::Infallible> {
+    ) -> Result<()> {
         let broken: Mutex<Option<persist::Error>> = Mutex::new(None);
         let (pass, failed, broken) = (&pass, &failed, &broken);
         std::thread::scope(|scope| {
             loop {
                 if let Some(e) = broken.lock().unwrap().take() {
                     return Err(e);
+                }
+                if self.shared.stopping.load(Ordering::SeqCst) {
+                    return Ok(());
                 }
                 let started = crate::flow::jobs::now();
                 let Some(work) = self.take(started)? else {
@@ -546,7 +567,41 @@ impl Queue {
                     }
                 });
             }
-        })
+        })?;
+        // A pass that broke the mailbox as the worker stopped.
+        match broken.lock().unwrap().take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+    /// Asks [`Self::work`] to stop: no pass starts after this, and it
+    /// returns once those running have ended. Kicks, status events and the
+    /// passes' own bookings are still taken meanwhile.
+    pub fn stop(&self) {
+        let _inner = self.shared.lock();
+        self.shared.stopping.store(true, Ordering::SeqCst);
+        self.shared.changed.notify_all();
+    }
+    /// Moves the write-ahead log into the database and truncates it, as
+    /// dropping the queue does, and takes no change after: conaryd's last
+    /// word on its mailbox as it stops, once its worker and its webhook
+    /// listener have. A flow worker's exit heard after this kicks nothing;
+    /// the next conaryd kicks every repository as it starts
+    /// ([`super::Runtime::restart`]). `Err` when the log isn't moved whole:
+    /// another connection (`cn flow db`, a flow worker) is reading or
+    /// writing it, and what it holds is read at the next open.
+    pub fn close(&self) -> Result<()> {
+        // As in `drop`: a poisoned lock still closes.
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.closed = true;
+        let (busy, log, moved) = store::checkpoint(&inner.conn)?;
+        if busy || moved < log {
+            return Err(format!(
+                "{moved} of its write-ahead log's {log} frames moved: another connection holds it"
+            )
+            .into());
+        }
+        Ok(())
     }
     /// Wait only for a message or a booked deadline. There is no polling clock.
     pub fn wait(&self) {
@@ -558,7 +613,10 @@ impl Queue {
         let mut inner = self.shared.lock();
         let initial_revision = inner.revision;
         loop {
-            if stop() || inner.revision != initial_revision {
+            if stop()
+                || self.shared.stopping.load(Ordering::SeqCst)
+                || inner.revision != initial_revision
+            {
                 return;
             }
             // Read afresh at each look: `cn flow db` may have changed it.
@@ -630,9 +688,9 @@ impl Queue {
 }
 impl Drop for Queue {
     /// Dropped, it moves the write-ahead log into the database and
-    /// truncates it. Only upkeep: it fails nothing. conaryd ends on a
-    /// signal, which drops nothing: what it committed stays in the log,
-    /// read at the next open.
+    /// truncates it. Only upkeep: it fails nothing. conaryd stopped by
+    /// SIGTERM or SIGINT [`Queue::close`]s and drops it; one killed outright
+    /// leaves what it committed in the log, read at the next open.
     fn drop(&mut self) {
         let inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         _ = store::checkpoint(&inner.conn);
