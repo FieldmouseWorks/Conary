@@ -7,11 +7,11 @@ use serde_json::{Value, json};
 
 use crate::id::{CandidateId, ChangeId, CommitId, OpId, RevisionId};
 use crate::ledger::{
-    Candidate, Change, Classed, Degradation, Evidence, Held, Intent, Landing, Revision, State,
-    Status, Train, Undo,
+    Candidate, Change, Classed, Degradation, Evidence, Held, Intent, Landing, Revision, Status,
+    Train, Undo,
 };
 use crate::notes::{Links, Note};
-use crate::op::{Actor, Attest, CheckKind, Degraded, Member, Outcome, Repo};
+use crate::op::{Actor, Attest, CheckKind, Degraded, Outcome, Repo};
 use crate::policy::Class;
 
 use super::IndexError;
@@ -541,23 +541,37 @@ pub(crate) fn load_candidate(
         .transpose()
 }
 
-pub(crate) fn load_repo_candidates(
+/// Returns the newest red-alone candidate id in `repo` for `(change, revision)`
+/// directly via the partial `candidates_red_alone` index without loading or
+/// deserializing candidate JSON payloads.
+pub(crate) fn latest_red_alone_candidate(
     conn: &Connection,
     repo: &Repo,
-) -> Result<Vec<Candidate>, IndexError> {
+    change: ChangeId,
+    revision: RevisionId,
+) -> Result<Option<CandidateId>, IndexError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT data_json FROM candidates WHERE repo = ?1 COLLATE NOCASE ORDER BY seq ASC",
+        "SELECT id FROM candidates
+         WHERE repo = ?1 COLLATE NOCASE
+           AND sole_change_id = ?2
+           AND sole_revision = ?3
+           AND is_red = 1
+         ORDER BY seq DESC
+         LIMIT 1",
     )?;
-    let rows = stmt.query_map([repo.to_string()], |r| r.get::<_, String>(0))?;
-    let mut out = Vec::new();
-    for row in rows {
-        let j = row?;
-        out.push(serde_json::from_str(&j).map_err(|e| decode_err("candidate", e))?);
-    }
-    Ok(out)
+    let row: Option<String> = stmt
+        .query_row(
+            params![repo.to_string(), change.to_string(), revision.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    row.map(|s| s.parse().map_err(|e| decode_err("candidate id", e)))
+        .transpose()
 }
 
-/// Computes `Ledger::red_alone(repo)` directly from the index tables.
+/// Computes `Ledger::red_alone(repo)` directly from the index tables in
+/// O(held open changes * log N) time and O(held open changes) memory, without
+/// loading or deserializing candidate history.
 pub(crate) fn query_red_alone(
     conn: &Connection,
     repo: &Repo,
@@ -566,31 +580,24 @@ pub(crate) fn query_red_alone(
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
-    let mut candidates_cache = None;
+    let mut change_stmt =
+        conn.prepare_cached("SELECT status, current_rev FROM changes WHERE id = ?1")?;
     for change_id in train.held_changes() {
-        let Some(c) = load_change(conn, change_id)? else {
+        let row: Option<(String, Option<String>)> = change_stmt
+            .query_row([change_id.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((status_s, Some(current_s))) = row else {
             continue;
         };
-        let Some(current) = c.current else {
-            continue;
-        };
-        if c.status() != Status::Open || train.held(change_id, current) != Some(Held::Red) {
+        let status: Status = parse_enum(&status_s, "status")?;
+        let current: RevisionId = current_s
+            .parse()
+            .map_err(|e| decode_err("current_rev", e))?;
+        if status != Status::Open || train.held(change_id, current) != Some(Held::Red) {
             continue;
         }
-        let all = match &candidates_cache {
-            Some(v) => v,
-            None => candidates_cache.insert(load_repo_candidates(conn, repo)?),
-        };
-        let member = Member {
-            change: change_id,
-            revision: current,
-        };
-        if let Some(found) = all
-            .iter()
-            .rev()
-            .find(|cand| cand.state == State::Red && cand.changes.as_slice() == [member.clone()])
-        {
-            out.push(found.id);
+        if let Some(found) = latest_red_alone_candidate(conn, repo, change_id, current)? {
+            out.push(found);
         }
     }
     Ok(out)

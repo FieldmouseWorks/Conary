@@ -538,18 +538,20 @@ impl Ledger {
     }
 
     pub(super) fn check_release(&self, candidate: CandidateId) -> Result<(), Invalid> {
-        let Ok(res) = self.check_release_with::<std::convert::Infallible>(candidate, |_| Ok(None));
+        let Ok(res) =
+            self.check_release_with::<std::convert::Infallible>(candidate, |_, _| Ok(None));
         res
     }
 
     /// Validates [`Body::Release`] without requiring every historical
     /// candidate in `train.candidates` to be loaded into `self.candidates`.
-    /// Candidates already in `self.candidates` are checked in place; older
-    /// candidates are peeked through `load` and never retained.
+    /// `latest_persisted_red` supplies the newest already-persisted red-alone
+    /// candidate for `(repo, member)` (e.g. from an indexed SQLite lookup),
+    /// while candidates currently in `self.candidates` are checked in place.
     pub(crate) fn check_release_with<E>(
         &self,
         candidate: CandidateId,
-        mut load: impl FnMut(CandidateId) -> Result<Option<Candidate>, E>,
+        latest_persisted_red: impl FnOnce(&Repo, &Member) -> Result<Option<CandidateId>, E>,
     ) -> Result<Result<(), Invalid>, E> {
         let Ok(c) = self.existing_candidate(candidate) else {
             return Ok(Err(Invalid::UnknownCandidate(candidate)));
@@ -570,18 +572,18 @@ impl Ledger {
         if change.status() != Status::Open || change.current != Some(member.revision) {
             return Ok(Err(Invalid::NotHolding));
         }
+        let persisted = latest_persisted_red(&c.repo, member)?;
         for &id in train.candidates.iter().rev() {
             if id == candidate {
                 return Ok(Ok(()));
             }
-            let matches_member = if let Some(red) = self.candidates.get(&id) {
-                red.state == State::Red && red.changes.as_slice() == std::slice::from_ref(member)
-            } else if let Some(red) = load(id)? {
-                red.state == State::Red && red.changes.as_slice() == std::slice::from_ref(member)
-            } else {
-                false
-            };
-            if matches_member {
+            if persisted == Some(id) {
+                return Ok(Err(Invalid::NotHolding));
+            }
+            if let Some(red) = self.candidates.get(&id)
+                && red.state == State::Red
+                && red.changes.as_slice() == std::slice::from_ref(member)
+            {
                 return Ok(Err(Invalid::NotHolding));
             }
         }

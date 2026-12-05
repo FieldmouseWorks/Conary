@@ -23,7 +23,8 @@ use crate::op::{Body, Op, Repo};
 
 use super::IndexError;
 use super::query::{
-    change_id_by_pr, change_id_by_trunk, load_candidate, load_change_with_order, load_train,
+    change_id_by_pr, change_id_by_trunk, latest_red_alone_candidate, load_change_with_order,
+    load_train,
 };
 use super::schema::{
     Meta, Stamp, StoredLanding, clear_tables, status_str, verifying_key_hex, write_meta,
@@ -332,9 +333,11 @@ impl ScratchLedger {
         }
 
         let checked = match &op.op.body {
-            Body::Release { candidate } => self
-                .ledger
-                .check_release_with(*candidate, |id| load_candidate(conn, id))?,
+            Body::Release { candidate } => {
+                self.ledger.check_release_with(*candidate, |repo, member| {
+                    latest_red_alone_candidate(conn, repo, member.change, member.revision)
+                })?
+            }
             body => self.ledger.check(body),
         };
         if let Err(invalid) = checked {
@@ -648,13 +651,27 @@ impl ScratchLedger {
         }
 
         let mut upsert_cand = conn.prepare_cached(
-            "INSERT INTO candidates (id, repo, seq, tree, commit_id, data_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json",
+            "INSERT INTO candidates (
+                 id, repo, seq, tree, commit_id, sole_change_id, sole_revision, is_red, data_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                 sole_change_id = excluded.sole_change_id,
+                 sole_revision = excluded.sole_revision,
+                 is_red = excluded.is_red,
+                 data_json = excluded.data_json",
         )?;
         for cid in self.dirty_candidates.drain() {
             if let Some(cand) = self.ledger.candidate(cid) {
                 let seq = self.candidate_seqs[&cid];
+                let (sole_change_id, sole_revision) = if cand.changes.len() == 1 {
+                    (
+                        Some(cand.changes[0].change.to_string()),
+                        Some(cand.changes[0].revision.to_string()),
+                    )
+                } else {
+                    (None, None)
+                };
+                let is_red = i64::from(cand.state == crate::ledger::State::Red);
                 let data_json = serde_json::to_string(cand).expect("candidate serializes");
                 upsert_cand.execute(params![
                     cid.to_string(),
@@ -662,6 +679,9 @@ impl ScratchLedger {
                     seq,
                     cand.tree.as_str(),
                     cand.commit.as_str(),
+                    sole_change_id,
+                    sole_revision,
+                    is_red,
                     data_json,
                 ])?;
             }

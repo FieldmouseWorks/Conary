@@ -487,3 +487,307 @@ fn rebuild_at_rebuilds_missing_corrupt_and_existing_in_single_pass() {
     let opened = LedgerIndex::open(&ledger_dir, &index_dir, public).unwrap();
     assert_equivalent(store.ledger(), &opened, &["o/r"], &[&"d".repeat(40)]);
 }
+
+#[test]
+fn red_alone_uses_partial_index_without_deserializing_candidate_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger_dir = dir.path().join("ledger");
+    let index_dir = dir.path().join("index");
+    let mut store = setup_store(&ledger_dir);
+    let r = repo("o/r");
+
+    // c1: red alone (older cand1_old released, then newer cand1_latest held red) -> MUST match cand1_latest.
+    // c2: generates 40 non-matching red/released cycles burying c1 deep in history.
+    // c3: red alone, then closed -> MUST NOT appear in red_alone.
+    // c4: red alone at rev4a, then pushed new revision rev4b -> MUST NOT appear in red_alone.
+    // c5 + c6: multi-change red candidate (splits, never red alone) -> MUST NOT match.
+    let c1 = ChangeId::new().unwrap();
+    let c2 = ChangeId::new().unwrap();
+    let c3 = ChangeId::new().unwrap();
+    let c4 = ChangeId::new().unwrap();
+    let c5 = ChangeId::new().unwrap();
+    let c6 = ChangeId::new().unwrap();
+
+    let rev1 = RevisionId::new(&commit("1"), &commit("2"));
+    let rev2 = RevisionId::new(&commit("1"), &commit("3"));
+    let rev3 = RevisionId::new(&commit("1"), &commit("4"));
+    let rev4a = RevisionId::new(&commit("1"), &commit("5"));
+    let rev5 = RevisionId::new(&commit("1"), &commit("7"));
+    let rev6 = RevisionId::new(&commit("1"), &commit("8"));
+
+    let cand1_old = CandidateId::new().unwrap();
+    let cand1_latest = CandidateId::new().unwrap();
+    let cand3 = CandidateId::new().unwrap();
+    let cand4 = CandidateId::new().unwrap();
+    let cand_multi = CandidateId::new().unwrap();
+
+    let ops = [
+        Body::Observe {
+            change: c1,
+            repo: r.clone(),
+            pr: 1,
+            author: actor("alice", None),
+        },
+        Body::Revision {
+            change: c1,
+            base: commit("1"),
+            head: commit("2"),
+        },
+        Body::Observe {
+            change: c2,
+            repo: r.clone(),
+            pr: 2,
+            author: actor("bob", None),
+        },
+        Body::Revision {
+            change: c2,
+            base: commit("1"),
+            head: commit("3"),
+        },
+        Body::Observe {
+            change: c3,
+            repo: r.clone(),
+            pr: 3,
+            author: actor("carol", None),
+        },
+        Body::Revision {
+            change: c3,
+            base: commit("1"),
+            head: commit("4"),
+        },
+        Body::Observe {
+            change: c4,
+            repo: r.clone(),
+            pr: 4,
+            author: actor("dave", None),
+        },
+        Body::Revision {
+            change: c4,
+            base: commit("1"),
+            head: commit("5"),
+        },
+        Body::Observe {
+            change: c5,
+            repo: r.clone(),
+            pr: 5,
+            author: actor("eve", None),
+        },
+        Body::Revision {
+            change: c5,
+            base: commit("1"),
+            head: commit("7"),
+        },
+        Body::Observe {
+            change: c6,
+            repo: r.clone(),
+            pr: 6,
+            author: actor("frank", None),
+        },
+        Body::Revision {
+            change: c6,
+            base: commit("1"),
+            head: commit("8"),
+        },
+        // c1 older red-alone candidate, released.
+        Body::Join {
+            change: c1,
+            revision: rev1,
+            alone: false,
+            raised: Vec::new(),
+        },
+        Body::Candidate {
+            candidate: cand1_old,
+            repo: r.clone(),
+            trunk: "main".into(),
+            base: commit("1"),
+            changes: vec![Member {
+                change: c1,
+                revision: rev1,
+            }],
+            commit: commit("a"),
+            tree: tree("1"),
+            of: None,
+        },
+        Body::Verdict {
+            candidate: cand1_old,
+            verdict: Verdict::Red,
+        },
+        Body::Release {
+            candidate: cand1_old,
+        },
+        // c1 newer red-alone candidate, stays held red.
+        Body::Join {
+            change: c1,
+            revision: rev1,
+            alone: false,
+            raised: Vec::new(),
+        },
+        Body::Candidate {
+            candidate: cand1_latest,
+            repo: r.clone(),
+            trunk: "main".into(),
+            base: commit("1"),
+            changes: vec![Member {
+                change: c1,
+                revision: rev1,
+            }],
+            commit: commit("b"),
+            tree: tree("2"),
+            of: None,
+        },
+        Body::Verdict {
+            candidate: cand1_latest,
+            verdict: Verdict::Red,
+        },
+        // c3 red alone, then closed.
+        Body::Join {
+            change: c3,
+            revision: rev3,
+            alone: false,
+            raised: Vec::new(),
+        },
+        Body::Candidate {
+            candidate: cand3,
+            repo: r.clone(),
+            trunk: "main".into(),
+            base: commit("1"),
+            changes: vec![Member {
+                change: c3,
+                revision: rev3,
+            }],
+            commit: commit("c"),
+            tree: tree("3"),
+            of: None,
+        },
+        Body::Verdict {
+            candidate: cand3,
+            verdict: Verdict::Red,
+        },
+        Body::Close { change: c3 },
+        // c4 red alone at rev4a, then updated to a new revision.
+        Body::Join {
+            change: c4,
+            revision: rev4a,
+            alone: false,
+            raised: Vec::new(),
+        },
+        Body::Candidate {
+            candidate: cand4,
+            repo: r.clone(),
+            trunk: "main".into(),
+            base: commit("1"),
+            changes: vec![Member {
+                change: c4,
+                revision: rev4a,
+            }],
+            commit: commit("e"),
+            tree: tree("4"),
+            of: None,
+        },
+        Body::Verdict {
+            candidate: cand4,
+            verdict: Verdict::Red,
+        },
+        Body::Revision {
+            change: c4,
+            base: commit("1"),
+            head: commit("6"),
+        },
+        // Multi-change red candidate (c5 + c6) — must NOT populate sole_change_id.
+        Body::Join {
+            change: c5,
+            revision: rev5,
+            alone: false,
+            raised: Vec::new(),
+        },
+        Body::Join {
+            change: c6,
+            revision: rev6,
+            alone: false,
+            raised: Vec::new(),
+        },
+        Body::Candidate {
+            candidate: cand_multi,
+            repo: r.clone(),
+            trunk: "main".into(),
+            base: commit("1"),
+            changes: vec![
+                Member {
+                    change: c5,
+                    revision: rev5,
+                },
+                Member {
+                    change: c6,
+                    revision: rev6,
+                },
+            ],
+            commit: commit("f"),
+            tree: tree("5"),
+            of: None,
+        },
+        Body::Verdict {
+            candidate: cand_multi,
+            verdict: Verdict::Red,
+        },
+        Body::Leave {
+            change: c5,
+            why: crate::op::Left::Unready,
+            trunk: None,
+        },
+        Body::Leave {
+            change: c6,
+            why: crate::op::Left::Unready,
+            trunk: None,
+        },
+    ];
+    for (i, body) in ops.into_iter().enumerate() {
+        store.record_at(body, 100 + i as i64).unwrap();
+    }
+
+    // Bury cand1_latest behind 40 unrelated candidates.
+    append_red_release_cycles(&mut store, &r, c2, rev2, 1, 40, 2_000);
+    let head = store.head();
+    log::save_anchor(store.writer().unwrap().lock(), head, "a1").unwrap();
+
+    let public = key().verifying_key();
+    let index = LedgerIndex::open(&ledger_dir, &index_dir, public).unwrap();
+    let expected = store.ledger().red_alone(&r);
+    assert_eq!(expected, vec![cand1_latest]);
+    assert_eq!(index.red_alone(&r).unwrap(), expected);
+    assert_equivalent(store.ledger(), &index, &["o/r"], &[&"d".repeat(40)]);
+    drop(index);
+
+    // Inspect SQLite directly to verify:
+    // 1. EXPLAIN QUERY PLAN uses the partial `candidates_red_alone` index.
+    // 2. `query_red_alone` never deserializes `candidates.data_json` (even if
+    //    every candidate row's JSON payload is corrupted in place).
+    let conn = rusqlite::Connection::open(index_dir.join(super::super::DB)).unwrap();
+    let plan: Vec<String> = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT id FROM candidates
+             WHERE repo = ?1 COLLATE NOCASE
+               AND sole_change_id = ?2
+               AND sole_revision = ?3
+               AND is_red = 1
+             ORDER BY seq DESC
+             LIMIT 1",
+        )
+        .unwrap()
+        .query_map(
+            rusqlite::params![r.to_string(), c1.to_string(), rev1.to_string()],
+            |row| row.get::<_, String>(3),
+        )
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        plan.iter().any(|p| p.contains("candidates_red_alone")),
+        "expected query plan to use candidates_red_alone index, got: {plan:?}"
+    );
+
+    conn.execute("UPDATE candidates SET data_json = '{corrupt'", [])
+        .unwrap();
+    let got = super::super::query::query_red_alone(&conn, &r).unwrap();
+    assert_eq!(got, vec![cand1_latest]);
+}

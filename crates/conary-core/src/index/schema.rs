@@ -154,7 +154,8 @@ const REQUIRED_TABLES: [&str; 11] = [
     "intent_fts",
 ];
 
-/// Checks whether `conn` has `user_version == SCHEMA_VERSION` and all required tables.
+/// Checks whether `conn` has `user_version == SCHEMA_VERSION`, all required
+/// tables, and the `candidates_red_alone` partial index.
 pub(crate) fn has_current_schema(conn: &Connection) -> rusqlite::Result<bool> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version != SCHEMA_VERSION {
@@ -166,7 +167,15 @@ pub(crate) fn has_current_schema(conn: &Connection) -> rusqlite::Result<bool> {
         REQUIRED_TABLES,
         |r| r.get(0),
     )?;
-    Ok(count == REQUIRED_TABLES.len() as i64)
+    if count != REQUIRED_TABLES.len() as i64 {
+        return Ok(false);
+    }
+    let has_red_alone_index: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name = 'candidates_red_alone'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(has_red_alone_index == 1)
 }
 
 /// Creates all tables and indexes and sets `PRAGMA user_version`.
@@ -480,9 +489,15 @@ CREATE TABLE candidates (
     seq INTEGER NOT NULL UNIQUE,
     tree TEXT NOT NULL,
     commit_id TEXT NOT NULL,
+    sole_change_id TEXT,
+    sole_revision TEXT,
+    is_red INTEGER NOT NULL CHECK (is_red IN (0, 1)),
     data_json TEXT NOT NULL
 );
 CREATE INDEX candidates_repo_tree_seq ON candidates (repo COLLATE NOCASE, tree, seq DESC);
+CREATE INDEX candidates_red_alone
+    ON candidates (repo COLLATE NOCASE, sole_change_id, sole_revision, seq DESC)
+    WHERE is_red = 1 AND sole_change_id IS NOT NULL;
 
 CREATE TABLE outside (
     ord INTEGER PRIMARY KEY,
