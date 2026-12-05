@@ -425,7 +425,7 @@ pub fn answer<L: Deref<Target = Ledger>>(
 /// The response to one request line, or `None` for a notification, delegating
 /// execution of the parsed `(at, method, params)` to `handle` so a daemon can
 /// serve live queries directly from an index while streaming historical `at`
-/// queries from `ops.jsonl`.
+/// queries from the op log.
 pub fn answer_with(
     line: &str,
     handle: impl FnOnce(Option<i64>, &str, &Value) -> Result<Value, Error>,

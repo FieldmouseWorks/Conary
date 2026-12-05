@@ -20,9 +20,9 @@ pub struct IndexArgs {
 pub enum IndexCommand {
     /// Show ledger-index.db path, schema version, counts, sizes, and freshness.
     Status,
-    /// Force-rebuild ledger-index.db from ops.jsonl.
+    /// Force-rebuild ledger-index.db from the op log.
     Rebuild,
-    /// Run PRAGMA integrity_check and verify prefix_blake3, head, and anchor against ops.jsonl.
+    /// Run PRAGMA integrity_check and verify prefix_blake3, head, and anchor against the op log.
     Verify,
     /// Remove ledger-index.db and its WAL/SHM sidecars.
     Clear,

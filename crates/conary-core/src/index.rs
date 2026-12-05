@@ -1,14 +1,15 @@
 //! Per-consumer rebuildable SQLite WAL index (`ledger-index.db`) over
-//! `ops.jsonl`, with FTS5 intent search.
+//! the op log (its sealed segments and `ops.jsonl`), with FTS5 intent
+//! search.
 //!
-//! `ops.jsonl` remains the sole cryptographic source of truth.
+//! The op log remains the sole cryptographic source of truth.
 //! `ledger-index.db` is strictly a private, rebuildable, per-consumer cache
 //! kept in a dedicated directory (zero cross-UID WAL `-shm` sharing, tagged
 //! with `CACHEDIR.TAG`, never tagging the ledger or data root itself).
 //!
 //! Any missing, corrupt, incomplete, wrong-key, or wrong-`user_version`
 //! database (older or newer alike, for safe rollback) is removed and rebuilt
-//! cleanly from `ops.jsonl` via streaming `BufReader` verification.
+//! cleanly from the op log via streaming `BufReader` verification.
 
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{self, Write};
@@ -218,7 +219,7 @@ pub struct LedgerIndex {
 
 impl LedgerIndex {
     /// Opens (or creates) `ledger-index.db` in `index_dir` for the ledger at
-    /// `ledger_dir`, verifies and indexes `ops.jsonl` (incrementally if
+    /// `ledger_dir`, verifies and indexes the op log (incrementally if
     /// already present and valid, or via full streaming rebuild otherwise).
     pub fn open(
         ledger_dir: &Path,
@@ -260,23 +261,24 @@ impl LedgerIndex {
         self.key
     }
 
-    /// Brings the index up to date with `ops.jsonl` and `anchor`.
+    /// Brings the index up to date with the op log and `anchor`.
     ///
     /// - Returns immediately with zero bytes read from `ops.jsonl` when the
     ///   file stamps match `meta`.
     /// - Performs O(appended) incremental catch-up after streaming-verifying
-    ///   the prefix digest when the log only grew.
+    ///   the prefix digest when the log only grew, or from the segments
+    ///   sealed since when it was rotated.
     /// - Automatically removes and rebuilds `ledger-index.db` if the DB is
     ///   missing, corrupt, incomplete, or has a different `user_version` or
     ///   `verifying_key`.
-    /// - Never masks real `ops.jsonl` corruption or anchor mismatches.
+    /// - Never masks real op log corruption or anchor mismatches.
     pub fn refresh(&self) -> Result<(), IndexError> {
         let mut db = self.lock();
         self.refresh_locked(&mut db)
     }
 
     /// Forces a single-pass removal and streaming rebuild of `ledger-index.db`
-    /// in `index_dir` from `ops.jsonl`, skipping any initial open/refresh pass.
+    /// in `index_dir` from the op log, skipping any initial open/refresh pass.
     pub fn rebuild_at(
         ledger_dir: &Path,
         index_dir: &Path,
@@ -290,7 +292,7 @@ impl LedgerIndex {
     }
 
     /// Forces a complete removal and streaming rebuild of `ledger-index.db`
-    /// from `ops.jsonl`.
+    /// from the op log.
     pub fn rebuild(&self) -> Result<IndexStatus, IndexError> {
         let mut db = self.lock();
         prepare_index_dir(&self.index_dir, &self.ledger_dir)?;

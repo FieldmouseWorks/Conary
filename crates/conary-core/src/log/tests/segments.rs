@@ -344,6 +344,31 @@ fn a_read_a_rotation_overtakes_reads_again() {
     let (follow, ledger) = reader::whole(dir, &key).unwrap();
     assert_eq!((follow.ops(), ledger.state_json()), (n, want));
     assert!(fired());
+
+    // The index: built cold, then caught up across a rotation it hadn't
+    // seen, each with another overtaking its read. Every op, once.
+    let prs = |index: &crate::index::LedgerIndex| {
+        let mut prs: Vec<u64> = index
+            .changes_in(None)
+            .unwrap()
+            .iter()
+            .map(|c| c.pr)
+            .collect();
+        prs.sort_unstable();
+        prs
+    };
+    let at = tempfile::tempdir().unwrap();
+    let (n, _) = overtaken(dir);
+    let index = crate::index::LedgerIndex::open(dir, at.path(), key).unwrap();
+    assert!(fired());
+    assert_eq!(prs(&index), (1..=n as u64).collect::<Vec<_>>());
+    overtaken(dir);
+    state(dir);
+    assert!(fired());
+    let (n, _) = overtaken(dir);
+    index.refresh().unwrap();
+    assert!(fired());
+    assert_eq!(prs(&index), (1..=n as u64).collect::<Vec<_>>());
 }
 
 #[test]
