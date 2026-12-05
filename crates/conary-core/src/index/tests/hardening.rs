@@ -253,3 +253,125 @@ fn concurrent_first_time_open_rebuild_and_clear_serialize_cleanly() {
     let final_idx = LedgerIndex::open(&ledger_dir, &index_dir, public).unwrap();
     assert_equivalent(store.ledger(), &final_idx, &["o/r"], &[&"f".repeat(40)]);
 }
+
+#[test]
+fn preplanted_symlink_hardlink_loose_db_and_sidecars_are_rejected_and_rebuilt() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger_dir = dir.path().join("ledger");
+    let mut store = setup_store(&ledger_dir);
+    let r = repo("o/r");
+    let c1 = ChangeId::new().unwrap();
+    store
+        .record_at(
+            Body::Observe {
+                change: c1,
+                repo: r.clone(),
+                pr: 42,
+                author: actor("alice", Some("sess-1")),
+            },
+            1_000,
+        )
+        .unwrap();
+    let head = store.head();
+    log::save_anchor(store.writer().unwrap().lock(), head, "a1").unwrap();
+    let public = key().verifying_key();
+
+    // Build a legitimate DB in another directory, then tamper with its PR value
+    // so it still matches the verifying key, schema, and `ops.jsonl` stamp!
+    let decoy_dir = dir.path().join("decoy-index");
+    let _decoy = LedgerIndex::open(&ledger_dir, &decoy_dir, public).unwrap();
+    drop(_decoy);
+    let decoy_db = decoy_dir.join(DB);
+    {
+        let conn = rusqlite::Connection::open(&decoy_db).unwrap();
+        conn.execute("UPDATE changes SET pr = 9999", []).unwrap();
+    }
+    let decoy_bytes_before = fs::read(&decoy_db).unwrap();
+
+    // 1. Preplanted symlink at `ledger-index.db` pointing to the matching decoy DB:
+    //    must NOT be trusted, must be unlinked without modifying the decoy target,
+    //    and rebuilt cleanly from `ops.jsonl` (PR 42, not 9999) with 0600 mode.
+    let sym_dir = dir.path().join("sym-index");
+    fs::create_dir_all(&sym_dir).unwrap();
+    symlink(&decoy_db, sym_dir.join(DB)).unwrap();
+    assert_eq!(
+        super::super::status(&sym_dir, &ledger_dir, &public).freshness,
+        super::super::Freshness::Corrupt
+    );
+    assert!(!super::super::verify(&sym_dir, &ledger_dir, &public).ok);
+
+    let idx_sym = LedgerIndex::open(&ledger_dir, &sym_dir, public).unwrap();
+    assert_eq!(idx_sym.change(c1).unwrap().unwrap().pr, 42);
+    let sym_meta = fs::symlink_metadata(sym_dir.join(DB)).unwrap();
+    assert!(!sym_meta.file_type().is_symlink());
+    assert_eq!(sym_meta.permissions().mode() & 0o777, 0o600);
+    // Symlink target was never modified!
+    assert_eq!(fs::read(&decoy_db).unwrap(), decoy_bytes_before);
+
+    // 2. Hardlinked (`nlink > 1`) `ledger-index.db`: rejected and rebuilt cleanly.
+    let hl_dir = dir.path().join("hardlink-index");
+    fs::create_dir_all(&hl_dir).unwrap();
+    fs::hard_link(&decoy_db, hl_dir.join(DB)).unwrap();
+    let idx_hl = LedgerIndex::open(&ledger_dir, &hl_dir, public).unwrap();
+    assert_eq!(idx_hl.change(c1).unwrap().unwrap().pr, 42);
+    let hl_meta = fs::symlink_metadata(hl_dir.join(DB)).unwrap();
+    assert_eq!(hl_meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read(&decoy_db).unwrap(), decoy_bytes_before);
+
+    // 3. Group-writable (`0660`) `ledger-index.db`: rejected and rebuilt with 0600.
+    let loose_dir = dir.path().join("loose-db-index");
+    fs::create_dir_all(&loose_dir).unwrap();
+    fs::copy(&decoy_db, loose_dir.join(DB)).unwrap();
+    fs::set_permissions(loose_dir.join(DB), Permissions::from_mode(0o660)).unwrap();
+    let idx_loose = LedgerIndex::open(&ledger_dir, &loose_dir, public).unwrap();
+    assert_eq!(idx_loose.change(c1).unwrap().unwrap().pr, 42);
+    let loose_meta = fs::symlink_metadata(loose_dir.join(DB)).unwrap();
+    assert_eq!(loose_meta.permissions().mode() & 0o777, 0o600);
+
+    // 4. Symlinked `-wal` and `-shm` sidecars and symlinked `CACHEDIR.TAG`:
+    //    all rejected, unlinked without modifying targets, and rebuilt cleanly.
+    let sidecar_dir = dir.path().join("sidecar-index");
+    let _orig = LedgerIndex::open(&ledger_dir, &sidecar_dir, public).unwrap();
+    drop(_orig);
+    let wal_target = dir.path().join("wal-target");
+    let shm_target = dir.path().join("shm-target");
+    let tag_target = dir.path().join("tag-target");
+    fs::write(&wal_target, b"wal-sentinel").unwrap();
+    fs::write(&shm_target, b"shm-sentinel").unwrap();
+    fs::write(&tag_target, b"tag-sentinel").unwrap();
+
+    let mut wal_name = sidecar_dir.join(DB).as_os_str().to_owned();
+    wal_name.push("-wal");
+    let wal_path = std::path::PathBuf::from(wal_name);
+    let _ = fs::remove_file(&wal_path);
+    symlink(&wal_target, &wal_path).unwrap();
+
+    let mut shm_name = sidecar_dir.join(DB).as_os_str().to_owned();
+    shm_name.push("-shm");
+    let shm_path = std::path::PathBuf::from(shm_name);
+    let _ = fs::remove_file(&shm_path);
+    symlink(&shm_target, &shm_path).unwrap();
+
+    fs::remove_file(sidecar_dir.join(TAG)).unwrap();
+    symlink(&tag_target, sidecar_dir.join(TAG)).unwrap();
+
+    let idx_sc = LedgerIndex::open(&ledger_dir, &sidecar_dir, public).unwrap();
+    assert_eq!(idx_sc.change(c1).unwrap().unwrap().pr, 42);
+    assert!(
+        !fs::symlink_metadata(sidecar_dir.join(TAG))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::symlink_metadata(sidecar_dir.join(TAG))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read(&wal_target).unwrap(), b"wal-sentinel");
+    assert_eq!(fs::read(&shm_target).unwrap(), b"shm-sentinel");
+    assert_eq!(fs::read(&tag_target).unwrap(), b"tag-sentinel");
+}

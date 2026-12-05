@@ -221,9 +221,13 @@ impl LedgerIndex {
         index_dir: &Path,
         key: VerifyingKey,
     ) -> Result<Self, IndexError> {
-        prepare_index_dir(index_dir, ledger_dir)?;
+        let was_writable_by_others = prepare_index_dir(index_dir, ledger_dir)?;
         let _flock = IndexLock::acquire(index_dir)?;
-        let db = open_and_sync_locked(ledger_dir, index_dir, &key)?;
+        let db = if was_writable_by_others {
+            build_fresh_db_locked(ledger_dir, index_dir, &key)?
+        } else {
+            open_and_sync_locked(ledger_dir, index_dir, &key)?
+        };
         Ok(Self {
             ledger_dir: ledger_dir.to_path_buf(),
             index_dir: index_dir.to_path_buf(),
@@ -415,16 +419,21 @@ impl LedgerIndex {
         let db_path = self.path();
         let key_hex = schema::verifying_key_hex(&self.key);
         // Lock-free fast path when our open handle is already on the current
-        // inode, has healthy metadata, and matches ops.jsonl's stamp.
+        // private inode, has healthy metadata, and matches ops.jsonl's stamp.
         if db.file == file_identity(&db_path)
+            && db_files_are_private(&db_path).unwrap_or(false)
             && let Ok(Some(meta)) = check_healthy_meta(&db.conn, &key_hex)
             && schema::stamp(&self.ledger_dir) == meta.stamp
         {
             return Ok(());
         }
 
-        prepare_index_dir(&self.index_dir, &self.ledger_dir)?;
+        let was_writable_by_others = prepare_index_dir(&self.index_dir, &self.ledger_dir)?;
         let _flock = IndexLock::acquire(&self.index_dir)?;
+        if was_writable_by_others || !db_files_are_private(&db_path)? {
+            *db = build_fresh_db_locked(&self.ledger_dir, &self.index_dir, &self.key)?;
+            return Ok(());
+        }
         if db.file != file_identity(&db_path) {
             *db = open_and_sync_locked(&self.ledger_dir, &self.index_dir, &self.key)?;
             return Ok(());
@@ -433,10 +442,13 @@ impl LedgerIndex {
     }
 
     fn recover_and_sync(&self, db: &mut Db) -> Result<(), IndexError> {
-        prepare_index_dir(&self.index_dir, &self.ledger_dir)?;
+        let was_writable_by_others = prepare_index_dir(&self.index_dir, &self.ledger_dir)?;
         let _flock = IndexLock::acquire(&self.index_dir)?;
         let db_path = self.path();
-        if db.file != file_identity(&db_path) {
+        if !was_writable_by_others
+            && db.file != file_identity(&db_path)
+            && db_files_are_private(&db_path)?
+        {
             *db = open_and_sync_locked(&self.ledger_dir, &self.index_dir, &self.key)?;
             return Ok(());
         }
@@ -521,6 +533,20 @@ impl IndexLock {
         )
         .map_err(io::Error::from)?;
         let file = File::from(fd);
+        let meta = file.metadata()?;
+        let euid = rustix::process::geteuid().as_raw();
+        if !meta.file_type().is_file() || meta.uid() != euid || meta.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "index lockfile {} must be a private regular file owned by current user",
+                    lock_path.display()
+                ),
+            ));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            file.set_permissions(Permissions::from_mode(0o600))?;
+        }
         file.lock()?;
         Ok(Self { file })
     }
@@ -568,7 +594,12 @@ fn check_index_dir_metadata(
     Ok(!is_ledger_root && (mode & 0o777 != 0o700))
 }
 
-fn prepare_index_dir(index_dir: &Path, ledger_dir: &Path) -> io::Result<()> {
+/// Prepares `index_dir` as a private `0700` directory owned by the current
+/// effective UID (rejecting symlinks, non-directories, and foreign owners).
+/// Returns `Ok(true)` if an existing dedicated index directory had group/world
+/// write bits set (`mode & 0o022 != 0`) prior to tightening so callers do not
+/// trust pre-existing DB files inside it without rebuilding from `ops.jsonl`.
+fn prepare_index_dir(index_dir: &Path, ledger_dir: &Path) -> io::Result<bool> {
     // Reject an existing symlink or non-directory before DirBuilder::create
     // follows symlinks to an existing target directory.
     match fs::symlink_metadata(index_dir) {
@@ -601,12 +632,14 @@ fn prepare_index_dir(index_dir: &Path, ledger_dir: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(index_dir)?;
     let euid = rustix::process::geteuid().as_raw();
     let is_ledger_root = same_dir(index_dir, ledger_dir);
+    let old_mode = meta.permissions().mode();
+    let was_writable_by_others = !is_ledger_root && (old_mode & 0o022 != 0);
     let needs_chmod = check_index_dir_metadata(
         index_dir,
         meta.file_type().is_symlink(),
         meta.is_dir(),
         meta.uid(),
-        meta.permissions().mode(),
+        old_mode,
         euid,
         is_ledger_root,
     )?;
@@ -621,22 +654,45 @@ fn prepare_index_dir(index_dir: &Path, ledger_dir: &Path) -> io::Result<()> {
     {
         write_cachedir_tag(index_dir)?;
     }
-    Ok(())
+    Ok(was_writable_by_others)
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
-    match (file_identity(a), file_identity(b)) {
+    match (dir_identity(a), dir_identity(b)) {
         (Some(x), Some(y)) => x == y,
         _ => a == b,
     }
 }
 
+fn dir_identity(path: &Path) -> Option<(u64, u64)> {
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
 fn write_cachedir_tag(dir: &Path) -> io::Result<()> {
     let path = dir.join(TAG);
-    if path.exists() {
-        return Ok(());
+    let euid = rustix::process::geteuid().as_raw();
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if is_private_regular_file(
+                meta.file_type().is_symlink(),
+                meta.file_type().is_file(),
+                meta.uid(),
+                meta.nlink(),
+                meta.permissions().mode(),
+                euid,
+            ) {
+                return Ok(());
+            }
+            // Unlink any preplanted symlink, hardlink, foreign-owned, or
+            // group/world-accessible tag file before recreating it privately.
+            fs::remove_file(&path)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     let mut tmp = tempfile::Builder::new().prefix(".tag").tempfile_in(dir)?;
+    tmp.as_file()
+        .set_permissions(Permissions::from_mode(0o600))?;
     tmp.write_all(TAGGED.as_bytes())?;
     tmp.as_file().sync_all()?;
     match tmp.persist_noclobber(&path) {
@@ -646,8 +702,80 @@ fn write_cachedir_tag(dir: &Path) -> io::Result<()> {
     }
 }
 
+const DB_SUFFIXES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
+
+fn db_file_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut name = db_path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn is_private_regular_file(
+    is_symlink: bool,
+    is_file: bool,
+    uid: u32,
+    nlink: u64,
+    mode: u32,
+    euid: u32,
+) -> bool {
+    !is_symlink && is_file && uid == euid && nlink == 1 && (mode & 0o077 == 0)
+}
+
+/// Validates `ledger-index.db` and any existing SQLite sidecars (`-wal`,
+/// `-shm`, `-journal`) without following symlinks. Returns `Ok(true)` only
+/// when `ledger-index.db` exists and every present file is a non-symlink
+/// regular file owned by the current effective UID with `nlink == 1` and
+/// `mode & 0o077 == 0`.
+pub(crate) fn db_files_are_private(db_path: &Path) -> io::Result<bool> {
+    let euid = rustix::process::geteuid().as_raw();
+    for (idx, suffix) in DB_SUFFIXES.iter().enumerate() {
+        let p = db_file_path(db_path, suffix);
+        match fs::symlink_metadata(&p) {
+            Ok(meta) => {
+                if !is_private_regular_file(
+                    meta.file_type().is_symlink(),
+                    meta.file_type().is_file(),
+                    meta.uid(),
+                    meta.nlink(),
+                    meta.permissions().mode(),
+                    euid,
+                ) {
+                    return Ok(false);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if idx == 0 {
+                    return Ok(false);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+fn tighten_db_files_0600(db_path: &Path) -> io::Result<()> {
+    for suffix in DB_SUFFIXES {
+        let p = db_file_path(db_path, suffix);
+        match fs::symlink_metadata(&p) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
+                if meta.permissions().mode() & 0o777 != 0o600 {
+                    fs::set_permissions(&p, Permissions::from_mode(0o600))?;
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn file_identity(path: &Path) -> Option<(u64, u64)> {
-    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        .map(|m| (m.dev(), m.ino()))
 }
 
 /// Removes `path` and its SQLite sidecars (`-wal`, `-shm`, `-journal`).
@@ -655,10 +783,8 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
 /// existed, or the first non-`NotFound` I/O error encountered.
 pub(crate) fn remove_db_files(path: &Path) -> io::Result<bool> {
     let mut removed = false;
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        match fs::remove_file(PathBuf::from(name)) {
+    for suffix in DB_SUFFIXES {
+        match fs::remove_file(db_file_path(path, suffix)) {
             Ok(()) => removed = true,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
@@ -687,7 +813,7 @@ fn open_and_sync_locked(
     key: &VerifyingKey,
 ) -> Result<Db, IndexError> {
     let db_path = index_dir.join(DB);
-    if !db_path.is_file() {
+    if !db_files_are_private(&db_path)? {
         return build_fresh_db_locked(ledger_dir, index_dir, key);
     }
     match open_existing(&db_path) {
@@ -730,10 +856,16 @@ fn sync_existing_locked(
     }
 
     match apply::try_incremental(&mut db.conn, ledger_dir, key, now_stamp, &meta) {
-        Ok(apply::Incremental::Applied) => Ok(()),
+        Ok(apply::Incremental::Applied) => {
+            tighten_db_files_0600(&index_dir.join(DB))?;
+            Ok(())
+        }
         Ok(apply::Incremental::NeedsRebuild) => {
             match apply::rebuild_full(&mut db.conn, ledger_dir, key, now_stamp) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    tighten_db_files_0600(&index_dir.join(DB))?;
+                    Ok(())
+                }
                 Err(IndexError::Sqlite(e)) if is_db_damaged(&e) => {
                     *db = build_fresh_db_locked(ledger_dir, index_dir, key)?;
                     Ok(())
@@ -763,6 +895,7 @@ fn build_fresh_db_locked(
     remove_db_files(&db_path)?;
     let mut fresh = create_fresh_db(&db_path)?;
     apply::rebuild_full(&mut fresh.conn, ledger_dir, key, now_stamp)?;
+    tighten_db_files_0600(&db_path)?;
     Ok(fresh)
 }
 
@@ -776,9 +909,19 @@ fn open_existing(path: &Path) -> rusqlite::Result<Db> {
 }
 
 fn create_fresh_db(path: &Path) -> Result<Db, IndexError> {
+    // Atomically create a private 0600 regular file without following symlinks
+    // before SQLite opens it (SQLite also inherits 0600 for WAL/SHM sidecars).
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(io::Error::from)?;
+    drop(File::from(fd));
     let conn = Connection::open(path)?;
     schema::apply_pragmas(&conn)?;
     schema::create_schema(&conn)?;
+    tighten_db_files_0600(path)?;
     Ok(Db {
         conn,
         file: file_identity(path),

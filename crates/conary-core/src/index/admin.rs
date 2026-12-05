@@ -16,7 +16,7 @@ use super::apply::check_anchor_in_db;
 use super::schema::{
     BUSY_TIMEOUT, SCHEMA_VERSION, has_current_schema, read_meta, stamp, verifying_key_hex,
 };
-use super::{DB, IndexError, IndexLock, remove_db_files};
+use super::{DB, IndexError, IndexLock, db_files_are_private, remove_db_files};
 
 /// Freshness state of `ledger-index.db` relative to `ops.jsonl` and `anchor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -81,20 +81,38 @@ pub fn status(index_dir: &Path, ledger_dir: &Path, key: &VerifyingKey) -> IndexS
     let path = index_dir.join(DB);
     let db_bytes = file_size(&path);
     let wal_bytes = file_size(&wal_path(&path));
-    if !path.is_file() {
-        return IndexStatus {
-            path,
-            user_version: None,
-            head_seq: None,
-            head_op_id: None,
-            byte_offset: None,
-            changes: None,
-            ops: None,
-            candidates: None,
-            db_bytes: 0,
-            wal_bytes,
-            freshness: Freshness::Missing,
-        };
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return IndexStatus {
+                path,
+                user_version: None,
+                head_seq: None,
+                head_op_id: None,
+                byte_offset: None,
+                changes: None,
+                ops: None,
+                candidates: None,
+                db_bytes: 0,
+                wal_bytes,
+                freshness: Freshness::Missing,
+            };
+        }
+        Ok(_) if db_files_are_private(&path).unwrap_or(false) => {}
+        _ => {
+            return IndexStatus {
+                path,
+                user_version: None,
+                head_seq: None,
+                head_op_id: None,
+                byte_offset: None,
+                changes: None,
+                ops: None,
+                candidates: None,
+                db_bytes,
+                wal_bytes,
+                freshness: Freshness::Corrupt,
+            };
+        }
     }
 
     let opened = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY);
@@ -184,19 +202,39 @@ pub fn status(index_dir: &Path, ledger_dir: &Path, key: &VerifyingKey) -> IndexS
 pub fn verify(index_dir: &Path, ledger_dir: &Path, key: &VerifyingKey) -> IndexVerify {
     let path = index_dir.join(DB);
     let mut details = Vec::new();
-    if !path.is_file() {
-        details.push("ledger-index.db does not exist".into());
-        return IndexVerify {
-            path,
-            ok: false,
-            integrity_check: "missing".into(),
-            schema_ok: false,
-            prefix_ok: false,
-            head_ok: false,
-            anchor_ok: false,
-            freshness: Freshness::Missing,
-            details,
-        };
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            details.push("ledger-index.db does not exist".into());
+            return IndexVerify {
+                path,
+                ok: false,
+                integrity_check: "missing".into(),
+                schema_ok: false,
+                prefix_ok: false,
+                head_ok: false,
+                anchor_ok: false,
+                freshness: Freshness::Missing,
+                details,
+            };
+        }
+        Ok(_) if db_files_are_private(&path).unwrap_or(false) => {}
+        _ => {
+            details.push(
+                "ledger-index.db or sidecar failed private-file validation (symlink, hardlink, foreign owner, or loose mode)"
+                    .into(),
+            );
+            return IndexVerify {
+                path,
+                ok: false,
+                integrity_check: "untrusted".into(),
+                schema_ok: false,
+                prefix_ok: false,
+                head_ok: false,
+                anchor_ok: false,
+                freshness: Freshness::Corrupt,
+                details,
+            };
+        }
     }
 
     let conn = match Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
