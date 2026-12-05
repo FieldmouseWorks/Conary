@@ -475,41 +475,12 @@ fn lookup<G: Write>(
         return Err(format!("{name}: no attested check run (statuses cannot attest)").into());
     }
     let tree = told(name, github.tree(&repo, head).map_err(Into::into))?;
-    // A proof's pass counts only for the recipe the machine selects now.
-    let definition = f.settings.recipe(name).map(recipe_digest);
     for run in latest {
-        if run.status != "completed" || run.conclusion.as_deref() != Some("success") {
-            return Err(format!("{name}: producer check is not successful").into());
-        }
         let verified = told(
             name,
-            attested(
-                github,
-                github,
-                &f.repo,
-                Subject::Commit {
-                    commit: head,
-                    tree: &tree,
-                    definition: definition.as_deref(),
-                },
-                &run,
-                trust,
-            )
-            .map_err(Into::into),
+            attested_pass(github, f, trust, head, &tree, &run).map_err(Into::into),
         )?
         .map_err(|why| format!("{name}: {why}"))?;
-        // A result counts here only whole: nothing covers what it skipped.
-        let skipped = skipped(&verified.attest).map_err(|why| format!("{name}: {why}"))?;
-        if !skipped.is_empty() {
-            return Err(format!(
-                "{name}: it skipped {}, so it says nothing about them",
-                skipped.join(", ")
-            )
-            .into());
-        }
-        if verified.result != Outcome::Pass {
-            return Err(format!("{name}: producer did not pass").into());
-        }
         if let Some(receipt) = receipt
             && verified.log.as_deref() != Some(receipt_digest(receipt).as_str())
         {
@@ -519,6 +490,57 @@ fn lookup<G: Write>(
         }
     }
     Ok(())
+}
+
+/// Whether `run`, a check run on `head` (whose tree is `tree`), is its
+/// producer's attested pass of its check, as the machine defines that check
+/// now, or why not: what the landing gate asks of each run of a check it
+/// needs, and the one thing the CI reader asks of a required check's run
+/// before it reads that check green ([`super::proved`]). Only GitHub not
+/// answering is an error.
+pub(super) fn attested_pass<G: Write>(
+    github: &G,
+    f: &Facts,
+    trust: &Trust,
+    head: &str,
+    tree: &str,
+    run: &crate::api::CheckRun,
+) -> std::result::Result<std::result::Result<crate::attest::Attested, String>, crate::ApiError> {
+    if run.status != "completed" || run.conclusion.as_deref() != Some("success") {
+        return Ok(Err("producer check is not successful".into()));
+    }
+    // A proof's pass counts only for the recipe the machine selects now.
+    let definition = f.settings.recipe(&run.name).map(recipe_digest);
+    let verified = match attested(
+        github,
+        github,
+        &f.repo,
+        Subject::Commit {
+            commit: head,
+            tree,
+            definition: definition.as_deref(),
+        },
+        run,
+        trust,
+    )? {
+        Ok(verified) => verified,
+        Err(why) => return Ok(Err(why)),
+    };
+    // A result counts here only whole: nothing covers what it skipped.
+    match skipped(&verified.attest) {
+        Err(why) => return Ok(Err(why)),
+        Ok(skipped) if !skipped.is_empty() => {
+            return Ok(Err(format!(
+                "it skipped {}, so it says nothing about them",
+                skipped.join(", ")
+            )));
+        }
+        Ok(_) => {}
+    }
+    if verified.result != Outcome::Pass {
+        return Ok(Err("producer did not pass".into()));
+    }
+    Ok(Ok(verified))
 }
 
 /// The head's checks, read again. A read of them that GitHub didn't answer

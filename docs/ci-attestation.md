@@ -246,7 +246,12 @@ fails closed.
 A verifier takes an attestation as evidence only when all of these hold.
 Conary's train checks a private repo's token this way (`conary-github`'s
 `attest`): on its candidate's commit, and on a PR's negative run when it's
-asked to. The [gate-reuse lookup](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md) checks a push's or a PR
+asked to. The flow's landing gate checks each run of a check
+`evidence.require` names on a head that lands itself, and the flow's CI
+reader asks the same of each such run before it reads that check green,
+once for each run, keeping its verdict by the run's id: a job of that name
+from a workflow the PR edited reads pending, not yet proved, and only the
+gate's verdict ever counts. The [gate-reuse lookup](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md) checks a push's or a PR
 revision's gate the same way, to count it for another commit of the tree it
 ran on. Nothing checks a bundle yet.
 

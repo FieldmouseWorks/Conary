@@ -15,6 +15,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use sha2::Digest as _;
 
 use conary_core::op::{Attest, Outcome, Repo};
 
@@ -170,6 +171,20 @@ impl Producers {
         Ok(Self(producers))
     }
 
+    /// The SHA-256, in lowercase hex, of whom these trust, by which key, for
+    /// which checks: equal for two sets only when they trust the same.
+    /// What a verdict found under these keys was found under, so one found
+    /// under others is found again.
+    pub fn fingerprint(&self) -> String {
+        let trusted: Vec<_> = self
+            .0
+            .iter()
+            .map(|p| (&p.name, URL_SAFE_NO_PAD.encode(p.key.as_bytes()), &p.checks))
+            .collect();
+        let bytes = serde_json::to_vec(&trusted).expect("producer keys are JSON");
+        super::hex(&sha2::Sha256::digest(bytes))
+    }
+
     fn holding(&self, key: &VerifyingKey) -> Option<&Producer> {
         self.0.iter().find(|p| &p.key == key)
     }
@@ -185,8 +200,10 @@ impl Producer {
 }
 
 /// The service statement a check run's output carries, if it carries one:
-/// only [`check`] counts it, and nothing else reads it.
-pub(super) fn carried(run: &CheckRun) -> Option<&str> {
+/// only [`check`] counts it. The flow's CI reader reads it only to tell
+/// whether a required check's run publishes what it did when the reader
+/// last checked it, never as a result.
+pub(crate) fn carried(run: &CheckRun) -> Option<&str> {
     run.output
         .as_ref()?
         .text

@@ -350,6 +350,12 @@ impl Pass<'_> {
                     self.now,
                 )?;
                 super::uncertain::hydrate(github, &mut facts, self.config.evidence.as_ref());
+                super::proved::hydrate(
+                    github,
+                    &mut facts,
+                    self.config.evidence.as_ref(),
+                    &mut record.proved,
+                );
                 halt(github)?;
                 if !self.dry_run
                     && seen.apply(&mut record)

@@ -325,7 +325,15 @@ fn single_attempt_attested_repos_are_structurally_prevented_from_partial_rerun_f
     )
     .unwrap();
     crate::flow::hydrate_uncertain_for_test(&c.hub, &mut facts, c.config.evidence.as_ref());
+    // The pass's own read keeps the CI reader's verdicts in the record it
+    // acts with, which the scope's read before the effect reads.
     let mut record = Record::default();
+    crate::flow::hydrate_proved_for_test(
+        &c.hub,
+        &mut facts,
+        c.config.evidence.as_ref(),
+        &mut record.proved,
+    );
     let data = Data::open(c.dir.path(), &repo).unwrap();
     let pass = Pass {
         config: &c.config,
