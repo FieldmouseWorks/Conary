@@ -427,6 +427,8 @@ mod flow_reader;
 mod flow_markers;
 
 mod flow_judged;
+// A judgment's discussion digest across account renames and its versions.
+mod flow_judged_renamed;
 
 mod flow_gates;
 

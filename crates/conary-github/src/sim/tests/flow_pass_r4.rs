@@ -617,7 +617,7 @@ fn r2_approval_requires_a_covering_pass_and_scope_catches_late_judge_asked() {
     )
     .unwrap();
     f.classified.class = conary_core::Class::R2;
-    let ctx = f.context();
+    let ctx = f.discussion().context().to_owned();
     let check_auth = |facts: &Facts| {
         let pass = Pass {
             config: &c.config,

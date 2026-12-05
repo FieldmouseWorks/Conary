@@ -324,7 +324,7 @@ pub(crate) fn act<G: Write>(
                         // The reviewer posts on GitHub; no job of the flow's answered as it.
                         reviewers: Vec::new(),
                         why: super::judging::why(record, &f.revision, decided)?,
-                        context: f.context(),
+                        context: f.discussion().context().into(),
                     },
                     Vec::new(),
                     record,
