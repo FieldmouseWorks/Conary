@@ -6,6 +6,8 @@ use std::net::TcpListener;
 use std::sync::mpsc;
 use std::thread;
 
+use conary_core::policy::Touched;
+
 use super::*;
 use crate::cache::Scope;
 
