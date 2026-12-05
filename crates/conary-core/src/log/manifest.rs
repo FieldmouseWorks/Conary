@@ -142,6 +142,7 @@ impl Manifest {
             if h.seq != s.last_seq
                 || h.head_op_id != s.last_op_id
                 || h.segment_blake3 != s.blake3
+                || (h.min_at, h.max_at) != (s.min_at, s.max_at)
                 || h.prev_checkpoint != prev
             {
                 return Err(corrupt(format!(
@@ -196,7 +197,9 @@ impl Manifest {
     /// The newest checkpoint no op up to which was recorded past `at`: the
     /// latest a read of the ledger as it stood at `at` can start from. A
     /// clock that stepped back can put an op before an earlier one's time,
-    /// so it goes by the latest time of every op up to it.
+    /// so it goes by the latest time of every op up to it. The times are
+    /// the ones each checkpoint signed, once its caller has checked every
+    /// checkpoint's signature.
     pub(crate) fn checkpoint_by(&self, at: i64) -> Option<&Sealed> {
         let mut latest = i64::MIN;
         let mut found = None;

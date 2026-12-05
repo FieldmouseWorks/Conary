@@ -107,10 +107,16 @@ impl OpLog {
         }
     }
 
-    /// The id of the log's `seq`th op, if it has one: a sealed one read
-    /// from its segment.
-    pub(super) fn op_at(&self, seq: usize) -> Result<Option<OpId>, LogError> {
-        active::op_at(&self.dir, &self.key.verifying_key(), self.base, &self.ids, seq)
+    /// Whether the log holds every one of `anchors`: each sealed segment
+    /// that holds any read once.
+    fn check_all(&self, anchors: &[Anchor]) -> Result<(), LogError> {
+        active::check_anchors(
+            &self.dir,
+            &self.key.verifying_key(),
+            self.base,
+            &self.ids,
+            anchors,
+        )
     }
 
     /// Takes the lock again, waiting for any other writer, and returns the
@@ -239,7 +245,13 @@ impl Writer<'_> {
 
     /// Whether the log holds `anchor`, as it stands under this lock.
     pub fn check(&self, anchor: Anchor) -> Result<(), LogError> {
-        anchor.found(self.log.op_at(anchor.seq)?)
+        self.log.check_all(&[anchor])
+    }
+
+    /// Whether the log holds every one of `anchors`, as it stands under
+    /// this lock.
+    pub fn check_all(&self, anchors: &[Anchor]) -> Result<(), LogError> {
+        self.log.check_all(anchors)
     }
 
     /// Appends one op after the last, signed, and returns it once it's on

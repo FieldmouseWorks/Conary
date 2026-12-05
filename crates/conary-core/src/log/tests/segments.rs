@@ -2,7 +2,7 @@
 //! `log/segment.rs`, `log/checkpoint.rs`, `log/manifest.rs`.
 
 use std::fs;
-use std::io::{Read, Write as _};
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -174,56 +174,147 @@ fn the_segments_then_the_active_log_are_the_log_byte_for_byte() {
     );
 }
 
+/// Who writes first after a rotation stopped.
+#[derive(Debug, Clone, Copy)]
+enum Next {
+    /// The writer it stopped, going on.
+    Same,
+    /// A writer that starts after it, the one that stopped gone, as after
+    /// a crash.
+    Fresh,
+    /// A writer that was already open before it stopped.
+    Other,
+}
+
 #[test]
 fn a_rotation_stopped_at_any_step_loses_and_repeats_nothing() {
-    for step in [RotationStep::Sealed, RotationStep::Checkpointed, RotationStep::Committed, RotationStep::Unmarked] {
-        let (rotated, whole) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (dir, mono) = (rotated.path(), whole.path());
-        let mut a = ledger(dir, usize::MAX);
-        let mut b = ledger(mono, usize::MAX);
-        for pr in 1..=4 {
-            both([&mut a, &mut b], pr, pr as i64);
+    let steps = [
+        RotationStep::Sealed,
+        RotationStep::Checkpointed,
+        RotationStep::Committed,
+        RotationStep::Unmarked,
+    ];
+    for step in steps {
+        for next in [Next::Same, Next::Fresh, Next::Other] {
+            stopped_at(step, next);
         }
-        a.rotate().unwrap().unwrap();
-        for pr in 5..=8 {
-            both([&mut a, &mut b], pr, pr as i64);
-        }
-        a.crash_rotation_at(step);
-        assert!(a.rotate().is_err(), "{step:?}");
-
-        // Readers, holding no lock, see the one log before any writer
-        // finishes it.
-        assert_eq!(whole_ids(dir), whole_ids(mono), "{step:?}");
-        assert_eq!(
-            ids(&read_marked(dir, &key().verifying_key(), None).unwrap()),
-            whole_ids(mono),
-            "{step:?}"
-        );
-        assert_eq!(state(dir), state(mono), "{step:?}");
-        let (follow, _) = Follow::start(dir, &key().verifying_key()).unwrap();
-        assert_eq!(follow.ops(), 8, "{step:?}");
-        assert_eq!(
-            verify(dir, &key().verifying_key(), b.head(), true)
-                .unwrap()
-                .head,
-            b.head(),
-            "{step:?}"
-        );
-
-        // The writer that stopped goes on, as does one that starts after.
-        both([&mut a, &mut b], 9, 9);
-        assert_eq!(a.ledger().state_json(), state(mono), "{step:?}");
-        drop(a);
-        let mut again = reopen(dir);
-        let mut twice = reopen(dir);
-        both([&mut again, &mut b], 10, 10);
-        again.rotate().unwrap().unwrap();
-        assert_only_named(dir);
-        both([&mut twice, &mut b], 11, 11);
-        assert_eq!(twice.ledger().state_json(), state(mono), "{step:?}");
-        assert_eq!(rolled_back(dir), fs::read(mono.join("ops.jsonl")).unwrap(), "{step:?}");
-        assert_eq!(whole_ids(dir), whole_ids(mono), "{step:?}");
     }
+}
+
+fn stopped_at(step: RotationStep, next: Next) {
+    let case = format!("{step:?}, {next:?}");
+    let (rotated, whole) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (dir, mono) = (rotated.path(), whole.path());
+    let mut a = ledger(dir, usize::MAX);
+    let mut b = ledger(mono, usize::MAX);
+    for pr in 1..=4 {
+        both([&mut a, &mut b], pr, pr as i64);
+    }
+    a.rotate().unwrap().unwrap();
+    both([&mut a, &mut b], 5, 5);
+    // Its head is op 5, inside the segment the stopped rotation seals.
+    let other = reopen(dir);
+    for pr in 6..=8 {
+        both([&mut a, &mut b], pr, pr as i64);
+    }
+    a.crash_rotation_at(step);
+    assert!(a.rotate().is_err(), "{case}");
+
+    // Readers, holding no lock, see the one log before any writer
+    // finishes it.
+    assert_eq!(whole_ids(dir), whole_ids(mono), "{case}");
+    assert_eq!(
+        ids(&read_marked(dir, &key().verifying_key(), None).unwrap()),
+        whole_ids(mono),
+        "{case}"
+    );
+    assert_eq!(state(dir), state(mono), "{case}");
+    let (follow, _) = Follow::start(dir, &key().verifying_key()).unwrap();
+    assert_eq!(follow.ops(), 8, "{case}");
+    let head = b.head();
+    assert_eq!(
+        verify(dir, &key().verifying_key(), head.as_slice(), true)
+            .unwrap()
+            .head,
+        head,
+        "{case}"
+    );
+
+    let mut first = match next {
+        Next::Same => a,
+        Next::Fresh => {
+            drop(a);
+            reopen(dir)
+        }
+        Next::Other => {
+            drop(a);
+            other
+        }
+    };
+    both([&mut first, &mut b], 9, 9);
+    assert_eq!(first.ledger().state_json(), state(mono), "{case}");
+    assert_eq!(first.head(), b.head(), "{case}");
+    // Opening again changes nothing more.
+    let mut again = reopen(dir);
+    let mut twice = reopen(dir);
+    both([&mut again, &mut b], 10, 10);
+    again.rotate().unwrap().unwrap();
+    assert_only_named(dir);
+    both([&mut twice, &mut b], 11, 11);
+    assert_eq!(twice.ledger().state_json(), state(mono), "{case}");
+    assert_eq!(
+        rolled_back(dir),
+        fs::read(mono.join("ops.jsonl")).unwrap(),
+        "{case}"
+    );
+    assert_eq!(whole_ids(dir), whole_ids(mono), "{case}");
+}
+
+#[test]
+fn a_read_a_rotation_overtakes_reads_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let key = key().verifying_key();
+    let mut seen = 0;
+    let mut overtaken = |dir: &Path| {
+        seen += 1;
+        let mut store = reopen(dir);
+        store.record(observe(seen)).unwrap();
+        let lock = Lock::take(dir).unwrap();
+        save_anchor(&lock, store.head(), &format!("c{seen}")).unwrap();
+        drop(lock);
+        let want = store.ledger().state_json();
+        crate::log::active::tests::between_open_and_stream(move || {
+            store.rotate().unwrap().unwrap();
+        });
+        (seen as usize, want)
+    };
+    ledger(dir, usize::MAX);
+
+    let fired = || !crate::log::active::tests::pending();
+
+    let (n, want) = overtaken(dir);
+    assert_eq!(state(dir), want);
+    assert_eq!(n, 1);
+    assert!(fired());
+    let (n, _) = overtaken(dir);
+    assert_eq!(read(dir, &key, load_anchor(dir).unwrap()).unwrap().len(), n);
+    assert!(fired());
+    let (n, _) = overtaken(dir);
+    assert_eq!(read_marked(dir, &key, load_anchor(dir).unwrap()).unwrap().len(), n);
+    assert!(fired());
+    let (_, want) = overtaken(dir);
+    assert_eq!(reader::read_at(dir, &key, i64::MAX).unwrap().state_json(), want);
+    assert!(fired());
+    let (n, _) = overtaken(dir);
+    let anchor = load_anchor(dir).unwrap();
+    let verified = verify(dir, &key, anchor.as_slice(), false).unwrap();
+    assert_eq!((verified.head.map(|h| h.seq), verified.head), (Some(n), anchor));
+    assert!(fired());
+    let (n, want) = overtaken(dir);
+    let (follow, ledger) = reader::whole(dir, &key).unwrap();
+    assert_eq!((follow.ops(), ledger.state_json()), (n, want));
+    assert!(fired());
 }
 
 #[test]
@@ -388,15 +479,15 @@ fn an_anchor_before_the_active_log_is_found_in_its_segment() {
         let store = Store::open(Lock::take(dir).unwrap(), key(), Some(anchor));
         assert!(store.is_ok(), "{seq}");
         read(dir, &key().verifying_key(), Some(anchor)).unwrap();
-        verify(dir, &key().verifying_key(), Some(anchor), false).unwrap();
-        verify(dir, &key().verifying_key(), Some(anchor), true).unwrap();
+        verify(dir, &key().verifying_key(), &[anchor], false).unwrap();
+        verify(dir, &key().verifying_key(), &[anchor], true).unwrap();
         let wrong = Anchor {
             seq,
             op: ops[seq % 7].id,
         };
         assert!(Store::open(Lock::take(dir).unwrap(), key(), Some(wrong)).is_err(), "{seq}");
-        assert!(verify(dir, &key().verifying_key(), Some(wrong), false).is_err(), "{seq}");
-        assert!(verify(dir, &key().verifying_key(), Some(wrong), true).is_err(), "{seq}");
+        assert!(verify(dir, &key().verifying_key(), &[wrong], false).is_err(), "{seq}");
+        assert!(verify(dir, &key().verifying_key(), &[wrong], true).is_err(), "{seq}");
     }
     // The anchor copy beside the log, in a segment, is checked by readers.
     let lock = Lock::take(dir).unwrap();
@@ -441,9 +532,9 @@ fn verification_finds_what_was_changed() {
     };
     let key = key().verifying_key();
     let (dir, head) = fresh();
-    let fast = verify(dir.path(), &key, head, false).unwrap();
+    let fast = verify(dir.path(), &key, head.as_slice(), false).unwrap();
     assert_eq!((fast.segments, fast.ops_read, fast.head), (2, 2, head));
-    let full = verify(dir.path(), &key, head, true).unwrap();
+    let full = verify(dir.path(), &key, head.as_slice(), true).unwrap();
     assert_eq!((full.segments, full.ops_read, full.head), (2, 8, head));
 
     // An op in a segment edited: a full verification reads it; a fast one
@@ -453,8 +544,8 @@ fn verification_finds_what_was_changed() {
     tamper(dir.path(), &manifest.segments[0].file, |b| {
         replace_first(b, "\"pr\":2", "\"pr\":9")
     });
-    assert!(verify(dir.path(), &key, head, true).is_err());
-    verify(dir.path(), &key, head, false).unwrap();
+    assert!(verify(dir.path(), &key, head.as_slice(), true).is_err());
+    verify(dir.path(), &key, head.as_slice(), false).unwrap();
     assert!(read_marked(dir.path(), &key, None).is_err());
     assert!(read(dir.path(), &key, None).is_err());
 
@@ -464,8 +555,8 @@ fn verification_finds_what_was_changed() {
     tamper(dir.path(), &manifest.checkpoints[1].file, |b| {
         replace_first(b, "\"pr\":4", "\"pr\":9")
     });
-    assert!(verify(dir.path(), &key, head, false).is_err());
-    assert!(verify(dir.path(), &key, head, true).is_err());
+    assert!(verify(dir.path(), &key, head.as_slice(), false).is_err());
+    assert!(verify(dir.path(), &key, head.as_slice(), true).is_err());
     assert!(reader::read(dir.path(), &key).is_err());
     // An older one's: only a full verification reads it.
     let (dir, head) = fresh();
@@ -473,8 +564,8 @@ fn verification_finds_what_was_changed() {
     tamper(dir.path(), &manifest.checkpoints[0].file, |b| {
         replace_first(b, "\"pr\":1", "\"pr\":9")
     });
-    verify(dir.path(), &key, head, false).unwrap();
-    assert!(verify(dir.path(), &key, head, true).is_err());
+    verify(dir.path(), &key, head.as_slice(), false).unwrap();
+    assert!(verify(dir.path(), &key, head.as_slice(), true).is_err());
 
     // The manifest's hash of a segment rewritten to the edited bytes': the
     // checkpoint signed the old one.
@@ -484,23 +575,23 @@ fn verification_finds_what_was_changed() {
     let manifest: Manifest = serde_json::from_str(&text).unwrap();
     let edited = text.replacen(&manifest.segments[0].blake3, &"0".repeat(64), 1);
     fs::write(&path, edited).unwrap();
-    assert!(verify(dir.path(), &key, head, false).is_err());
-    assert!(verify(dir.path(), &key, head, true).is_err());
+    assert!(verify(dir.path(), &key, head.as_slice(), false).is_err());
+    assert!(verify(dir.path(), &key, head.as_slice(), true).is_err());
 
     // A segment gone.
     let (dir, head) = fresh();
     let manifest = Manifest::load(dir.path()).unwrap().unwrap();
     fs::remove_file(dir.path().join(&manifest.segments[1].file)).unwrap();
-    verify(dir.path(), &key, head, false).unwrap();
-    assert!(verify(dir.path(), &key, head, true).is_err());
+    verify(dir.path(), &key, head.as_slice(), false).unwrap();
+    assert!(verify(dir.path(), &key, head.as_slice(), true).is_err());
 
     // The active log cut back to before the anchor.
     let (dir, head) = fresh();
     let log = dir.path().join("ops.jsonl");
     let text = fs::read_to_string(&log).unwrap();
     fs::write(&log, &text[..text.trim_end().rfind('\n').unwrap() + 1]).unwrap();
-    assert!(verify(dir.path(), &key, head, false).is_err());
-    assert!(verify(dir.path(), &key, head, true).is_err());
+    assert!(verify(dir.path(), &key, head.as_slice(), false).is_err());
+    assert!(verify(dir.path(), &key, head.as_slice(), true).is_err());
 }
 
 #[test]
@@ -532,7 +623,7 @@ fn a_read_only_copy_of_a_rotated_ledger_reads() {
         reader::read_at(&copied, &key, 4).unwrap().state_json(),
         reader::read_at(dir.path(), &key, 4).unwrap().state_json()
     );
-    verify(&copied, &key, a.head(), true).unwrap();
+    verify(&copied, &key, a.head().as_slice(), true).unwrap();
     assert_eq!(whole_ids(&copied), whole_ids(dir.path()));
     for sub in ["segments", "checkpoints", ""] {
         fs::set_permissions(copied.join(sub), fs::Permissions::from_mode(0o755)).unwrap();

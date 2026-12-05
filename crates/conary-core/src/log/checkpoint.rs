@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::id::OpId;
 
-use super::manifest::{self, CHECKPOINTS_DIR, Sealed, checkpoint_name};
+use super::manifest::{self, CHECKPOINTS_DIR, Sealed, Segment, checkpoint_name};
 use super::{LogError, hex, parse_sig, sync_dir};
 
 /// What a checkpoint's file holds, as this build writes and reads it.
@@ -41,6 +41,10 @@ pub struct Header {
     pub prev_checkpoint: Option<usize>,
     /// BLAKE3 of the uncompressed bytes of the segment it seals, in hex.
     pub segment_blake3: String,
+    /// The earliest and latest `at` of that segment's ops, which a read at
+    /// a time picks its checkpoint by.
+    pub min_at: i64,
+    pub max_at: i64,
     /// BLAKE3 of the state's bytes, in hex.
     pub state_blake3: String,
     /// The ledger key's signature over [`Header::message`], in hex.
@@ -54,8 +58,14 @@ impl Header {
             .prev_checkpoint
             .map_or_else(|| "none".to_owned(), |p| p.to_string());
         format!(
-            "{DOMAIN}\nformat_version {}\nseq {}\nhead_op_id {}\nprev_checkpoint {prev}\nsegment_blake3 {}\nstate_blake3 {}\n",
-            self.format_version, self.seq, self.head_op_id, self.segment_blake3, self.state_blake3
+            "{DOMAIN}\nformat_version {}\nseq {}\nhead_op_id {}\nprev_checkpoint {prev}\nsegment_blake3 {}\nmin_at {}\nmax_at {}\nstate_blake3 {}\n",
+            self.format_version,
+            self.seq,
+            self.head_op_id,
+            self.segment_blake3,
+            self.min_at,
+            self.max_at,
+            self.state_blake3
         )
     }
 
@@ -83,25 +93,25 @@ fn state_hash(state: &str) -> blake3::Hash {
     hasher.finalize()
 }
 
-/// Writes the checkpoint at `seq` (whose op is `head`), sealing the segment
-/// whose bytes hash to `segment`, after the one at `prev`, holding `state`,
-/// and signs it with `key`. It's read back and checked before it's
-/// returned, for the manifest to name.
+/// Writes the checkpoint sealing `segment`, at its last op, after the one
+/// at `prev`, holding `state`, and signs it with `key`. It's read back and
+/// checked before it's returned, for the manifest to name.
 pub(crate) fn write(
     dir: &Path,
     key: &SigningKey,
-    seq: usize,
-    head: OpId,
+    segment: &Segment,
     prev: Option<usize>,
-    segment: &blake3::Hash,
     state: &str,
 ) -> Result<Sealed, LogError> {
+    let seq = segment.last_seq;
     let mut header = Header {
         format_version: FORMAT,
         seq,
-        head_op_id: head,
+        head_op_id: segment.last_op_id,
         prev_checkpoint: prev,
-        segment_blake3: segment.to_hex().to_string(),
+        segment_blake3: segment.blake3.clone(),
+        min_at: segment.min_at,
+        max_at: segment.max_at,
         state_blake3: state_hash(state).to_hex().to_string(),
         sig: String::new(),
     };

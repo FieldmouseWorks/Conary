@@ -127,13 +127,19 @@ impl Opening {
 
     /// Whether the verified log holds `anchor`.
     pub fn check(&self, anchor: Anchor) -> Result<(), LogError> {
-        anchor.found(active::op_at(
+        self.check_all(&[anchor])
+    }
+
+    /// Whether the verified log holds every one of `anchors`: each sealed
+    /// segment that holds any read once.
+    pub fn check_all(&self, anchors: &[Anchor]) -> Result<(), LogError> {
+        active::check_anchors(
             &self.lock.dir,
             &self.key.verifying_key(),
             self.base,
             &self.ids,
-            anchor.seq,
-        )?)
+            anchors,
+        )
     }
 
     /// Updates the verified mark, mends any torn or unterminated tail, lets
@@ -296,7 +302,7 @@ impl OpLog {
             Some(m) => m.base(&verifying)?,
             None => None,
         };
-        rotate::settle(&dir, &verifying, manifest.as_ref(), base)?;
+        rotate::settle(&dir, manifest.as_ref(), base)?;
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)

@@ -30,20 +30,61 @@ pub struct Verified {
     pub full: bool,
 }
 
-/// Verifies the log at `dir` against `key`, and `anchor` when its caller
-/// holds one; `full` reads every sealed segment too.
+/// Anchors to find as the log streams past them, in order.
+struct Due {
+    anchors: Vec<Anchor>,
+    next: usize,
+}
+
+impl Due {
+    fn new(anchors: impl IntoIterator<Item = Anchor>) -> Self {
+        let mut anchors: Vec<Anchor> = anchors.into_iter().collect();
+        anchors.sort_by_key(|a| a.seq);
+        Self { anchors, next: 0 }
+    }
+
+    /// The log's `seq`th op is `id`.
+    fn see(&mut self, seq: usize, id: OpId) -> Result<(), LogError> {
+        while let Some(a) = self.anchors.get(self.next).copied()
+            && a.seq <= seq
+        {
+            a.found((a.seq == seq).then_some(id))?;
+            self.next += 1;
+        }
+        Ok(())
+    }
+
+    /// Every anchor was found.
+    fn done(&self) -> Result<(), LogError> {
+        match self.anchors.get(self.next) {
+            Some(&a) => Err(LogError::Unanchored(a)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Verifies the log at `dir` against `key`, and every one of `anchors` its
+/// caller holds; `full` reads every sealed segment too.
 pub fn verify(
     dir: &Path,
     key: &VerifyingKey,
-    anchor: Option<Anchor>,
+    anchors: &[Anchor],
     full: bool,
 ) -> Result<Verified, LogError> {
     active::settled(dir, || {
         let mut active = Active::open(dir, key)?;
         let base = active.start.base;
-        let mut saw: Option<OpId> = None;
+        let sealed = base.map_or(0, |b| b.seq);
         let mut ops_read = 0;
         let mut segments = 0;
+        let mut due = if full {
+            Due::new(anchors.iter().copied())
+        } else {
+            let (below, above): (Vec<Anchor>, Vec<Anchor>) =
+                anchors.iter().partition(|a| a.seq <= sealed);
+            active::check_anchors(dir, key, base, &[], &below)?;
+            Due::new(above)
+        };
         if let Some(manifest) = &active.manifest {
             segments = manifest.segments.len();
             for sealed in &manifest.checkpoints {
@@ -65,17 +106,10 @@ pub fn verify(
                     None,
                     segment::Signatures::Each,
                     |seq, op| {
-                        if anchor.is_some_and(|a| a.seq == seq) {
-                            saw = Some(op.id);
-                        }
                         ops_read += 1;
-                        Ok::<(), LogError>(())
+                        due.see(seq, op.id)
                     },
                 )?;
-            } else if let Some(a) = anchor
-                && base.is_some_and(|b| a.seq <= b.seq)
-            {
-                saw = active::op_at(dir, key, base, &[], a.seq)?;
             }
         }
         let mut head = base;
@@ -85,17 +119,12 @@ pub fn verify(
             true,
             || Ok(()),
             |_, seq, op| {
-                if anchor.is_some_and(|a| a.seq == seq) {
-                    saw = Some(op.id);
-                }
                 head = Some(Anchor { seq, op: op.id });
                 ops_read += 1;
-                Ok::<(), LogError>(())
+                due.see(seq, op.id)
             },
         )?;
-        if let Some(a) = anchor {
-            a.found(saw)?;
-        }
+        due.done()?;
         Ok(Verified {
             head,
             segments,

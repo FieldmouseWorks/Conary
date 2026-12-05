@@ -60,6 +60,12 @@ impl Opening {
         self.log.check(anchor)
     }
 
+    /// Whether the log holds every one of `anchors`: each sealed segment
+    /// that holds any read once.
+    pub fn check_all(&self, anchors: &[Anchor]) -> Result<(), LogError> {
+        self.log.check_all(anchors)
+    }
+
     /// Commits the open log, lets the writer lock go, and returns the store.
     pub fn finish(self) -> Result<Store, StoreError> {
         let (log, _) = self.log.finish()?;

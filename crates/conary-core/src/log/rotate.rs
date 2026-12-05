@@ -23,8 +23,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::Path;
 
-use ed25519_dalek::VerifyingKey;
-
 use crate::op::Op;
 
 use super::manifest::{self, CHECKPOINTS_DIR, MANIFEST_FILE, Manifest, SEGMENTS_DIR, Sealed};
@@ -99,7 +97,7 @@ impl Writer<'_> {
         let segment = segment::seal(&log.dir, &mut log.file, log.len, &hash, first, last)?;
         log.crash(Step::Sealed)?;
         let prev = manifest.checkpoints.last().map(|c| c.header.seq);
-        let sealed = checkpoint::write(&log.dir, &log.key, last.0, last.1, prev, &hash, state)?;
+        let sealed = checkpoint::write(&log.dir, &log.key, &segment, prev, state)?;
         log.crash(Step::Checkpointed)?;
         manifest.segments.push(segment);
         manifest.checkpoints.push(sealed.clone());
@@ -172,7 +170,7 @@ impl OpLog {
             None => None,
         };
         let head = self.head();
-        settle(&self.dir, &key, manifest.as_ref(), base)?;
+        settle(&self.dir, manifest.as_ref(), base)?;
         if base == self.base {
             // The same seal, in a file put back.
             self.stamp = stamp;
@@ -201,17 +199,18 @@ impl OpLog {
 
 /// Under the lock: finishes a rotation `manifest` committed whose writer
 /// stopped before it cut the active log, and sweeps what one that never
-/// committed left. The active log is cut only when every op in it is
-/// sealed, the last the one sealed last; ops past it are refused, as a
-/// writer that knows nothing of segments would have appended them.
+/// committed left. The active log is cut only when it's the newest segment
+/// byte for byte, and that segment, on disk, hashes as its checkpoint
+/// signed: a log holding anything else, such as ops a writer that knows
+/// nothing of segments appended, or whose segment is missing or damaged, is
+/// refused rather than cut.
 pub(crate) fn settle(
     dir: &Path,
-    key: &VerifyingKey,
     manifest: Option<&Manifest>,
     base: Option<Anchor>,
 ) -> Result<(), LogError> {
     sweep(dir, manifest, base)?;
-    let Some(base) = base else {
+    let (Some(base), Some(manifest)) = (base, manifest) else {
         return Ok(());
     };
     let mut file = match OpenOptions::new().read(true).write(true).open(dir.join(LOG_FILE)) {
@@ -219,43 +218,27 @@ pub(crate) fn settle(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     };
-    let start = active::start(&mut file, manifest, Some(base))?;
+    let start = active::start(&mut file, Some(manifest), Some(base))?;
     if start.file == start.base {
         return Ok(());
     }
-    let past = |line: usize| LogError::Corrupt {
-        line,
-        reason: "ops follow the op sealed last in an active log its rotation didn't cut".into(),
+    let refuse = |reason: &str| LogError::Sealed {
+        what: LOG_FILE.into(),
+        reason: format!("a rotation sealed it but didn't cut it, and {reason}"),
     };
-    let mut reached = false;
-    // Their signatures aren't checked: they're cut, not read, and the
-    // segment sealing them was checked against these bytes.
-    stream::stream_from(
-        &mut file,
-        key,
-        start.file.map_or(0, |f| f.seq),
-        start.file.map(|f| f.op),
-        &mut blake3::Hasher::new(),
-        true,
-        true,
-        |seq, op| {
-            if seq > base.seq {
-                return Err(past(seq));
-            }
-            if seq == base.seq {
-                if op.id != base.op {
-                    return Err(LogError::Unanchored(base));
-                }
-                reached = true;
-            }
-            Ok(())
-        },
-    )?;
-    if !reached {
-        return Err(LogError::Corrupt {
-            line: base.seq,
-            reason: "the active log stops before the op sealed last".into(),
-        });
+    let newest = manifest.segments.len() - 1;
+    let segment = &manifest.segments[newest];
+    let sealed = blake3::Hash::from_hex(&segment.blake3)
+        .map_err(|_| refuse("its segment's hash isn't one"))?;
+    if start.file.map(|f| f.op) != manifest.before(newest) {
+        return Err(refuse("it doesn't start where its segment does"));
+    }
+    let len = file.metadata()?.len();
+    if len != segment.bytes || stream::hash_first(&mut file, len)? != Some(sealed) {
+        return Err(refuse("it holds other bytes than its segment"));
+    }
+    if segment::hash(dir, segment)? != sealed {
+        return Err(refuse("its segment doesn't hash as its checkpoint signed"));
     }
     remove(&dir.join(MARK_FILE))?;
     file.set_len(0)?;

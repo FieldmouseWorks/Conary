@@ -130,7 +130,7 @@ fn open(dir: &Path, segment: &Segment) -> Result<impl Read, LogError> {
 }
 
 /// BLAKE3 of the decompressed bytes of `segment`, streamed.
-fn hash(dir: &Path, segment: &Segment) -> Result<blake3::Hash, LogError> {
+pub(super) fn hash(dir: &Path, segment: &Segment) -> Result<blake3::Hash, LogError> {
     let mut hasher = blake3::Hasher::new();
     io::copy(&mut open(dir, segment)?, &mut hasher)?;
     Ok(hasher.finalize())
@@ -150,91 +150,108 @@ pub(crate) fn stream<E: From<LogError>>(
     signatures: Signatures,
     mut sink: impl FnMut(usize, Op) -> Result<(), E>,
 ) -> Result<(), E> {
-    for (i, segment) in manifest.segments.iter().enumerate().skip(from) {
-        let bad = |reason: &str| LogError::Sealed {
-            what: segment.file.clone(),
-            reason: reason.to_owned(),
-        };
-        let sealed = &manifest.checkpoints[i];
-        sealed.header.verify(key, &sealed.file)?;
-        let marked = signatures == Signatures::Sealed;
-        if marked && hash(dir, segment)?.to_hex().as_str() != segment.blake3 {
-            return Err(bad("its bytes don't hash as its checkpoint signed").into());
-        }
-        let mut hasher = blake3::Hasher::new();
-        let (mut min_at, mut max_at) = (i64::MAX, i64::MIN);
-        let mut ids: Option<(OpId, OpId)> = None;
-        let streamed = stream::stream_from(
-            open(dir, segment)?,
-            key,
-            segment.first_seq - 1,
-            manifest.before(i),
-            &mut hasher,
-            false,
-            marked,
-            |seq, op| {
-                min_at = min_at.min(op.op.at);
-                max_at = max_at.max(op.op.at);
-                ids = Some((ids.map_or(op.id, |(f, _)| f), op.id));
-                match after {
-                    Some(a) if seq < a.seq => Ok(()),
-                    Some(a) if seq == a.seq => {
-                        if op.id == a.op {
-                            Ok(())
-                        } else {
-                            Err(LogError::Unanchored(a).into())
-                        }
-                    }
-                    _ => sink(seq, op),
+    for i in from..manifest.segments.len() {
+        stream_one(dir, key, manifest, i, signatures, |seq, op| match after {
+            Some(a) if seq < a.seq => Ok(()),
+            Some(a) if seq == a.seq => {
+                if op.id == a.op {
+                    Ok(())
+                } else {
+                    Err(LogError::Unanchored(a).into())
                 }
-            },
-        )?;
-        let whole = streamed.tail == Tail::Whole && streamed.whole_len == segment.bytes;
-        if !whole || hasher.finalize().to_hex().as_str() != segment.blake3 {
-            return Err(bad("its bytes don't hash as its checkpoint signed").into());
-        }
-        if ids != Some((segment.first_op_id, segment.last_op_id))
-            || streamed.count != segment.last_seq + 1 - segment.first_seq
-            || (min_at, max_at) != (segment.min_at, segment.max_at)
-        {
-            return Err(bad("its ops aren't the ones the manifest names").into());
-        }
+            }
+            _ => sink(seq, op),
+        })?;
     }
     Ok(())
 }
 
-/// The id of op `seq`, sealed in a segment the manifest names: read from
-/// that segment, vouched for by its checkpoint.
-pub(crate) fn op_at(
+/// Streams every op of the `i`th sealed segment to `sink`, the segment
+/// checked as [`stream`] checks it.
+fn stream_one<E: From<LogError>>(
     dir: &Path,
     key: &VerifyingKey,
     manifest: &Manifest,
-    seq: usize,
-) -> Result<Option<OpId>, LogError> {
-    let Some((i, segment)) = manifest.segment_of(seq) else {
-        return Ok(None);
+    i: usize,
+    signatures: Signatures,
+    mut sink: impl FnMut(usize, Op) -> Result<(), E>,
+) -> Result<(), E> {
+    let segment = &manifest.segments[i];
+    let bad = |reason: &str| LogError::Sealed {
+        what: segment.file.clone(),
+        reason: reason.to_owned(),
     };
-    if seq == segment.last_seq {
-        return Ok(Some(segment.last_op_id));
+    let sealed = &manifest.checkpoints[i];
+    sealed.header.verify(key, &sealed.file)?;
+    let marked = signatures == Signatures::Sealed;
+    if marked && hash(dir, segment)?.to_hex().as_str() != segment.blake3 {
+        return Err(bad("its bytes don't hash as its checkpoint signed").into());
     }
-    let mut found = None;
-    stream(
-        dir,
+    let mut hasher = blake3::Hasher::new();
+    let (mut min_at, mut max_at) = (i64::MAX, i64::MIN);
+    let mut ids: Option<(OpId, OpId)> = None;
+    let streamed = stream::stream_from(
+        open(dir, segment)?,
         key,
-        &Manifest {
-            segments: manifest.segments[..=i].to_vec(),
-            checkpoints: manifest.checkpoints[..=i].to_vec(),
-            ..manifest.clone()
-        },
-        i,
-        None,
-        Signatures::Sealed,
-        |at, op| {
-            if at == seq {
-                found = Some(op.id);
-            }
-            Ok::<(), LogError>(())
+        segment.first_seq - 1,
+        manifest.before(i),
+        &mut hasher,
+        false,
+        marked,
+        |seq, op| {
+            min_at = min_at.min(op.op.at);
+            max_at = max_at.max(op.op.at);
+            ids = Some((ids.map_or(op.id, |(f, _)| f), op.id));
+            sink(seq, op)
         },
     )?;
-    Ok(found)
+    let whole = streamed.tail == Tail::Whole && streamed.whole_len == segment.bytes;
+    if !whole || hasher.finalize().to_hex().as_str() != segment.blake3 {
+        return Err(bad("its bytes don't hash as its checkpoint signed").into());
+    }
+    if ids != Some((segment.first_op_id, segment.last_op_id))
+        || streamed.count != segment.last_seq + 1 - segment.first_seq
+        || (min_at, max_at) != (segment.min_at, segment.max_at)
+    {
+        return Err(bad("its ops aren't the ones the manifest names").into());
+    }
+    Ok(())
+}
+
+/// Whether the sealed segments `manifest` names hold every one of
+/// `anchors`: each segment that holds one read once, vouched for by its
+/// checkpoint.
+pub(crate) fn check_anchors(
+    dir: &Path,
+    key: &VerifyingKey,
+    manifest: &Manifest,
+    anchors: &[Anchor],
+) -> Result<(), LogError> {
+    let mut reads: Vec<(usize, Vec<Anchor>)> = Vec::new();
+    for &a in anchors {
+        let Some((i, segment)) = manifest.segment_of(a.seq) else {
+            return Err(LogError::Unanchored(a));
+        };
+        if a.seq == segment.last_seq {
+            a.found(Some(segment.last_op_id))?;
+            continue;
+        }
+        match reads.iter_mut().find(|(j, _)| *j == i) {
+            Some((_, wanted)) => wanted.push(a),
+            None => reads.push((i, vec![a])),
+        }
+    }
+    reads.sort_by_key(|(i, _)| *i);
+    for (i, wanted) in reads {
+        let mut found = 0;
+        stream_one(dir, key, manifest, i, Signatures::Sealed, |seq, op| {
+            for a in wanted.iter().filter(|a| a.seq == seq) {
+                a.found(Some(op.id))?;
+                found += 1;
+            }
+            Ok::<(), LogError>(())
+        })?;
+        debug_assert_eq!(found, wanted.len());
+    }
+    Ok(())
 }

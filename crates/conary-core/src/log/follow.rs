@@ -186,7 +186,8 @@ impl Follow {
                 Ok::<(), LogError>(())
             },
         )?;
-        if streamed.tail == Tail::Unterminated {
+        // A rotation since this read began may have cut what it read.
+        if streamed.tail == Tail::Unterminated || manifest::stamp(dir) != self.stamp {
             return Ok(Next::Restart);
         }
         let byte_len = usize::try_from(streamed.whole_len)
@@ -217,7 +218,7 @@ impl Follow {
         key: &VerifyingKey,
         anchor: Anchor,
     ) -> Result<(), LogError> {
-        anchor.found(active::op_at(dir, key, self.base, &self.ids, anchor.seq)?)
+        active::check_anchors(dir, key, self.base, &self.ids, &[anchor])
     }
 
     /// Whether the log, with `step` after what this holds, holds `anchor`.

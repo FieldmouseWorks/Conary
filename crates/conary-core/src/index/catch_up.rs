@@ -286,7 +286,11 @@ pub(crate) fn try_incremental(
     }
 
     scratch.flush_dirty(&tx)?;
-    if check_anchor_in_db(&tx, anchor).is_err() || invalid.is_some() {
+    // A rotation since the stamp was taken may have cut what was read.
+    if check_anchor_in_db(&tx, anchor).is_err()
+        || invalid.is_some()
+        || schema::stamp(ledger_dir).manifest != now_stamp.manifest
+    {
         return Ok(Incremental::NeedsRebuild);
     }
 
@@ -343,6 +347,12 @@ fn sealed_since(
             |seq, op| indexer.take(seq, op),
         )?;
         let (streamed, hasher) = indexer.take_active(&mut active, key, mark.as_ref())?;
+        if schema::stamp(ledger_dir).manifest != now_stamp.manifest {
+            return Err(IndexError::Log(LogError::Sealed {
+                what: "manifest.json".into(),
+                reason: "a rotation moved it while the log was read".into(),
+            }));
+        }
         indexer.finish(
             key,
             now_stamp,

@@ -15,7 +15,7 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ed25519_dalek::VerifyingKey;
 use serde::Deserialize;
@@ -130,6 +130,7 @@ pub(crate) fn start(
 /// The active log at a directory, opened for a read, with what's sealed
 /// before it.
 pub(crate) struct Active {
+    dir: PathBuf,
     /// The manifest's file as it was before it was read.
     pub stamp: manifest::Stamp,
     pub manifest: Option<Manifest>,
@@ -158,6 +159,7 @@ impl Active {
             None => Start { base, file: base },
         };
         Ok(Self {
+            dir: dir.to_owned(),
             stamp,
             manifest,
             start,
@@ -172,7 +174,9 @@ impl Active {
 
     /// Streams the active log's ops past the base to `on_op`, verified as
     /// [`stream::stream_whole`] verifies them, `mark` honored; the read's
-    /// summary is `None` when there's no log file.
+    /// summary is `None` when there's no log file. A rotation that moved
+    /// the manifest while it read fails it: the log may have been cut under
+    /// it, and what it read ended early ([`settled`] reads it again).
     pub(crate) fn stream<S, E: From<LogError>>(
         &mut self,
         key: &VerifyingKey,
@@ -181,8 +185,12 @@ impl Active {
         mut make_state: impl FnMut() -> Result<S, E>,
         mut on_op: impl FnMut(&mut S, usize, Op) -> Result<(), E>,
     ) -> Result<(Option<Streamed>, blake3::Hasher, S), E> {
+        #[cfg(test)]
+        tests::before_stream();
         let Some(file) = &mut self.file else {
-            return Ok((None, blake3::Hasher::new(), make_state()?));
+            let state = make_state()?;
+            self.unmoved()?;
+            return Ok((None, blake3::Hasher::new(), state));
         };
         let start = self.start;
         let (streamed, hasher, state) = stream::stream_whole(
@@ -201,7 +209,20 @@ impl Active {
             },
         )?;
         start.reached(&streamed)?;
+        self.unmoved()?;
         Ok((Some(streamed), hasher, state))
+    }
+
+    /// Fails when the manifest moved since this was opened.
+    fn unmoved(&self) -> Result<(), LogError> {
+        if manifest::stamp(&self.dir) == self.stamp {
+            Ok(())
+        } else {
+            Err(LogError::Sealed {
+                what: manifest::MANIFEST_FILE.into(),
+                reason: "a rotation moved it while the log was read".into(),
+            })
+        }
     }
 
     /// The log file's inode, when there is one.
@@ -298,26 +319,33 @@ pub(crate) fn settled<T, E>(dir: &Path, mut read: impl FnMut() -> Result<T, E>) 
     }
 }
 
-/// The id of op `seq` in a log whose active part holds `ids` after `base`:
-/// from them, or from the sealed segment that holds it.
-pub(crate) fn op_at(
+/// Whether a log whose active part holds `ids` after `base` holds every one
+/// of `anchors`: those after the base from `ids`, those sealed from the
+/// segments in `dir` that hold them, each read once.
+pub(crate) fn check_anchors(
     dir: &Path,
     key: &VerifyingKey,
     base: Option<Anchor>,
     ids: &[OpId],
-    seq: usize,
-) -> Result<Option<OpId>, LogError> {
+    anchors: &[Anchor],
+) -> Result<(), LogError> {
     let sealed = base.map_or(0, |b| b.seq);
-    if seq > sealed {
-        return Ok(ids.get(seq - sealed - 1).copied());
+    let mut below = Vec::new();
+    for &a in anchors {
+        if a.seq > sealed {
+            a.found(ids.get(a.seq - sealed - 1).copied())?;
+        } else if base.is_some_and(|b| b.seq == a.seq) {
+            a.found(base.map(|b| b.op))?;
+        } else {
+            below.push(a);
+        }
     }
-    match base {
-        Some(b) if seq == b.seq => Ok(Some(b.op)),
-        _ if seq == 0 => Ok(None),
-        _ => match Manifest::load(dir)? {
-            Some(manifest) => segment::op_at(dir, key, &manifest, seq),
-            None => Ok(None),
-        },
+    if below.is_empty() {
+        return Ok(());
+    }
+    match Manifest::load(dir)? {
+        Some(manifest) => segment::check_anchors(dir, key, &manifest, &below),
+        None => Err(LogError::Unanchored(below[0])),
     }
 }
 
@@ -360,4 +388,32 @@ pub(crate) fn sealed_after<E: From<LogError>>(
         segment::Signatures::Sealed,
         &mut sink,
     )
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// What runs once, the next time this thread streams an active log
+        /// it opened: another writer at work between the two.
+        static BEFORE_STREAM: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    pub(super) fn before_stream() {
+        if let Some(then) = BEFORE_STREAM.take() {
+            then();
+        }
+    }
+
+    /// Whether what [`between_open_and_stream`] set hasn't run yet.
+    pub(crate) fn pending() -> bool {
+        BEFORE_STREAM.with_borrow(Option::is_some)
+    }
+
+    /// Runs `then` once, the next time this thread streams an active log
+    /// it already opened.
+    pub(crate) fn between_open_and_stream(then: impl FnOnce() + 'static) {
+        BEFORE_STREAM.set(Some(Box::new(then)));
+    }
 }
