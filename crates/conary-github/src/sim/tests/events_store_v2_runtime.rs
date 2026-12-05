@@ -561,3 +561,122 @@ fn symlinked_legacy_flow_dirs_and_files_are_refused_loudly() {
     std::fs::write(ok_repo_dir.join("3-1.running"), b"").unwrap();
     let _q = Queue::open(ok_data).unwrap();
 }
+
+/// If `conaryd` restarts (`jobs::watch`) while a DB-backed worker is waiting
+/// for a machine slot (`waiting_since = Some(...)`) and that worker then exits
+/// without writing an answer:
+/// - `watch()` clears `waiting_since` in `flow.db` and preserves the unlocked
+///   `.running` exit signal while `answer_json IS NULL`,
+/// - `jobs::wait` / `jobs::wake_deadline` immediately drop the stale wait and
+///   target `work.deadline` rather than `wait_cap`, and
+/// - `jobs::completion` (`collect_db`) immediately detects the lost worker at
+///   `work.deadline` (not `wait_cap`), records the terminal timeout in
+///   `flow.db`, and reaps `.running` so zero files linger afterward.
+#[test]
+fn watched_worker_exiting_without_answer_preserves_exit_signal_and_clears_wait() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let repo: conary_core::op::Repo = "owner/repo".parse().unwrap();
+    let started = 10_000u64;
+    let deadline = started + 1_200;
+    let wait_cap = 10_800u64;
+
+    {
+        let _q = Queue::open(data).unwrap();
+    }
+    let ds = Data::open(data, &repo).unwrap();
+    let job_path = ds.job_path(3, 1);
+    let mut rec = sample_record(3, 1, job_path.clone(), started);
+    rec.jobs[0].purpose = jobs::Purpose::Proof;
+    rec.jobs[0].deadline = deadline;
+    rec.jobs[0].wait_cap = Some(wait_cap);
+    let work = rec.jobs[0].clone();
+    save_work(
+        &ds,
+        "owner/repo",
+        3,
+        &rec,
+        &work,
+        &sample_invocation(deadline),
+    );
+    drop(ds);
+
+    // Worker enters a machine-slot wait while holding its `.running` flock.
+    jobs::test_db::write_wait(
+        &job_path,
+        &jobs::Wait {
+            waited: 0,
+            waiting_since: Some(started),
+        },
+    );
+    let running_path = job_path.with_extension("running");
+    let worker_lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&running_path)
+        .unwrap();
+    worker_lock.try_lock().unwrap();
+
+    // Simulate a restarted `conaryd` watching the inherited worker via `jobs::watch`.
+    let notified = Arc::new((Mutex::new(false), Condvar::new()));
+    let notified_cb = Arc::clone(&notified);
+    jobs::watch(
+        &job_path,
+        Arc::new(move || {
+            let (lock, cvar) = &*notified_cb;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }),
+    )
+    .unwrap();
+
+    // Worker exits abruptly without writing an answer (releases flock).
+    let _ = worker_lock.unlock();
+    drop(worker_lock);
+
+    // Wait for `jobs::watch` to observe exit and fire `ended`.
+    let (lock, cvar) = &*notified;
+    let mut done = lock.lock().unwrap();
+    while !*done {
+        let (guard, timeout) = cvar
+            .wait_timeout(done, std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(!timeout.timed_out(), "jobs::watch never notified on exit");
+        done = guard;
+    }
+
+    // Wait state is cleared immediately, wake targets `deadline` (not `wait_cap`),
+    // and `.running` is not removed before `flow.db` records a terminal answer.
+    let db = FlowDb::open(data).unwrap();
+    let mid = db.show_job("owner/repo#3-1").unwrap();
+    assert_eq!(
+        mid.summary.waiting_since, None,
+        "watch must clear stale waiting_since on exit without answer"
+    );
+    assert!(
+        running_path.exists(),
+        ".running exit signal must stay until flow.db records terminal state"
+    );
+    assert_eq!(jobs::wait(&work).unwrap().waiting_since, None);
+    assert_eq!(jobs::wake_deadline(&work), deadline);
+
+    // `collect_db` (`jobs::completion`) at `deadline` (far before `started + wait_cap`)
+    // immediately detects the lost worker, records timeout in flow.db, and reaps `.running`.
+    let cut = jobs::completion(&work, deadline).unwrap();
+    assert!(
+        matches!(cut.result, Some(Err(_))),
+        "lost worker must time out at deadline, not wait for wait_cap: {cut:?}"
+    );
+    assert_eq!(cut.at, deadline);
+    assert!(
+        !running_path.exists(),
+        ".running must be removed once collect_db reaps the lost worker"
+    );
+    let after = db.show_job("owner/repo#3-1").unwrap();
+    assert_eq!(after.summary.state, "timed_out");
+    assert_eq!(after.summary.waiting_since, None);
+}

@@ -302,23 +302,12 @@ impl Launch for Process {
         let ended = self.ended.clone();
         std::thread::spawn(move || {
             let _ = child.wait();
-            if let Some(loc) = job_store::JobLoc::from_path(&path_owned) {
-                let log_tail = read_log_tail(&mut log);
-                if let Ok(mut conn) = store::connect_existing_rw(&loc.data)
-                    && let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate)
-                {
-                    let ts = now();
-                    if !log_tail.is_empty() {
-                        let _ = job_store::update_log_tail(
-                            &tx, &loc.repo, loc.pr, loc.seq, &log_tail, ts,
-                        );
-                    }
-                    let _ =
-                        job_store::clear_waiting_if_unfinished(&tx, &loc.repo, loc.pr, loc.seq, ts);
-                    let _ = tx.commit();
-                }
-            }
-            let _ = std::fs::remove_file(&running_path);
+            let log_tail = read_log_tail(&mut log);
+            finish_exited_worker(
+                &path_owned,
+                &running_path,
+                (!log_tail.is_empty()).then_some(log_tail.as_str()),
+            );
             if let Some(ended) = ended {
                 ended();
             }
@@ -360,12 +349,47 @@ fn running_create(path: &Path) -> Result<std::fs::File> {
         .open(path.with_extension("running"))?)
 }
 
+/// Finalizes an exited worker's DB wait/log state and only unlinks `.running`
+/// once a terminal answer is already persisted. When a worker exits without
+/// writing an answer (e.g. `SIGKILL` or crash), `waiting_since` is cleared in
+/// `flow.db` and the unlocked `.running` file stays on disk as the worker-exit
+/// signal until `collect_db` records the lost worker and reaps `.running`.
+fn finish_exited_worker(path: &Path, running_path: &Path, log_tail: Option<&str>) {
+    if let Some(loc) = job_store::JobLoc::from_path(path) {
+        let mut answered = false;
+        if let Ok(mut conn) = store::connect_existing_rw(&loc.data)
+            && let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        {
+            let ts = now();
+            if let Some(tail) = log_tail {
+                let _ = job_store::update_log_tail(&tx, &loc.repo, loc.pr, loc.seq, tail, ts);
+            }
+            let _ = job_store::clear_waiting_if_unfinished(&tx, &loc.repo, loc.pr, loc.seq, ts);
+            let has_answer = job_store::load(&tx, &loc.repo, loc.pr, loc.seq)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.answer_json.is_some());
+            if tx.commit().is_ok() {
+                answered = has_answer;
+            }
+        }
+        if answered {
+            let _ = std::fs::remove_file(running_path);
+        }
+        return;
+    }
+    if path.with_extension("answer").exists() {
+        let _ = std::fs::remove_file(running_path);
+    }
+}
+
 /// Tells `ended` once the worker launched for `path` has exited, however it
 /// ended, from a process that didn't launch it: a daemon started while its
 /// predecessor's workers still run. A worker that already exited, or never
 /// started, holds nothing, so `ended` hears of it at once without creating a
 /// lingering `.running` file.
 pub fn watch(path: &Path, ended: Ended) -> Result<()> {
+    let path_owned = path.to_path_buf();
     let running_path = path.with_extension("running");
     let running = match std::fs::OpenOptions::new()
         .read(true)
@@ -380,7 +404,7 @@ pub fn watch(path: &Path, ended: Ended) -> Result<()> {
         if let Some(running) = running {
             let _ = running.lock();
             let _ = running.unlock();
-            let _ = std::fs::remove_file(&running_path);
+            finish_exited_worker(&path_owned, &running_path, None);
         }
         ended();
     })?;
@@ -621,6 +645,12 @@ fn collect_db(loc: &job_store::JobLoc, work: &Work, now: u64, mutate: bool) -> R
         }
         return Ok(answer);
     }
+    if mutate && !alive && row.summary.waiting_since.is_some() {
+        let mut rw = store::connect_existing_rw(&loc.data)?;
+        let tx = rw.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        job_store::clear_waiting_if_unfinished(&tx, &loc.repo, loc.pr, loc.seq, now)?;
+        tx.commit()?;
+    }
     let wait = Wait {
         waited: row.summary.waited,
         waiting_since: alive.then_some(row.summary.waiting_since).flatten(),
@@ -689,8 +719,14 @@ fn collect_file(work: &Work, now: u64, mutate: bool) -> Result<Completion> {
             if mutate {
                 mark(work, DEADLINE)?;
                 persist::save_once(&work.path.with_extension("answer"), &timed_out)?;
+                if !alive {
+                    reap_stale_running(&work.path);
+                }
             }
             return Ok(timed_out);
+        }
+        if mutate && !alive {
+            reap_stale_running(&work.path);
         }
         return Ok(answer);
     }
@@ -704,6 +740,9 @@ fn collect_file(work: &Work, now: u64, mutate: bool) -> Result<Completion> {
         if mutate {
             mark(work, DEADLINE)?;
             persist::save_once(&work.path.with_extension("answer"), &timed_out)?;
+            if !alive {
+                reap_stale_running(&work.path);
+            }
         }
         return Ok(timed_out);
     }

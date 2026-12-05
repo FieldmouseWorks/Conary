@@ -13,14 +13,40 @@ use super::{
 };
 use crate::events::store::{self, jobs as job_store};
 
-/// Guard that unlocks and removes an ephemeral `.running` lock file on drop.
-struct RunningGuard(Option<(std::fs::File, PathBuf)>);
+/// Guard that unlocks an ephemeral `.running` lock file on drop, and removes
+/// it only once the worker has persisted a terminal answer in `flow.db`.
+struct RunningGuard {
+    handle: Option<(std::fs::File, PathBuf)>,
+    finished: bool,
+}
+
+impl RunningGuard {
+    fn none() -> Self {
+        Self {
+            handle: None,
+            finished: false,
+        }
+    }
+
+    fn owned(file: std::fs::File, path: PathBuf) -> Self {
+        Self {
+            handle: Some((file, path)),
+            finished: false,
+        }
+    }
+
+    fn mark_finished(&mut self) {
+        self.finished = true;
+    }
+}
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
-        if let Some((file, path)) = self.0.take() {
+        if let Some((file, path)) = self.handle.take() {
             let _ = file.unlock();
-            let _ = std::fs::remove_file(path);
+            if self.finished {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 }
@@ -40,18 +66,18 @@ pub(super) fn run_db(loc: &job_store::JobLoc, path: &Path) -> Result<()> {
     // flock on `.running` and the launcher's reaper removes it on exit.
     // Otherwise (direct CLI/test invocation), acquire an ephemeral `.running`
     // flock here and remove it on exit so zero files linger.
-    let _running_guard = match (
+    let mut running_guard = match (
         conary_core::private::stdin_identity(),
         conary_core::private::identity(&running_path),
     ) {
-        (Some(stdin_id), Some(run_id)) if stdin_id == run_id => RunningGuard(None),
+        (Some(stdin_id), Some(run_id)) if stdin_id == run_id => RunningGuard::none(),
         _ => {
             if let Some(parent) = running_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
             let file = running_create(path)?;
             file.try_lock()?;
-            RunningGuard(Some((file, running_path)))
+            RunningGuard::owned(file, running_path)
         }
     };
     let mut conn = store::connect_existing_rw(&loc.data)?;
@@ -59,6 +85,7 @@ pub(super) fn run_db(loc: &job_store::JobLoc, path: &Path) -> Result<()> {
         return Err(format!("job {} not found in flow.db", loc.job_id()).into());
     };
     if row.answer_json.is_some() {
+        running_guard.mark_finished();
         return Ok(());
     }
     let invocation: Invocation = serde_json::from_str(&row.request_json)?;
@@ -195,6 +222,7 @@ pub(super) fn run_db(loc: &job_store::JobLoc, path: &Path) -> Result<()> {
         now(),
     )?;
     tx.commit()?;
+    running_guard.mark_finished();
     Ok(())
 }
 
