@@ -69,6 +69,11 @@ pub struct Record {
     /// keyed by head SHA.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub capped: std::collections::BTreeMap<String, CappedHead>,
+    /// The CI reader's verdict on each run of a required check on the head,
+    /// by the run's id ([`super::proved`]): GitHub is asked of each run
+    /// once. Only the reader's: the landing gate asks again.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub proved: std::collections::BTreeMap<u64, super::RunVerdict>,
 }
 
 /// Permanent 1,000-status cap state for one head commit of a PR.

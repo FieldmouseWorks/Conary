@@ -39,6 +39,19 @@ fn unsigned_checks_cannot_grant_permission() {
     pending(&c);
     assert_eq!(c.hub.count(Call::Land), 0);
 }
+/// Why the CI reader's kept verdict on the head's one `check` run says it
+/// isn't proved, with the PR waiting on CI for it.
+fn unproved(c: &Case, report: &[Report]) -> String {
+    let next = report[0].next.as_ref().unwrap();
+    assert!(
+        next.description.contains("check (not yet proved)"),
+        "{}",
+        next.description
+    );
+    let kept = c.record().proved;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    kept.into_values().next().unwrap().not.unwrap()
+}
 #[test]
 fn a_signature_from_the_authoring_runner_cannot_grant_permission() {
     let c = Case::new();
@@ -47,15 +60,28 @@ fn a_signature_from_the_authoring_runner_cannot_grant_permission() {
         c.hub.ran_on(run.id, "authoring-session");
     }
     let report = c.pass(crate::flow::jobs::now(), false);
-    assert!(
-        report[0]
-            .next
-            .as_ref()
-            .unwrap()
-            .description
-            .contains("fresh")
-    );
+    let why = unproved(&c, &report);
+    assert!(why.contains("fresh"), "{why}");
     pending(&c);
+}
+/// The CI reader's kept verdict is only its own: the landing gate checks
+/// the run again, and refuses what doesn't hold now.
+#[test]
+fn a_kept_verdict_grants_nothing_the_gate_refuses() {
+    let c = Case::new();
+    // Proved while the PR waited on its review.
+    c.pass(crate::flow::jobs::now(), false);
+    assert_eq!(c.record().proved.values().next().unwrap().not, None);
+    c.clean_review();
+    for run in c.hub.checks_on(&head(3)) {
+        c.hub.ran_on(run.id, "authoring-session");
+    }
+    let report = c.pass(crate::flow::jobs::now(), false);
+    let next = report[0].next.as_ref().unwrap();
+    assert_eq!(next.stage, Stage::Proof, "{}", next.description);
+    assert!(next.description.contains("fresh"), "{}", next.description);
+    pending(&c);
+    assert_eq!(c.hub.count(Call::Land), 0);
 }
 /// The reviewer's word is a gate, not evidence (burrow's `docs/CANON.md`): a head
 /// the connector calls clean lands on its attested CI and negative, with no
@@ -749,11 +775,7 @@ fn a_signed_check_that_skipped_some_cannot_grant_permission() {
         );
     }
     let report = c.pass(crate::flow::jobs::now(), false);
-    let next = report[0].next.as_ref().unwrap();
-    assert!(
-        next.description.contains("check: it skipped agents"),
-        "{}",
-        next.description
-    );
+    let why = unproved(&c, &report);
+    assert!(why.contains("it skipped agents"), "{why}");
     pending(&c);
 }

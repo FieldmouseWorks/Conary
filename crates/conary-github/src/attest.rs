@@ -225,7 +225,10 @@ pub struct Attested {
 /// service statement holds for it by a producer `producers` trust (none
 /// when the machine's keys don't read). Any other run of a required name,
 /// another App's unsigned one, is no word on it, as a status is none: it
-/// neither passes, fails nor runs the check.
+/// neither passes, fails nor runs the check. That a run may be the check's
+/// word isn't that its pass counts: a job's pass counts only by its
+/// attestation ([`attested`]), which the flow's CI reader asks of a
+/// required check's run before it reads it green.
 pub fn may_attest(
     run: &CheckRun,
     producers: Option<&service::Producers>,

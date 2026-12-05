@@ -128,8 +128,12 @@ fn an_unreadable_record_is_recorded_once_counts_failed_and_is_named() {
 #[test]
 fn an_evidence_lookup_that_cant_tell_is_recorded_once_counts_failed_and_is_named() {
     let c = Case::new();
-    c.clean_review();
     let now = jobs::now() + 10_000;
+    // The CI reader proved `check` while the PR waited on its review, and
+    // kept that: only the landing gate's own lookup asks GitHub again.
+    c.pass(now - 1, false);
+    assert_eq!(c.record().proved.values().next().unwrap().not, None);
+    c.clean_review();
     c.hub.fail(Call::Artifacts);
     for pass in 0..2 {
         let reports = c.pass(now + pass, false);

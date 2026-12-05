@@ -70,6 +70,7 @@ fn validate<G: Write>(
     fresh.dispatches.clone_from(&record.dispatches);
     super::deferred::hydrate(github, &mut fresh, pass.config.evidence.as_ref(), pass.now)?;
     super::uncertain::hydrate(github, &mut fresh, pass.config.evidence.as_ref());
+    super::proved::hydrate_kept(&mut fresh, pass.config.evidence.as_ref(), &record.proved);
     let mut memory = record.memory.clone();
     super::ledger::raised(&mut fresh, &mut memory, ledger);
     if fresh.changes_requested && !f.changes_requested {

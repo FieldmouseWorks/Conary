@@ -369,7 +369,9 @@ pub(super) fn checks(
     // A run of a required check is its word only when it may attest it: a
     // GitHub Actions job, or a producer's signed statement that holds. A
     // stand-in, another App's unsigned run, neither passes, fails nor runs
-    // it, and is dropped as a proof's is.
+    // it, and is dropped as a proof's is. A job is only a job: on a head
+    // that lands itself, the pass reads its pass green once its attestation
+    // holds ([`super::proved`]), as a workflow the PR edited can make one.
     let raw_runs = raw_runs.filter(|r| {
         !settings.required.contains(&r.name)
             || named
