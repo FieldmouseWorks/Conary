@@ -90,6 +90,34 @@ impl Record {
             .is_some_and(|c| c.contexts.contains(context))
     }
 
+    /// Returns the first reason this record still holds live permissions or
+    /// uncleaned state that prevents closing or deleting it, or `None` when
+    /// it is clean.
+    pub(crate) fn uncleaned_reason(&self) -> Option<&'static str> {
+        if !self.live.is_empty() {
+            return Some("granted permissions remain in live");
+        }
+        if !self.cleanup.is_empty() {
+            return Some("pending permission cleanup remains");
+        }
+        if self.landing.is_some() {
+            return Some("a landing intent is still recorded");
+        }
+        if !self.pending.is_empty() {
+            return Some("pending landing intents remain");
+        }
+        if !self.dispatches.is_empty() {
+            return Some("deferred dispatches remain");
+        }
+        None
+    }
+
+    /// Whether this record has no granted permissions, pending cleanup,
+    /// landing intents, or deferred dispatches remaining.
+    pub(crate) fn is_clean(&self) -> bool {
+        self.uncleaned_reason().is_none()
+    }
+
     /// Older occupancy snapshots could book cancellation of synthetic IDs.
     /// Only retire that reserved namespace when no real owned work has it.
     pub(crate) fn recover_capacity(&mut self) {
@@ -346,12 +374,7 @@ impl Data {
             let Some(rec) = store::records::load(&tx, &self.repo, pr)? else {
                 continue;
             };
-            let clean = rec.live.is_empty()
-                && rec.cleanup.is_empty()
-                && rec.landing.is_none()
-                && rec.pending.is_empty()
-                && rec.dispatches.is_empty()
-                && !store::jobs::has_active_for_pr(&tx, &self.repo, pr)?;
+            let clean = rec.is_clean() && !store::jobs::has_active_for_pr(&tx, &self.repo, pr)?;
             if clean {
                 store::records::mark_closed(&tx, &self.repo, pr, now, now)?;
             }

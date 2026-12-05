@@ -5,10 +5,12 @@
 //! scans. Closed PRs are automatically pruned after 14 days via
 //! `pr_records_open_closed_at`.
 
+use std::path::Path;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
-use super::{FlowDbError, Result, int, uint};
+use super::{FlowDbError, Result, int, jobs, uint};
 use crate::flow::{Record, Stage};
 
 /// Canonical string name for a [`Stage`], stored in `last_status_stage` and
@@ -137,15 +139,21 @@ pub(crate) fn load_json(conn: &Connection, repo: &str, pr: u64) -> Result<Option
         .optional()?)
 }
 
+/// Deserializes `(repo, pr)`'s raw `record_json`, failing closed with
+/// [`FlowDbError::Refused`] if corrupt or missing required fields.
+pub(crate) fn parse_record(repo: &str, pr: u64, raw: &str) -> Result<Record> {
+    let mut record: Record = serde_json::from_str(raw)
+        .map_err(|e| FlowDbError::Refused(format!("pr_records {repo}#{pr} doesn't read: {e}")))?;
+    record.recover_capacity();
+    Ok(record)
+}
+
 /// Loads and deserializes `(repo, pr)`'s [`Record`], if present.
 pub(crate) fn load(conn: &Connection, repo: &str, pr: u64) -> Result<Option<Record>> {
     let Some(json) = load_json(conn, repo, pr)? else {
         return Ok(None);
     };
-    let mut record: Record = serde_json::from_str(&json)
-        .map_err(|e| FlowDbError::Refused(format!("pr_records {repo}#{pr} doesn't read: {e}")))?;
-    record.recover_capacity();
-    Ok(Some(record))
+    Ok(Some(parse_record(repo, pr, &json)?))
 }
 
 /// Upserts `(repo, pr)`'s [`Record`]. A newly inserted row starts `open = 1`;
@@ -382,11 +390,14 @@ pub(crate) fn record_label_stage(
     Ok(())
 }
 
-/// Deletes closed `pr_records` with `closed_at <= cutoff` that have no active
-/// jobs (`ended_at IS NULL`). Uses `INDEX pr_records_open_closed_at`.
-pub(crate) fn prune(conn: &Connection, cutoff: u64) -> Result<usize> {
-    Ok(conn.execute(
-        "DELETE FROM pr_records
+/// Deletes closed, clean `pr_records` with `closed_at <= cutoff` that have no
+/// active jobs, no live `.running` worker locks, and no remaining permissions,
+/// cleanup, landing intents, or deferred dispatches. Corrupt records fail
+/// closed and are skipped. Uses `INDEX pr_records_open_closed_at`.
+pub(crate) fn prune(conn: &Connection, data: &Path, cutoff: u64) -> Result<usize> {
+    let mut stmt = conn.prepare(
+        "SELECT repo, pr, record_json
+         FROM pr_records
          WHERE open = 0
            AND closed_at IS NOT NULL
            AND closed_at <= ?1
@@ -394,10 +405,50 @@ pub(crate) fn prune(conn: &Connection, cutoff: u64) -> Result<usize> {
                SELECT 1 FROM jobs
                WHERE jobs.repo = pr_records.repo
                  AND jobs.pr = pr_records.pr
-                 AND jobs.ended_at IS NULL
-           )",
-        [int(cutoff, "cutoff")?],
-    )?)
+                 AND (jobs.ended_at IS NULL OR jobs.answer_json IS NULL)
+           )
+         ORDER BY repo ASC, pr ASC",
+    )?;
+    let mut rows = stmt.query([int(cutoff, "cutoff")?])?;
+    let mut candidates = Vec::new();
+    while let Some(row) = rows.next()? {
+        candidates.push((
+            row.get::<_, String>(0)?,
+            uint(row.get(1)?, "PR")?,
+            row.get::<_, String>(2)?,
+        ));
+    }
+    drop(rows);
+    drop(stmt);
+
+    let mut pruned = 0;
+    for (repo, pr, record_json) in candidates {
+        let Ok(record) = parse_record(&repo, pr, &record_json) else {
+            continue;
+        };
+        if !record.is_clean() {
+            continue;
+        }
+        let held_in_db = jobs::for_pr(conn, &repo, pr)?.into_iter().any(|job| {
+            let path = data
+                .join("flow")
+                .join(&repo)
+                .join(format!("{}-{}.job", job.summary.pr, job.summary.seq));
+            crate::flow::jobs::running_flock_held(&path)
+        });
+        if held_in_db
+            || record
+                .jobs
+                .iter()
+                .any(|work| crate::flow::jobs::running_flock_held(&work.path))
+        {
+            continue;
+        }
+        if delete(conn, &repo, pr)? {
+            pruned += 1;
+        }
+    }
+    Ok(pruned)
 }
 
 /// Lists PR record summaries, optionally filtered by `repo` and `open`.

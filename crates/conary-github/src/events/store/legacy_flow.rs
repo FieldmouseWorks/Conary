@@ -386,12 +386,7 @@ pub(super) fn import_in(
         let has_unfinished_job = job_bundles.iter().any(|((r, p, _), b)| {
             r == repo && p == pr && b.invocation.is_some() && b.completion.is_none()
         });
-        let has_work = !record.live.is_empty()
-            || !record.cleanup.is_empty()
-            || record.landing.is_some()
-            || !record.pending.is_empty()
-            || !record.dispatches.is_empty()
-            || has_unfinished_job;
+        let has_work = !record.is_clean() || has_unfinished_job;
         let (open, closed_at, last_pass_at) = match open_files.get(repo) {
             Some(o) => {
                 if o.prs.contains(pr) || has_work {

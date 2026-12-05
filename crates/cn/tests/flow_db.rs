@@ -622,3 +622,218 @@ fn real_process_worker_leaves_zero_sidecar_files_and_caps_log_tail_at_64kib() {
     assert!(tail.len() <= LOG_TAIL_MAX, "tail len={}", tail.len());
     assert!(tail.ends_with("END-TAIL\n"), "tail={tail}");
 }
+
+#[test]
+fn delete_and_prune_refuse_open_or_uncleaned_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let repo_dir = data.join("flow/o/r");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let landing_json = |head: &str| {
+        serde_json::json!({
+            "head": head,
+            "target": "main",
+            "revision": null,
+            "base": "base-0",
+            "accepted": false,
+            "retry": false
+        })
+    };
+    let rec_open = conary_github::flow::Record {
+        sequence: 1,
+        ..Default::default()
+    };
+    let mut rec_live = conary_github::flow::Record::default();
+    rec_live.live.insert("head-11".into());
+    let mut rec_cleanup = conary_github::flow::Record::default();
+    rec_cleanup.cleanup.insert("head-12".into());
+    let mut rec_landing = serde_json::to_value(conary_github::flow::Record::default()).unwrap();
+    rec_landing["landing"] = landing_json("head-13");
+    let mut rec_pending = serde_json::to_value(conary_github::flow::Record::default()).unwrap();
+    rec_pending["pending"] = serde_json::json!([landing_json("head-14")]);
+    let mut rec_dispatch = serde_json::to_value(conary_github::flow::Record::default()).unwrap();
+    rec_dispatch["dispatches"] = serde_json::json!([{
+        "check": "heavy",
+        "workflow": "heavy.yml",
+        "git_ref": "main",
+        "head": "head-15",
+        "dispatch_id": "d-15",
+        "sent_at": 100,
+        "run": null,
+        "cancel_asked": null,
+        "cancel_attempted": null,
+        "vacated": false
+    }]);
+    let rec_clean_delete = conary_github::flow::Record::default();
+    let rec_clean_prune = conary_github::flow::Record::default();
+
+    for (pr, rec) in [
+        (10u64, &rec_open),
+        (11, &rec_live),
+        (12, &rec_cleanup),
+        (17, &rec_clean_delete),
+        (18, &rec_clean_prune),
+    ] {
+        std::fs::write(
+            repo_dir.join(format!("{pr}.json")),
+            serde_json::to_vec(rec).unwrap(),
+        )
+        .unwrap();
+    }
+    for (pr, rec) in [
+        (13u64, &rec_landing),
+        (14, &rec_pending),
+        (15, &rec_dispatch),
+    ] {
+        std::fs::write(
+            repo_dir.join(format!("{pr}.json")),
+            serde_json::to_vec(rec).unwrap(),
+        )
+        .unwrap();
+    }
+    // Only PR 10 is open; PRs 11..=18 are imported as closed (`open = 0`).
+    std::fs::write(repo_dir.join("open"), r#"{"at":1100,"prs":[10]}"#).unwrap();
+
+    let inv = serde_json::json!({
+        "executable": "/bin/true",
+        "task": {"kind": "describe"},
+        "choice": null,
+        "deadline": 2000,
+        "response_bytes": 65536
+    });
+    let ans = serde_json::json!({
+        "at": 100,
+        "waited": 0,
+        "result": {"Err": "done"}
+    });
+    for pr in [11u64, 17, 18] {
+        std::fs::write(repo_dir.join(format!("{pr}-1.job")), inv.to_string()).unwrap();
+        std::fs::write(repo_dir.join(format!("{pr}-1.answer")), ans.to_string()).unwrap();
+    }
+
+    let queue = Queue::open(data).unwrap();
+    drop(queue);
+
+    // Open PR without any jobs must be refused (exit 65).
+    assert!(
+        refused(
+            data,
+            &["db", "records", "delete", "o/r", "10", "--reason", "open"]
+        )
+        .contains("open")
+    );
+    // Closed PRs with granted live permissions, pending cleanup, landing/pending, or dispatches must be refused.
+    assert!(
+        refused(
+            data,
+            &["db", "records", "delete", "o/r", "11", "--reason", "live"]
+        )
+        .contains("live")
+    );
+    assert!(
+        refused(
+            data,
+            &[
+                "db", "records", "delete", "o/r", "12", "--reason", "cleanup"
+            ]
+        )
+        .contains("cleanup")
+    );
+    assert!(
+        refused(
+            data,
+            &[
+                "db", "records", "delete", "o/r", "13", "--reason", "landing"
+            ]
+        )
+        .contains("landing")
+    );
+    assert!(
+        refused(
+            data,
+            &[
+                "db", "records", "delete", "o/r", "14", "--reason", "pending"
+            ]
+        )
+        .contains("landing")
+    );
+    assert!(
+        refused(
+            data,
+            &[
+                "db",
+                "records",
+                "delete",
+                "o/r",
+                "15",
+                "--reason",
+                "dispatches"
+            ]
+        )
+        .contains("dispatches")
+    );
+    // Deleting a finished job on an uncleaned closed PR is also refused.
+    assert!(
+        refused(
+            data,
+            &["db", "jobs", "delete", "o/r#11-1", "--reason", "uncleaned"]
+        )
+        .contains("live")
+    );
+
+    // Deleting a clean closed PR record and its finished job succeeds.
+    let deleted_rec = ok(
+        data,
+        &["db", "records", "delete", "o/r", "17", "--reason", "clean"],
+    );
+    assert_eq!(deleted_rec["deleted"], "o/r#17");
+    let deleted_job = ok(
+        data,
+        &["db", "jobs", "delete", "o/r#17-1", "--reason", "clean"],
+    );
+    assert_eq!(deleted_job["deleted"], "o/r#17-1");
+
+    // Pruning records and jobs with --older-than-days 0 prunes ONLY clean closed PR 18 and its job 18-1.
+    let pruned_records = ok(
+        data,
+        &[
+            "db",
+            "records",
+            "prune",
+            "--older-than-days",
+            "0",
+            "--reason",
+            "retention",
+        ],
+    );
+    assert_eq!(pruned_records["pruned"], 1);
+    let pruned_jobs = ok(
+        data,
+        &[
+            "db",
+            "jobs",
+            "prune",
+            "--older-than-days",
+            "0",
+            "--reason",
+            "retention",
+        ],
+    );
+    assert_eq!(pruned_jobs["pruned"], 1);
+
+    let remaining_prs: Vec<u64> = ok(data, &["db", "records", "list", "--repo", "o/r", "--all"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["pr"].as_u64().unwrap())
+        .collect();
+    assert_eq!(remaining_prs, vec![10, 11, 12, 13, 14, 15]);
+    let remaining_jobs: Vec<String> = ok(data, &["db", "jobs", "list", "--repo", "o/r"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| j["job_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(remaining_jobs, vec!["o/r#11-1"]);
+}

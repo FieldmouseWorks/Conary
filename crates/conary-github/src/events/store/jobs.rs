@@ -568,11 +568,14 @@ pub(crate) fn outstanding(conn: &Connection, repo: &str) -> Result<Vec<(u64, u64
     Ok(out)
 }
 
-/// Whether `(repo, pr)` has any active/unfinished job (`ended_at IS NULL`).
+/// Whether `(repo, pr)` has any active/unfinished job (`ended_at IS NULL` or
+/// `answer_json IS NULL`).
 pub(crate) fn has_active_for_pr(conn: &Connection, repo: &str, pr: u64) -> Result<bool> {
     let active: Option<i64> = conn
         .query_row(
-            "SELECT 1 FROM jobs WHERE repo = ?1 AND pr = ?2 AND ended_at IS NULL LIMIT 1",
+            "SELECT 1 FROM jobs
+             WHERE repo = ?1 AND pr = ?2 AND (ended_at IS NULL OR answer_json IS NULL)
+             LIMIT 1",
             params![repo.to_lowercase(), int(pr, "PR")?],
             |r| r.get(0),
         )
@@ -580,22 +583,67 @@ pub(crate) fn has_active_for_pr(conn: &Connection, repo: &str, pr: u64) -> Resul
     Ok(active.is_some())
 }
 
-/// Deletes finished jobs with `ended_at <= cutoff` that do not belong to an
-/// open PR. Never deletes active/unreaped jobs (`ended_at IS NULL`).
-/// Uses `INDEX jobs_ended_at`.
-pub(crate) fn prune(conn: &Connection, cutoff: u64) -> Result<usize> {
-    Ok(conn.execute(
-        "DELETE FROM jobs
+/// Deletes finished jobs with `ended_at <= cutoff` that have no live `.running`
+/// worker lock and do not belong to an open, uncleaned, or unreadable PR
+/// record. Never deletes active/unreaped jobs (`ended_at IS NULL` or
+/// `answer_json IS NULL`). Uses `INDEX jobs_ended_at`.
+pub(crate) fn prune(conn: &Connection, data: &Path, cutoff: u64) -> Result<usize> {
+    let mut stmt = conn.prepare(
+        "SELECT repo, pr, seq
+         FROM jobs
          WHERE ended_at IS NOT NULL
+           AND answer_json IS NOT NULL
            AND ended_at <= ?1
            AND NOT EXISTS (
                SELECT 1 FROM pr_records
                WHERE pr_records.repo = jobs.repo
                  AND pr_records.pr = jobs.pr
                  AND pr_records.open = 1
-           )",
-        [int(cutoff, "cutoff")?],
-    )?)
+           )
+         ORDER BY repo ASC, pr ASC, seq ASC",
+    )?;
+    let mut rows = stmt.query([int(cutoff, "cutoff")?])?;
+    let mut candidates = Vec::new();
+    while let Some(row) = rows.next()? {
+        candidates.push((
+            row.get::<_, String>(0)?,
+            uint(row.get(1)?, "PR")?,
+            uint(row.get(2)?, "seq")?,
+        ));
+    }
+    drop(rows);
+    drop(stmt);
+
+    let mut clean_cache = std::collections::BTreeMap::<(String, u64), bool>::new();
+    let mut pruned = 0;
+    for (repo, pr, seq) in candidates {
+        let path = data
+            .join("flow")
+            .join(&repo)
+            .join(format!("{pr}-{seq}.job"));
+        if crate::flow::jobs::running_flock_held(&path) {
+            continue;
+        }
+        let pr_clean = match clean_cache.get(&(repo.clone(), pr)) {
+            Some(&clean) => clean,
+            None => {
+                let clean = match super::records::load_json(conn, &repo, pr)? {
+                    None => true,
+                    Some(raw) => super::records::parse_record(&repo, pr, &raw)
+                        .is_ok_and(|rec| rec.is_clean()),
+                };
+                clean_cache.insert((repo.clone(), pr), clean);
+                clean
+            }
+        };
+        if !pr_clean {
+            continue;
+        }
+        if delete(conn, &repo, pr, seq)? {
+            pruned += 1;
+        }
+    }
+    Ok(pruned)
 }
 
 /// Lists job summaries filtered by optional `repo`, `pr`, and `state`.

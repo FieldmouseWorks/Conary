@@ -404,11 +404,11 @@ impl Pruned {
 /// finished `jobs` older than [`RETENTION`] (never open PRs or active jobs),
 /// and expired `deliveries` and `owned_statuses`, then runs
 /// `PRAGMA incremental_vacuum` when anything was removed.
-pub(crate) fn prune_retention(conn: &mut Connection, now: u64) -> Result<Pruned> {
+pub(crate) fn prune_retention(conn: &mut Connection, data: &Path, now: u64) -> Result<Pruned> {
     let cutoff = now.saturating_sub(RETENTION);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let pr_records = records::prune(&tx, cutoff)?;
-    let jobs = jobs::prune(&tx, cutoff)?;
+    let pr_records = records::prune(&tx, data, cutoff)?;
+    let jobs = jobs::prune(&tx, data, cutoff)?;
     let deliveries = tx.execute(
         "DELETE FROM deliveries WHERE expires_at <= ?1",
         [int(now, "time")?],

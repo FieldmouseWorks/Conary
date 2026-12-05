@@ -247,7 +247,7 @@ impl Queue {
         let prune_due = inner
             .last_prune_at
             .is_none_or(|last| now >= last.saturating_add(3600));
-        if prune_due && store::prune_retention(&mut inner.conn, now).is_ok() {
+        if prune_due && store::prune_retention(&mut inner.conn, &self.data, now).is_ok() {
             inner.last_prune_at = Some(now);
         }
         let wal_large = store::size(&self.data, "-wal") > IDLE_CHECKPOINT;

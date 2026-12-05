@@ -28,8 +28,8 @@ impl FlowDb {
     }
 
     /// Reopens a closed PR record (`open = 1, closed_at = NULL`) so the next
-    /// pass visits it again. Refuses if missing, already open, or legacy flow
-    /// files are waiting to be imported.
+    /// pass visits it again. Refuses if missing, already open, unreadable, or
+    /// legacy flow files are waiting to be imported.
     pub fn reopen_record(&mut self, repo: &str, pr: u64, why: &Why) -> Result<()> {
         let repo = repo.to_lowercase();
         let now = crate::flow::jobs::now();
@@ -37,16 +37,17 @@ impl FlowDb {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         current_flow(&self.data)?;
-        let Some(detail) = records::show(&tx, &repo, pr)? else {
+        let Some(raw) = records::load_rows(&tx, &repo, Some(pr))?.into_iter().next() else {
             return Err(FlowDbError::Refused(format!(
                 "no PR record for {repo}#{pr} in flow.db"
             )));
         };
-        if detail.summary.open {
+        if raw.summary.open {
             return Err(FlowDbError::Refused(format!(
                 "{repo}#{pr} is already open in flow.db"
             )));
         }
+        let _ = records::parse_record(&repo, pr, &raw.record_json)?;
         records::mark_open(&tx, &repo, pr, now)?;
         audit(&tx, now, why, "reopen-record", &format!("{repo}#{pr}"))?;
         tx.commit()?;
@@ -54,9 +55,11 @@ impl FlowDb {
         Ok(())
     }
 
-    /// Deletes a PR record. Refuses if missing, if any active job exists for
-    /// the PR (in `jobs` or holding a live `.running` flock), or if legacy flow
-    /// files wait to be imported.
+    /// Deletes a closed, clean PR record. Refuses if missing, still open,
+    /// unreadable, still holding granted permissions or pending cleanup /
+    /// landing / dispatch state, if any active job exists for the PR (in
+    /// `jobs` or holding a live `.running` flock), or if legacy flow files
+    /// wait to be imported.
     pub fn delete_record(&mut self, repo: &str, pr: u64, why: &Why) -> Result<()> {
         let repo = repo.to_lowercase();
         let now = crate::flow::jobs::now();
@@ -64,7 +67,7 @@ impl FlowDb {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         current_flow(&self.data)?;
-        let Some(_) = records::show(&tx, &repo, pr)? else {
+        let Some(raw) = records::load_rows(&tx, &repo, Some(pr))?.into_iter().next() else {
             return Err(FlowDbError::Refused(format!(
                 "no PR record for {repo}#{pr} in flow.db"
             )));
@@ -87,6 +90,25 @@ impl FlowDb {
                 )));
             }
         }
+        let record = records::parse_record(&repo, pr, &raw.record_json)?;
+        if let Some(reason) = record.uncleaned_reason() {
+            return Err(FlowDbError::Refused(format!(
+                "{repo}#{pr} cannot be deleted while {reason}"
+            )));
+        }
+        if raw.summary.open {
+            return Err(FlowDbError::Refused(format!(
+                "{repo}#{pr} is still open in flow.db: wait for it to close and finish cleanup first"
+            )));
+        }
+        for work in &record.jobs {
+            if crate::flow::jobs::running_flock_held(&work.path) {
+                return Err(FlowDbError::Refused(format!(
+                    "{repo}#{pr} has a live worker holding .running for {}",
+                    work.job.id
+                )));
+            }
+        }
         records::delete(&tx, &repo, pr)?;
         audit(&tx, now, why, "delete-record", &format!("{repo}#{pr}"))?;
         tx.commit()?;
@@ -94,8 +116,9 @@ impl FlowDb {
         Ok(())
     }
 
-    /// Prunes closed `pr_records` older than `older_than_days` days that have
-    /// no active jobs. Never prunes open PRs.
+    /// Prunes closed, clean `pr_records` older than `older_than_days` days that
+    /// have no active jobs or live `.running` locks. Never prunes open,
+    /// uncleaned, or unreadable PRs.
     pub fn prune_records(&mut self, older_than_days: u64, why: &Why) -> Result<usize> {
         let now = crate::flow::jobs::now();
         let cutoff = now.saturating_sub(older_than_days.saturating_mul(86_400));
@@ -103,7 +126,7 @@ impl FlowDb {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         current_flow(&self.data)?;
-        let gone = records::prune(&tx, cutoff)?;
+        let gone = records::prune(&tx, &self.data, cutoff)?;
         audit(
             &tx,
             now,
@@ -200,8 +223,9 @@ impl FlowDb {
     }
 
     /// Deletes a finished job row. Refuses if missing, still active
-    /// (`ended_at IS NULL`), live `.running` flock is held, its PR is open, or
-    /// legacy flow files wait to be imported.
+    /// (`ended_at IS NULL` or `answer_json IS NULL`), live `.running` flock is
+    /// held, its PR record is open, uncleaned, or unreadable, or legacy flow
+    /// files wait to be imported.
     pub fn delete_job(&mut self, job_id: &str, why: &Why) -> Result<()> {
         let now = crate::flow::jobs::now();
         let tx = self
@@ -213,7 +237,7 @@ impl FlowDb {
                 "no job {job_id} in flow.db (expected OWNER/REPO#PR-SEQ)"
             )));
         };
-        if row.summary.ended_at.is_none() {
+        if row.summary.ended_at.is_none() || row.answer_json.is_none() {
             return Err(FlowDbError::Refused(format!(
                 "job {} is still active: cancel or wait for it first",
                 row.summary.job_id
@@ -230,13 +254,24 @@ impl FlowDb {
                 row.summary.job_id
             )));
         }
-        if let Some(rec) = records::show(&tx, &row.summary.repo, row.summary.pr)?
-            && rec.summary.open
+        if let Some(raw) = records::load_rows(&tx, &row.summary.repo, Some(row.summary.pr))?
+            .into_iter()
+            .next()
         {
-            return Err(FlowDbError::Refused(format!(
-                "job {} belongs to open PR {}#{}: close or delete the PR record first",
-                row.summary.job_id, row.summary.repo, row.summary.pr
-            )));
+            let record =
+                records::parse_record(&row.summary.repo, row.summary.pr, &raw.record_json)?;
+            if let Some(reason) = record.uncleaned_reason() {
+                return Err(FlowDbError::Refused(format!(
+                    "job {} belongs to PR {}#{} which cannot be deleted yet ({reason})",
+                    row.summary.job_id, row.summary.repo, row.summary.pr
+                )));
+            }
+            if raw.summary.open {
+                return Err(FlowDbError::Refused(format!(
+                    "job {} belongs to open PR {}#{}: wait for the PR to close and finish cleanup first",
+                    row.summary.job_id, row.summary.repo, row.summary.pr
+                )));
+            }
         }
         jobs::delete(&tx, &row.summary.repo, row.summary.pr, row.summary.seq)?;
         audit(&tx, now, why, "delete-job", &row.summary.job_id)?;
@@ -245,8 +280,9 @@ impl FlowDb {
         Ok(())
     }
 
-    /// Prunes finished jobs older than `older_than_days` days whose PR is not
-    /// open. Never prunes active/unreaped jobs.
+    /// Prunes finished jobs older than `older_than_days` days that have no live
+    /// `.running` lock and whose PR record is neither open, uncleaned, nor
+    /// unreadable. Never prunes active/unreaped jobs.
     pub fn prune_jobs(&mut self, older_than_days: u64, why: &Why) -> Result<usize> {
         let now = crate::flow::jobs::now();
         let cutoff = now.saturating_sub(older_than_days.saturating_mul(86_400));
@@ -254,7 +290,7 @@ impl FlowDb {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         current_flow(&self.data)?;
-        let gone = jobs::prune(&tx, cutoff)?;
+        let gone = jobs::prune(&tx, &self.data, cutoff)?;
         audit(
             &tx,
             now,

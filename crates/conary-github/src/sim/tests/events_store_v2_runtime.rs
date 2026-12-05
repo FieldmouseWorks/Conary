@@ -680,3 +680,161 @@ fn watched_worker_exiting_without_answer_preserves_exit_signal_and_clears_wait()
     assert_eq!(after.summary.state, "timed_out");
     assert_eq!(after.summary.waiting_since, None);
 }
+
+/// Corrupt or uncleaned closed PR records fail closed across `delete_record`,
+/// `reopen_record`, `delete_job`, `prune_records`, `prune_jobs`, and automatic
+/// retention pruning (`Queue::upkeep_at`), so neither manual nor automatic
+/// cleanup can drop records with live permissions or unreadable state.
+#[test]
+fn delete_and_prune_fail_closed_on_corrupt_and_uncleaned_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let queue = Queue::open(data).unwrap();
+    let repo: conary_core::op::Repo = "owner/repo".parse().unwrap();
+    let ds = Data::open(data, &repo).unwrap();
+    let now = 20_000_000u64;
+    let old = now - RETENTION - 10;
+
+    // PR 1: closed >14d ago, granted live permission, finished job >14d ago.
+    let j1 = ds.job_path(1, 1);
+    let mut r1 = sample_record(1, 1, j1.clone(), old);
+    r1.live.insert(head(1));
+    save_work(
+        &ds,
+        "owner/repo",
+        1,
+        &r1,
+        &r1.jobs[0],
+        &sample_invocation(old + 100),
+    );
+    // PR 2: closed >14d ago, corrupt record_json, finished job >14d ago.
+    let j2 = ds.job_path(2, 1);
+    let r2 = sample_record(2, 1, j2.clone(), old);
+    save_work(
+        &ds,
+        "owner/repo",
+        2,
+        &r2,
+        &r2.jobs[0],
+        &sample_invocation(old + 100),
+    );
+    // PR 3: closed >14d ago, clean Record, finished job >14d ago -> prunable.
+    let j3 = ds.job_path(3, 1);
+    let r3 = sample_record(3, 1, j3.clone(), old);
+    save_work(
+        &ds,
+        "owner/repo",
+        3,
+        &r3,
+        &r3.jobs[0],
+        &sample_invocation(old + 100),
+    );
+    // PR 4: closed >14d ago, pending cleanup remaining.
+    let mut r4 = flow::Record::default();
+    r4.cleanup.insert(head(4));
+    ds.save(4, &r4).unwrap();
+    // PR 5: closed >14d ago, landing intent still recorded.
+    let r5 = flow::Record {
+        landing: Some(flow::Landing {
+            permission: None,
+            head: head(5),
+            target: "main".into(),
+            revision: None,
+            base: head(1),
+            accepted: false,
+            retry: false,
+        }),
+        ..Default::default()
+    };
+    ds.save(5, &r5).unwrap();
+    drop(ds);
+
+    jobs::test_db::write_answer(&j1, &sample_completion(old, 0));
+    jobs::test_db::write_answer(&j2, &sample_completion(old, 0));
+    jobs::test_db::write_answer(&j3, &sample_completion(old, 0));
+
+    {
+        let conn = Connection::open(store::path(data)).unwrap();
+        conn.execute(
+            "UPDATE pr_records SET open = 0, closed_at = ?1 WHERE pr IN (1, 2, 3, 4, 5)",
+            rusqlite::params![old as i64],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE pr_records SET record_json = '{corrupt' WHERE pr = 2",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Automatic retention pruning prunes ONLY clean PR 3 and its job 3-1.
+    queue.upkeep_at(now);
+    drop(queue);
+
+    let mut db = FlowDb::open(data).unwrap();
+    let why = store::Why::new("operator", "test").unwrap();
+    let prs: Vec<u64> = db
+        .list_records(Some("owner/repo"), true)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.pr)
+        .collect();
+    assert_eq!(
+        prs,
+        vec![1, 2, 4, 5],
+        "only clean closed PR 3 may be pruned"
+    );
+    let mut job_ids: Vec<String> = db
+        .list_jobs(Some("owner/repo"), None, None)
+        .unwrap()
+        .into_iter()
+        .map(|j| j.job_id)
+        .collect();
+    job_ids.sort();
+    assert_eq!(
+        job_ids,
+        vec!["owner/repo#1-1", "owner/repo#2-1"],
+        "jobs for uncleaned/corrupt PR records must not be pruned"
+    );
+
+    // Closed uncleaned PRs (open = 0) are refused by delete_record and delete_job.
+    assert!(
+        db.delete_record("owner/repo", 1, &why)
+            .unwrap_err()
+            .to_string()
+            .contains("live")
+    );
+    assert!(
+        db.delete_record("owner/repo", 4, &why)
+            .unwrap_err()
+            .to_string()
+            .contains("cleanup")
+    );
+    assert!(
+        db.delete_record("owner/repo", 5, &why)
+            .unwrap_err()
+            .to_string()
+            .contains("landing")
+    );
+    assert!(
+        db.delete_job("owner/repo#1-1", &why)
+            .unwrap_err()
+            .to_string()
+            .contains("live")
+    );
+    // Corrupt closed record fails closed on delete_record, reopen_record, and delete_job.
+    assert!(
+        db.delete_record("owner/repo", 2, &why)
+            .unwrap_err()
+            .refused()
+    );
+    assert!(
+        db.reopen_record("owner/repo", 2, &why)
+            .unwrap_err()
+            .refused()
+    );
+    assert!(db.delete_job("owner/repo#2-1", &why).unwrap_err().refused());
+    // Manual prune also keeps PRs 1, 2, 4, 5 and their jobs.
+    assert_eq!(db.prune_records(0, &why).unwrap(), 0);
+    assert_eq!(db.prune_jobs(0, &why).unwrap(), 0);
+}
