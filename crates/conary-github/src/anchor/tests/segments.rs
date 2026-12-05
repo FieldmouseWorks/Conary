@@ -23,7 +23,18 @@ fn every_move_on_the_anchor_is_checked_across_rotations() {
     for round in 0..4 {
         write(dir, &f, &[round * 3 + 1, round * 3 + 2]).unwrap();
         // The op the anchor names is sealed inside a segment, not at its end.
+        let kept = (
+            *f.moves.borrow(),
+            std::fs::read(log::anchor_path(dir)).unwrap(),
+        );
         rotate_after(dir, &f, &[round * 3 + 3]);
+        // Rotating adds no op: the anchor, on GitHub and beside the log,
+        // stays where it was.
+        let now = (
+            *f.moves.borrow(),
+            std::fs::read(log::anchor_path(dir)).unwrap(),
+        );
+        assert_eq!(now, kept);
     }
     write(dir, &f, &[100]).unwrap();
     let head = remote(&f).anchor.unwrap();

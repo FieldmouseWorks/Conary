@@ -256,6 +256,65 @@ fn cn_reads_read_only_ledger_dir_using_conary_index_dir_env() {
     assert!(index_dir.join(TAG).is_file());
 }
 
+#[test]
+fn cn_reads_a_rotated_read_only_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = dir.path().join("ledger");
+    let index_dir = dir.path().join("index");
+    let mut store = seed_ledger(&ledger);
+    store.rotate().unwrap().unwrap();
+    // One op after the segment, in the year 2100.
+    let later = 4_102_444_800_000;
+    store
+        .record_at(
+            Body::Observe {
+                change: ChangeId::new().unwrap(),
+                repo: "Org/Gamma".parse().unwrap(),
+                pr: 30,
+                author: Actor {
+                    kind: ActorKind::Person,
+                    login: "carol".into(),
+                    id: Some(3),
+                    session: None,
+                },
+            },
+            later,
+        )
+        .unwrap();
+    let head = store.head();
+    log::save_anchor(store.writer().unwrap().lock(), head, "a2").unwrap();
+    drop(store);
+    let dirs = [
+        ledger.join("segments"),
+        ledger.join("checkpoints"),
+        ledger.clone(),
+    ];
+    for d in &dirs {
+        fs::set_permissions(d, Permissions::from_mode(0o555)).unwrap();
+    }
+
+    let log_out = cn(&ledger, &index_dir, &["log"]);
+    let hits = cn(&ledger, &index_dir, &["search", "FTS5", "--json"]);
+    let verified = cn(&ledger, &index_dir, &["index", "verify", "--json"]);
+    let before = cn(
+        &ledger,
+        &index_dir,
+        &["at", &(later - 1).to_string(), "log"],
+    );
+    let at = cn(&ledger, &index_dir, &["at", &later.to_string(), "log"]);
+
+    // Restore permissions before assertions so TempDir cleanup succeeds.
+    for d in dirs.iter().rev() {
+        fs::set_permissions(d, Permissions::from_mode(0o755)).unwrap();
+    }
+    assert_eq!(json_ok(&log_out).as_array().unwrap().len(), 3);
+    assert_eq!(json_ok(&hits).as_array().unwrap().len(), 1);
+    assert_eq!(json_ok(&verified)["ok"], true);
+    // Read from the checkpoint, then the active log.
+    assert_eq!(json_ok(&before).as_array().unwrap().len(), 2);
+    assert_eq!(json_ok(&at).as_array().unwrap().len(), 3);
+}
+
 /// Minimal mock GitHub HTTP server answering commit tree, commit pulls, and
 /// empty check-runs so `cn gate-reuse covers` exercises candidate lookup.
 fn spawn_gate_reuse_api(tree_sha: String) -> std::net::SocketAddr {

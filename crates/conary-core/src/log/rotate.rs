@@ -71,9 +71,9 @@ impl Writer<'_> {
     /// Seals every op in the active log, `state` being the ledger they
     /// replay to ([`crate::ledger::Ledger::state_json`]), and starts the
     /// active log again after them. `None` when it holds none. A rotation
-    /// that fails before its commit leaves the log as it was; one that fails
-    /// after leaves this log poisoned until the lock is taken again, which
-    /// finishes it.
+    /// that fails before it saves the manifest leaves the log as it was; one
+    /// that fails saving it or after leaves this log poisoned until the lock
+    /// is taken again, which finishes it.
     pub fn rotate(&mut self, state: &str) -> Result<Option<Sealed>, LogError> {
         let log = &mut *self.log;
         if log.poisoned {
@@ -103,8 +103,12 @@ impl Writer<'_> {
         log.crash(Step::Checkpointed)?;
         manifest.segments.push(segment);
         manifest.checkpoints.push(sealed.clone());
-        manifest.save(&log.dir)?;
+        // The manifest's rename commits it, and a failed save can't say
+        // whether the rename happened (its directory's sync may be what
+        // failed): from here a failure leaves the log to the next catch-up,
+        // which finds the manifest as it is and finishes or forgets it.
         let cut = (|| {
+            manifest.save(&log.dir)?;
             log.crash(Step::Committed)?;
             remove(&log.dir.join(MARK_FILE))?;
             log.crash(Step::Unmarked)?;

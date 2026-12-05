@@ -250,16 +250,26 @@ adds no op, so `refs/conary/anchor` doesn't move.
   streaming, in memory that doesn't grow with the log.
 - **Backups:** back the whole ledger directory up: `key`, `key.pub`,
   `anchor`, `ops.jsonl`, `manifest.json`, `segments/` and `checkpoints/`.
-- **Rolling back** to a build from before segments: stop every writer, then
-  put the log back together as one file. The segments' names sort in log
-  order, and the result is byte for byte the log the ledger would have had
-  without them:
+- **Upgrading:** upgrade every binary that reads the ledger (`cn`,
+  `conaryd`, `conary-mcp`) before the first rotation. A build from before
+  segments reads only `ops.jsonl`, so it can't read a rotated ledger.
+- **Rolling back** to a build from before segments: stop every writer and
+  run `cn ledger rotate` once with this build, which finishes a rotation a
+  crash left half done and seals the rest. Then, as the ledger's user, put
+  the log back together as one file. The segments' names sort in log order,
+  and the result is byte for byte the log the ledger would have had without
+  them, one line per op: as many lines as the last segment's `last_seq` in
+  `cn ledger segments`. Keep the sealed files aside until the older build's
+  `cn verify` passes; `verified` only lets an open skip signatures it
+  checked before:
 
   ```sh
   cd /var/lib/conary
   { for s in segments/ops-*.jsonl.zst; do zstd -dc "$s"; done; cat ops.jsonl; } > ops.jsonl.whole
+  wc -l < ops.jsonl.whole
+  mkdir sealed && mv manifest.json segments checkpoints sealed/
+  rm -f verified
   mv ops.jsonl.whole ops.jsonl
-  rm -r manifest.json segments checkpoints
   ```
 
 ## The ledger index
