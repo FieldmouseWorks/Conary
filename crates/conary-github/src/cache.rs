@@ -61,6 +61,10 @@ pub use etags::{Etags, Scope};
 /// The database's file, in the cache's directory.
 pub const DB: &str = "cache.db";
 
+/// Cross-process advisory lockfile serializing database creation, WAL setup,
+/// schema rebuilds, and damage-triggered recreation inside the cache directory.
+const LOCK: &str = "cache.lock";
+
 /// The cache's directory in its reader's own when none is given.
 pub const DIR: &str = "cache";
 
@@ -201,8 +205,10 @@ impl Cache {
         if fs::metadata(dir)?.permissions().mode() & 0o777 != 0o700 {
             fs::set_permissions(dir, Permissions::from_mode(0o700))?;
         }
+        let guard = CacheLock::acquire(dir)?;
         tag(dir)?;
-        let db = connect(&dir.join(DB)).map_err(io::Error::other)?;
+        let db = connect_locked(&dir.join(DB)).map_err(io::Error::other)?;
+        drop(guard);
         let cache = Self {
             inner: Arc::new(Inner {
                 dir: dir.to_path_buf(),
@@ -255,7 +261,8 @@ impl Cache {
         let path = self.path();
         let mut db = self.lock();
         if db.file != identity(&path)
-            && let Ok(fresh) = connect(&path)
+            && let Ok(_guard) = CacheLock::acquire(&self.inner.dir)
+            && let Ok(fresh) = connect_locked(&path)
         {
             *db = fresh;
         }
@@ -276,10 +283,17 @@ impl Cache {
         match f(&mut db.conn) {
             Err(e) if healable(&e) => {
                 let path = self.path();
-                if damaged(&e) {
+                let guard = CacheLock::acquire(&self.inner.dir).map_err(|io| {
+                    rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+                        Some(io.to_string()),
+                    )
+                })?;
+                if damaged(&e) && identity(&path) == db.file {
                     remove(&path);
                 }
-                *db = connect(&path)?;
+                *db = connect_locked(&path)?;
+                drop(guard);
                 f(&mut db.conn)
             }
             done => done,
@@ -318,9 +332,33 @@ fn identity(path: &Path) -> Option<(u64, u64)> {
     fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
+/// Cross-process advisory exclusive lock on `<dir>/cache.lock`.
+///
+/// Each acquisition opens a fresh file description so Linux `flock(2)`
+/// serializes both sibling threads in the same process and independent
+/// processes during database creation, WAL transition, schema rebuilds, and
+/// damage-triggered recreation.
+struct CacheLock {
+    file: fs::File,
+}
+
+impl CacheLock {
+    fn acquire(dir: &Path) -> io::Result<Self> {
+        let file = conary_core::private::lock_file(&dir.join(LOCK))?;
+        file.lock()?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for CacheLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 /// The database at `path`, ready: made again when it isn't one or is
-/// damaged.
-fn connect(path: &Path) -> rusqlite::Result<Db> {
+/// damaged. Callers hold [`CacheLock`].
+fn connect_locked(path: &Path) -> rusqlite::Result<Db> {
     let conn = match prepare(path) {
         Err(e) if damaged(&e) => {
             remove(path);
@@ -364,16 +402,22 @@ fn healable(e: &rusqlite::Error) -> bool {
 }
 
 /// Opens the database at `path` with the cache's settings, made again in
-/// place when its schema isn't [`SCHEMA`].
+/// place when its schema isn't [`SCHEMA`]. Callers hold [`CacheLock`].
 fn prepare(path: &Path) -> rusqlite::Result<Connection> {
     let mut conn = Connection::open(path)?;
     // First, so everything after waits for another writer.
     conn.busy_timeout(BUSY)?;
-    // Before any table, so a new file gives pages back as they free.
-    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
-    // A file system without shared memory keeps its rollback journal: the
-    // cache works the same, its readers waiting on its writers.
-    let _: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
+    // Only transition to WAL when needed: switching from a rollback journal
+    // takes an exclusive lock, whereas reading journal_mode on an already-WAL
+    // database takes no write lock and never contends with active writers.
+    let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        // Before any table, so a new file gives pages back as they free.
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        // A file system without shared memory keeps its rollback journal: the
+        // cache works the same, its readers waiting on its writers.
+        let _: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
+    }
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     if !current(&conn)? {
         rebuild(&mut conn)?;
@@ -431,8 +475,11 @@ fn rebuild(conn: &mut Connection) -> rusqlite::Result<()> {
 
 /// Drops the etag entries no read has used within the TTL, then the least
 /// recently used while they're over the cap, and gives the freed pages
-/// back.
+/// back. Skips acquiring a write lock when nothing is expired or over cap.
 fn prune(conn: &mut Connection, now: i64, limits: Limits) -> rusqlite::Result<Pruned> {
+    if !needs_prune(conn, now, limits)? {
+        return Ok(Pruned::default());
+    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let pruned = prune_in(&tx, now, limits)?;
     tx.commit()?;
@@ -440,6 +487,20 @@ fn prune(conn: &mut Connection, now: i64, limits: Limits) -> rusqlite::Result<Pr
         give_back(conn)?;
     }
     Ok(pruned)
+}
+
+/// Whether any etag entry is past the TTL or the total exceeds the cap.
+fn needs_prune(conn: &Connection, now: i64, limits: Limits) -> rusqlite::Result<bool> {
+    let expired: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM etags WHERE last_used_at < ?1)",
+        [now.saturating_sub(limits.ttl_ms())],
+        |r| r.get(0),
+    )?;
+    if expired {
+        return Ok(true);
+    }
+    let total: i64 = conn.query_row("SELECT bytes FROM etags_total", [], |r| r.get(0))?;
+    Ok(total > limits.cap_bytes())
 }
 
 /// Gives every free page back to the file system. The pragma frees a page
