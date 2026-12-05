@@ -427,6 +427,8 @@ mod flow_reader;
 mod flow_markers;
 
 mod flow_judged;
+// A judgment's discussion digest across account renames and its versions.
+mod flow_judged_renamed;
 
 mod flow_gates;
 
@@ -549,6 +551,7 @@ mod events_limit;
 mod events_pause;
 mod events_recovery;
 mod events_retire;
+mod events_stop;
 mod events_store;
 mod events_store_admin;
 mod events_store_v2;

@@ -7,6 +7,7 @@
 
 pub mod http;
 pub mod reuse;
+pub mod signal;
 pub mod webhook;
 
 use std::cell::Cell;
@@ -563,38 +564,62 @@ impl Drop for Slot {
     }
 }
 
-/// Answers every connection to `listener` from `ledger`, for as long as
-/// conaryd runs. A connection it can't take on (one over the limit, or one
-/// it can't start a thread for) is closed, and the rest go on being served.
-pub fn serve(listener: &UnixListener, ledger: Arc<Shared>, limits: Limits) -> ! {
-    let reader = ledger;
+/// Answers every connection to `listener` from `ledger` until `stop` is
+/// asked: then it takes no more, ends each connection's reading, so a
+/// request being answered is answered and an idle connection ends, and
+/// returns once every connection has. A connection it can't take on (one
+/// over the limit, or one it can't start a thread for) is closed, and the
+/// rest go on being served. It fails only if `listener` can't be made not
+/// to block, as it starts.
+pub fn serve(
+    listener: &UnixListener,
+    ledger: Arc<Shared>,
+    limits: Limits,
+    stop: &signal::Stop,
+) -> io::Result<()> {
+    listener.set_nonblocking(true)?;
+    let reader = &*ledger;
     let open = Arc::new(AtomicUsize::new(0));
-    loop {
-        let stream = match listener.accept() {
-            Ok((stream, _)) => stream,
-            Err(e) => {
-                // Out of descriptors, say: what's open is still served, and
-                // the next accept waits a moment for some to close.
-                eprintln!("conaryd: accepting a connection: {e}");
-                thread::sleep(Duration::from_millis(100));
+    let reading = &signal::Reading::default();
+    thread::scope(|scope| {
+        loop {
+            let stream = match stop.accept(listener) {
+                Ok(Some(stream)) => stream,
+                Ok(None) => break,
+                Err(e) => {
+                    // Out of descriptors, say: what's open is still served,
+                    // and the next accept waits a moment for some to close.
+                    eprintln!("conaryd: accepting a connection: {e}");
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            };
+            let Some(slot) = Slot::take(&open, limits.connections) else {
+                let _ = refuse(&stream, limits, "conaryd is serving all it takes");
                 continue;
+            };
+            let Ok(tracked) = reading.track(&stream) else {
+                let _ = refuse(&stream, limits, "conaryd can't take another connection");
+                continue;
+            };
+            let started = thread::Builder::new().spawn_scoped(scope, move || {
+                let _slot = slot;
+                let _tracked = tracked;
+                // A client that goes away mid-answer is its own business, and
+                // a connection that panics loses itself alone: the scope
+                // would carry the panic to the stop.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    connection(&stream, reader, limits)
+                }));
+            });
+            if let Err(e) = started {
+                // The connection and its slot went with the thread.
+                eprintln!("conaryd: starting a connection's thread: {e}");
             }
-        };
-        let Some(slot) = Slot::take(&open, limits.connections) else {
-            let _ = refuse(&stream, limits, "conaryd is serving all it takes");
-            continue;
-        };
-        let reader = Arc::clone(&reader);
-        let started = thread::Builder::new().spawn(move || {
-            let _slot = slot;
-            // A client that goes away mid-answer is its own business.
-            let _ = connection(&stream, &reader, limits);
-        });
-        if let Err(e) = started {
-            // The connection and its slot went with the thread.
-            eprintln!("conaryd: starting a connection's thread: {e}");
         }
-    }
+        reading.end();
+    });
+    Ok(())
 }
 
 fn refuse(stream: &UnixStream, limits: Limits, message: &str) -> io::Result<()> {

@@ -112,14 +112,17 @@ fn a_reviews_thread_findings_and_their_unchanged_answers_are_read_from_github() 
     let now = flow::jobs::now();
     let context = answered_unchanged(&c, now);
     assert_eq!(context, on_github(&c));
-    assert_eq!(context, read(&c).context());
+    assert_eq!(context, read(&c).discussion().context());
+    // Asked on the id digest: never on the login digest, which only a
+    // judgment asked before it carries.
+    assert_ne!(context, read(&c).discussion().by_login());
     // Two findings in the diff have threads, each with its answer.
     let all = threads(&c);
     assert_eq!(all.len(), 2);
     assert!(all.values().all(|t| t.comments.len() == 2));
     // The flow's records of what its fix said don't count: GitHub does.
     rewrite_fix_records(&c, "kept because", "something else");
-    assert_eq!(read(&c).context(), context);
+    assert_eq!(read(&c).discussion().context(), context);
     // A PR comment isn't the findings' discussion.
     c.hub.flow_comment(REPO, 3, "someone", "just a comment");
     assert_eq!(on_github(&c), context);
@@ -129,7 +132,7 @@ fn a_reviews_thread_findings_and_their_unchanged_answers_are_read_from_github() 
     edit_thread(&c, &id, 1, &answer);
     let edited = on_github(&c);
     assert_ne!(edited, context);
-    assert_eq!(read(&c).context(), edited);
+    assert_eq!(read(&c).discussion().context(), edited);
     let finding = all[&id].comments[0].body.replacen("P1", "P2", 1);
     edit_thread(&c, &id, 0, &finding);
     assert_ne!(on_github(&c), edited);
@@ -158,7 +161,7 @@ fn an_earlier_heads_findings_and_answers_are_read_from_github() {
     by_the_engine(&c, &head(4));
     let context = asked(&c, now, &mut t);
     assert_eq!(context, on_github(&c));
-    assert_eq!(context, read(&c).context());
+    assert_eq!(context, read(&c).discussion().context());
     rewrite_fix_records(&c, "carried", "something else");
-    assert_eq!(read(&c).context(), context);
+    assert_eq!(read(&c).discussion().context(), context);
 }

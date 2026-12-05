@@ -203,8 +203,9 @@ pub struct Judged {
 }
 
 /// What a judgment was judged on: the reasons the flow asked for it, in the
-/// contract's words, and the `flow::judging_context` of the discussion it
-/// read. Sealed in the issuance and bound by its receipt.
+/// contract's words, and the digest of the discussion it read: its
+/// `flow::judging_context`, or the login digest for one asked before that
+/// ([`super::Discussion`]). Sealed in the issuance and bound by its receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Basis {
@@ -286,15 +287,16 @@ impl Judged {
         }
     }
     /// Whether this judgment still speaks for the PR: it was judged for
-    /// every reason in `required` and on the discussion whose
-    /// `flow::judging_context` is `context`. `asked` holds because a
-    /// judgment already exists here, so no judgment must have been asked for
-    /// it. An issuance that doesn't say what it was judged on never covers.
-    pub fn covers(&self, required: &[Trigger], context: &str) -> bool {
+    /// every reason in `required` and on `discussion` as it is now, in the
+    /// form its context was asked in ([`super::Discussion::digests`]).
+    /// `asked` holds because a judgment already exists here, so no judgment
+    /// must have been asked for it. An issuance that doesn't say what it was
+    /// judged on never covers.
+    pub fn covers(&self, required: &[Trigger], discussion: &super::Discussion) -> bool {
         let Some(basis) = &self.basis else {
             return false;
         };
-        context == basis.context
+        discussion.digests(&basis.context)
             && required
                 .iter()
                 .filter(|t| **t != Trigger::Asked)
@@ -530,11 +532,11 @@ impl Facts {
             self.number,
         )
     }
-    /// [`super::judging_context`] over what this read saw on GitHub: what a
-    /// judge asked now reads, and what a pass or owner verdict must have
-    /// read to count. [`super::read_judging_context`] reads the same.
-    pub fn context(&self) -> String {
-        super::judging_context(&self.threads, &self.review_bodies)
+    /// The [`super::Discussion`] this read saw on GitHub: what a judge asked
+    /// now reads, and what a pass or owner verdict must have read to count.
+    /// [`super::Discussion::read`] reads the same.
+    pub fn discussion(&self) -> super::Discussion {
+        super::Discussion::new(&self.threads, &self.review_bodies)
     }
 }
 

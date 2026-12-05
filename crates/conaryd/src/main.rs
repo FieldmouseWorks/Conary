@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use conary_core::index;
 use conary_core::log;
+use conaryd::signal::{self, Stop};
 use conaryd::{Limits, Shared};
 
 #[derive(Parser)]
@@ -86,10 +87,12 @@ fn open_shared_at(
 }
 
 /// One role a conaryd runs: the ledger's socket, or the flow and the
-/// gate-reuse lookup, which have no socket. Whatever stops a role's work
-/// stops the process, so its service manager starts it again: none is left
-/// running with its work gone.
-fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
+/// gate-reuse lookup, which have no socket, until `stop` is asked. Whatever
+/// stops a role's work asks the rest to stop and ends the process with a
+/// failure, so its service manager starts it again: none is left running
+/// with its work gone. Every way it ends, but a second signal, lets what's
+/// running end and drops what it holds.
+fn run(cli: &Cli, stop: &Stop) -> Result<(), Box<dyn std::error::Error>> {
     if cli.events_config.is_none() && cli.gate_reuse_config.is_none() {
         let key = public_key(cli)?;
         let ledger = Arc::new(open_shared(cli, key, false)?);
@@ -100,7 +103,9 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             cli.ledger.display(),
             cli.socket.display()
         );
-        conaryd::serve(&bound.listener, ledger, Limits::default());
+        conaryd::serve(&bound.listener, ledger, Limits::default(), stop)
+            .map_err(|e| format!("serving at {}: {e}", cli.socket.display()))?;
+        return Ok(());
     }
     let reuse = match &cli.gate_reuse_config {
         Some(path) => {
@@ -109,17 +114,25 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             // first call: the worker's passes read the ledger for their
             // own.
             let ledger = Arc::new(open_shared(cli, key, cli.events_config.is_some())?);
-            Some(gate_reuse(path, ledger)?)
+            Some(gate_reuse(path, ledger, stop)?)
         }
         None => None,
     };
-    if let Some(path) = &cli.events_config {
-        return flow(path, &cli.ledger, cli.cache_dir.as_deref());
-    }
-    match reuse.map(std::thread::JoinHandle::join) {
-        Some(Ok(())) | None => Err("the gate-reuse listener stopped".into()),
+    let flowed = match &cli.events_config {
+        Some(path) => {
+            let flowed = flow(path, &cli.ledger, cli.cache_dir.as_deref(), stop);
+            // However the flow ended, the lookup beside it stops with it.
+            stop.ask();
+            flowed
+        }
+        None => Ok(()),
+    };
+    let reused = match reuse.map(std::thread::JoinHandle::join) {
+        Some(Ok(reused)) => reused.map_err(Into::into),
         Some(Err(_)) => Err("the gate-reuse listener panicked".into()),
-    }
+        None => Ok(()),
+    };
+    flowed.and(reused)
 }
 
 /// The ledger's public key, which every role but the flow's reads with.
@@ -129,11 +142,15 @@ fn public_key(cli: &Cli) -> Result<ed25519_dalek::VerifyingKey, Box<dyn std::err
 }
 
 /// Runs the flow: the webhook listener on a thread of its own, the worker
-/// on this one, until either stops, which ends conaryd.
+/// on this one, until `stop` is asked or either stops, which asks the
+/// other. The listener answers the deliveries it took and drops its
+/// receiver, the worker lets its running passes end, and the mailbox is
+/// closed last, so `flow.db` holds what both wrote.
 fn flow(
     path: &std::path::Path,
     ledger: &std::path::Path,
     cache_dir: Option<&std::path::Path>,
+    stop: &Stop,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Read again at each delivery and pass, but for the options that
     // take effect only at a restart, which are these.
@@ -150,21 +167,37 @@ fn flow(
     .map_err(|e| e.to_string())?;
     let listener = std::net::TcpListener::bind(config.listen)?;
     let incoming = Arc::clone(&queue);
-    std::thread::Builder::new().spawn(move || {
+    let listening = stop.clone();
+    let webhook = std::thread::Builder::new().spawn(move || {
         let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            conaryd::webhook::serve(listener, receiver, incoming)
+            conaryd::webhook::serve(listener, receiver, incoming, &listening)
         }));
-        if !matches!(served, Ok(Ok(()))) {
-            eprintln!("conaryd: webhook listener stopped");
-            std::process::exit(1);
-        }
+        let stopped = match served {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => format!("the webhook listener stopped: {e}"),
+            Err(_) => "the webhook listener panicked".to_owned(),
+        };
+        listening.ask();
+        Err(stopped)
     })?;
+    let working = Arc::clone(&queue);
+    stop.on_ask(move || working.stop());
     // A failed pass, or one that panicked, books its repo's recovery; only
-    // a mailbox that can't be written, or a panic past a pass, stops the
-    // worker, and with it conaryd. Not the error's text, which a pass's
-    // panic or a token command's output could carry.
-    match live.run(ledger, cache_dir, &queue) {
-        Ok(never) => match never {},
+    // a stop, a mailbox that can't be written, or a panic past a pass,
+    // stops the worker, and with it conaryd.
+    let worked = live.run(ledger, cache_dir, &queue);
+    stop.ask();
+    let listened = webhook
+        .join()
+        .unwrap_or_else(|_| Err("the webhook listener panicked".to_owned()));
+    if let Err(e) = queue.close() {
+        eprintln!("conaryd: flow.db keeps its write-ahead log, read at the next open: {e}");
+    }
+    drop(queue);
+    // Not the error's text, which a pass's panic or a token command's
+    // output could carry.
+    match worked {
+        Ok(()) => listened.map_err(Into::into),
         Err(e) if e.is::<conary_github::events::Panicked>() => {
             Err("flow worker stopped: it panicked past a pass".into())
         }
@@ -174,17 +207,19 @@ fn flow(
 
 /// Starts the gate-reuse lookup's listener, reading the ledger with
 /// `ledger`. The configuration is read again at each lookup, but for the
-/// address it binds here. Its listener's thread ends only by stopping
-/// conaryd.
+/// address it binds here. Its listener's thread ends once `stop` is asked
+/// and the lookups it took are answered, or as it fails, which asks `stop`.
 fn gate_reuse(
     path: &std::path::Path,
     ledger: Arc<Shared>,
-) -> Result<std::thread::JoinHandle<()>, Box<dyn std::error::Error>> {
+    stop: &Stop,
+) -> Result<std::thread::JoinHandle<Result<(), String>>, Box<dyn std::error::Error>> {
     let lookup = conary_github::reuse::Lookup::open(path)?;
     let listener = std::net::TcpListener::bind(lookup.started().listen)?;
+    let stop = stop.clone();
     Ok(std::thread::Builder::new().spawn(move || {
         let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            conaryd::reuse::serve(listener, move |authorization, body| {
+            conaryd::reuse::serve(listener, &stop, move |authorization, body| {
                 let candidates = ledger.candidates();
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -193,17 +228,30 @@ fn gate_reuse(
                 lookup.answer(candidates, now, authorization, body)
             })
         }));
-        if !matches!(served, Ok(Ok(()))) {
-            eprintln!("conaryd: gate-reuse listener stopped");
-            std::process::exit(1);
-        }
+        let stopped = match served {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => format!("the gate-reuse listener stopped: {e}"),
+            Err(_) => "the gate-reuse listener panicked".to_owned(),
+        };
+        stop.ask();
+        Err(stopped)
     })?)
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(&cli) {
-        Ok(()) => ExitCode::SUCCESS,
+    let stop = match signal::on_signals() {
+        Ok(stop) => stop,
+        Err(e) => {
+            eprintln!("conaryd: handling SIGTERM and SIGINT: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match run(&cli, &stop) {
+        Ok(()) => {
+            eprintln!("conaryd: stopped");
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             eprintln!("conaryd: {e}");
             ExitCode::FAILURE

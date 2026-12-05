@@ -7,18 +7,20 @@ use std::net::TcpListener;
 use conary_github::reuse::{MAX_BODY, Reply};
 
 use crate::http;
+use crate::signal::Stop;
 
 /// The most requests answered at once: each reads GitHub for seconds.
 const MOST: usize = 16;
 
 /// Answers every request to `listener` with `answer`, given its
-/// `Authorization` header and its body. A request that doesn't read as
+/// `Authorization` header and its body, until `stop` is asked and those
+/// it took are answered ([`http::serve`]). A request that doesn't read as
 /// HTTP gets its status alone.
-pub fn serve<F>(listener: TcpListener, answer: F) -> io::Result<()>
+pub fn serve<F>(listener: TcpListener, stop: &Stop, answer: F) -> io::Result<()>
 where
-    F: Fn(Option<&str>, &[u8]) -> Reply + Send + Sync + 'static,
+    F: Fn(Option<&str>, &[u8]) -> Reply + Sync,
 {
-    http::serve(listener, MOST, move |mut stream| {
+    http::serve(listener, MOST, stop, move |mut stream| {
         let reply = match http::read(&mut stream, MAX_BODY, |_| Ok(())) {
             Ok(Ok(request)) => {
                 let auth = request.headers.get("authorization").map(String::as_str);

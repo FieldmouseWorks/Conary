@@ -157,7 +157,9 @@ fn indexed_shared_serves_socket_and_gate_reuse_without_in_memory_ledger() {
 
     let bound = conaryd::bind(&socket).unwrap();
     let served = Arc::clone(&shared);
-    thread::spawn(move || conaryd::serve(&bound.listener, served, Limits::default()));
+    // Served until the test ends: nothing asks its stop.
+    let stop = conaryd::signal::Stop::new().unwrap();
+    thread::spawn(move || conaryd::serve(&bound.listener, served, Limits::default(), &stop));
 
     // All 5 RPC methods work over the socket.
     let got = rpc_call(&socket, 1, "change.get", json!({"change": c1.to_string()}));
