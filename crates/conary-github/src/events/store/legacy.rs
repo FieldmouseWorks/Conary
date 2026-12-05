@@ -114,15 +114,20 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// The legacy files waiting in `data` (both v1 mailbox/deliveries and v2
-/// flow PR records/job sidecars) to be imported at the next open.
-pub(crate) fn waiting(data: &Path) -> Vec<String> {
-    let mut out: Vec<String> = [EVENTS, DELIVERIES]
+/// flow PR records/job sidecars) to be imported at the next open. Refuses
+/// symlinks, special files, or foreign-owned directories/files loudly.
+pub(crate) fn waiting(data: &Path) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for name in [EVENTS, DELIVERIES]
         .into_iter()
         .flat_map(|name| [name.to_owned(), format!("{name}.importing")])
-        .filter(|name| fs::symlink_metadata(data.join(name)).is_ok())
-        .collect();
-    out.extend(legacy_flow::waiting(data));
-    out
+    {
+        if check(&data.join(&name))? {
+            out.push(name);
+        }
+    }
+    out.extend(legacy_flow::waiting(data)?);
+    Ok(out)
 }
 
 /// Whether a legacy file at `path` is one this uid may import: a regular
@@ -156,7 +161,7 @@ pub(super) struct Moved {
 /// records/job sidecars) into the database, as the module says. Nothing when
 /// there are none.
 pub(crate) fn import(data: &Path, conn: &mut Connection) -> Result<()> {
-    if waiting(data).is_empty() {
+    if waiting(data)?.is_empty() {
         return Ok(());
     }
     let mut moved = Vec::new();
@@ -362,7 +367,7 @@ pub(crate) fn export(
     why: &Why,
 ) -> Result<Exported> {
     let _lock = WorkerLock::take(data)?;
-    let there = waiting(data);
+    let there = waiting(data)?;
     if !there.is_empty() && !force {
         return Err(FlowDbError::Refused(format!(
             "{} already has {}: --force writes over them",

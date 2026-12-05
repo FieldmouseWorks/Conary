@@ -60,7 +60,7 @@ impl Why {
 /// Asked inside the change's `IMMEDIATE` transaction, so an export (which
 /// writes the files inside its own) is either seen or comes after.
 fn current(data: &Path, name: &str) -> Result<()> {
-    match legacy::waiting(data)
+    match legacy::waiting(data)?
         .into_iter()
         .find(|f| f.starts_with(name))
     {
@@ -77,7 +77,7 @@ fn current(data: &Path, name: &str) -> Result<()> {
 /// Refuses a change to `pr_records` or `jobs` while any exported legacy flow
 /// record or job sidecar waits in `data/flow/` to be imported.
 pub(super) fn current_flow(data: &Path) -> Result<()> {
-    match legacy::waiting(data)
+    match legacy::waiting(data)?
         .into_iter()
         .find(|f| f.starts_with("flow/"))
     {
@@ -237,7 +237,7 @@ impl FlowDb {
             limited: state.limited,
             machine_pause: state.machine_pause,
             legacy_imported_at: imported.and_then(|at| at.parse().ok()),
-            legacy_waiting: legacy::waiting(&self.data),
+            legacy_waiting: legacy::waiting(&self.data)?,
             db_bytes: size(&self.data, ""),
             wal_bytes: size(&self.data, "-wal"),
         })

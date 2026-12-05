@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder};
 use std::io::{self, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -61,29 +61,82 @@ fn classify_base_name(name: &str) -> Option<FileKind> {
     }
 }
 
-/// Discovers legacy flow files under `data/flow/<owner>/<repo>/`, deduplicating
-/// `<base>` and `<base>.importing` pairs.
-fn discover(data: &Path) -> Result<Vec<Discovered>> {
-    let flow_root = data.join("flow");
-    let owners = match fs::symlink_metadata(&flow_root) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Ok(m) if m.file_type().is_symlink() => {
+/// Validates an intermediate directory entry under `data/flow/`:
+/// - returns `Ok(true)` if `path` is a real directory owned by `euid`,
+/// - returns `Ok(false)` if `path` is a regular file (e.g. `machine.pause`,
+///   `mailbox.nudge`, `.tmp*`),
+/// - refuses symlinks, special files (FIFOs/sockets/devices), and foreign-owned
+///   directories with `FlowDbError::Refused`.
+fn check_tree_entry(path: &Path, euid: u32) -> Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(FlowDbError::Refused(format!(
+            "{} must not be a symlink",
+            path.display()
+        )));
+    }
+    if meta.is_dir() {
+        if meta.uid() != euid {
             return Err(FlowDbError::Refused(format!(
-                "{} must be a directory, not a symlink",
-                flow_root.display()
+                "{} is owned by uid {}, not this one ({euid})",
+                path.display(),
+                meta.uid()
             )));
         }
-        Ok(m) if !m.is_dir() => return Ok(Vec::new()),
-        Ok(_) => fs::read_dir(&flow_root)?,
-        Err(e) => return Err(e.into()),
-    };
+        return Ok(true);
+    }
+    if meta.file_type().is_file() {
+        return Ok(false);
+    }
+    Err(FlowDbError::Refused(format!(
+        "{} must be a directory or regular file",
+        path.display()
+    )))
+}
+
+/// Validates `<data>/flow` via `symlink_metadata`. Returns `Ok(true)` if it
+/// exists as a real directory owned by the current user, `Ok(false)` if absent,
+/// and `Err(FlowDbError::Refused)` if it is a symlink, non-directory, or
+/// owned by another UID.
+pub(crate) fn check_flow_root(data: &Path) -> Result<bool> {
+    let euid = conary_core::private::euid();
+    let flow_root = data.join("flow");
+    match fs::symlink_metadata(&flow_root) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Ok(m) if m.file_type().is_symlink() => Err(FlowDbError::Refused(format!(
+            "{} must be a directory, not a symlink",
+            flow_root.display()
+        ))),
+        Ok(m) if !m.is_dir() => Err(FlowDbError::Refused(format!(
+            "{} must be a directory",
+            flow_root.display()
+        ))),
+        Ok(m) if m.uid() != euid => Err(FlowDbError::Refused(format!(
+            "{} is owned by uid {}, not this one ({euid})",
+            flow_root.display(),
+            m.uid()
+        ))),
+        Ok(_) => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Discovers legacy flow files under `data/flow/<owner>/<repo>/`, deduplicating
+/// `<base>` and `<base>.importing` pairs. Refuses symlinks, special entries,
+/// and foreign-owned directories/legacy files loudly rather than skipping them.
+fn discover(data: &Path) -> Result<Vec<Discovered>> {
+    if !check_flow_root(data)? {
+        return Ok(Vec::new());
+    }
+    let euid = conary_core::private::euid();
+    let flow_root = data.join("flow");
+    let owners = fs::read_dir(&flow_root)?;
 
     let mut found: BTreeMap<(String, String), Discovered> = BTreeMap::new();
     for owner_entry in owners {
         let owner_entry = owner_entry?;
         let owner_path = owner_entry.path();
-        let owner_meta = fs::symlink_metadata(&owner_path)?;
-        if owner_meta.file_type().is_symlink() || !owner_meta.is_dir() {
+        if !check_tree_entry(&owner_path, euid)? {
             continue;
         }
         let Some(owner) = owner_entry.file_name().to_str().map(str::to_owned) else {
@@ -92,8 +145,7 @@ fn discover(data: &Path) -> Result<Vec<Discovered>> {
         for repo_entry in fs::read_dir(&owner_path)? {
             let repo_entry = repo_entry?;
             let repo_path = repo_entry.path();
-            let repo_meta = fs::symlink_metadata(&repo_path)?;
-            if repo_meta.file_type().is_symlink() || !repo_meta.is_dir() {
+            if !check_tree_entry(&repo_path, euid)? {
                 continue;
             }
             let Some(name) = repo_entry.file_name().to_str().map(str::to_owned) else {
@@ -112,6 +164,7 @@ fn discover(data: &Path) -> Result<Vec<Discovered>> {
                 let Some(kind) = classify_base_name(&base_name) else {
                     continue;
                 };
+                check(&entry.path())?;
                 let rel = format!("flow/{repo}/{base_name}");
                 found
                     .entry((repo.clone(), base_name.clone()))
@@ -129,23 +182,22 @@ fn discover(data: &Path) -> Result<Vec<Discovered>> {
 }
 
 /// Relative paths of legacy flow record/job files waiting in `data/flow/` to be
-/// imported at the next open.
-pub(crate) fn waiting(data: &Path) -> Vec<String> {
-    let Ok(items) = discover(data) else {
-        return Vec::new();
-    };
+/// imported at the next open. Propagates refusals on symlinks, special files,
+/// or foreign-owned directories/files instead of swallowing them.
+pub(crate) fn waiting(data: &Path) -> Result<Vec<String>> {
+    let items = discover(data)?;
     let mut out = Vec::new();
     for item in items {
         let live = item.dir.join(&item.base_name);
         let importing = item.dir.join(format!("{}.importing", item.base_name));
-        if fs::symlink_metadata(&live).is_ok() {
+        if check(&live)? {
             out.push(item.rel.clone());
         }
-        if fs::symlink_metadata(&importing).is_ok() {
+        if check(&importing)? {
             out.push(format!("{}.importing", item.rel));
         }
     }
-    out
+    Ok(out)
 }
 
 /// Validates and decodes legacy `.cancel` marker bytes into `jobs.cancel_reason`.

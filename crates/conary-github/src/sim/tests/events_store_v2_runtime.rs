@@ -435,3 +435,129 @@ fn worker_leaves_zero_sidecar_files_uses_ephemeral_running_flock_and_caps_log_ta
     assert!(detail.answer.is_some());
     assert!(!detail.alive);
 }
+
+/// Symlinked `data/flow`, `data/flow/<owner>`, `data/flow/<owner>/<repo>`, or
+/// legacy flow files must be refused loudly by discovery/import (`Queue::open`),
+/// `Data::open`, mutation guards (`cn flow db`), and `export-legacy` (both
+/// normal and `--force`), while legitimate non-legacy files remain ignored.
+#[test]
+fn symlinked_legacy_flow_dirs_and_files_are_refused_loudly() {
+    use crate::events::store::Why;
+    let why = Why::new("operator (uid 1)", "symlink check").unwrap();
+    let repo: conary_core::op::Repo = "owner/repo".parse().unwrap();
+
+    for kind in ["flow_dir", "owner_dir", "repo_dir", "legacy_file"] {
+        // 1. Fresh open (`Queue::open` and `Data::open`) must refuse without following.
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let target_dir = dir.path().join("external");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let rec_bytes = serde_json::to_vec(&crate::flow::Record::default()).unwrap();
+        match kind {
+            "flow_dir" => {
+                std::fs::create_dir_all(target_dir.join("owner/repo")).unwrap();
+                std::fs::write(target_dir.join("owner/repo/3.json"), &rec_bytes).unwrap();
+                std::os::unix::fs::symlink(&target_dir, data.join("flow")).unwrap();
+            }
+            "owner_dir" => {
+                std::fs::create_dir_all(data.join("flow")).unwrap();
+                std::fs::create_dir_all(target_dir.join("repo")).unwrap();
+                std::fs::write(target_dir.join("repo/3.json"), &rec_bytes).unwrap();
+                std::os::unix::fs::symlink(&target_dir, data.join("flow/owner")).unwrap();
+            }
+            "repo_dir" => {
+                std::fs::create_dir_all(data.join("flow/owner")).unwrap();
+                std::fs::write(target_dir.join("3.json"), &rec_bytes).unwrap();
+                std::os::unix::fs::symlink(&target_dir, data.join("flow/owner/repo")).unwrap();
+            }
+            "legacy_file" => {
+                std::fs::create_dir_all(data.join("flow/owner/repo")).unwrap();
+                let target_file = target_dir.join("3.json");
+                std::fs::write(&target_file, &rec_bytes).unwrap();
+                std::os::unix::fs::symlink(&target_file, data.join("flow/owner/repo/3.json"))
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        let err = Queue::open(&data)
+            .err()
+            .unwrap_or_else(|| panic!("{kind}: Queue::open must refuse symlink"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("symlink") || msg.contains("regular file"),
+            "{kind}: expected symlink/regular-file refusal, got: {msg}"
+        );
+        if kind != "legacy_file" {
+            let err = Data::open(&data, &repo)
+                .err()
+                .unwrap_or_else(|| panic!("{kind}: Data::open must refuse symlinked dir"));
+            assert!(
+                err.to_string().contains("symlink"),
+                "{kind}: Data::open expected symlink refusal, got: {err}"
+            );
+            assert!(
+                !target_dir.join("lock").exists() && !target_dir.join("repo/lock").exists(),
+                "{kind}: Data::open must not create lock in symlink target"
+            );
+        }
+
+        // 2. Existing flow.db: mutation guard and export-legacy (with and without --force)
+        //    must all refuse loudly once a symlink is present.
+        let dir2 = tempfile::tempdir().unwrap();
+        let data2 = dir2.path().join("data");
+        {
+            let _q = Queue::open(&data2).unwrap();
+        }
+        let target2 = dir2.path().join("external");
+        std::fs::create_dir_all(&target2).unwrap();
+        match kind {
+            "flow_dir" => {
+                let _ = std::fs::remove_dir_all(data2.join("flow"));
+                std::os::unix::fs::symlink(&target2, data2.join("flow")).unwrap();
+            }
+            "owner_dir" => {
+                std::fs::create_dir_all(data2.join("flow")).unwrap();
+                std::os::unix::fs::symlink(&target2, data2.join("flow/owner")).unwrap();
+            }
+            "repo_dir" => {
+                std::fs::create_dir_all(data2.join("flow/owner")).unwrap();
+                std::os::unix::fs::symlink(&target2, data2.join("flow/owner/repo")).unwrap();
+            }
+            "legacy_file" => {
+                std::fs::create_dir_all(data2.join("flow/owner/repo")).unwrap();
+                let target_file = target2.join("3.json");
+                std::fs::write(&target_file, &rec_bytes).unwrap();
+                std::os::unix::fs::symlink(&target_file, data2.join("flow/owner/repo/3.json"))
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let mut db = FlowDb::open(&data2).unwrap();
+        assert!(
+            db.prune_records(14, &why).unwrap_err().refused(),
+            "{kind}: mutation guard must refuse symlink"
+        );
+        assert!(
+            db.export_legacy(false, &why).unwrap_err().refused(),
+            "{kind}: export-legacy must refuse symlink"
+        );
+        assert!(
+            db.export_legacy(true, &why).unwrap_err().refused(),
+            "{kind}: export-legacy --force must refuse symlink"
+        );
+    }
+
+    // Legitimate non-legacy files (pause, machine.pause, nudge, migrated, running) stay fine.
+    let ok_dir = tempfile::tempdir().unwrap();
+    let ok_data = ok_dir.path();
+    let ok_repo_dir = ok_data.join("flow/owner/repo");
+    std::fs::create_dir_all(&ok_repo_dir).unwrap();
+    std::fs::write(ok_data.join("flow/machine.pause"), b"{}").unwrap();
+    std::fs::write(ok_data.join("flow").join(store::NUDGE), b"").unwrap();
+    std::fs::write(ok_repo_dir.join("pause"), b"{}").unwrap();
+    std::fs::write(ok_repo_dir.join("3.json.migrated"), b"{}").unwrap();
+    std::fs::write(ok_repo_dir.join("3-1.running"), b"").unwrap();
+    let _q = Queue::open(ok_data).unwrap();
+}

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -164,6 +165,44 @@ impl Drop for LocalLock {
 pub fn dir(root: &Path, repo: &conary_core::op::Repo) -> PathBuf {
     root.join("flow").join(repo.canonical())
 }
+
+/// Refuses symlinks, non-directories, or foreign-owned directories along
+/// `<root>/flow/<owner>/<repo>` before `Data::open` creates directories or
+/// takes locks, so `Data::open` can never follow a symlinked repo directory.
+fn check_flow_dir_chain(root: &Path, repo: &conary_core::op::Repo) -> Result<()> {
+    let euid = conary_core::private::euid();
+    let canonical = repo.canonical();
+    let mut cur = root.join("flow");
+    let mut components = vec![cur.clone()];
+    for part in canonical.split('/') {
+        cur = cur.join(part);
+        components.push(cur.clone());
+    }
+    for path in components {
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(
+                    format!("{} must be a directory, not a symlink", path.display()).into(),
+                );
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(format!("{} must be a directory", path.display()).into());
+            }
+            Ok(meta) if meta.uid() != euid => {
+                return Err(format!(
+                    "{} is owned by uid {}, not this one ({euid})",
+                    path.display(),
+                    meta.uid()
+                )
+                .into());
+            }
+            Ok(_) => {}
+        }
+    }
+    Ok(())
+}
 /// The PRs with a record in a repository's flow directory `dir`, read
 /// without its lock: none when it isn't there yet.
 pub(crate) fn records(dir: &Path) -> Result<Vec<u64>> {
@@ -219,6 +258,7 @@ impl Data {
     /// ([`conary_core::leftover`]), an hour old: its workers and `cn flow
     /// pause` write in it without the lock.
     pub fn open(root: &Path, repo: &conary_core::op::Repo) -> Result<Self> {
+        check_flow_dir_chain(root, repo)?;
         let dir = dir(root, repo);
         fs::create_dir_all(&dir)?;
         let lock = LocalLock::take(&dir.join("lock"))?;

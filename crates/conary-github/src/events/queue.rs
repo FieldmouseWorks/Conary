@@ -156,6 +156,29 @@ impl Queue {
         // export-legacy`), so each is a leftover, whatever its age
         // (Conary#693). Only upkeep: one that can't be swept stays.
         conary_core::leftover::sweep(data, persist::is_temporary, Duration::ZERO);
+        // Validate `data/flow` is not a symlink/foreign dir, then arm the
+        // machine-pause watch before opening/importing `flow.db` so an
+        // unwatched `data/flow` fails closed with its watch error.
+        super::store::legacy_flow::check_flow_root(data)?;
+        let watcher_slot: Arc<std::sync::OnceLock<Arc<Shared>>> =
+            Arc::new(std::sync::OnceLock::new());
+        let watcher_target = Arc::clone(&watcher_slot);
+        // The machine's pause, and `cn flow db`'s nudge after a repair.
+        let pause_watch = conary_core::watch::FileWatch::watch_nested_any(
+            data,
+            "flow",
+            &["machine.pause", store::NUDGE],
+            move || {
+                if let Some(watcher_shared) = watcher_target.get() {
+                    let _inner = watcher_shared
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    watcher_shared.changed.notify_all();
+                }
+            },
+        )
+        .map_err(|e| format!("can't watch for the machine's pause: {e}"))?;
         let mut conn = store::connect(data, Open::Create)?;
         // Every pass that was running when the last conaryd stopped runs
         // again.
@@ -172,21 +195,7 @@ impl Queue {
             }),
             changed: Condvar::new(),
         });
-        let watcher_shared = Arc::clone(&shared);
-        // The machine's pause, and `cn flow db`'s nudge after a repair.
-        let pause_watch = conary_core::watch::FileWatch::watch_nested_any(
-            data,
-            "flow",
-            &["machine.pause", store::NUDGE],
-            move || {
-                let _inner = watcher_shared
-                    .inner
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                watcher_shared.changed.notify_all();
-            },
-        )
-        .map_err(|e| format!("can't watch for the machine's pause: {e}"))?;
+        let _ = watcher_slot.set(Arc::clone(&shared));
         Ok(Self {
             shared,
             data: data.to_owned(),
