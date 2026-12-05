@@ -1,6 +1,6 @@
 //! Unified local `cn flow status`: joins `flow.db` (`READONLY`) with
 //! `ledger-index.db` (`READONLY`, or `conaryd` Unix socket if present,
-//! degrading cleanly when unavailable) in milliseconds with zero GitHub API
+//! degrading cleanly when unavailable) locally, with zero GitHub API
 //! calls, while preserving the existing switch/pause/hold output shape.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,7 +13,7 @@ use conary_core::policy::Class;
 use serde::Serialize;
 
 mod socket;
-pub use socket::SOCKET_BUDGET;
+pub use socket::{SOCKET_BUDGET, Socket};
 
 use super::jobs;
 use super::mailbox::{self, Recovery};
@@ -220,16 +220,16 @@ pub struct Query<'a> {
     pub config: Option<&'a Config>,
     pub index_dir: Option<&'a Path>,
     /// `conaryd`'s socket, asked for what `ledger-index.db` can't answer: on
-    /// one connection, each ask within [`SOCKET_BUDGET`], and no more asks
-    /// once one goes unanswered.
-    pub socket: Option<&'a Path>,
+    /// one connection, each ask within its budget, and no more asks once one
+    /// goes unanswered.
+    pub socket: Option<Socket<'a>>,
     pub now: u64,
 }
 
 /// Reads unified local status from `flow.db` (`READONLY`) and
 /// `ledger-index.db` (`READONLY`, falling back to `conaryd` socket if present
 /// and degrading cleanly if unavailable: a daemon that stalls costs one
-/// [`SOCKET_BUDGET`] in all).
+/// ask's budget in all).
 pub fn inspect(q: &Query<'_>) -> Result<UnifiedStatus> {
     let base = flow::switches::status_for(q.data, q.repo, q.config, q.pr, q.now)
         .map_err(|e| super::FlowDbError::Refused(e.to_string()))?;
@@ -290,9 +290,7 @@ pub fn inspect(q: &Query<'_>) -> Result<UnifiedStatus> {
     };
 
     // `conaryd`, asked on one connection for each PR the index can't answer.
-    let mut daemon = q
-        .socket
-        .map(|path| socket::Daemon::new(path, SOCKET_BUDGET));
+    let mut daemon = q.socket.map(|s| socket::Daemon::new(s.path, s.budget));
     let mut details = Vec::with_capacity(raw_records.len());
     for raw in raw_records {
         let pr = raw.summary.pr;

@@ -40,7 +40,10 @@ pub(super) fn run(cli: &Cli, args: &StatusArgs) -> Result<()> {
         pr,
         config: config.as_ref(),
         index_dir: Some(&index_dir),
-        socket: args.socket.as_deref(),
+        socket: args.socket.as_deref().map(|path| status::Socket {
+            path,
+            budget: status::SOCKET_BUDGET,
+        }),
         now: jobs::now(),
     })?;
 

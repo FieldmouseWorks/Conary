@@ -18,6 +18,14 @@ use serde_json::Value;
 /// `cn flow status` hung on one that never will.
 pub const SOCKET_BUDGET: Duration = Duration::from_secs(2);
 
+/// `conaryd`'s socket, and the time each ask of it has: [`SOCKET_BUDGET`]
+/// for `cn flow status`.
+#[derive(Debug, Clone, Copy)]
+pub struct Socket<'a> {
+    pub path: &'a Path,
+    pub budget: Duration,
+}
+
 /// What a `change.get` answer says of one PR's change.
 pub(super) struct ChangeInfo {
     pub(super) class: Option<Class>,

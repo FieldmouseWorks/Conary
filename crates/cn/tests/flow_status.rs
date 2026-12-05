@@ -519,7 +519,11 @@ fn unified_local_status_joins_flow_db_and_ledger_index_and_socket_fallback() {
         pr: Some(3),
         config: None,
         index_dir: Some(&missing_idx),
-        socket: Some(&sock_path),
+        // Time enough that only a hang runs it out: this server answers.
+        socket: Some(unified::Socket {
+            path: &sock_path,
+            budget: std::time::Duration::from_secs(30),
+        }),
         now,
     })
     .unwrap();
@@ -563,7 +567,10 @@ fn unified_status_gives_up_on_a_socket_that_never_answers_after_one_ask() {
             pr: None,
             config: None,
             index_dir: Some(&tmp.path().join("no-index")),
-            socket: Some(&asked_sock),
+            socket: Some(unified::Socket {
+                path: &asked_sock,
+                budget: Duration::from_millis(200),
+            }),
             now: jobs::now(),
         })
         .unwrap();
@@ -571,7 +578,7 @@ fn unified_status_gives_up_on_a_socket_that_never_answers_after_one_ask() {
     });
     // A bound on a hang, many budgets long: never a measure of speed.
     let (read, _tmp) = status
-        .recv_timeout(unified::SOCKET_BUDGET * 15)
+        .recv_timeout(Duration::from_secs(30))
         .expect("status hung on a socket that never answers");
     assert_eq!(read.ledger_source, LedgerSource::Unavailable);
     let prs: Vec<_> = read.details.iter().map(|d| (d.pr, d.class)).collect();
