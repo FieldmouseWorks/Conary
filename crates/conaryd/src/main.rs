@@ -71,16 +71,17 @@ fn open_shared_at(
         };
     }
     if lazy {
-        return Ok(Shared::unopened_indexed_or_memory(
+        Ok(Shared::unopened_indexed_or_memory(
             &cli.ledger,
             default_dir,
             key,
-        ));
-    }
-    match Shared::opened_indexed(&cli.ledger, default_dir, key) {
-        Ok(shared) => Ok(shared),
-        Err(e) if e.is_storage_unavailable() => Ok(Shared::opened(&cli.ledger, key)?),
-        Err(e) => Err(e.into()),
+        ))
+    } else {
+        Ok(Shared::opened_indexed_or_memory(
+            &cli.ledger,
+            default_dir,
+            key,
+        )?)
     }
 }
 

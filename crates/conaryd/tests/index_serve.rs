@@ -392,3 +392,135 @@ fn lazy_default_index_fallback_serves_candidates_and_rpc_without_masking_log_err
     assert!(!corrupt_unwritable.is_open());
     assert!(err.contains("corrupt") || err.contains("line"), "{err}");
 }
+
+#[test]
+fn opened_default_index_falls_back_when_storage_becomes_unavailable_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger_dir = dir.path().join("ledger");
+    let eager_index = dir.path().join("eager-index");
+    let lazy_index = dir.path().join("lazy-index");
+    let explicit_index = dir.path().join("explicit-index");
+    let (mut store, public, _c1, _rev) = seed_ledger(&ledger_dir);
+    let repo: conary_core::op::Repo = "example/project".parse().unwrap();
+
+    // 1. Open eager default, lazy default (then open via candidates), and explicit handles.
+    let eager = Shared::opened_indexed_or_memory(&ledger_dir, &eager_index, public).unwrap();
+    assert!(eager.is_open() && eager.is_indexed());
+
+    let lazy = Shared::unopened_indexed_or_memory(&ledger_dir, &lazy_index, public);
+    assert!(!lazy.is_open());
+    let view = lazy.candidates().unwrap();
+    assert!(lazy.is_open() && lazy.is_indexed());
+    assert_eq!(
+        view.candidate_commits_for_tree(&repo, &"7".repeat(40))
+            .unwrap(),
+        vec!["c".repeat(40)]
+    );
+
+    let explicit = Shared::opened_indexed(&ledger_dir, &explicit_index, public).unwrap();
+    assert!(explicit.is_open() && explicit.is_indexed());
+
+    // 2. Make all three index directories unavailable after open by replacing
+    //    each with a regular file, then append a new change + candidate to the ledger.
+    for p in [&eager_index, &lazy_index, &explicit_index] {
+        std::fs::remove_dir_all(p).unwrap();
+        std::fs::write(p, b"unavailable").unwrap();
+    }
+    let c2 = ChangeId::new().unwrap();
+    let rev2 = RevisionId::new(&commit("3"), &commit("4"));
+    let cand2 = CandidateId::new().unwrap();
+    for body in [
+        Body::Observe {
+            change: c2,
+            repo: repo.clone(),
+            pr: 2,
+            author: Actor {
+                kind: ActorKind::Person,
+                login: "bob".into(),
+                id: None,
+                session: None,
+            },
+        },
+        Body::Revision {
+            change: c2,
+            base: commit("3"),
+            head: commit("4"),
+        },
+        Body::Join {
+            change: c2,
+            revision: rev2,
+            alone: false,
+            raised: Vec::new(),
+        },
+        Body::Candidate {
+            candidate: cand2,
+            repo: repo.clone(),
+            trunk: "main".into(),
+            base: commit("3"),
+            changes: vec![Member {
+                change: c2,
+                revision: rev2,
+            }],
+            commit: commit("d"),
+            tree: tree("8"),
+            of: None,
+        },
+    ] {
+        store.record(body).unwrap();
+    }
+    let head = store.head();
+    log::save_anchor(store.writer().unwrap().lock(), head, "c2").unwrap();
+
+    // 3. Eager default handle falls back cleanly on RPC and serves the new change.
+    let list = eager.answer_rpc(None, "change.list", &json!({})).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert!(eager.is_open() && !eager.is_indexed());
+    assert_eq!(
+        eager
+            .candidates()
+            .unwrap()
+            .candidate_commits_for_tree(&repo, &"8".repeat(40))
+            .unwrap(),
+        vec!["d".repeat(40)]
+    );
+
+    // 4. Already-opened lazy default handle also falls back cleanly on candidates().
+    let lazy_view = lazy.candidates().unwrap();
+    assert!(lazy.is_open() && !lazy.is_indexed());
+    assert_eq!(
+        lazy_view
+            .candidate_commits_for_tree(&repo, &"8".repeat(40))
+            .unwrap(),
+        vec!["d".repeat(40)]
+    );
+    let lazy_list = lazy.answer_rpc(None, "change.list", &json!({})).unwrap();
+    assert_eq!(lazy_list.as_array().unwrap().len(), 2);
+
+    // 5. Explicit --index-dir handle must surface the storage error (no fallback).
+    assert!(explicit.candidates().is_err());
+    assert!(
+        explicit
+            .answer_rpc(None, "change.list", &json!({}))
+            .is_err()
+    );
+    assert!(explicit.is_indexed());
+
+    // 6. Real ops.jsonl corruption on an already-opened default handle is never masked.
+    let healthy_index = dir.path().join("healthy-index");
+    let default_corrupt =
+        Shared::opened_indexed_or_memory(&ledger_dir, &healthy_index, public).unwrap();
+    assert!(default_corrupt.is_indexed());
+    let mut f = std::fs::File::options()
+        .append(true)
+        .open(log::log_path(&ledger_dir))
+        .unwrap();
+    f.write_all(b"not-valid-json\n").unwrap();
+    drop(f);
+    assert!(default_corrupt.candidates().is_err());
+    assert!(
+        default_corrupt
+            .answer_rpc(None, "change.list", &json!({}))
+            .is_err()
+    );
+    assert!(default_corrupt.is_indexed());
+}
