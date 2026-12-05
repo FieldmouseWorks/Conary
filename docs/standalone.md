@@ -125,9 +125,10 @@ standard Linux paths managed by systemd:
 
    - Place your machine-owned JSON configs and webhook secret in
      `/etc/conary` owned by `conary:conary` with restrictive permissions
-     (`0600` for secrets). Keep flow mailbox `data` under `/var/lib/conary`
+     (`0600` for secrets). Keep the flow's `data` under `/var/lib/conary`
      (for example `/var/lib/conary/data`), which `ProtectSystem=strict` keeps
-     writable via `StateDirectory=conary`.
+     writable via `StateDirectory=conary`, and back it up
+     ([The flow's database](#the-flows-database)).
    - The events configuration is machine-owned JSON, with unknown fields
      rejected; `cn flow settings --schema` prints every option. A minimal
      `/etc/conary/events.json`:
@@ -228,6 +229,65 @@ appended op's hash chain and signature.
   from `ops.jsonl`. Real `ops.jsonl` corruption or anchor mismatches are never
   masked. `cn index status`, `cn index verify`, `cn index rebuild`, and
   `cn index clear` inspect, verify, rebuild, or remove the index by hand.
+
+## The flow's database
+
+`conaryd`'s flow keeps its mailbox (the repositories whose passes are
+pending or running, their waits, failures and recoveries, GitHub's rate-limit
+hold and the machine's pause) and the webhook deliveries it has taken, for a
+day each, in one private SQLite WAL database, `flow.db`. It's the flow's
+working state, not a cache: it has no `CACHEDIR.TAG`, nothing rebuilds it,
+and it's backed up with the rest of `data`. A stopped `conaryd` can leave
+changes it committed in `flow.db-wal`: copy that with `flow.db`, or run
+`cn flow db checkpoint` first, after which `flow.db` alone holds them. The
+per-PR records under `data/flow/` stay files.
+
+- **Where:** `flow.db`, with its `-wal` and `-shm`, in the events
+  configuration's `data`. `conaryd` makes the directory mode `0700`; one
+  already there must belong to `conaryd`'s user and not be writable by group
+  or others. The database and its sidecars are mode `0600`. A symlink in
+  place of any of them, or one of another user's, is refused. The running
+  `conaryd` holds `events.lock` beside it, so one `conaryd`, of this version
+  or an earlier one, works a data directory at a time.
+- **Refused, never rebuilt:** a database from a newer `conaryd` (its
+  `user_version`), one that isn't the flow's, or one missing a table fails
+  the start, the database left as it was. Restore it from a backup, or move it
+  aside with its `-wal` and `-shm` for `conaryd` to start an empty one: its
+  repositories' passes run again at their next event.
+- **Repair:** `cn flow db` looks into it and repairs it by hand, while
+  `conaryd` runs: `status`, `mailbox show [--repo OWNER/REPO]`,
+  `mailbox clear-recovery OWNER/REPO`, `mailbox clear-limit`,
+  `mailbox unstick-running OWNER/REPO` (refused while `conaryd` runs, as it
+  does this for every repository as it starts), `deliveries prune`,
+  `deliveries clear`, `checkpoint` (moves the log into the database and
+  truncates it) and `audit [--limit N]`. Every change needs `--why`, is one
+  transaction, and is recorded with who made it in the database's
+  append-only audit table. Clearing a recovery or the limit wakes a sleeping
+  `conaryd` at once. It opens the database `--data` or `--events-config`
+  names and refuses to make one; a refusal exits `65`:
+
+  ```sh
+  sudo -u conary /usr/local/bin/cn flow db --events-config /etc/conary/events.json status
+  sudo -u conary /usr/local/bin/cn flow db --events-config /etc/conary/events.json mailbox clear-recovery example/project --why "token fixed"
+  ```
+
+- **Before it:** a `conaryd` from before kept the mailbox in
+  `data/events.json` (a file of its own, not the events configuration) and
+  the deliveries in `data/deliveries.json`. As it starts, `conaryd` imports
+  each one there into the database once and renames it
+  `<name>.migrated` (`.migrated.1` and on, when that's taken); a file that
+  doesn't read fails the start and stays as it was.
+- **Rolling back:** stop `conaryd`, write both files back into `data` from
+  the database, then start the earlier `conaryd`:
+
+  ```sh
+  sudo -u conary /usr/local/bin/cn flow export-legacy --events-config /etc/conary/events.json
+  ```
+
+  It's refused while `conaryd` runs, and over files already there unless
+  `--force`. Starting this `conaryd` again imports what the earlier one left
+  in them. Until then, `cn flow db` refuses changes to what they hold, which
+  the import would replace.
 
 ## GitHub App prerequisites
 

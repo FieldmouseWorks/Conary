@@ -548,6 +548,9 @@ mod events_leftovers;
 mod events_limit;
 mod events_pause;
 mod events_recovery;
+mod events_retire;
+mod events_store;
+mod events_store_admin;
 mod github_http;
 
 mod events_revision;

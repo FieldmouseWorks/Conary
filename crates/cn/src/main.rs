@@ -21,11 +21,12 @@ use conary_github::anchor::{self, Anchored};
 use conary_github::cache::{self, Cache, Scope};
 use conary_github::class;
 use conary_github::flow::pause;
-use conary_github::undo::{self, Stopped, Undid, UndoError};
+use conary_github::undo::{self, Undid, UndoError};
 use conary_github::{Api, Config, Ingested, Tokens, ingest, notes};
 
 mod attest;
 mod cache_cmd;
+mod exit;
 mod flow;
 mod index_cmd;
 mod lessons;
@@ -343,42 +344,15 @@ fn own(e: Box<dyn std::error::Error + Send + Sync>) -> Box<dyn std::error::Error
     e
 }
 
-/// The exit status when GitHub couldn't be asked just now (its rate limit,
-/// its own errors, the network), BSD's EX_TEMPFAIL: running it again later
-/// is the whole fix, so a caller can book that instead of calling it a
-/// failure.
-const UNAVAILABLE: u8 = 75;
-
-/// The exit status when the ledger refused what was asked (no such change,
-/// one that hasn't landed, a session that landed nothing), BSD's
-/// EX_DATAERR: nothing was done, and running it again refuses again until
-/// the ledger changes. Every other failure may have stopped partway.
-const REFUSED: u8 = 65;
-
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(&cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("cn: {e}");
-            if unavailable(&*e) {
-                ExitCode::from(UNAVAILABLE)
-            } else if refused(&*e) {
-                ExitCode::from(REFUSED)
-            } else {
-                ExitCode::FAILURE
-            }
+            exit::status(&*e)
         }
     }
-}
-
-/// Whether the ledger refused what was asked, before anything was done.
-fn refused(e: &(dyn std::error::Error + 'static)) -> bool {
-    e.downcast_ref::<Stopped>().is_some_and(Stopped::refused)
-        || e.is::<Unnamed>()
-        || e.is::<attest::Refused>()
-        || e.downcast_ref::<cache::CacheError>()
-            .is_some_and(cache::CacheError::refused)
 }
 
 /// A change named by something the ledger has no change for.
@@ -392,15 +366,6 @@ impl std::fmt::Display for Unnamed {
 }
 
 impl std::error::Error for Unnamed {}
-
-/// Whether the error comes down to GitHub being unavailable: for a sync,
-/// whether it was for every repository it didn't sync.
-fn unavailable(e: &(dyn std::error::Error + 'static)) -> bool {
-    match e.downcast_ref::<sync::Unsynced>() {
-        Some(unsynced) => unsynced.unavailable(),
-        None => conary_github::api::unavailable(e),
-    }
-}
 
 fn run(cli: &Cli) -> Result<()> {
     match &cli.command {

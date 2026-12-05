@@ -28,9 +28,11 @@ fn aged(path: &Path, by: Duration) {
 }
 
 /// The data directory a restart left a temporary in, a copy of the
-/// deliveries file it was putting in place: once the worker's mailbox
-/// opens, under its lock, it's gone, whatever its age, and every file that
-/// isn't one of the flow's temporaries is untouched.
+/// legacy deliveries file `cn flow export-legacy` was putting in place:
+/// once the worker's mailbox opens, under its lock, it's gone, whatever its
+/// age, and every file that isn't one of the flow's temporaries is
+/// untouched, but for the legacy file, imported into `flow.db` and kept
+/// aside.
 #[test]
 fn a_leftover_temporary_in_the_data_directory_is_gone_once_the_worker_starts() {
     let dir = tempfile::tempdir().unwrap();
@@ -53,10 +55,12 @@ fn a_leftover_temporary_in_the_data_directory_is_gone_once_the_worker_starts() {
             ".tmp-a_b1",
             ".tmp12345",
             ".tmpQ7xk2Pz",
-            "deliveries.json",
             "deliveries.json.bak",
-            "events.json",
+            "deliveries.json.migrated",
             "events.lock",
+            "flow.db",
+            "flow.db-shm",
+            "flow.db-wal",
             "notes.txt",
         ]
     );
@@ -101,8 +105,14 @@ fn the_flows_temporaries_are_named_as_the_sweep_knows_them() {
     }
     for kept in [
         "events.json",
+        "events.json.importing",
+        "events.json.migrated",
         "events.lock",
         "deliveries.json",
+        "flow.db",
+        "flow.db-wal",
+        "flow.db-shm",
+        "mailbox.nudge",
         "3.json",
         "3-1.job",
         "3-1.answer",

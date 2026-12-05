@@ -117,7 +117,7 @@ fn holds_every_repository_for(headers: Vec<(&'static str, String)>, wait: u64) {
             "{repo} wasn't read again: {resumed:?}"
         );
     }
-    assert_eq!(queue.recovery(LIMITED), None);
+    assert_eq!(queue.recovery(LIMITED).unwrap(), None);
 }
 
 /// The limit met opening the ledger, before the pass reads a PR, holds
@@ -162,7 +162,7 @@ fn a_limit_met_opening_the_ledger_holds_every_repository() {
     };
     assert_eq!((repo.as_str(), recovery.at), (LIMITED, t0 + 120));
     assert_eq!(github.asked().len(), asked + 1, "{:?}", github.asked());
-    assert_eq!(queue.limited(t0), Some(t0 + 120));
+    assert_eq!(queue.limited(t0).unwrap(), Some(t0 + 120));
     assert_eq!(queue.run_one(|| t0 + 119, pass).unwrap(), Ran::Idle);
     assert_eq!(github.asked().len(), asked + 1);
     assert_eq!(queue.run_one(|| t0 + 120, pass).unwrap(), Ran::Finished);
@@ -183,16 +183,16 @@ fn the_hold_keeps_the_latest_wait_and_a_failure_with_none_holds_nothing_more() {
     let b = queue.take(10).unwrap().unwrap();
     // Passes of both ran at once, and each met the limit.
     assert_eq!(queue.fail(&a, 10, Some(300),).unwrap().at, 310);
-    assert_eq!(queue.limited(10), Some(310));
+    assert_eq!(queue.limited(10).unwrap(), Some(310));
     // A shorter wait met after shortens nothing; its backoff is longer.
     assert_eq!(queue.fail(&b, 12, Some(30)).unwrap().at, 72);
-    assert_eq!(queue.limited(12), Some(310));
+    assert_eq!(queue.limited(12).unwrap(), Some(310));
     kick(&queue, "o/c");
     // o/b's recovery is due, and o/c is kicked: neither starts.
     assert_eq!(queue.take(309).unwrap(), None);
     drop(queue);
     let queue = Queue::open(dir.path()).unwrap();
-    assert_eq!(queue.limited(309), Some(310));
+    assert_eq!(queue.limited(309).unwrap(), Some(310));
     assert_eq!(queue.take(309).unwrap(), None);
     let mut ran = vec![];
     while let Some(work) = queue.take(310).unwrap() {
@@ -200,13 +200,13 @@ fn the_hold_keeps_the_latest_wait_and_a_failure_with_none_holds_nothing_more() {
         queue.finish(&work, &[], 310).unwrap();
     }
     assert_eq!(ran, ["o/a", "o/b", "o/c"]);
-    assert_eq!(queue.limited(310), None);
+    assert_eq!(queue.limited(310).unwrap(), None);
 
     // No wait: its own backoff, and nothing else held.
     kick(&queue, "o/a");
     let a = queue.take(400).unwrap().unwrap();
     assert_eq!(queue.fail(&a, 400, None).unwrap().at, 460);
-    assert_eq!(queue.limited(400), None);
+    assert_eq!(queue.limited(400).unwrap(), None);
     kick(&queue, "o/b");
     assert_eq!(queue.take(401).unwrap().unwrap().repo, "o/b");
 }

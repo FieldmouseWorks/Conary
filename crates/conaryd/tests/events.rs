@@ -49,6 +49,17 @@ fn free() -> SocketAddr {
         .unwrap()
 }
 
+/// The mailbox in `data`'s `flow.db`, in the shape `events.json` kept it,
+/// read as `cn flow db mailbox show` reads it: nothing before conaryd made
+/// it.
+fn mailbox(data: &Path) -> Value {
+    conary_github::events::store::FlowDb::open(data)
+        .and_then(|mut db| db.mailbox(None))
+        .ok()
+        .and_then(|m| serde_json::to_value(m).ok())
+        .unwrap_or_default()
+}
+
 fn signature(body: &[u8]) -> String {
     let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, SECRET.as_bytes()), body);
     let hex: String = tag.as_ref().iter().map(|b| format!("{b:02x}")).collect();
@@ -119,13 +130,9 @@ fn a_pass_github_doesnt_answer_is_booked_and_the_flow_binds_no_socket() {
     // in case a worker answered while it was down. It fails on GitHub, and
     // its repo's recovery is booked.
     let started = Instant::now();
-    let mailbox = data.join("events.json");
     let state = |daemon: &mut Daemon| {
         alive(daemon);
-        std::fs::read(&mailbox)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .unwrap_or_default()
+        mailbox(&data)
     };
     let recovery = loop {
         let state = state(&mut daemon);
@@ -245,7 +252,6 @@ fn the_flow_starts_on_a_log_that_doesnt_verify_and_binds_no_socket() {
     }
     let mut daemon = Daemon(command.spawn().unwrap());
     let started = Instant::now();
-    let mailbox = data.join("events.json");
     loop {
         if let Some(status) = daemon.0.try_wait().unwrap() {
             let mut err = String::new();
@@ -258,10 +264,7 @@ fn the_flow_starts_on_a_log_that_doesnt_verify_and_binds_no_socket() {
                 .unwrap();
             panic!("conaryd didn't start ({status}):\n{err}");
         }
-        let state: Value = std::fs::read(&mailbox)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let state = mailbox(&data);
         if state["recovery"]["o/r"].is_object() {
             break;
         }
