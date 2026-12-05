@@ -467,3 +467,95 @@ fn late_worker_answer_past_deadline_persists_timeout_in_flow_db_and_status() {
     assert_eq!(after2.summary.state, "timed_out");
     assert_eq!(after2.summary.updated_at, updated_before);
 }
+
+#[test]
+fn status_deadline_countdown_includes_in_progress_slot_wait_and_caps_at_wait_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let queue = Queue::open(data).unwrap();
+    let repo: conary_core::op::Repo = "owner/repo".parse().unwrap();
+    let ds = Data::open(data, &repo).unwrap();
+    let started = 400u64;
+    let jp = ds.job_path(3, 1);
+    let mut rec = sample_record(3, 1, jp.clone(), started);
+    // deadline = 1000, wait_cap = 600s.
+    rec.jobs[0].deadline = 1000;
+    rec.jobs[0].wait_cap = Some(600);
+    let work = rec.jobs[0].clone();
+    let mut inv = sample_invocation(work.deadline);
+    inv.wait_cap = work.wait_cap;
+    save_work(&ds, "owner/repo", 3, &rec, &work, &inv);
+    drop(ds);
+    drop(queue);
+
+    // Worker has 50s completed wait and is currently waiting since t = 980.
+    // `runs_out`: 980 + (600 - 50) + WAIT_ROUNDING(2) = 1532.
+    jobs::test_db::write_wait(
+        &jp,
+        &jobs::Wait {
+            waited: 50,
+            waiting_since: Some(980),
+        },
+    );
+    let expected_runs_out = jobs::wake_deadline(&work);
+    assert_eq!(expected_runs_out, 1532);
+
+    // (a) At now = 1100 (past raw deadline 1000 and past 1000 + 50 = 1050, within wait_cap):
+    // `cn flow status` must report positive remaining countdown matching `wake_deadline`.
+    let mid = store::status::inspect(&store::status::Query {
+        data,
+        repo: &repo,
+        pr: Some(3),
+        config: None,
+        index_dir: None,
+        socket: None,
+        now: 1100,
+    })
+    .unwrap();
+    let job_mid = &mid.details[0].jobs[0];
+    assert_eq!(job_mid.effective_deadline, expected_runs_out);
+    assert_eq!(
+        job_mid.deadline_in_secs,
+        Some(expected_runs_out - 1100),
+        "in-progress slot wait must keep deadline countdown positive while within wait_cap"
+    );
+    assert_eq!(job_mid.waiting_secs, Some(120));
+    assert_eq!(job_mid.waited, 170);
+
+    // (b) At now = 1600 (in-progress wait exceeds wait_cap = 600):
+    // countdown reaches 0 and waited caps cleanly at wait_cap (600).
+    let capped = store::status::inspect(&store::status::Query {
+        data,
+        repo: &repo,
+        pr: Some(3),
+        config: None,
+        index_dir: None,
+        socket: None,
+        now: 1600,
+    })
+    .unwrap();
+    let job_capped = &capped.details[0].jobs[0];
+    assert_eq!(job_capped.effective_deadline, expected_runs_out);
+    assert_eq!(job_capped.deadline_in_secs, Some(0));
+    assert_eq!(job_capped.waited, 600);
+
+    // (c) If an unlocked `.running` file proves the worker crashed while waiting,
+    // the stale wait no longer extends the deadline past `deadline + completed_waited` (1050).
+    std::fs::write(jp.with_extension("running"), b"").unwrap();
+    let crashed = store::status::inspect(&store::status::Query {
+        data,
+        repo: &repo,
+        pr: Some(3),
+        config: None,
+        index_dir: None,
+        socket: None,
+        now: 1100,
+    })
+    .unwrap();
+    let job_crashed = &crashed.details[0].jobs[0];
+    assert_eq!(job_crashed.effective_deadline, 1050);
+    assert_eq!(job_crashed.deadline_in_secs, Some(0));
+    assert_eq!(job_crashed.waiting_since, None);
+    assert_eq!(job_crashed.waiting_secs, None);
+    assert_eq!(job_crashed.waited, 50);
+}

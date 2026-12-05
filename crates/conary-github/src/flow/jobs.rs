@@ -117,16 +117,7 @@ impl Work {
     /// [`WAIT_ROUNDING`] late, so the flow never cuts short a wait the
     /// worker's runner still allows. Work offered no wait is never paused.
     pub(crate) fn runs_out(&self, wait: &Wait) -> (u64, u64) {
-        let running = self.deadline.saturating_add(wait.waited);
-        match (wait.waiting_since, self.wait_cap) {
-            (Some(since), Some(cap)) if since < running => (
-                since
-                    .saturating_add(cap.saturating_sub(wait.waited))
-                    .saturating_add(WAIT_ROUNDING),
-                cap.max(wait.waited),
-            ),
-            _ => (running, wait.waited),
-        }
+        runs_out_for(self.deadline, self.wait_cap, wait)
     }
 
     /// Whether this work's invocation reached its deadline: it ended
@@ -159,6 +150,23 @@ pub struct Wait {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_since: Option<u64>,
 }
+/// When a job with `deadline` and optional `wait_cap` runs out given its
+/// [`Wait`] state, and the maximum wait seconds it then counts. Shared between
+/// [`Work::runs_out`] and local `cn flow status` reporting so both use the
+/// exact same active-clock / wait-cap calculation.
+pub(crate) fn runs_out_for(deadline: u64, wait_cap: Option<u64>, wait: &Wait) -> (u64, u64) {
+    let running = deadline.saturating_add(wait.waited);
+    match (wait.waiting_since, wait_cap) {
+        (Some(since), Some(cap)) if since < running => (
+            since
+                .saturating_add(cap.saturating_sub(wait.waited))
+                .saturating_add(WAIT_ROUNDING),
+            cap.max(wait.waited),
+        ),
+        _ => (running, wait.waited),
+    }
+}
+
 /// How long the flow's whole-second reading of a wait can run past the
 /// runner's: `.wait` rounds what was waited up, and when its wait began
 /// down, each by under a second.
@@ -531,7 +539,7 @@ pub(crate) fn reap_stale_running(path: &Path) {
 
 /// Whether a launched worker process is still alive: `false` only when its
 /// `.running` lock file exists and is unlocked, meaning the worker exited.
-fn worker_alive(path: &Path) -> bool {
+pub(crate) fn worker_alive(path: &Path) -> bool {
     let Ok(file) = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

@@ -104,6 +104,7 @@ pub struct PrJobStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<u64>,
     pub deadline: u64,
+    pub effective_deadline: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deadline_in_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -489,9 +490,28 @@ fn build_job_status(data: &Path, row: jobs::JobRow, now: u64) -> PrJobStatus {
         .join(&s.repo)
         .join(format!("{}-{}.job", s.pr, s.seq));
     let alive = flow::jobs::running_flock_held(&path);
+    let worker_alive = flow::jobs::worker_alive(&path);
     let active = s.ended_at.is_none();
-    let effective_deadline = s.deadline.saturating_add(s.waited);
-    let waiting_secs = s.waiting_since.map(|since| now.saturating_sub(since));
+    let waiting_since = (active && worker_alive)
+        .then_some(s.waiting_since)
+        .flatten();
+    let wait = flow::jobs::Wait {
+        waited: s.waited,
+        waiting_since,
+    };
+    let (runs_out, max_wait) = flow::jobs::runs_out_for(s.deadline, s.wait_cap, &wait);
+    let waiting_secs = waiting_since.map(|since| now.saturating_sub(since));
+    let waited = match waiting_secs {
+        Some(in_progress) => s.waited.saturating_add(in_progress).min(max_wait),
+        None => s.waited,
+    };
+    let effective_deadline = if active {
+        runs_out
+    } else if s.state == "timed_out" && s.wait_cap.is_some_and(|cap| s.waited >= cap) {
+        s.ended_at.unwrap_or(runs_out)
+    } else {
+        s.deadline.saturating_add(s.waited)
+    };
     PrJobStatus {
         job_id: s.job_id,
         id: format!("{}-{}", s.pr, s.seq),
@@ -500,10 +520,11 @@ fn build_job_status(data: &Path, row: jobs::JobRow, now: u64) -> PrJobStatus {
         started_at: s.started_at,
         ended_at: s.ended_at,
         deadline: s.deadline,
+        effective_deadline,
         deadline_in_secs: active.then(|| effective_deadline.saturating_sub(now)),
         wait_cap: s.wait_cap,
-        waited: s.waited,
-        waiting_since: s.waiting_since,
+        waited,
+        waiting_since,
         waiting_secs,
         posted: s.posted,
         cancel_reason: s.cancel_reason,
