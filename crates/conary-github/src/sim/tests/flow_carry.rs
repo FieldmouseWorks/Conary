@@ -240,6 +240,68 @@ fn the_judged_heads_newest_word_is_what_carries() {
     }
 }
 
+/// The PR's last comment `gone` from what GitHub shows: edited or deleted.
+fn take_back(m: &Moved, gone: &str) {
+    let last = m.c.hub.comments(REMI, 3).unwrap().len() - 1;
+    match gone {
+        "edited" => m.c.hub.edit_flow_comment(REMI, 3, last, "edited"),
+        _ => m.c.hub.delete_flow_comment(REMI, 3, last),
+    }
+}
+
+#[test]
+fn a_newer_word_on_the_judged_head_outlives_its_comment() {
+    // A word on the judged head that may not carry, read while it's the
+    // newest; its comment then edited or deleted, so GitHub shows the older
+    // `pass` alone again, which still doesn't speak.
+    let asked = Step::Judge(vec![Trigger::AuthorEngine]);
+    for word in ["fail", "misdescribed", "tombstone"] {
+        for gone in ["edited", "deleted"] {
+            let mut m = updated();
+            let judged = m.judged.clone();
+            let b = on(&m.c, &[Trigger::AuthorEngine]);
+            match word {
+                "fail" => m.c.judge_of(&judged, Judgment::Fail, b),
+                "misdescribed" => m.c.judge_of(&judged, Judgment::Misdescribed, b),
+                _ => m.c.issue_of(&judged, |key, revision, generation| {
+                    key.decision(
+                        REMI,
+                        3,
+                        "autoland-judgment",
+                        "unknown",
+                        revision,
+                        generation,
+                    )
+                }),
+            }
+            assert_eq!(m.c.pass(3).step, asked, "{word}");
+            take_back(&m, gone);
+            assert_eq!(m.c.pass(4).step, asked, "{word}, {gone}");
+        }
+    }
+}
+
+#[test]
+fn a_newer_judgment_of_another_head_outlives_its_comment() {
+    // Another head's `pass`, newer than the judged head's: the newest under
+    // the base and description now, and not in the head's line, so nothing
+    // carries. Its comment then edited or deleted, the judged head's older
+    // `pass` still doesn't.
+    let asked = Step::Judge(vec![Trigger::AuthorEngine]);
+    for gone in ["edited", "deleted"] {
+        let mut m = updated();
+        let elsewhere = Revision {
+            head: crate::sim::tree_of(&["elsewhere"]),
+            ..m.judged.clone()
+        };
+        let b = on(&m.c, &[Trigger::AuthorEngine]);
+        m.c.judge_of(&elsewhere, Judgment::Pass, b);
+        assert_eq!(m.c.pass(3).step, asked);
+        take_back(&m, gone);
+        assert_eq!(m.c.pass(4).step, asked, "{gone}");
+    }
+}
+
 #[test]
 fn a_judgment_of_the_head_now_keeps_an_earlier_one_from_carrying() {
     // Judged `fail` under other words, which the PR then took back.

@@ -172,7 +172,7 @@ impl Case {
         self.issue_of(&self.scope(), seal);
     }
     /// Post a sealed judgment of `revision` at the next generation.
-    fn issue_of(
+    pub fn issue_of(
         &mut self,
         revision: &Revision,
         seal: impl FnOnce(&SealKey, &Revision, u64) -> String,

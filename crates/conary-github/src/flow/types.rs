@@ -427,6 +427,10 @@ pub struct Facts {
     /// worker's answer. None for a verdict only a mark on the PR carries.
     pub judge_reason: Option<String>,
     pub judgment_generation: Option<u64>,
+    /// Every other revision's judge issuance GitHub shows, at its latest
+    /// generation, whether or not it may carry: what the flow joins to the
+    /// ones it remembers ([`super::carry::resolve`]).
+    pub other_judgments: JudgeIssuance,
     /// The judgment of an earlier head this head carries, when no judgment
     /// of this head under its base is known ([`super::carry`]).
     pub carried: Option<super::carry::Carried>,

@@ -288,17 +288,38 @@ impl Carried {
     }
 }
 
+/// What the judgments in `judges` may carry to the revision `now`, the
+/// carry rule unread ([`kept`]): of the other heads' judgments under its
+/// base and description, the one at the newest generation, if it may carry
+/// at all ([`Carried::of`]). An older one never does, and two revisions at
+/// the newest generation, which the producer never issues, carry nothing.
+pub(super) fn newest(judges: &JudgeIssuance, now: &Revision) -> Option<Carried> {
+    let earlier = || judges.iter().filter(|(r, _)| under(r, now));
+    let newest = earlier().map(|(_, (generation, _))| *generation).max()?;
+    let mut at = earlier().filter(|(_, (generation, _))| *generation == newest);
+    let ((revision, (generation, word)), None) = (at.next()?, at.next()) else {
+        return None;
+    };
+    let judged = Judged::from_result(revision.clone(), word.clone()?);
+    Carried::of(judged, *generation, now)
+}
+
 /// `f`'s carried judgment, against every judge issuance the flow knows
-/// (`judges`, GitHub's and remembered, which it joins): none once any
-/// issuance of `f`'s head under its base is known, under any description
-/// and a tombstone included, since a judge read the head itself (one GitHub
-/// shows keeps the decision's read from carrying any: [`super::read`]); and
-/// none for an R2 change, which lands only on a judgment of its own.
-/// Otherwise the judged revision's word as the flow knows it, so a newer
-/// verdict on that revision, read or remembered, takes its place, and
-/// carries only if it may.
+/// (`judges`, remembered). Every other revision's issuance GitHub shows
+/// joins them first, whether or not it may carry, so a comment since
+/// edited or deleted can't bring an older word back, of its own revision
+/// or of another. Then none once any issuance of `f`'s head under its base
+/// is known, under any description and a tombstone included, since a judge
+/// read the head itself (one GitHub shows keeps the decision's read from
+/// carrying any: [`super::read`]); and none for an R2 change, which lands
+/// only on a judgment of its own. Otherwise the newest judgment the flow
+/// knows under the base and description ([`newest`]), only while it's still
+/// of the revision the carry rule compared the head with.
 pub(super) fn resolve(f: &mut Facts, judges: &mut JudgeIssuance) {
-    let Some(carried) = f.carried.take() else {
+    for (revision, (generation, word)) in &f.other_judgments {
+        super::state::issuance(judges, revision, Some(*generation), word.clone());
+    }
+    let Some(compared) = f.carried.take() else {
         return;
     };
     let now = &f.revision;
@@ -309,17 +330,7 @@ pub(super) fn resolve(f: &mut Facts, judges: &mut JudgeIssuance) {
     {
         return;
     }
-    let from = carried.judged.revision.clone();
-    super::state::issuance(
-        judges,
-        &from,
-        Some(carried.generation),
-        Some(carried.judged.result()),
-    );
-    let Some((generation, Some(result))) = judges.get(&from).cloned() else {
-        return;
-    };
-    f.carried = Carried::of(Judged::from_result(from, result), generation, &f.revision);
+    f.carried = newest(judges, now).filter(|c| c.judged.revision == compared.judged.revision);
 }
 
 #[cfg(test)]

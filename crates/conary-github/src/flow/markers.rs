@@ -188,10 +188,12 @@ pub(super) struct Markers {
     /// trust for verdicts, didn't parse: it can't be authenticated, so it
     /// may be a newer generation than any that did ([`super::degraded`]).
     pub unparsed: Option<&'static str>,
-    /// The newest judgment of another head under the base and description
-    /// now, at its revision's latest generation, when it may carry to the
-    /// head ([`super::carry::Carried::of`]): an older one never does.
-    pub earlier: Option<super::carry::Carried>,
+    /// Every other revision's judgment at its latest generation: its word,
+    /// or None when that says nothing (a tombstone, conflicting words or a
+    /// word this Conary doesn't know), whether or not it may carry. The
+    /// flow remembers each ([`super::carry::resolve`]), and what an earlier
+    /// head carries is chosen from them ([`super::carry::newest`]).
+    pub others: super::JudgeIssuance,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -258,7 +260,7 @@ pub(super) fn read(
         judge_asked: false,
         major: None,
         unparsed: None,
-        earlier: None,
+        others: Default::default(),
     };
     let current = Revision::from(pull);
     let pat =
@@ -266,7 +268,8 @@ pub(super) fn read(
             .expect("constant regex");
     // A judgment's words are its issued JSON, or None for an authenticated
     // issuance that breaks its version's format: a tombstone. By the
-    // revision it judged: the PR's now, or an earlier one's it may carry.
+    // revision it judged: the PR's now, or any other, which the flow
+    // remembers and an earlier head's of which may carry.
     let mut judges = BTreeMap::<Revision, Words>::new();
     let mut majors = BTreeMap::<u64, BTreeSet<String>>::new();
     for c in comments
@@ -341,22 +344,15 @@ pub(super) fn read(
         "held" => Some(Major::Held),
         _ => None,
     });
-    result.judgment = judged(own, current.clone());
-    // Of the other heads' judgments under the base and description now, the
-    // one at the newest generation; two revisions at it carry nothing.
-    let earlier: Vec<_> = judges
+    result.judgment = judged(own, current);
+    result.others = judges
         .into_iter()
-        .filter(|(r, _)| super::carry::under(r, &current))
-        .filter_map(|(r, words)| Some((*words.last_key_value()?.0, r, words)))
+        .filter_map(|(revision, words)| {
+            let generation = *words.last_key_value()?.0;
+            let word = judged(words, revision.clone()).map(|j| j.result());
+            Some((revision, (generation, word)))
+        })
         .collect();
-    let newest = earlier.iter().map(|(g, ..)| *g).max();
-    let mut at_newest = earlier.into_iter().filter(|(g, ..)| Some(*g) == newest);
-    result.earlier = match (at_newest.next(), at_newest.next()) {
-        (Some((generation, revision, words)), None) => {
-            judged(words, revision).and_then(|j| super::carry::Carried::of(j, generation, &current))
-        }
-        _ => None,
-    };
     result
 }
 

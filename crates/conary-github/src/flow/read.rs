@@ -194,6 +194,7 @@ fn gather(
         judgment: None,
         judge_reason: None,
         judgment_generation: None,
+        other_judgments: BTreeMap::new(),
         carried: None,
         major_generation: None,
         jobs: BTreeMap::new(),
@@ -363,6 +364,7 @@ fn gather(
     facts.major_generation = markers.major_generation;
     facts.judge_asked = markers.judge_asked;
     facts.major = markers.major;
+    facts.other_judgments = markers.others;
     let history = reads.take(
         Reading::Commits,
         source.compare_commits(&repository, base, &pull.head.sha),
@@ -424,7 +426,8 @@ fn gather(
     // An earlier head's judgment carries only to a head no judge read under
     // its base, and never to an R2 change ([`super::carry::resolve`]).
     if !facts.judge_asked && facts.classified.class != conary_core::Class::R2 {
-        facts.carried = markers.earlier.filter(|earlier| {
+        let earlier = super::carry::newest(&facts.other_judgments, &facts.revision);
+        facts.carried = earlier.filter(|earlier| {
             let head = super::carry::Head {
                 line: history.as_ref(),
                 files: &paths,
