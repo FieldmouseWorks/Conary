@@ -9,7 +9,7 @@
 //! same bytes: `verified` says how a later read knows.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -23,11 +23,12 @@ use crate::op::{Body, Op, Unsigned};
 mod follow;
 mod lock;
 mod open;
+pub(crate) mod stream;
 mod verified;
 pub use follow::{Follow, Next, Step};
 pub use lock::{LOCK_WAIT, Lock};
 pub use open::{Opening, Prepared};
-use verified::Mark;
+pub(crate) use verified::Mark;
 
 const LOG_FILE: &str = "ops.jsonl";
 const LOCK_FILE: &str = "lock";
@@ -331,7 +332,7 @@ impl Anchor {
     }
 
     /// Whether `at`, the log's `seq`th op if it has one, is this anchor's.
-    fn found(self, at: Option<OpId>) -> Result<(), LogError> {
+    pub(crate) fn found(self, at: Option<OpId>) -> Result<(), LogError> {
         match at {
             Some(id) if id == self.op => Ok(()),
             _ => Err(LogError::Unanchored(self)),
@@ -349,7 +350,7 @@ struct Line<'a> {
 
 /// How the log's bytes end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tail {
+pub(crate) enum Tail {
     /// On a newline.
     Whole,
     /// On a complete op with no newline after it. It's kept: its bytes are
@@ -359,7 +360,7 @@ enum Tail {
     /// was never told it succeeded, so it's left out. Only the start of a
     /// line, cut short, counts: bytes that could never become a whole line
     /// that verifies are refused like any other bad line.
-    Torn { at: usize },
+    Torn { at: u64 },
 }
 
 thread_local! {
@@ -404,70 +405,6 @@ fn verify_line(
         return Err(corrupt("parent isn't the op before it"));
     }
     Ok(Op { id: line.id, op })
-}
-
-/// Verifies every complete `\n`-terminated line in `whole`, skipping signature
-/// verification for lines ending within the first `marked` bytes.
-fn verify_whole(
-    whole: &[u8],
-    key: &VerifyingKey,
-    before: usize,
-    parent: Option<OpId>,
-    marked: usize,
-) -> Result<Vec<Op>, LogError> {
-    let mut ops: Vec<Op> = Vec::new();
-    let lines = whole.strip_suffix(b"\n").map(|w| w.split(|&b| b == b'\n'));
-    let mut line_end = 0;
-    for (i, raw) in lines.into_iter().flatten().enumerate() {
-        line_end += raw.len() + 1;
-        let after = ops.last().map(|o| o.id).or(parent);
-        let op = verify_line(before + i + 1, raw, after, key, line_end <= marked)?;
-        ops.push(op);
-    }
-    Ok(ops)
-}
-
-/// Verifies `whole` (complete lines) and `rest` (bytes after the last newline,
-/// if any), skipping signature verification for complete lines ending within
-/// the first `marked` bytes.
-fn verify_split(
-    whole: &[u8],
-    rest: &[u8],
-    key: &VerifyingKey,
-    before: usize,
-    parent: Option<OpId>,
-    marked: usize,
-) -> Result<(Vec<Op>, Tail), LogError> {
-    let mut ops = verify_whole(whole, key, before, parent, marked)?;
-    if rest.is_empty() {
-        return Ok((ops, Tail::Whole));
-    }
-    if is_cut_short(rest) {
-        return Ok((ops, Tail::Torn { at: whole.len() }));
-    }
-    // Complete, so it verifies like any other line or the log is refused.
-    let after = ops.last().map(|o| o.id).or(parent);
-    let op = verify_line(before + ops.len() + 1, rest, after, key, false)?;
-    ops.push(op);
-    Ok((ops, Tail::Unterminated))
-}
-
-/// Every op in the log's bytes, verified against `key` and its chain: each
-/// signature, but for those of the bytes `mark` vouches for. The bytes may
-/// be the log's from some line on: `before` ops come before them, the last
-/// of them `parent`. A mark vouches only from the log's start, so such
-/// bytes are verified with none.
-fn verify(
-    bytes: &[u8],
-    key: &VerifyingKey,
-    before: usize,
-    parent: Option<OpId>,
-    mark: Option<&Mark>,
-) -> Result<(Vec<Op>, Tail), LogError> {
-    let marked = mark.map_or(0, |m| m.covers(bytes, key));
-    let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    let (whole, rest) = bytes.split_at(end);
-    verify_split(whole, rest, key, before, parent, marked)
 }
 
 /// Whether `rest` is the start of a line that ends before its JSON does,
@@ -527,13 +464,68 @@ fn read_past(
     anchor: Option<Anchor>,
     mark: Option<&Mark>,
 ) -> Result<Vec<Op>, LogError> {
-    let ops = match fs::read(dir.join(LOG_FILE)) {
-        Ok(bytes) => verify(&bytes, key, 0, None, mark)?.0,
+    let ops = match File::open(dir.join(LOG_FILE)) {
+        Ok(mut file) => {
+            stream::stream_whole(
+                &mut file,
+                key,
+                mark,
+                true,
+                || Ok(Vec::new()),
+                |ops, _, op| {
+                    ops.push(op);
+                    Ok::<(), LogError>(())
+                },
+            )?
+            .2
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e.into()),
     };
     anchor.map_or(Ok(()), |a| a.check(&ops))?;
     Ok(ops)
+}
+
+/// Streams every verified op in the log at `dir`, honoring the verified mark
+/// and checking the anchor kept beside the log without buffering the file or
+/// all ops in memory.
+pub(crate) fn stream_anchored<S, E: From<LogError>>(
+    dir: &Path,
+    key: &VerifyingKey,
+    mut make_state: impl FnMut() -> Result<S, E>,
+    mut on_op: impl FnMut(&mut S, usize, Op) -> Result<(), E>,
+) -> Result<S, E> {
+    let anchor = load_anchor(dir)?;
+    let mark = Mark::load(dir);
+    let mut file = match File::open(dir.join(LOG_FILE)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(a) = anchor {
+                a.found(None)?;
+            }
+            return make_state();
+        }
+        Err(e) => return Err(LogError::from(e).into()),
+    };
+    let (_, _, (state, saw_anchor)) = stream::stream_whole(
+        &mut file,
+        key,
+        mark.as_ref(),
+        true,
+        || Ok((make_state()?, None::<OpId>)),
+        |(state, saw_anchor), seq, op| {
+            if let Some(a) = anchor
+                && seq == a.seq
+            {
+                *saw_anchor = Some(op.id);
+            }
+            on_op(state, seq, op)
+        },
+    )?;
+    if let Some(a) = anchor {
+        a.found(saw_anchor)?;
+    }
+    Ok(state)
 }
 
 const NO_OPS: &str = "none";
@@ -658,10 +650,10 @@ pub struct OpLog {
     fail_next_write: bool,
 }
 
-/// Makes the file end on a whole line after verifying bytes from `from` on,
-/// and returns where it ends.
-fn mend(file: &mut File, from: u64, bytes: &[u8], tail: Tail) -> io::Result<u64> {
-    let end = from + bytes.len() as u64;
+/// Makes the file end on a whole line after verifying `total_len` bytes from
+/// `from` on, and returns where it ends.
+fn mend(file: &mut File, from: u64, total_len: u64, tail: Tail) -> io::Result<u64> {
+    let end = from + total_len;
     match tail {
         Tail::Whole => Ok(end),
         Tail::Unterminated => {
@@ -672,7 +664,7 @@ fn mend(file: &mut File, from: u64, bytes: &[u8], tail: Tail) -> io::Result<u64>
         Tail::Torn { at } => {
             // Never a recorded op: its append didn't finish, so nobody
             // was told it happened. Cutting it keeps the next line whole.
-            let at = from + at as u64;
+            let at = from + at;
             file.set_len(at)?;
             file.sync_all()?;
             Ok(at)
@@ -773,23 +765,28 @@ impl OpLog {
         // failed to sync them.
         self.file.sync_all()?;
         self.file.seek(SeekFrom::Start(self.len))?;
-        let mut bytes = Vec::new();
-        (&self.file).read_to_end(&mut bytes)?;
         let head = self.head();
-        let (ops, tail) = verify(
-            &bytes,
+        let mut hasher = self.hasher.clone();
+        let mut ops = Vec::new();
+        let streamed = stream::stream_from(
+            &mut self.file,
             &self.key.verifying_key(),
             self.ids.len(),
             head.map(|h| h.op),
-            None,
+            &mut hasher,
+            true,
+            |_, op| {
+                ops.push(op);
+                Ok::<(), LogError>(())
+            },
         )?;
-        self.len = mend(&mut self.file, self.len, &bytes, tail)?;
+        self.len = mend(&mut self.file, self.len, streamed.total_len, streamed.tail)?;
         // As the file holds them now, mended.
-        match tail {
-            Tail::Whole => self.hasher.update(&bytes),
-            Tail::Torn { at } => self.hasher.update(&bytes[..at]),
-            Tail::Unterminated => self.hasher.update(&bytes).update(b"\n"),
-        };
+        if streamed.tail == Tail::Unterminated {
+            hasher.update(&streamed.unterminated);
+            hasher.update(b"\n");
+        }
+        self.hasher = hasher;
         self.ids.extend(ops.iter().map(|o| o.id));
         self.poisoned = false;
         Ok(ops)

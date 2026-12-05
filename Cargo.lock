@@ -221,6 +221,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
  "regex",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",

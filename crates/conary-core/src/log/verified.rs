@@ -27,7 +27,7 @@ fn message_for(len: usize, hash: &blake3::Hash) -> String {
 }
 
 #[derive(PartialEq, Eq)]
-pub(super) struct Mark {
+pub(crate) struct Mark {
     len: usize,
     sig: Signature,
 }
@@ -35,7 +35,7 @@ pub(super) struct Mark {
 impl Mark {
     /// The mark in `dir`, or none to go by. A reader loads it before it
     /// reads the log: one kept after could cover more than the reader read.
-    pub(super) fn load(dir: &Path) -> Option<Self> {
+    pub(crate) fn load(dir: &Path) -> Option<Self> {
         let text = fs::read_to_string(dir.join(MARK_FILE)).ok()?;
         let (len, sig) = text.trim_end().split_once(' ')?;
         Some(Self {
@@ -57,6 +57,7 @@ impl Mark {
 
     /// How many bytes from the start of `log` this mark vouches for under
     /// `key`: all it covers, or none.
+    #[cfg(test)]
     pub(super) fn covers(&self, log: &[u8], key: &VerifyingKey) -> usize {
         log.get(..self.len)
             .filter(|prefix| self.verify_hash(&blake3::hash(prefix), key))

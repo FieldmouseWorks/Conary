@@ -9,10 +9,10 @@ use clap::Subcommand;
 use serde_json::Value;
 
 use conary_core::op::Repo;
-use conary_core::reader;
+use conary_core::{CandidateLookup, Ledger, LedgerIndex, reader};
 use conary_github::reuse::{self, Asked};
 
-use crate::{Cli, Result, public_key};
+use crate::{Cli, Result, open_index, public_key};
 
 #[derive(Subcommand)]
 pub enum GateReuseCommand {
@@ -74,11 +74,32 @@ pub fn run(cli: &Cli, command: &GateReuseCommand) -> Result<()> {
         tree: tree.clone(),
         checks: checks.iter().cloned().collect::<BTreeSet<_>>(),
     };
-    // Read once, verified against its public key, and left as it was.
-    let ledger = public_key(cli)
-        .and_then(|key| Ok(reader::read(&cli.ledger(), &key)?))
-        .map_err(|e| e.to_string());
-    let answer = reuse::covers_as_configured(config, ledger.as_ref().map_err(Clone::clone), &asked);
+    // Prefer the SQLite WAL index when writable; fall back to streaming
+    // `reader::read` only when `--index-dir` is unset and the default dir isn't.
+    enum Source {
+        Index(LedgerIndex),
+        Memory(Ledger),
+    }
+    impl CandidateLookup for Source {
+        fn candidate_commits_for_tree(
+            &self,
+            repo: &Repo,
+            tree: &str,
+        ) -> std::result::Result<Vec<String>, String> {
+            match self {
+                Self::Index(idx) => CandidateLookup::candidate_commits_for_tree(idx, repo, tree),
+                Self::Memory(ledger) => ledger.candidate_commits_for_tree(repo, tree),
+            }
+        }
+    }
+    let source = match open_index(cli) {
+        Ok(Some(idx)) => Ok(Source::Index(idx)),
+        Ok(None) => public_key(cli)
+            .and_then(|key| Ok(Source::Memory(reader::read(&cli.ledger(), &key)?)))
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    let answer = reuse::covers_as_configured(config, source.as_ref().map_err(Clone::clone), &asked);
     println!("{}", Value::Object(answer.json()));
     Ok(())
 }

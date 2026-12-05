@@ -48,7 +48,7 @@ pub struct Evidence {
 }
 
 /// What the class policy said of one revision (design 4.4).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Classed {
     pub revision: RevisionId,
     pub class: Class,
@@ -183,10 +183,55 @@ impl Change {
                 .map(String::as_str),
         )
     }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_index(
+        id: ChangeId,
+        repo: Repo,
+        pr: u64,
+        author: Actor,
+        seen: i64,
+        intent: Option<Intent>,
+        revisions: Vec<Revision>,
+        current: Option<RevisionId>,
+        evidence: Vec<Evidence>,
+        classes: Vec<Classed>,
+        degradations: Vec<Degradation>,
+        landing: Option<Landing>,
+        undo: Option<Undo>,
+        undone_by: Vec<ChangeId>,
+        reverted_by: Option<ChangeId>,
+        closed: bool,
+        last: Option<OpId>,
+    ) -> Self {
+        Self {
+            id,
+            repo,
+            pr,
+            author,
+            seen,
+            intent,
+            revisions,
+            current,
+            evidence,
+            classes,
+            degradations,
+            landing,
+            undo,
+            undone_by,
+            reverted_by,
+            closed,
+            last,
+        }
+    }
 }
 
 /// Trunk moving some way other than `land`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outside {
     pub repo: Repo,
     pub before: Option<CommitId>,
@@ -371,6 +416,61 @@ impl Ledger {
 
     pub fn outside(&self) -> &[Outside] {
         &self.outside
+    }
+
+    pub(crate) fn insert_change_for_index(&mut self, c: Change) {
+        self.by_pr.insert((c.repo.clone(), c.pr), c.id);
+        if let Some(l) = &c.landing {
+            self.by_trunk
+                .insert((c.repo.clone(), l.after.clone()), c.id);
+        }
+        if !self.changes.contains_key(&c.id) {
+            self.seen.push(c.id);
+        }
+        self.changes.insert(c.id, c);
+    }
+
+    pub(crate) fn insert_trunk_for_index(
+        &mut self,
+        repo: Repo,
+        commit: CommitId,
+        change: ChangeId,
+    ) {
+        self.by_trunk.insert((repo, commit), change);
+    }
+
+    pub(crate) fn insert_train_for_index(&mut self, repo: Repo, train: Train) {
+        self.trains.insert(repo, train);
+    }
+
+    pub(crate) fn insert_candidate_for_index(&mut self, candidate: Candidate) {
+        self.candidates.insert(candidate.id, candidate);
+    }
+
+    pub(crate) fn clear_for_index(&mut self) {
+        self.changes.clear();
+        self.seen.clear();
+        self.by_pr.clear();
+        self.by_trunk.clear();
+        self.outside.clear();
+        self.trains.clear();
+        self.candidates.clear();
+    }
+
+    pub(crate) fn take_outside_for_index(&mut self) -> Vec<Outside> {
+        std::mem::take(&mut self.outside)
+    }
+
+    pub(crate) fn change_count(&self) -> usize {
+        self.changes.len()
+    }
+
+    pub(crate) fn candidate_count(&self) -> usize {
+        self.candidates.len()
+    }
+
+    pub(crate) fn outside_count(&self) -> usize {
+        self.outside.len()
     }
 
     fn existing(&self, id: ChangeId) -> Result<&Change, Invalid> {
@@ -785,5 +885,28 @@ impl Ledger {
         if let Body::Land { change, .. } = &op.op.body {
             self.landed_undo(*change);
         }
+    }
+}
+
+/// Looks up train candidate commits for a repository and tree without
+/// requiring an in-memory [`Ledger`].
+pub trait CandidateLookup {
+    /// Candidate commits in `repo` whose tree equals `tree`, newest first.
+    fn candidate_commits_for_tree(&self, repo: &Repo, tree: &str) -> Result<Vec<String>, String>;
+}
+
+impl CandidateLookup for Ledger {
+    fn candidate_commits_for_tree(&self, repo: &Repo, tree: &str) -> Result<Vec<String>, String> {
+        let Some(train) = self.train(repo) else {
+            return Ok(Vec::new());
+        };
+        Ok(train
+            .candidates()
+            .iter()
+            .rev()
+            .filter_map(|id| self.candidate(*id))
+            .filter(|c| c.tree.as_str() == tree)
+            .map(|c| c.commit.as_str().to_owned())
+            .collect())
     }
 }

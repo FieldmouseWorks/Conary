@@ -16,8 +16,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::id::{ChangeId, RevisionId};
-use crate::ledger::{Change, Ledger, Status};
-use crate::notes::{self, Links};
+use crate::ledger::{Change, Evidence, Ledger, Status};
+use crate::notes::{self, Links, Note};
 use crate::op::Repo;
 
 /// A call, as `tools/list` and the docs describe it.
@@ -144,9 +144,73 @@ fn repo(text: &str) -> Result<Repo, Error> {
     text.parse().map_err(Error::params)
 }
 
-fn change<'a>(ledger: &'a Ledger, id: &str) -> Result<Option<&'a Change>, Error> {
-    let id: ChangeId = id.parse().map_err(Error::params)?;
-    Ok(ledger.change(id))
+fn parse_change_id(id: &str) -> Result<ChangeId, Error> {
+    id.parse().map_err(Error::params)
+}
+
+/// Read-only source that answers the ledger's JSON-RPC methods: implemented by
+/// both in-memory [`Ledger`] and SQLite-backed [`crate::index::LedgerIndex`].
+pub trait QuerySource {
+    fn get_change(&self, id: ChangeId) -> Result<Option<Change>, Error>;
+    fn get_by_pr(&self, repo: &Repo, pr: u64) -> Result<Option<Change>, Error>;
+    fn list_changes(
+        &self,
+        repo: Option<&Repo>,
+        session: Option<&str>,
+        status: Option<Status>,
+        since: Option<i64>,
+    ) -> Result<Vec<Value>, Error>;
+    fn get_evidence(
+        &self,
+        change: ChangeId,
+        revision: Option<RevisionId>,
+    ) -> Result<Option<Vec<Evidence>>, Error>;
+    fn get_landings(&self, repo: &Repo) -> Result<Vec<Note>, Error>;
+}
+
+impl QuerySource for Ledger {
+    fn get_change(&self, id: ChangeId) -> Result<Option<Change>, Error> {
+        Ok(self.change(id).cloned())
+    }
+
+    fn get_by_pr(&self, repo: &Repo, pr: u64) -> Result<Option<Change>, Error> {
+        Ok(self.by_pr(repo, pr).cloned())
+    }
+
+    fn list_changes(
+        &self,
+        repo: Option<&Repo>,
+        session: Option<&str>,
+        status: Option<Status>,
+        since: Option<i64>,
+    ) -> Result<Vec<Value>, Error> {
+        Ok(self
+            .changes()
+            .filter(|c| repo.is_none_or(|r| &c.repo == r))
+            .filter(|c| session.is_none_or(|s| c.author.session.as_deref() == Some(s)))
+            .filter(|c| status.is_none_or(|s| c.status() == s))
+            .filter(|c| since.is_none_or(|t| c.seen >= t))
+            .map(summary)
+            .collect())
+    }
+
+    fn get_evidence(
+        &self,
+        change: ChangeId,
+        revision: Option<RevisionId>,
+    ) -> Result<Option<Vec<Evidence>>, Error> {
+        Ok(self.change(change).map(|c| {
+            c.evidence
+                .iter()
+                .filter(|e| revision.is_none_or(|r| e.revision == r))
+                .cloned()
+                .collect()
+        }))
+    }
+
+    fn get_landings(&self, repo: &Repo) -> Result<Vec<Note>, Error> {
+        Ok(notes::landed(self, repo, Links::Kept).collect())
+    }
 }
 
 /// A change in full, with its URL and status.
@@ -237,42 +301,37 @@ struct LandingsParams {
 /// isn't there is `null`, not an error. An `at` is [`answer`]'s, which
 /// reads the ledger it asks for first.
 pub fn call(ledger: &Ledger, method: &str, raw: &Value) -> Result<Value, Error> {
+    call_source(ledger, method, raw)
+}
+
+/// The result of calling `method` with `params` on any [`QuerySource`].
+pub fn call_source<S: QuerySource + ?Sized>(
+    source: &S,
+    method: &str,
+    raw: &Value,
+) -> Result<Value, Error> {
     match method {
         "change.get" => {
             let p: GetParams = params(raw)?;
             let found = match (p.change, p.repo, p.pr) {
-                (Some(id), None, None) => change(ledger, &id)?,
-                (None, Some(r), Some(pr)) => ledger.by_pr(&repo(&r)?, pr),
+                (Some(id), None, None) => source.get_change(parse_change_id(&id)?)?,
+                (None, Some(r), Some(pr)) => source.get_by_pr(&repo(&r)?, pr)?,
                 _ => return Err(Error::params("give change, or repo and pr")),
             };
-            Ok(found.map_or(Value::Null, full))
+            Ok(found.as_ref().map_or(Value::Null, full))
         }
         "change.list" => {
             let p: ListParams = params(raw)?;
             let on = p.repo.as_deref().map(repo).transpose()?;
-            let listed = ledger
-                .changes()
-                .filter(|c| on.as_ref().is_none_or(|r| &c.repo == r))
-                .filter(|c| {
-                    p.session
-                        .as_ref()
-                        .is_none_or(|s| c.author.session.as_ref() == Some(s))
-                })
-                .filter(|c| p.status.is_none_or(|s| c.status() == s))
-                .filter(|c| p.since.is_none_or(|t| c.seen >= t))
-                .map(summary)
-                .collect();
+            let listed =
+                source.list_changes(on.as_ref(), p.session.as_deref(), p.status, p.since)?;
             Ok(Value::Array(listed))
         }
         "evidence.query" => {
             let p: EvidenceParams = params(raw)?;
-            Ok(match change(ledger, &p.change)? {
-                Some(c) => json!(
-                    c.evidence
-                        .iter()
-                        .filter(|e| p.revision.is_none_or(|r| e.revision == r))
-                        .collect::<Vec<_>>()
-                ),
+            let id = parse_change_id(&p.change)?;
+            Ok(match source.get_evidence(id, p.revision)? {
+                Some(ev) => json!(ev),
                 None => Value::Null,
             })
         }
@@ -280,7 +339,7 @@ pub fn call(ledger: &Ledger, method: &str, raw: &Value) -> Result<Value, Error> 
             let p: LandingsParams = params(raw)?;
             // The socket is on the ledger's own box, so nothing is left out.
             let on = repo(&p.repo)?;
-            let landed: Vec<_> = notes::landed(ledger, &on, Links::Kept).collect();
+            let landed = source.get_landings(&on)?;
             Ok(json!(landed))
         }
         _ => Err(Error::new(
@@ -357,14 +416,25 @@ pub fn answer<L: Deref<Target = Ledger>>(
     line: &str,
     ledger: impl FnOnce(Option<i64>) -> Result<L, String>,
 ) -> Option<String> {
+    answer_with(line, |at, method, params| {
+        let l = ledger(at).map_err(|e| Error::new(Error::FAILED, e))?;
+        call(&l, method, params)
+    })
+}
+
+/// The response to one request line, or `None` for a notification, delegating
+/// execution of the parsed `(at, method, params)` to `handle` so a daemon can
+/// serve live queries directly from an index while streaming historical `at`
+/// queries from `ops.jsonl`.
+pub fn answer_with(
+    line: &str,
+    handle: impl FnOnce(Option<i64>, &str, &Value) -> Result<Value, Error>,
+) -> Option<String> {
     let request = match parse(line) {
         Ok(r) => r,
         Err(refusal) => return Some(refusal),
     };
-    let result = asked(&request).and_then(|(at, method, params)| {
-        let l = ledger(at).map_err(|e| Error::new(Error::FAILED, e))?;
-        call(&l, &method, &params)
-    });
+    let result = asked(&request).and_then(|(at, method, params)| handle(at, &method, &params));
     respond(request, result)
 }
 

@@ -14,7 +14,7 @@
 //! [`Opening::finish`] commits and lets the lock go.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -23,10 +23,9 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use crate::id::OpId;
 use crate::op::Op;
 
+use super::stream::{self, prefix_hasher};
 use super::verified::{self, Mark};
-use super::{
-    Anchor, Follow, LOG_FILE, Lock, LogError, OpLog, Tail, mend, sync_dir, verify, verify_whole,
-};
+use super::{Anchor, Follow, LOG_FILE, Lock, LogError, OpLog, Tail, mend, sync_dir};
 
 /// Whether the first `len` bytes of `file` hash to `expected` under BLAKE3.
 /// Leaves `file` positioned at `len` when it returns `Ok(true)`.
@@ -35,47 +34,7 @@ pub(super) fn prefix_matches(
     len: u64,
     expected: &blake3::Hash,
 ) -> io::Result<bool> {
-    file.seek(SeekFrom::Start(0))?;
-    let mut hasher = blake3::Hasher::new();
-    let mut remaining = len;
-    let mut buf = [0u8; 64 * 1024];
-    while remaining > 0 {
-        let want = (remaining as usize).min(buf.len());
-        let n = match file.read(&mut buf[..want]) {
-            Ok(0) => return Ok(false),
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        hasher.update(&buf[..n]);
-        remaining -= n as u64;
-    }
-    Ok(hasher.finalize() == *expected)
-}
-
-/// Hashes `whole` once with BLAKE3, checking `mark` at `mark.len()` along the
-/// way so the returned hasher covers all of `whole` and `marked` is how many
-/// leading bytes `mark` vouches for under `key`.
-pub(super) fn hash_prefix(
-    whole: &[u8],
-    key: &VerifyingKey,
-    mark: Option<&Mark>,
-) -> (usize, blake3::Hasher) {
-    let mut hasher = blake3::Hasher::new();
-    if let Some(m) = mark
-        && m.len() <= whole.len()
-    {
-        hasher.update(&whole[..m.len()]);
-        let marked = if m.verify_hash(&hasher.finalize(), key) {
-            m.len()
-        } else {
-            0
-        };
-        hasher.update(&whole[m.len()..]);
-        return (marked, hasher);
-    }
-    hasher.update(whole);
-    (0, hasher)
+    Ok(prefix_hasher(file, len, expected)?.is_some())
 }
 
 /// Complete lines of the log read and verified before taking the writer lock.
@@ -92,12 +51,6 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    /// Moves the prepared ops out for a caller (such as [`crate::Store`]) that
-    /// replays them before taking the lock.
-    pub(crate) fn take_ops(&mut self) -> Vec<Op> {
-        std::mem::take(&mut self.ops)
-    }
-
     /// What it verified, under which key, to follow the log forward from:
     /// `None` while it still holds its ops, which it vouches for only with
     /// them.
@@ -115,8 +68,8 @@ impl Prepared {
     }
 
     /// What `follow` verified under `key`, to open the log from without
-    /// reading it again: its ops already taken, as [`Prepared::take_ops`]
-    /// leaves them. `None` when it can't be read forward from.
+    /// reading it again: its ops already taken. `None` when it can't be read
+    /// forward from.
     pub(crate) fn following(follow: Follow, key: VerifyingKey) -> Option<Self> {
         follow.whole.then_some(Self {
             key,
@@ -138,12 +91,12 @@ pub struct Opening {
     key: SigningKey,
     ids: Vec<OpId>,
     /// Ops to return from [`Opening::finish`]: every op when opening from byte
-    /// 0 (or when [`Prepared::take_ops`] wasn't called), or only the tail ops
-    /// appended since [`OpLog::prepare`] when the prefix ops were taken.
+    /// 0 via [`OpLog::open_prepared`], or empty when a streaming caller already
+    /// consumed them via [`OpLog::open_prepared_into`].
     ops: Vec<Op>,
-    reused_prefix: bool,
     from: u64,
-    tail_bytes: Vec<u8>,
+    total_len: u64,
+    unterminated: Vec<u8>,
     tail: Tail,
     whole_len: usize,
     hasher: blake3::Hasher,
@@ -153,13 +106,6 @@ impl Opening {
     /// The writer lock held while opening.
     pub fn lock(&self) -> &Lock {
         &self.lock
-    }
-
-    /// Whether the prepared prefix was reused (so a caller that replayed it
-    /// before taking the lock need only apply the ops returned by
-    /// [`Opening::finish`]).
-    pub(crate) fn reused_prefix(&self) -> bool {
-        self.reused_prefix
     }
 
     /// Whether the verified log holds `anchor`.
@@ -185,12 +131,11 @@ impl Opening {
             &self.key,
             current_mark,
         )?;
-        let len = mend(&mut self.file, self.from, &self.tail_bytes, self.tail)?;
+        let len = mend(&mut self.file, self.from, self.total_len, self.tail)?;
         // The hash goes on over what the file holds now, mended: an
         // unterminated last line was given its newline.
         if self.tail == Tail::Unterminated {
-            let whole = self.whole_len - self.from as usize;
-            self.hasher.update(&self.tail_bytes[whole..]);
+            self.hasher.update(&self.unterminated);
             self.hasher.update(b"\n");
         }
         drop(self.lock);
@@ -218,6 +163,27 @@ impl OpLog {
     /// [`OpLog::open_prepared`] once the lock is held then reads and verifies
     /// only what other writers appended since.
     pub fn prepare(dir: &Path, key: SigningKey) -> Result<Prepared, LogError> {
+        let (mut prepared, ops) = Self::prepare_into(
+            dir,
+            key,
+            || Ok(Vec::new()),
+            |ops, op| {
+                ops.push(op);
+                Ok::<(), LogError>(())
+            },
+        )?;
+        prepared.ops = ops;
+        Ok(prepared)
+    }
+
+    /// Streams every complete line currently in the log at `dir` directly into
+    /// a sink without buffering all ops in memory.
+    pub(crate) fn prepare_into<S, E: From<LogError>>(
+        dir: &Path,
+        key: SigningKey,
+        mut make_state: impl FnMut() -> Result<S, E>,
+        mut on_op: impl FnMut(&mut S, Op) -> Result<(), E>,
+    ) -> Result<(Prepared, S), E> {
         let verifying = key.verifying_key();
         // Load the mark before reading the log: one written after could cover
         // bytes past what we read.
@@ -225,36 +191,46 @@ impl OpLog {
         let mut file = match File::open(dir.join(LOG_FILE)) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(Prepared {
-                    key: verifying,
-                    ino: None,
-                    ids: Vec::new(),
-                    ops: Vec::new(),
-                    len: 0,
-                    hasher: blake3::Hasher::new(),
-                });
+                return Ok((
+                    Prepared {
+                        key: verifying,
+                        ino: None,
+                        ids: Vec::new(),
+                        ops: Vec::new(),
+                        len: 0,
+                        hasher: blake3::Hasher::new(),
+                    },
+                    make_state()?,
+                ));
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(LogError::from(e).into()),
         };
-        let ino = file.metadata()?.ino();
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        let ino = file.metadata().map_err(LogError::from)?.ino();
         // Leave any trailing bytes after the last newline for the locked open:
         // a concurrent writer may still be finishing that line, or it may be a
         // torn/unterminated tail that only the lock holder can mend.
-        let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        let whole = &bytes[..end];
-        let (marked, hasher) = hash_prefix(whole, &verifying, mark.as_ref());
-        let ops = verify_whole(whole, &verifying, 0, None, marked)?;
-        let ids = ops.iter().map(|o| o.id).collect();
-        Ok(Prepared {
-            key: verifying,
-            ino: Some(ino),
-            ids,
-            ops,
-            len: end as u64,
-            hasher,
-        })
+        let (streamed, hasher, (ids, state)) = stream::stream_whole(
+            &mut file,
+            &verifying,
+            mark.as_ref(),
+            false,
+            || Ok((Vec::new(), make_state()?)),
+            |(ids, state), _, op| {
+                ids.push(op.id);
+                on_op(state, op)
+            },
+        )?;
+        Ok((
+            Prepared {
+                key: verifying,
+                ino: Some(ino),
+                ids,
+                ops: Vec::new(),
+                len: streamed.whole_len,
+                hasher,
+            },
+            state,
+        ))
     }
 
     /// Opens (or starts) the log in `lock`'s directory under `lock`, reusing
@@ -266,94 +242,136 @@ impl OpLog {
         lock: Lock,
         key: SigningKey,
     ) -> Result<Opening, LogError> {
+        let prepared_ops = prepared.as_ref().map(|p| p.ops.len()).unwrap_or(0);
+        let mut carried = Vec::new();
+        let prepared = prepared.map(|mut p| {
+            carried = std::mem::take(&mut p.ops);
+            p
+        });
+        let (mut opening, ops) = Self::open_prepared_into(
+            prepared,
+            lock,
+            key,
+            Some(carried),
+            || Ok(Vec::with_capacity(prepared_ops)),
+            |ops, op| {
+                ops.push(op);
+                Ok::<(), LogError>(())
+            },
+        )?;
+        opening.ops = ops;
+        Ok(opening)
+    }
+
+    /// Opens (or starts) the log in `lock`'s directory under `lock`, streaming
+    /// verified ops directly into `state` (reusing `prepared_state` when
+    /// `prepared` is valid, or building a fresh state via `make_state` when
+    /// reading from byte 0).
+    pub(crate) fn open_prepared_into<S, E: From<LogError>>(
+        prepared: Option<Prepared>,
+        lock: Lock,
+        key: SigningKey,
+        prepared_state: Option<S>,
+        mut make_state: impl FnMut() -> Result<S, E>,
+        mut on_op: impl FnMut(&mut S, Op) -> Result<(), E>,
+    ) -> Result<(Opening, S), E> {
         let dir = lock.dir.clone();
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
             .append(true)
-            .open(dir.join(LOG_FILE))?;
+            .open(dir.join(LOG_FILE))
+            .map_err(LogError::from)?;
         // The log and its entry, before any op in it is acknowledged: a
         // writer before this one may have failed to sync either.
-        file.sync_all()?;
-        sync_dir(&dir)?;
+        file.sync_all().map_err(LogError::from)?;
+        sync_dir(&dir).map_err(LogError::from)?;
 
-        let meta = file.metadata()?;
+        let meta = file.metadata().map_err(LogError::from)?;
         let size = meta.len();
         let verifying = key.verifying_key();
 
         // Reused only for the very file it was read from, no shorter, its
         // first bytes hashing as they did: a log replaced, cut short or
         // edited is read again from its start.
-        if let Some(mut p) = prepared
+        if let (Some(mut p), Some(mut state)) = (prepared, prepared_state)
             && p.key == verifying
             && ((p.len == 0 && size == 0)
                 || (p.len > 0
                     && p.ino == Some(meta.ino())
                     && size >= p.len
-                    && prefix_matches(&mut file, p.len, &p.hasher.finalize())?))
+                    && prefix_matches(&mut file, p.len, &p.hasher.finalize())
+                        .map_err(LogError::from)?))
         {
-            let mut tail_bytes = Vec::new();
-            // `file` is at byte 0 when `p.len == 0`, or at `p.len` after
-            // `prefix_matches`.
-            (&file).read_to_end(&mut tail_bytes)?;
-            let (tail_ops, tail) = if tail_bytes.is_empty() {
-                (Vec::new(), Tail::Whole)
-            } else {
-                verify(
-                    &tail_bytes,
-                    &verifying,
-                    p.ids.len(),
-                    p.ids.last().copied(),
-                    None,
-                )?
-            };
-            let tail_whole = tail_bytes
-                .iter()
-                .rposition(|&b| b == b'\n')
-                .map_or(0, |i| i + 1);
-            p.hasher.update(&tail_bytes[..tail_whole]);
-            p.ids.extend(tail_ops.iter().map(|o| o.id));
-            p.ops.extend(tail_ops);
+            let before = p.ids.len();
+            let parent = p.ids.last().copied();
+            let streamed = stream::stream_from(
+                &mut file,
+                &verifying,
+                before,
+                parent,
+                &mut p.hasher,
+                true,
+                |_, op| {
+                    p.ids.push(op.id);
+                    on_op(&mut state, op)
+                },
+            )?;
             let whole_len = usize::try_from(p.len)
                 .ok()
-                .and_then(|n| n.checked_add(tail_whole))
+                .and_then(|n| {
+                    usize::try_from(streamed.whole_len)
+                        .ok()
+                        .and_then(|t| n.checked_add(t))
+                })
                 .ok_or_else(|| LogError::Io(io::Error::other("op log length overflow")))?;
-            return Ok(Opening {
-                lock,
-                file,
-                key,
-                ids: p.ids,
-                ops: p.ops,
-                reused_prefix: true,
-                from: p.len,
-                tail_bytes,
-                tail,
-                whole_len,
-                hasher: p.hasher,
-            });
+            return Ok((
+                Opening {
+                    lock,
+                    file,
+                    key,
+                    ids: p.ids,
+                    ops: Vec::new(),
+                    from: p.len,
+                    total_len: streamed.total_len,
+                    unterminated: streamed.unterminated,
+                    tail: streamed.tail,
+                    whole_len,
+                    hasher: p.hasher,
+                },
+                state,
+            ));
         }
 
         let mark = Mark::load(&dir);
-        file.seek(SeekFrom::Start(0))?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        let (whole, rest) = bytes.split_at(end);
-        let (marked, hasher) = hash_prefix(whole, &verifying, mark.as_ref());
-        let (ops, tail) = super::verify_split(whole, rest, &verifying, 0, None, marked)?;
-        let ids = ops.iter().map(|o| o.id).collect();
-        Ok(Opening {
-            lock,
-            file,
-            key,
-            ids,
-            ops,
-            reused_prefix: false,
-            from: 0,
-            tail_bytes: bytes,
-            tail,
-            whole_len: end,
-            hasher,
-        })
+        let (streamed, hasher, (ids, state)) = stream::stream_whole(
+            &mut file,
+            &verifying,
+            mark.as_ref(),
+            true,
+            || Ok((Vec::new(), make_state()?)),
+            |(ids, state), _, op| {
+                ids.push(op.id);
+                on_op(state, op)
+            },
+        )?;
+        let whole_len = usize::try_from(streamed.whole_len)
+            .map_err(|_| LogError::Io(io::Error::other("op log length overflow")))?;
+        Ok((
+            Opening {
+                lock,
+                file,
+                key,
+                ids,
+                ops: Vec::new(),
+                from: 0,
+                total_len: streamed.total_len,
+                unterminated: streamed.unterminated,
+                tail: streamed.tail,
+                whole_len,
+                hasher,
+            },
+            state,
+        ))
     }
 }

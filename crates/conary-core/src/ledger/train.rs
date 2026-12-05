@@ -6,14 +6,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{Invalid, Ledger, Status};
 use crate::id::{CandidateId, ChangeId, CommitId, RevisionId, TreeId};
 use crate::op::{Attest, Body, CheckKind, Left, Member, Outcome, Repo, Verdict};
 use crate::policy::Class;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateEvidence {
     pub kind: CheckKind,
     pub check: String,
@@ -25,7 +25,7 @@ pub struct CandidateEvidence {
 }
 
 /// Where a candidate is.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum State {
     /// In flight: its gate hasn't said yet.
@@ -50,7 +50,7 @@ pub enum State {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Candidate {
     pub id: CandidateId,
     pub repo: Repo,
@@ -96,7 +96,7 @@ impl Candidate {
 
 /// Why a change that left its train can't join it again as it is. Joining
 /// again would only build the candidate it already failed in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Held {
     /// It was red alone in a candidate: until its PR has a new head, or
@@ -130,7 +130,7 @@ impl std::fmt::Display for Held {
 }
 
 /// A change held out of its train, as it left.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Hold {
     why: Held,
     revision: RevisionId,
@@ -144,7 +144,7 @@ struct Hold {
 }
 
 /// One repo's train.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Train {
     /// Every change in the train, waiting or in the candidate in flight, in
     /// the order they joined, each at the revision it joined at.
@@ -179,6 +179,10 @@ impl Train {
 
     pub fn candidates(&self) -> &[CandidateId] {
         &self.candidates
+    }
+
+    pub(crate) fn held_changes(&self) -> impl Iterator<Item = ChangeId> + '_ {
+        self.held.keys().copied()
     }
 
     /// Whether `change` is in the train alone: in a candidate of its own.
@@ -534,12 +538,56 @@ impl Ledger {
     }
 
     pub(super) fn check_release(&self, candidate: CandidateId) -> Result<(), Invalid> {
-        let c = self.existing_candidate(candidate)?;
-        if self.red_alone(&c.repo).contains(&candidate) {
-            Ok(())
-        } else {
-            Err(Invalid::NotHolding)
+        let Ok(res) =
+            self.check_release_with::<std::convert::Infallible>(candidate, |_, _| Ok(None));
+        res
+    }
+
+    /// Validates [`Body::Release`] without requiring every historical
+    /// candidate in `train.candidates` to be loaded into `self.candidates`.
+    /// `latest_persisted_red` supplies the newest already-persisted red-alone
+    /// candidate for `(repo, member)` (e.g. from an indexed SQLite lookup),
+    /// while candidates currently in `self.candidates` are checked in place.
+    pub(crate) fn check_release_with<E>(
+        &self,
+        candidate: CandidateId,
+        latest_persisted_red: impl FnOnce(&Repo, &Member) -> Result<Option<CandidateId>, E>,
+    ) -> Result<Result<(), Invalid>, E> {
+        let Ok(c) = self.existing_candidate(candidate) else {
+            return Ok(Err(Invalid::UnknownCandidate(candidate)));
+        };
+        if c.state != State::Red || c.changes.len() != 1 {
+            return Ok(Err(Invalid::NotHolding));
         }
+        let member = &c.changes[0];
+        let Some(train) = self.trains.get(&c.repo) else {
+            return Ok(Err(Invalid::NotHolding));
+        };
+        if train.held(member.change, member.revision) != Some(Held::Red) {
+            return Ok(Err(Invalid::NotHolding));
+        }
+        let Some(change) = self.changes.get(&member.change) else {
+            return Ok(Err(Invalid::NotHolding));
+        };
+        if change.status() != Status::Open || change.current != Some(member.revision) {
+            return Ok(Err(Invalid::NotHolding));
+        }
+        let persisted = latest_persisted_red(&c.repo, member)?;
+        for &id in train.candidates.iter().rev() {
+            if id == candidate {
+                return Ok(Ok(()));
+            }
+            if persisted == Some(id) {
+                return Ok(Err(Invalid::NotHolding));
+            }
+            if let Some(red) = self.candidates.get(&id)
+                && red.state == State::Red
+                && red.changes.as_slice() == std::slice::from_ref(member)
+            {
+                return Ok(Err(Invalid::NotHolding));
+            }
+        }
+        Ok(Err(Invalid::NotHolding))
     }
 
     pub(super) fn check_finish(&self, candidate: CandidateId) -> Result<(), Invalid> {

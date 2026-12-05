@@ -7,6 +7,7 @@ use clap::Parser;
 
 use std::sync::Arc;
 
+use conary_core::index;
 use conary_core::log;
 use conaryd::{Limits, Shared};
 
@@ -37,6 +38,51 @@ struct Cli {
     /// `data`). Read once, as it starts.
     #[arg(long, env = "CONARY_CACHE_DIR")]
     cache_dir: Option<PathBuf>,
+    /// Dedicated directory for `ledger-index.db`, the rebuildable SQLite WAL
+    /// index over `ops.jsonl` (default: `$CACHE_DIRECTORY/ledger-index` or a
+    /// per-consumer cache directory).
+    #[arg(long, env = "CONARY_INDEX_DIR")]
+    index_dir: Option<PathBuf>,
+}
+
+/// Opens a shared ledger handle backed by `LedgerIndex` (zero in-memory
+/// `Ledger`), falling back to in-memory `Reader` only when `--index-dir` is
+/// unset and the default index directory is not writable (both eager and lazy).
+fn open_shared(
+    cli: &Cli,
+    key: ed25519_dalek::VerifyingKey,
+    lazy: bool,
+) -> Result<Shared, Box<dyn std::error::Error>> {
+    let default_dir = index::resolve_dir(None, &cli.ledger);
+    open_shared_at(cli, &default_dir, key, lazy)
+}
+
+fn open_shared_at(
+    cli: &Cli,
+    default_dir: &std::path::Path,
+    key: ed25519_dalek::VerifyingKey,
+    lazy: bool,
+) -> Result<Shared, Box<dyn std::error::Error>> {
+    if let Some(dir) = &cli.index_dir {
+        return if lazy {
+            Ok(Shared::unopened_indexed(&cli.ledger, dir, key))
+        } else {
+            Ok(Shared::opened_indexed(&cli.ledger, dir, key)?)
+        };
+    }
+    if lazy {
+        Ok(Shared::unopened_indexed_or_memory(
+            &cli.ledger,
+            default_dir,
+            key,
+        ))
+    } else {
+        Ok(Shared::opened_indexed_or_memory(
+            &cli.ledger,
+            default_dir,
+            key,
+        )?)
+    }
 }
 
 /// One role a conaryd runs: the ledger's socket, or the flow and the
@@ -46,7 +92,7 @@ struct Cli {
 fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     if cli.events_config.is_none() && cli.gate_reuse_config.is_none() {
         let key = public_key(cli)?;
-        let ledger = Arc::new(Shared::opened(&cli.ledger, key)?);
+        let ledger = Arc::new(open_shared(cli, key, false)?);
         let bound = conaryd::bind(&cli.socket)
             .map_err(|e| format!("listening at {}: {e}", cli.socket.display()))?;
         eprintln!(
@@ -62,11 +108,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             // Beside the flow's worker the lookup reads the ledger at its
             // first call: the worker's passes read the ledger for their
             // own.
-            let ledger = Arc::new(if cli.events_config.is_some() {
-                Shared::unopened(&cli.ledger, key)
-            } else {
-                Shared::opened(&cli.ledger, key)?
-            });
+            let ledger = Arc::new(open_shared(cli, key, cli.events_config.is_some())?);
             Some(gate_reuse(path, ledger)?)
         }
         None => None,
@@ -143,12 +185,12 @@ fn gate_reuse(
     Ok(std::thread::Builder::new().spawn(move || {
         let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             conaryd::reuse::serve(listener, move |authorization, body| {
-                let ledger = ledger.refresh().map_err(|e| e.to_string());
+                let candidates = ledger.candidates();
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-                let ledger = ledger.as_deref().map_err(Clone::clone);
-                lookup.answer(ledger, now, authorization, body)
+                let candidates = candidates.as_ref().map_err(Clone::clone);
+                lookup.answer(candidates, now, authorization, body)
             })
         }));
         if !matches!(served, Ok(Ok(()))) {
@@ -166,5 +208,121 @@ fn main() -> ExitCode {
             eprintln!("conaryd: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use conary_core::CandidateLookup;
+    use conary_core::Store;
+    use conary_core::id::{CandidateId, ChangeId, CommitId, RevisionId, TreeId};
+    use conary_core::op::{Actor, ActorKind, Body, Member};
+
+    fn commit(c: &str) -> CommitId {
+        c.repeat(40 / c.len()).parse().unwrap()
+    }
+
+    fn tree(c: &str) -> TreeId {
+        c.repeat(40 / c.len()).parse().unwrap()
+    }
+
+    fn seed(dir: &std::path::Path) -> ed25519_dalek::VerifyingKey {
+        let lock = log::Lock::take(dir).unwrap();
+        let key = log::load_or_create_key(&log::key_path(dir)).unwrap();
+        let public = key.verifying_key();
+        log::save_anchor(&lock, None, "c0").unwrap();
+        let mut store = Store::open(lock, key, None).unwrap();
+        let c1 = ChangeId::new().unwrap();
+        let rev = RevisionId::new(&commit("1"), &commit("2"));
+        let cand = CandidateId::new().unwrap();
+        for (i, body) in [
+            Body::Observe {
+                change: c1,
+                repo: "example/project".parse().unwrap(),
+                pr: 1,
+                author: Actor {
+                    kind: ActorKind::Agent,
+                    login: "alice".into(),
+                    id: None,
+                    session: None,
+                },
+            },
+            Body::Revision {
+                change: c1,
+                base: commit("1"),
+                head: commit("2"),
+            },
+            Body::Join {
+                change: c1,
+                revision: rev,
+                alone: false,
+                raised: Vec::new(),
+            },
+            Body::Candidate {
+                candidate: cand,
+                repo: "example/project".parse().unwrap(),
+                trunk: "main".into(),
+                base: commit("1"),
+                changes: vec![Member {
+                    change: c1,
+                    revision: rev,
+                }],
+                commit: commit("c"),
+                tree: tree("7"),
+                of: None,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store.record_at(body, 1_000 + i as i64).unwrap();
+        }
+        let head = store.head();
+        log::save_anchor(store.writer().unwrap().lock(), head, "c1").unwrap();
+        public
+    }
+
+    fn test_cli(ledger: PathBuf, index_dir: Option<PathBuf>) -> Cli {
+        Cli {
+            ledger,
+            events_config: None,
+            gate_reuse_config: None,
+            socket: PathBuf::from("/tmp/unused.sock"),
+            cache_dir: None,
+            index_dir,
+        }
+    }
+
+    #[test]
+    fn lazy_default_index_falls_back_to_memory_when_unwritable_but_explicit_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger_dir = dir.path().join("ledger");
+        let public = seed(&ledger_dir);
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"file").unwrap();
+        let unwritable = blocker.join("ledger-index");
+        let repo: conary_core::op::Repo = "example/project".parse().unwrap();
+
+        // Lazy default path (e.g., --events-config + --gate-reuse-config without --index-dir):
+        // defers opening, then falls back cleanly to in-memory Reader on first lookup.
+        let cli_default = test_cli(ledger_dir.clone(), None);
+        let shared = open_shared_at(&cli_default, &unwritable, public, true).unwrap();
+        assert!(!shared.is_open());
+        let view = shared.candidates().unwrap();
+        assert!(shared.is_open());
+        assert!(!shared.is_indexed());
+        assert_eq!(
+            view.candidate_commits_for_tree(&repo, &"7".repeat(40))
+                .unwrap(),
+            vec!["c".repeat(40)]
+        );
+
+        // Lazy explicit --index-dir: must return the storage error rather than falling back.
+        let cli_explicit = test_cli(ledger_dir, Some(unwritable.clone()));
+        let explicit = open_shared_at(&cli_explicit, &unwritable, public, true).unwrap();
+        assert!(!explicit.is_open());
+        assert!(explicit.candidates().is_err());
+        assert!(!explicit.is_open());
     }
 }

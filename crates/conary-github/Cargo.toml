@@ -11,11 +11,11 @@ publish = false
 default = ["bundled-sqlite"]
 # SQLite built from source with the crate, so a plain `cargo build` needs no
 # system libsqlite3. Off (`--no-default-features`), the system's is linked.
-bundled-sqlite = ["rusqlite/bundled"]
+bundled-sqlite = ["conary-core/bundled-sqlite", "rusqlite/bundled"]
 
 [dependencies]
 base64 = "0.23.1"
-conary-core = { version = "0.0.0", path = "../conary-core" }
+conary-core = { version = "0.0.0", path = "../conary-core", default-features = false }
 conary-plugin = { version = "5.0.0", path = "../conary-plugin" }
 ed25519-dalek = "3.0.0"
 jiff = { version = "1.0.1", default-features = false, features = ["std"] }

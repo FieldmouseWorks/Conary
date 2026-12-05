@@ -8,12 +8,13 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
+use conary_core::index;
 use conary_core::ledger::Change;
 use conary_core::log;
 use conary_core::notes::Links;
 use conary_core::op::{Authority, Repo};
 use conary_core::why::{self, Why};
-use conary_core::{ChangeId, Ledger, Policy};
+use conary_core::{ChangeId, Ledger, LedgerIndex, Policy};
 use conary_core::{reader, rpc};
 use conary_github::account::Accounts;
 use conary_github::anchor::{self, Anchored};
@@ -26,9 +27,11 @@ use conary_github::{Api, Config, Ingested, Tokens, ingest, notes};
 mod attest;
 mod cache_cmd;
 mod flow;
+mod index_cmd;
 mod lessons;
 mod plugin;
 mod reuse;
+mod search_cmd;
 mod sync;
 mod train;
 mod undo_cmd;
@@ -53,6 +56,10 @@ struct Cli {
     /// and the flow's in its data directory).
     #[arg(long, global = true, env = "CONARY_CACHE_DIR")]
     cache_dir: Option<PathBuf>,
+    /// Dedicated directory for `ledger-index.db`, the rebuildable SQLite WAL
+    /// index over `ops.jsonl`.
+    #[arg(long, global = true, env = "CONARY_INDEX_DIR")]
+    index_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -60,6 +67,10 @@ struct Cli {
 impl Cli {
     pub(crate) fn ledger(&self) -> PathBuf {
         self.ledger.clone().unwrap_or_else(log::default_dir)
+    }
+
+    pub(crate) fn index_dir(&self) -> PathBuf {
+        index::resolve_dir(self.index_dir.as_deref(), &self.ledger())
     }
 }
 
@@ -287,6 +298,10 @@ enum Command {
     /// The cache of GitHub's answers and merge bases: look into it, prune
     /// or repair it by hand, each change audited with its reason.
     Cache(cache_cmd::CacheArgs),
+    /// Full-text search over change intents (summary, body, task).
+    Search(search_cmd::SearchArgs),
+    /// Inspect, verify, rebuild, or clear `ledger-index.db`.
+    Index(index_cmd::IndexArgs),
 }
 
 /// What `cn` reads without writing, which `at` asks too.
@@ -653,6 +668,8 @@ fn run(cli: &Cli) -> Result<()> {
         Command::GateReuse { command } => reuse::run(cli, command)?,
         Command::Plugin { command } => plugin::run(command)?,
         Command::Cache(args) => cache_cmd::run(cli, args)?,
+        Command::Search(args) => search_cmd::run(cli, args)?,
+        Command::Index(args) => index_cmd::run(cli, args)?,
     }
     Ok(())
 }
@@ -661,6 +678,21 @@ fn run(cli: &Cli) -> Result<()> {
 fn query(cli: &Cli, q: &Query, at: Option<i64>) -> Result<()> {
     match q {
         Query::Log { repo } => {
+            if at.is_none()
+                && let Some(idx) = open_index(cli)?
+            {
+                if cli.human {
+                    for c in idx.changes_in(repo.as_ref())? {
+                        println!("{}", line(&c));
+                    }
+                } else {
+                    println!(
+                        "{}",
+                        Value::Array(idx.list(repo.as_ref(), None, None, None)?)
+                    );
+                }
+                return Ok(());
+            }
             let ledger = read(cli, at)?;
             let changes = ledger
                 .changes()
@@ -680,7 +712,15 @@ fn query(cli: &Cli, q: &Query, at: Option<i64>) -> Result<()> {
                 .ok_or("give the line as FILE:LINE")?;
             let file = Path::new(file);
             let why = if log::public_path(&log::key_path(&cli.ledger())).exists() {
-                why::why(&read(cli, at)?, dir, file, n)?
+                if at.is_none()
+                    && let Some(idx) = open_index(cli)?
+                {
+                    let blamed = why::blame(dir, file, n)?;
+                    let notes = idx.landings(&blamed.repo, Links::Kept)?;
+                    blamed.why(why::Source::Ledger, notes)
+                } else {
+                    why::why(&read(cli, at)?, dir, file, n)?
+                }
             } else if at.is_none() {
                 why::why_from_notes(dir, file, n)?
             } else {
@@ -692,6 +732,20 @@ fn query(cli: &Cli, q: &Query, at: Option<i64>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Opens the SQLite `LedgerIndex` when writable; returns `Ok(None)` only when
+/// `--index-dir` is unset and the default index storage is unavailable or
+/// unwritable. Never masks ledger verification or replay errors.
+pub(crate) fn open_index(cli: &Cli) -> Result<Option<LedgerIndex>> {
+    let key = public_key(cli)?;
+    let ledger = cli.ledger();
+    let index_dir = cli.index_dir();
+    match LedgerIndex::open(&ledger, &index_dir, key) {
+        Ok(idx) => Ok(Some(idx)),
+        Err(e) if cli.index_dir.is_none() && e.is_storage_unavailable() => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn tokens(remote: &Remote) -> Result<Tokens> {

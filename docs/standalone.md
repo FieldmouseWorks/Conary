@@ -208,6 +208,27 @@ cache: losing it costs API calls, never a decision.
   when they carry their cache tag (every one opened since the tag came in);
   an untagged one is left for you to remove.
 
+## The ledger index
+
+`conaryd` (both socket and gate-reuse modes) and `cn` keep a private,
+rebuildable SQLite WAL index (`ledger-index.db`) over `ops.jsonl`, with FTS5
+intent search (`cn search`). `ops.jsonl` remains the sole cryptographic source
+of truth: every cold build verifies the log via streaming `BufReader`, and
+every incremental catch-up verifies the prefix BLAKE3 digest and each newly
+appended op's hash chain and signature.
+
+- **Where:** `--index-dir` / `CONARY_INDEX_DIR` on `cn` and `conaryd`. When
+  unset, Conary checks systemd's `CACHE_DIRECTORY` (`$CACHE_DIRECTORY/ledger-index`),
+  then `index` under the ledger directory when owned by the current UID, and
+  otherwise a per-user directory under `$XDG_CACHE_HOME/conary/index` so
+  different UIDs never share a WAL `-shm` file. The dedicated index directory
+  is mode `0700` and tagged with `CACHEDIR.TAG` (never the ledger root itself).
+- **Repair:** any missing, corrupt, incomplete, wrong-key, or different-schema
+  (`user_version`, older or newer) database is removed and rebuilt cleanly
+  from `ops.jsonl`. Real `ops.jsonl` corruption or anchor mismatches are never
+  masked. `cn index status`, `cn index verify`, `cn index rebuild`, and
+  `cn index clear` inspect, verify, rebuild, or remove the index by hand.
+
 ## GitHub App prerequisites
 
 ### Required repository permissions

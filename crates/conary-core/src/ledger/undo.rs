@@ -5,14 +5,14 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{Change, Invalid, Ledger, Status};
 use crate::id::{ChangeId, CommitId};
 use crate::op::{Asked, Body, Repo};
 
 /// What an undo change reverts, and what asked for it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Undo {
     pub reverts: Vec<ChangeId>,
     pub asked: Asked,

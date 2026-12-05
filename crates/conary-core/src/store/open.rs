@@ -8,7 +8,8 @@ use std::path::Path;
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 
-use crate::ledger::Ledger;
+use crate::id::OpId;
+use crate::ledger::{Invalid, Ledger};
 use crate::log::{self, Anchor, Follow, Lock, LogError, OpLog};
 
 use super::{Store, StoreError};
@@ -40,11 +41,12 @@ impl Prepared {
 
 /// The ledger verified under its [`Lock`], before the log's mark is updated or
 /// its tail is mended. Its caller can check any anchors and save its anchor
-/// copy under the same lock, then [`Opening::finish`] commits, lets the lock
-/// go and applies any tail ops appended since [`Store::prepare`].
+/// copy under the same lock, then [`Opening::finish`] commits and lets the
+/// lock go.
 pub struct Opening {
     log: log::Opening,
-    ledger: Option<Ledger>,
+    ledger: Ledger,
+    invalid: Option<(OpId, Invalid)>,
 }
 
 impl Opening {
@@ -58,25 +60,15 @@ impl Opening {
         self.log.check(anchor)
     }
 
-    /// Commits the open log, lets the writer lock go, and returns the store
-    /// with any tail ops replayed.
+    /// Commits the open log, lets the writer lock go, and returns the store.
     pub fn finish(self) -> Result<Store, StoreError> {
-        let (log, ops) = self.log.finish()?;
-        let ledger = match self.ledger {
-            Some(mut ledger) => {
-                for op in &ops {
-                    ledger
-                        .check(&op.op.body)
-                        .map_err(|e| StoreError::Replay(op.id, e))?;
-                    ledger.apply(op);
-                }
-                ledger
-            }
-            None => Ledger::replay(&ops).map_err(|(id, e)| StoreError::Replay(id, e))?,
-        };
+        let (log, _) = self.log.finish()?;
+        if let Some((id, e)) = self.invalid {
+            return Err(StoreError::Replay(id, e));
+        }
         Ok(Store {
             log,
-            ledger,
+            ledger: self.ledger,
             broken: None,
             overtaken: HashSet::new(),
         })
@@ -105,9 +97,23 @@ impl Store {
     /// Reads, verifies and replays every complete line currently in the log at
     /// `dir` without taking the writer lock.
     pub fn prepare(dir: &Path, key: SigningKey) -> Result<Prepared, StoreError> {
-        let mut log = OpLog::prepare(dir, key)?;
-        let ops = log.take_ops();
-        let ledger = Ledger::replay(&ops).map_err(|(id, e)| StoreError::Replay(id, e))?;
+        let (log, (ledger, invalid)) = OpLog::prepare_into(
+            dir,
+            key,
+            || Ok::<_, StoreError>((Ledger::default(), None::<(OpId, Invalid)>)),
+            |(ledger, invalid), op| {
+                if invalid.is_none() {
+                    match ledger.check(&op.op.body) {
+                        Ok(()) => ledger.apply(&op),
+                        Err(e) => *invalid = Some((op.id, e)),
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        if let Some((id, e)) = invalid {
+            return Err(StoreError::Replay(id, e));
+        }
         Ok(Prepared { log, ledger })
     }
 
@@ -119,12 +125,30 @@ impl Store {
         lock: Lock,
         key: SigningKey,
     ) -> Result<Opening, StoreError> {
-        let (log_prepared, ledger) = match prepared {
-            Some(p) => (Some(p.log), Some(p.ledger)),
+        let (log_prepared, ledger_state) = match prepared {
+            Some(p) => (Some(p.log), Some((p.ledger, None::<(OpId, Invalid)>))),
             None => (None, None),
         };
-        let log = OpLog::open_prepared(log_prepared, lock, key)?;
-        let ledger = log.reused_prefix().then_some(ledger).flatten();
-        Ok(Opening { log, ledger })
+        let (log, (ledger, invalid)) = OpLog::open_prepared_into(
+            log_prepared,
+            lock,
+            key,
+            ledger_state,
+            || Ok::<_, StoreError>((Ledger::default(), None::<(OpId, Invalid)>)),
+            |(ledger, invalid), op| {
+                if invalid.is_none() {
+                    match ledger.check(&op.op.body) {
+                        Ok(()) => ledger.apply(&op),
+                        Err(e) => *invalid = Some((op.id, e)),
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Ok(Opening {
+            log,
+            ledger,
+            invalid,
+        })
     }
 }

@@ -9,6 +9,7 @@ pub mod http;
 pub mod reuse;
 pub mod webhook;
 
+use std::cell::Cell;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
@@ -19,8 +20,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use conary_core::id::{ChangeId, RevisionId};
+use conary_core::index::{IndexError, LedgerIndex};
+use conary_core::ledger::{Change, Evidence, Status};
+use conary_core::notes::{Links, Note};
+use conary_core::op::Repo;
 use conary_core::reader::{self, ReadError, Reader};
-use conary_core::rpc;
+use conary_core::{CandidateLookup, Ledger, rpc};
 use ed25519_dalek::VerifyingKey;
 use serde_json::{Value, json};
 
@@ -51,49 +57,389 @@ impl Default for Limits {
     }
 }
 
-/// The ledger conaryd's calls read: one [`Reader`] for the socket and the
-/// gate-reuse lookup alike, opened as conaryd starts, or at the first call
-/// that reads it.
-pub struct Shared {
+enum State {
+    UnopenedMemory,
+    Memory(Box<Reader>),
+    UnopenedIndex {
+        index_dir: PathBuf,
+        allow_memory_fallback: bool,
+    },
+    Index {
+        index: Arc<LedgerIndex>,
+        allow_memory_fallback: bool,
+    },
+}
+
+struct Inner {
     dir: PathBuf,
     key: VerifyingKey,
-    reader: Mutex<Option<Reader>>,
+    state: Mutex<State>,
+}
+
+fn read_err_to_index(e: ReadError) -> IndexError {
+    match e {
+        ReadError::Log(l) => IndexError::Log(l),
+        ReadError::Invalid(s) => IndexError::Invalid(s),
+    }
+}
+
+impl Inner {
+    fn open_or_refresh(self: &Arc<Self>) -> Result<CandidateView, String> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match &mut *state {
+            State::Memory(reader) => reader
+                .refresh()
+                .map(|l| CandidateView(CandidateViewInner::Memory(l)))
+                .map_err(|e| e.to_string()),
+            State::UnopenedMemory => {
+                let opened = Reader::open(&self.dir, self.key).map_err(|e| e.to_string())?;
+                let ledger = opened.ledger();
+                *state = State::Memory(Box::new(opened));
+                Ok(CandidateView(CandidateViewInner::Memory(ledger)))
+            }
+            State::Index {
+                index,
+                allow_memory_fallback,
+            } => {
+                let allow_fallback = *allow_memory_fallback;
+                match index.refresh() {
+                    Ok(()) => Ok(CandidateView(CandidateViewInner::Index {
+                        index: Arc::clone(index),
+                        fallback: allow_fallback.then(|| Arc::clone(self)),
+                    })),
+                    Err(e) if allow_fallback && e.is_storage_unavailable() => {
+                        let opened =
+                            Reader::open(&self.dir, self.key).map_err(|e| e.to_string())?;
+                        let ledger = opened.ledger();
+                        *state = State::Memory(Box::new(opened));
+                        Ok(CandidateView(CandidateViewInner::Memory(ledger)))
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            State::UnopenedIndex {
+                index_dir,
+                allow_memory_fallback,
+            } => {
+                let allow_fallback = *allow_memory_fallback;
+                match LedgerIndex::open(&self.dir, index_dir, self.key) {
+                    Ok(index) => {
+                        let index = Arc::new(index);
+                        *state = State::Index {
+                            index: Arc::clone(&index),
+                            allow_memory_fallback: allow_fallback,
+                        };
+                        Ok(CandidateView(CandidateViewInner::Index {
+                            index,
+                            fallback: allow_fallback.then(|| Arc::clone(self)),
+                        }))
+                    }
+                    Err(e) if allow_fallback && e.is_storage_unavailable() => {
+                        let opened =
+                            Reader::open(&self.dir, self.key).map_err(|e| e.to_string())?;
+                        let ledger = opened.ledger();
+                        *state = State::Memory(Box::new(opened));
+                        Ok(CandidateView(CandidateViewInner::Memory(ledger)))
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+        }
+    }
+
+    fn transition_to_memory(&self) -> Result<Arc<Ledger>, String> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match &mut *state {
+            State::Memory(reader) => reader.refresh().map_err(|e| e.to_string()),
+            State::UnopenedMemory
+            | State::UnopenedIndex {
+                allow_memory_fallback: true,
+                ..
+            }
+            | State::Index {
+                allow_memory_fallback: true,
+                ..
+            } => {
+                let opened = Reader::open(&self.dir, self.key).map_err(|e| e.to_string())?;
+                let ledger = opened.ledger();
+                *state = State::Memory(Box::new(opened));
+                Ok(ledger)
+            }
+            State::UnopenedIndex {
+                allow_memory_fallback: false,
+                ..
+            }
+            | State::Index {
+                allow_memory_fallback: false,
+                ..
+            } => Err("ledger index storage is unavailable".into()),
+        }
+    }
+}
+
+enum CandidateViewInner {
+    Memory(Arc<Ledger>),
+    Index {
+        index: Arc<LedgerIndex>,
+        fallback: Option<Arc<Inner>>,
+    },
+}
+
+/// A refreshed candidate lookup handle returned by [`Shared::candidates`]:
+/// backed directly by [`LedgerIndex`] when indexed (zero in-memory [`Ledger`]),
+/// or by an in-memory [`Ledger`] snapshot otherwise.
+pub struct CandidateView(CandidateViewInner);
+
+impl CandidateLookup for CandidateView {
+    fn candidate_commits_for_tree(&self, repo: &Repo, tree: &str) -> Result<Vec<String>, String> {
+        match &self.0 {
+            CandidateViewInner::Memory(ledger) => ledger.candidate_commits_for_tree(repo, tree),
+            CandidateViewInner::Index { index, fallback } => {
+                match index.candidate_commits_for_tree(repo, tree) {
+                    Ok(commits) => Ok(commits),
+                    Err(e) if e.is_storage_unavailable() => {
+                        if let Some(inner) = fallback {
+                            let ledger = inner.transition_to_memory()?;
+                            ledger.candidate_commits_for_tree(repo, tree)
+                        } else {
+                            Err(e.to_string())
+                        }
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+        }
+    }
+}
+
+struct TrackedIndex<'a> {
+    index: &'a LedgerIndex,
+    storage_unavailable: Cell<bool>,
+}
+
+impl TrackedIndex<'_> {
+    fn map_err(&self, e: IndexError) -> rpc::Error {
+        if e.is_storage_unavailable() {
+            self.storage_unavailable.set(true);
+        }
+        rpc::Error::new(rpc::Error::FAILED, e.to_string())
+    }
+}
+
+impl rpc::QuerySource for TrackedIndex<'_> {
+    fn get_change(&self, id: ChangeId) -> Result<Option<Change>, rpc::Error> {
+        self.index.change(id).map_err(|e| self.map_err(e))
+    }
+
+    fn get_by_pr(&self, repo: &Repo, pr: u64) -> Result<Option<Change>, rpc::Error> {
+        self.index.by_pr(repo, pr).map_err(|e| self.map_err(e))
+    }
+
+    fn list_changes(
+        &self,
+        repo: Option<&Repo>,
+        session: Option<&str>,
+        status: Option<Status>,
+        since: Option<i64>,
+    ) -> Result<Vec<Value>, rpc::Error> {
+        self.index
+            .list(repo, session, status, since)
+            .map_err(|e| self.map_err(e))
+    }
+
+    fn get_evidence(
+        &self,
+        change: ChangeId,
+        revision: Option<RevisionId>,
+    ) -> Result<Option<Vec<Evidence>>, rpc::Error> {
+        self.index
+            .evidence(change, revision)
+            .map_err(|e| self.map_err(e))
+    }
+
+    fn get_landings(&self, repo: &Repo) -> Result<Vec<Note>, rpc::Error> {
+        self.index
+            .landings(repo, Links::Kept)
+            .map_err(|e| self.map_err(e))
+    }
+}
+
+/// The ledger conaryd's calls read: one shared reader or SQLite [`LedgerIndex`]
+/// for the socket and the gate-reuse lookup alike, opened as conaryd starts,
+/// or at the first call that reads it.
+pub struct Shared {
+    inner: Arc<Inner>,
 }
 
 impl Shared {
-    /// The ledger at `dir`, read and verified now, so conaryd verifies it
-    /// before it listens.
-    pub fn opened(dir: &Path, key: VerifyingKey) -> Result<Self, ReadError> {
-        let reader = Reader::open(dir, key)?;
-        Ok(Self {
-            dir: dir.to_owned(),
-            key,
-            reader: Mutex::new(Some(reader)),
-        })
+    fn with_state(dir: &Path, key: VerifyingKey, state: State) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                dir: dir.to_owned(),
+                key,
+                state: Mutex::new(state),
+            }),
+        }
     }
 
-    /// The ledger at `dir`, read and verified at the first call that reads
-    /// it: one conaryd that may never be asked holds none.
+    /// The ledger at `dir`, read and verified now into memory, so conaryd
+    /// verifies it before it listens.
+    pub fn opened(dir: &Path, key: VerifyingKey) -> Result<Self, ReadError> {
+        let reader = Reader::open(dir, key)?;
+        Ok(Self::with_state(dir, key, State::Memory(Box::new(reader))))
+    }
+
+    /// The ledger at `dir`, read and verified into memory at the first call
+    /// that reads it: one conaryd that may never be asked holds none.
     pub fn unopened(dir: &Path, key: VerifyingKey) -> Self {
-        Self {
-            dir: dir.to_owned(),
+        Self::with_state(dir, key, State::UnopenedMemory)
+    }
+
+    /// The ledger at `dir` served directly from a SQLite WAL [`LedgerIndex`]
+    /// in `index_dir`, opened and verified now with zero in-memory [`Ledger`].
+    /// Storage errors are never masked by a memory fallback.
+    pub fn opened_indexed(
+        dir: &Path,
+        index_dir: &Path,
+        key: VerifyingKey,
+    ) -> Result<Self, IndexError> {
+        let index = Arc::new(LedgerIndex::open(dir, index_dir, key)?);
+        Ok(Self::with_state(
+            dir,
             key,
-            reader: Mutex::new(None),
+            State::Index {
+                index,
+                allow_memory_fallback: false,
+            },
+        ))
+    }
+
+    /// The ledger at `dir` served directly from a SQLite WAL [`LedgerIndex`]
+    /// in `index_dir`, opened and verified now, falling back to an in-memory
+    /// [`Reader`] if `index_dir` cannot be used for storage now or on a later
+    /// refresh/query ([`IndexError::is_storage_unavailable`]). Real log
+    /// verification and replay errors are never masked.
+    pub fn opened_indexed_or_memory(
+        dir: &Path,
+        index_dir: &Path,
+        key: VerifyingKey,
+    ) -> Result<Self, IndexError> {
+        match LedgerIndex::open(dir, index_dir, key) {
+            Ok(index) => Ok(Self::with_state(
+                dir,
+                key,
+                State::Index {
+                    index: Arc::new(index),
+                    allow_memory_fallback: true,
+                },
+            )),
+            Err(e) if e.is_storage_unavailable() => {
+                let reader = Reader::open(dir, key).map_err(read_err_to_index)?;
+                Ok(Self::with_state(dir, key, State::Memory(Box::new(reader))))
+            }
+            Err(e) => Err(e),
         }
+    }
+
+    /// The ledger at `dir` served directly from a SQLite WAL [`LedgerIndex`]
+    /// in `index_dir`, opened at the first call that reads it, with zero
+    /// in-memory [`Ledger`]. Failures to open or use `index_dir` are returned
+    /// as errors (no fallback).
+    pub fn unopened_indexed(dir: &Path, index_dir: &Path, key: VerifyingKey) -> Self {
+        Self::with_state(
+            dir,
+            key,
+            State::UnopenedIndex {
+                index_dir: index_dir.to_owned(),
+                allow_memory_fallback: false,
+            },
+        )
+    }
+
+    /// The ledger at `dir` served directly from a SQLite WAL [`LedgerIndex`]
+    /// in `index_dir` at the first call that reads it, falling back to an
+    /// in-memory [`Reader`] when `index_dir` cannot be used for storage on
+    /// open or on a later refresh/query
+    /// ([`IndexError::is_storage_unavailable`]). Real log verification and
+    /// replay errors are never masked.
+    pub fn unopened_indexed_or_memory(dir: &Path, index_dir: &Path, key: VerifyingKey) -> Self {
+        Self::with_state(
+            dir,
+            key,
+            State::UnopenedIndex {
+                index_dir: index_dir.to_owned(),
+                allow_memory_fallback: true,
+            },
+        )
     }
 
     /// The ledger as the log now holds it ([`Reader::refresh`]), opened
     /// first if no call has read it yet. An open that fails keeps nothing:
     /// the next call tries again.
-    pub fn refresh(&self) -> Result<Arc<conary_core::Ledger>, ReadError> {
-        let mut reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
-        match &mut *reader {
-            Some(reader) => reader.refresh(),
-            None => {
-                let opened = Reader::open(&self.dir, self.key)?;
+    pub fn refresh(&self) -> Result<Arc<Ledger>, ReadError> {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match &mut *state {
+            State::Memory(reader) => reader.refresh(),
+            State::UnopenedMemory => {
+                let opened = Reader::open(&self.inner.dir, self.inner.key)?;
                 let ledger = opened.ledger();
-                *reader = Some(opened);
+                *state = State::Memory(Box::new(opened));
                 Ok(ledger)
+            }
+            State::UnopenedIndex { .. } | State::Index { .. } => {
+                drop(state);
+                reader::read(&self.inner.dir, &self.inner.key).map(Arc::new)
+            }
+        }
+    }
+
+    /// Returns a refreshed [`CandidateView`] for gate-reuse lookups without
+    /// loading an in-memory [`Ledger`] when backed by [`LedgerIndex`].
+    pub fn candidates(&self) -> Result<CandidateView, String> {
+        self.inner.open_or_refresh()
+    }
+
+    /// Answers one parsed JSON-RPC call: live calls use [`LedgerIndex`]
+    /// directly when indexed (zero in-memory [`Ledger`]), and `at` calls
+    /// stream `ops.jsonl` up to `at`.
+    pub fn answer_rpc(
+        &self,
+        at: Option<i64>,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, rpc::Error> {
+        if let Some(t) = at {
+            let ledger = reader::read_at(&self.inner.dir, &self.inner.key, t)
+                .map_err(|e| rpc::Error::new(rpc::Error::FAILED, e.to_string()))?;
+            return rpc::call(&ledger, method, params);
+        }
+        match self
+            .inner
+            .open_or_refresh()
+            .map_err(|e| rpc::Error::new(rpc::Error::FAILED, e))?
+            .0
+        {
+            CandidateViewInner::Memory(ledger) => rpc::call(&ledger, method, params),
+            CandidateViewInner::Index { index, fallback } => {
+                let tracked = TrackedIndex {
+                    index: &index,
+                    storage_unavailable: Cell::new(false),
+                };
+                match rpc::call_source(&tracked, method, params) {
+                    Ok(v) => Ok(v),
+                    Err(_) if tracked.storage_unavailable.get() && fallback.is_some() => {
+                        let ledger = self
+                            .inner
+                            .transition_to_memory()
+                            .map_err(|e| rpc::Error::new(rpc::Error::FAILED, e))?;
+                        rpc::call(&ledger, method, params)
+                    }
+                    Err(e) => Err(e),
+                }
             }
         }
     }
@@ -101,15 +447,32 @@ impl Shared {
     /// Where it reads the ledger from, and the key it checks it with, for a
     /// read of a call's own ([`reader::read_at`]).
     pub fn source(&self) -> (PathBuf, VerifyingKey) {
-        (self.dir.clone(), self.key)
+        (self.inner.dir.clone(), self.inner.key)
     }
 
-    /// Whether it has read the ledger yet.
+    /// Whether it has opened its reader or index yet.
     pub fn is_open(&self) -> bool {
-        self.reader
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
+        matches!(
+            *self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            State::Memory(_) | State::Index { .. }
+        )
+    }
+
+    /// Whether this handle serves queries from a SQLite [`LedgerIndex`]
+    /// rather than an in-memory [`Ledger`].
+    pub fn is_indexed(&self) -> bool {
+        matches!(
+            *self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            State::UnopenedIndex { .. } | State::Index { .. }
+        )
     }
 }
 
@@ -262,20 +625,11 @@ fn connection(stream: &UnixStream, reader: &Shared, limits: Limits) -> io::Resul
         if text.trim().is_empty() {
             continue;
         }
-        // The lock is held only while the ledger is brought up to date: the
-        // call reads its own snapshot, beside every other call.
-        // A call at a time reads the log on its own, holding no one up.
-        let ledger = |at: Option<i64>| {
-            match at {
-                None => reader.refresh(),
-                Some(t) => {
-                    let (dir, key) = reader.source();
-                    reader::read_at(&dir, &key, t).map(Arc::new)
-                }
-            }
-            .map_err(|e| e.to_string())
-        };
-        if let Some(response) = rpc::answer(&text, ledger) {
+        // Live calls refresh and query `LedgerIndex` directly (or the shared
+        // snapshot in memory mode); `at` calls stream `ops.jsonl` up to `at`.
+        if let Some(response) = rpc::answer_with(&text, |at, method, params| {
+            reader.answer_rpc(at, method, params)
+        }) {
             writeln!(out, "{response}")?;
         }
     }

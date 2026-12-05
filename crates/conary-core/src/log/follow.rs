@@ -16,7 +16,7 @@
 //! only, so what it holds always ends where a line does.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -25,9 +25,10 @@ use ed25519_dalek::VerifyingKey;
 use crate::id::OpId;
 use crate::op::Op;
 
-use super::open::{hash_prefix, prefix_matches};
+use super::open::prefix_matches;
+use super::stream;
 use super::verified::Mark;
-use super::{Anchor, LOG_FILE, LogError, OpLog, Tail, verify_split};
+use super::{Anchor, LOG_FILE, LogError, OpLog, Tail};
 
 /// What a reader verified of the log, to read it forward from.
 #[derive(Clone)]
@@ -56,21 +57,22 @@ pub enum Next {
 }
 
 /// Ops appended since a [`Follow`] was last current, verified as the ones
-/// after its last, and the bytes they came from.
+/// after its last, and the running hash and byte count they advance it by.
 pub struct Step {
     pub ops: Vec<Op>,
-    bytes: Vec<u8>,
+    byte_len: usize,
+    hasher: Box<blake3::Hasher>,
 }
 
 impl Step {
     /// How many of the log's bytes it read past what was held: what the
     /// read cost besides proving the held ones the same.
     pub fn len(&self) -> usize {
-        self.bytes.len()
+        self.byte_len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.byte_len == 0
     }
 }
 
@@ -80,6 +82,26 @@ impl Follow {
     /// since not again), and keeps what it read to follow it from. A torn
     /// last line is left out, as by every read.
     pub fn start(dir: &Path, key: &VerifyingKey) -> Result<(Self, Vec<Op>), LogError> {
+        Self::start_with(
+            dir,
+            key,
+            || Ok(Vec::new()),
+            |ops, op| {
+                ops.push(op);
+                Ok::<(), LogError>(())
+            },
+        )
+    }
+
+    /// Streams the log at `dir` whole directly into a sink built by
+    /// `make_state`, keeping what was read to follow it forward from without
+    /// buffering the file or every [`Op`] in memory.
+    pub(crate) fn start_with<S, E: From<LogError>>(
+        dir: &Path,
+        key: &VerifyingKey,
+        mut make_state: impl FnMut() -> Result<S, E>,
+        mut on_op: impl FnMut(&mut S, Op) -> Result<(), E>,
+    ) -> Result<(Self, S), E> {
         // The mark before the log: one written after could cover bytes past
         // what's read.
         let mark = Mark::load(dir);
@@ -93,25 +115,30 @@ impl Follow {
                     ids: Vec::new(),
                     whole: true,
                 };
-                return Ok((none, Vec::new()));
+                return Ok((none, make_state()?));
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(LogError::from(e).into()),
         };
-        let ino = file.metadata()?.ino();
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        let (whole, rest) = bytes.split_at(end);
-        let (marked, hasher) = hash_prefix(whole, key, mark.as_ref());
-        let (ops, tail) = verify_split(whole, rest, key, 0, None, marked)?;
+        let ino = file.metadata().map_err(LogError::from)?.ino();
+        let (streamed, hasher, (ids, state)) = stream::stream_whole(
+            &mut file,
+            key,
+            mark.as_ref(),
+            true,
+            || Ok((Vec::new(), make_state()?)),
+            |(ids, state), _, op| {
+                ids.push(op.id);
+                on_op(state, op)
+            },
+        )?;
         let follow = Self {
             ino: Some(ino),
-            len: end as u64,
+            len: streamed.whole_len,
             hasher,
-            ids: ops.iter().map(|o| o.id).collect(),
-            whole: tail != Tail::Unterminated,
+            ids,
+            whole: streamed.tail != Tail::Unterminated,
         };
-        Ok((follow, ops))
+        Ok((follow, state))
     }
 
     /// Reads what was appended to the log at `dir` since this was current,
@@ -126,7 +153,8 @@ impl Follow {
                 return Ok(match self.ino {
                     None => Next::Read(Step {
                         ops: Vec::new(),
-                        bytes: Vec::new(),
+                        byte_len: 0,
+                        hasher: Box::new(self.hasher.clone()),
                     }),
                     Some(_) => Next::Restart,
                 });
@@ -140,26 +168,41 @@ impl Follow {
         if !prefix_matches(&mut file, self.len, &self.hasher.finalize())? {
             return Ok(Next::Restart);
         }
-        // `file` is at `len` now.
-        let mut tail = Vec::new();
-        file.read_to_end(&mut tail)?;
-        let end = tail.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        let (whole, rest) = tail.split_at(end);
-        // Validate any trailing bytes as a whole read does: a torn write waits,
-        // corrupt bytes fail, and a complete unterminated op restarts.
-        let (ops, kind) = verify_split(
-            whole,
-            rest,
+        // `file` is at `len` now. Stream only newly appended lines.
+        let mut hasher = self.hasher.clone();
+        let mut ops = Vec::new();
+        let streamed = stream::stream_from(
+            &mut file,
             key,
             self.ids.len(),
             self.ids.last().copied(),
-            0,
+            &mut hasher,
+            true,
+            |_, op| {
+                ops.push(op);
+                Ok::<(), LogError>(())
+            },
         )?;
-        if kind == Tail::Unterminated {
+        if streamed.tail == Tail::Unterminated {
             return Ok(Next::Restart);
         }
-        tail.truncate(end);
-        Ok(Next::Read(Step { ops, bytes: tail }))
+        let byte_len = usize::try_from(streamed.whole_len)
+            .map_err(|_| LogError::Io(io::Error::other("op log length overflow")))?;
+        Ok(Next::Read(Step {
+            ops,
+            byte_len,
+            hasher: Box::new(hasher),
+        }))
+    }
+
+    /// Whether what this already holds satisfies `anchor`.
+    pub(crate) fn holds_at(&self, anchor: Anchor) -> Result<(), LogError> {
+        let at = anchor
+            .seq
+            .checked_sub(1)
+            .and_then(|i| self.ids.get(i))
+            .copied();
+        anchor.found(at)
     }
 
     /// Whether the log, with `step` after what this holds, holds `anchor`.
@@ -175,8 +218,8 @@ impl Follow {
 
     /// Takes `step` as read: this is current to its end.
     pub fn take(&mut self, step: &Step) {
-        self.hasher.update(&step.bytes);
-        self.len += step.bytes.len() as u64;
+        self.hasher = (*step.hasher).clone();
+        self.len += step.byte_len as u64;
         self.ids.extend(step.ops.iter().map(|o| o.id));
     }
 
