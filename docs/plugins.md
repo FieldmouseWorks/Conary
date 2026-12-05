@@ -559,7 +559,10 @@ For each real work invocation, `conary-cmd-plugin`:
    `"effort"` fields; `"kind"` defaults to the requested kind if omitted and is
    rejected if it disagrees). When `models` are offered and the request does
    not select one, the wrapped command must report its actual `"model"` (it is
-   never inferred from the offered list).
+   never inferred from the offered list). For requests using
+   `context: {"kind": "continue", "session": "..."}`, omitting `"session"`
+   preserves the requested continuation session, and reporting a different
+   `"session"` fails closed.
 3. Verifies session independence (rejecting any author/reviewer session reuse)
    and `Negotiated::verify` before writing the `conary-plugin` response.
 

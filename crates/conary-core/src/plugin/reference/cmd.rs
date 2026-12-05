@@ -300,10 +300,8 @@ fn dispatch(request: &Request, config: &CmdConfig) -> Result<Response, Failure> 
     let output = run_wrapped_command(argv, request, kind, &default_session)?;
     let parsed = parse_command_output(&output, kind)?;
 
-    let session = match parsed.session {
-        Some(s) => s,
-        None => default_session,
-    };
+    let session =
+        resolve_work_session(request.execution.as_ref(), parsed.session, default_session)?;
     let by = Identity {
         engine,
         session: Some(session),
@@ -448,6 +446,24 @@ fn resolve_work_executed(
         effort,
         context: requested.context.clone(),
     })
+}
+
+fn resolve_work_session(
+    execution: Option<&super::super::Execution>,
+    reported_session: Option<String>,
+    default_session: String,
+) -> Result<String, Failure> {
+    if let Some(Context::Continue { session: requested }) = execution.map(|e| &e.context) {
+        return match reported_session {
+            None => Ok(requested.clone()),
+            Some(returned) if returned == *requested => Ok(returned),
+            Some(_) => Err(Failure(
+                "wrapped command returned a session that differs from the requested continuation session"
+                    .into(),
+            )),
+        };
+    }
+    Ok(reported_session.unwrap_or(default_session))
 }
 
 fn default_session_for(request: &Request, kind: Kind) -> Result<String, Failure> {
@@ -734,5 +750,35 @@ mod tests {
         assert!(resolve_work_executed(&requested, &offers, None, None).is_err());
         let ok = resolve_work_executed(&requested, &offers, Some("m1".into()), None).unwrap();
         assert_eq!(ok.model.as_deref(), Some("m1"));
+    }
+
+    #[test]
+    fn resolve_work_session_preserves_continuation_and_rejects_mismatch() {
+        let cont = super::super::super::Execution {
+            choice: None,
+            context: Context::Continue {
+                session: "cont-42".into(),
+            },
+        };
+        assert_eq!(
+            resolve_work_session(Some(&cont), None, "unused".into()).unwrap(),
+            "cont-42"
+        );
+        assert_eq!(
+            resolve_work_session(Some(&cont), Some("cont-42".into()), "unused".into()).unwrap(),
+            "cont-42"
+        );
+        assert!(
+            resolve_work_session(Some(&cont), Some("other-99".into()), "unused".into()).is_err()
+        );
+
+        let fresh = super::super::super::Execution {
+            choice: None,
+            context: Context::Fresh,
+        };
+        assert_eq!(
+            resolve_work_session(Some(&fresh), Some("custom-1".into()), "def-1".into()).unwrap(),
+            "custom-1"
+        );
     }
 }
