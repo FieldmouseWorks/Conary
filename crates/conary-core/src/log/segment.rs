@@ -23,7 +23,7 @@ use crate::op::Op;
 use super::checkpoint::LEVEL;
 use super::manifest::{self, Manifest, SEGMENTS_DIR, Segment, segment_name};
 use super::stream::{self, BUF_SIZE};
-use super::{Anchor, LogError, Tail, sync_dir};
+use super::{Anchor, LogError, Tail};
 
 /// How a read of a segment checks its ops' signatures.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,7 +47,7 @@ struct AtOnly {
 
 /// Seals the first `len` bytes of the active log in `file`, ops
 /// `first.0..=last.0`, the first after `parent`: compressed into their
-/// segment, synced and renamed into place. The bytes must hash to `expected`,
+/// segment, synced and put in place ([`manifest::place`]). The bytes must hash to `expected`,
 /// what the writer verified, and the segment is read back and checked
 /// before it's returned for the manifest to name.
 pub(crate) fn seal(
@@ -98,9 +98,7 @@ pub(crate) fn seal(
             return Err(bad("the active log holds another count of ops"));
         }
         zstd.finish()?.sync_all()?;
-        fs::rename(&tmp, &path)?;
-        sync_dir(&dir.join(SEGMENTS_DIR))?;
-        Ok(())
+        manifest::place(&tmp, &path, &name)
     })();
     if written.is_err() {
         let _ = fs::remove_file(&tmp);

@@ -16,9 +16,12 @@
 //! name, and the log as it was; one stopped after leaves an active log that
 //! still holds what was sealed, which readers leave out
 //! ([`super::active::Start`]). The next writer, under the lock, finishes
-//! either ([`settle`]): nothing is lost and nothing read twice.
+//! either ([`settle`]): nothing is lost and nothing read twice. No sealed
+//! file is ever removed or replaced: one the manifest doesn't name stays
+//! beside the active log holding its ops, and a log whose sealed files hold
+//! ops nothing else does, its manifest missing or older, is refused
+//! ([`check_sealed`]).
 
-use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::Path;
@@ -94,7 +97,7 @@ impl Writer<'_> {
                 reason: "it changed under the lock".into(),
             });
         }
-        sweep(&log.dir, Some(&manifest), log.base)?;
+        sweep(&log.dir)?;
         let hash = log.hasher.finalize();
         let segment = segment::seal(&log.dir, &mut log.file, log.len, &hash, first, last)?;
         log.crash(Step::Sealed)?;
@@ -204,29 +207,30 @@ impl OpLog {
 }
 
 /// Under the lock: finishes a rotation `manifest` committed whose writer
-/// stopped before it cut the active log, and sweeps what one that never
-/// committed left. The active log is cut only when it's the newest segment
-/// byte for byte, and that segment, on disk, hashes as its checkpoint
-/// signed: a log holding anything else, such as ops a writer that knows
-/// nothing of segments appended, or whose segment is missing or damaged, is
-/// refused rather than cut.
+/// stopped before it cut the active log, and sweeps the files one staged
+/// and never put in place. The active log is cut only when it's the newest
+/// segment byte for byte, and that segment, on disk, hashes as its
+/// checkpoint signed: a log holding anything else, such as ops a writer
+/// that knows nothing of segments appended, or whose segment is missing or
+/// damaged, is refused rather than cut. So is one [`check_sealed`] refuses.
 pub(crate) fn settle(
     dir: &Path,
     manifest: Option<&Manifest>,
     base: Option<Anchor>,
 ) -> Result<(), LogError> {
-    sweep(dir, manifest, base)?;
-    let (Some(base), Some(manifest)) = (base, manifest) else {
-        return Ok(());
-    };
+    sweep(dir)?;
     let mut file = match OpenOptions::new()
         .read(true)
         .write(true)
         .open(dir.join(LOG_FILE))
     {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Ok(file) => Some(file),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
+    };
+    check_sealed(dir, base, file.as_mut())?;
+    let (Some(base), Some(manifest), Some(mut file)) = (base, manifest, file) else {
+        return Ok(());
     };
     let start = active::start(&mut file, Some(manifest), Some(base))?;
     if start.file == start.base {
@@ -277,39 +281,17 @@ fn sealed_seq(dir: &str, name: &str) -> Option<usize> {
         .flatten()
 }
 
-/// Under the lock: removes what a rotation that never committed left in
-/// the sealed directories, files staged and never renamed, and sealed files
-/// past `base` the manifest doesn't name. Nothing else is touched.
-fn sweep(dir: &Path, manifest: Option<&Manifest>, base: Option<Anchor>) -> io::Result<()> {
-    let named: HashSet<&str> = manifest
-        .map(|m| {
-            m.segments
-                .iter()
-                .map(|s| s.file.as_str())
-                .chain(m.checkpoints.iter().map(|c| c.file.as_str()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let sealed = base.map_or(0, |b| b.seq);
+/// Under the lock: removes the files a rotation staged and never put in
+/// place (`.<name>.<hex>.new`). A sealed file is never removed, named by
+/// the manifest or not: one a rotation that never committed left holds ops
+/// the active log holds too, and a rotation sealing them again keeps it
+/// ([`manifest::place`]).
+fn sweep(dir: &Path) -> io::Result<()> {
     for sub in [SEGMENTS_DIR, CHECKPOINTS_DIR] {
-        let entries = match fs::read_dir(dir.join(sub)) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
         let mut removed = false;
-        for entry in entries {
-            let entry = entry?;
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if named.contains(format!("{sub}/{name}").as_str()) {
-                continue;
-            }
-            let debris = (name.starts_with('.') && name.ends_with(".new"))
-                || sealed_seq(sub, &name).is_some_and(|seq| seq > sealed);
-            if debris {
-                fs::remove_file(entry.path())?;
+        for name in names(dir, sub)? {
+            if name.starts_with('.') && name.ends_with(".new") {
+                fs::remove_file(dir.join(sub).join(&name))?;
                 removed = true;
             }
         }
@@ -318,4 +300,57 @@ fn sweep(dir: &Path, manifest: Option<&Manifest>, base: Option<Anchor>) -> io::R
         }
     }
     Ok(())
+}
+
+/// Refuses the log at `dir` when a sealed file there is past `base`, the
+/// newest seal its manifest names, and the active log, `file`, holds no
+/// op. A rotation that never committed leaves its sealed files only beside
+/// the active log it copied, still holding their ops, and the active log
+/// is cut only after the manifest names them; so with no op there, the
+/// ops in such a file are held nowhere else, and the manifest is missing
+/// or older than it. Nothing reads or writes the log, or removes the file,
+/// until the manifest is put back.
+pub(super) fn check_sealed(
+    dir: &Path,
+    base: Option<Anchor>,
+    file: Option<&mut File>,
+) -> Result<(), LogError> {
+    if let Some(file) = file
+        && active::holds_an_op(file)?
+    {
+        return Ok(());
+    }
+    let sealed = base.map_or(0, |b| b.seq);
+    for sub in [SEGMENTS_DIR, CHECKPOINTS_DIR] {
+        for name in names(dir, sub)? {
+            if sealed_seq(sub, &name).is_some_and(|seq| seq > sealed) {
+                return Err(LogError::Sealed {
+                    what: format!("{sub}/{name}"),
+                    reason: format!(
+                        "it seals ops past op {sealed}, the last the manifest names, and \
+                         the active log holds none: {MANIFEST_FILE} is missing or older \
+                         than it"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The names in the sealed files' directory `sub` of `dir`, none when it
+/// isn't there.
+fn names(dir: &Path, sub: &str) -> io::Result<Vec<String>> {
+    let entries = match fs::read_dir(dir.join(sub)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        if let Some(name) = entry?.file_name().to_str() {
+            names.push(name.to_owned());
+        }
+    }
+    Ok(names)
 }

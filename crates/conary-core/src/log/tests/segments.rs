@@ -65,17 +65,13 @@ fn state(dir: &Path) -> String {
         .state_json()
 }
 
-/// The log at `dir` as one file: its segments, in name order,
-/// decompressed, then the active log. What a rollback restores.
+/// The log at `dir` as one file: the segments its manifest names, in
+/// order, decompressed, then the active log. What a rollback restores.
 fn rolled_back(dir: &Path) -> Vec<u8> {
-    let mut names: Vec<PathBuf> = fs::read_dir(dir.join("segments"))
-        .map(|d| {
-            d.map(|e| e.unwrap().path())
-                .filter(|p| p.extension().is_some_and(|e| e == "zst"))
-                .collect()
-        })
+    let names: Vec<PathBuf> = Manifest::load(dir)
+        .unwrap()
+        .map(|m| m.segments.iter().map(|s| dir.join(&s.file)).collect())
         .unwrap_or_default();
-    names.sort();
     let mut bytes = Vec::new();
     for name in names {
         zstd::Decoder::new(fs::File::open(name).unwrap())
@@ -87,9 +83,8 @@ fn rolled_back(dir: &Path) -> Vec<u8> {
     bytes
 }
 
-/// Every file in the sealed directories, which must be ones the manifest
-/// names.
-fn assert_only_named(dir: &Path) {
+/// The files in the sealed directories the manifest doesn't name, sorted.
+fn unnamed(dir: &Path) -> Vec<String> {
     let manifest = Manifest::load(dir).unwrap().unwrap();
     let named: Vec<&str> = manifest
         .segments
@@ -97,12 +92,34 @@ fn assert_only_named(dir: &Path) {
         .map(|s| s.file.as_str())
         .chain(manifest.checkpoints.iter().map(|c| c.file.as_str()))
         .collect();
+    let mut left: Vec<String> = sealed_files(dir)
+        .into_keys()
+        .filter(|name| !named.contains(&name.as_str()))
+        .collect();
+    left.sort();
+    left
+}
+
+/// Every file in the sealed directories, which must be ones the manifest
+/// names.
+fn assert_only_named(dir: &Path) {
+    assert_eq!(unnamed(dir), Vec::<String>::new(), "left behind");
+}
+
+/// Every file in the sealed directories, by name, with its bytes.
+fn sealed_files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
     for sub in ["segments", "checkpoints"] {
-        for entry in fs::read_dir(dir.join(sub)).unwrap() {
-            let name = format!("{sub}/{}", entry.unwrap().file_name().to_str().unwrap());
-            assert!(named.contains(&name.as_str()), "{name} left behind");
+        let Ok(entries) = fs::read_dir(dir.join(sub)) else {
+            continue;
+        };
+        for entry in entries {
+            let entry = entry.unwrap();
+            let name = format!("{sub}/{}", entry.file_name().to_str().unwrap());
+            files.insert(name, fs::read(entry.path()).unwrap());
         }
     }
+    files
 }
 
 fn mode(path: &Path) -> u32 {
@@ -277,7 +294,16 @@ fn stopped_at(step: RotationStep, next: Next) {
     let mut twice = reopen(dir);
     both([&mut again, &mut b], 10, 10);
     again.rotate().unwrap().unwrap();
-    assert_only_named(dir);
+    // What a rotation that never committed sealed is kept, never removed.
+    let left: &[&str] = match step {
+        RotationStep::Sealed => &["segments/ops-000000000005-000000000008.jsonl.zst"],
+        RotationStep::Checkpointed => &[
+            "checkpoints/ckpt-000000000008.json.zst",
+            "segments/ops-000000000005-000000000008.jsonl.zst",
+        ],
+        _ => &[],
+    };
+    assert_eq!(unnamed(dir), left, "{case}");
     both([&mut twice, &mut b], 11, 11);
     assert_eq!(twice.ledger().state_json(), state(mono), "{case}");
     assert_eq!(
@@ -394,7 +420,7 @@ fn a_writer_cut_off_after_the_commit_is_finished_by_the_next() {
 }
 
 #[test]
-fn files_a_rotation_staged_and_never_named_are_swept() {
+fn a_rotation_sweeps_what_it_staged_and_never_seals_over_a_sealed_file() {
     let dir = tempfile::tempdir().unwrap();
     let mut a = ledger(dir.path(), usize::MAX);
     a.record(observe(1)).unwrap();
@@ -408,13 +434,85 @@ fn files_a_rotation_staged_and_never_named_are_swept() {
     for path in [&staged, &orphan, &kept] {
         fs::File::create(path).unwrap().write_all(b"x").unwrap();
     }
-    a.rotate().unwrap().unwrap();
+    // A file is where the new checkpoint goes, holding other bytes: it's
+    // kept, and the rotation refused before its commit.
+    let refused = a.rotate().unwrap_err();
+    assert!(
+        matches!(&refused, crate::store::StoreError::Log(LogError::Sealed { what, .. })
+            if what == "checkpoints/ckpt-000000000002.json.zst"),
+        "{refused}"
+    );
+    assert_eq!(fs::read(&orphan).unwrap(), b"x");
     assert!(!staged.exists());
-    assert!(kept.exists(), "only what a rotation makes is swept");
-    // The orphan's name was the new checkpoint's: it's the real one now.
+    assert!(kept.exists(), "only what a rotation stages is swept");
+    // Taken away by hand, the rotation goes ahead, keeping the segment the
+    // refused one sealed: it holds the same ops.
+    fs::remove_file(&orphan).unwrap();
+    a.rotate().unwrap().unwrap();
     checkpoint_ledger(dir.path());
     fs::remove_file(&kept).unwrap();
     assert_only_named(dir.path());
+}
+
+#[test]
+fn a_rotation_done_again_keeps_what_a_stopped_one_sealed() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut a = ledger(dir, usize::MAX);
+    for pr in 1..=3 {
+        a.record(observe(pr)).unwrap();
+    }
+    a.crash_rotation_at(RotationStep::Checkpointed);
+    assert!(a.rotate().is_err());
+    let left = sealed_files(dir);
+    assert_eq!(left.len(), 2);
+    a.rotate().unwrap().unwrap();
+    assert_eq!(sealed_files(dir), left, "sealed again, the same bytes");
+    assert_only_named(dir);
+    assert_eq!(state(dir), a.ledger().state_json());
+}
+
+#[test]
+fn a_log_whose_manifest_is_missing_or_older_is_refused_and_keeps_its_sealed_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut a = ledger(dir, usize::MAX);
+    for pr in 1..=2 {
+        a.record(observe(pr)).unwrap();
+    }
+    a.rotate().unwrap().unwrap();
+    let older = fs::read(dir.join("manifest.json")).unwrap();
+    for pr in 3..=4 {
+        a.record(observe(pr)).unwrap();
+    }
+    a.rotate().unwrap().unwrap();
+    drop(a);
+    assert!(fs::read(dir.join("ops.jsonl")).unwrap().is_empty());
+    let sealed = sealed_files(dir);
+    assert_eq!(sealed.len(), 4);
+
+    let key = key().verifying_key();
+    let refused = |case: &str| {
+        let opened = Store::open(Lock::take(dir).unwrap(), super::key(), None).err();
+        assert!(
+            matches!(
+                &opened,
+                Some(crate::store::StoreError::Log(LogError::Sealed { .. }))
+            ),
+            "{case}: {opened:?}"
+        );
+        assert!(reader::read(dir, &key).is_err(), "{case}");
+        assert!(verify(dir, &key, &[], true).is_err(), "{case}");
+        assert_eq!(sealed_files(dir), sealed, "{case}: a sealed file went");
+    };
+    // Committed, the active log cut, then the manifest gone: the segments
+    // hold the only copy of every op.
+    fs::remove_file(dir.join("manifest.json")).unwrap();
+    refused("missing");
+    // The first rotation's manifest put back: the second's files hold ops
+    // nothing else does.
+    fs::write(dir.join("manifest.json"), &older).unwrap();
+    refused("older");
 }
 
 /// The newest checkpoint's ledger, verified.

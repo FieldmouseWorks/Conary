@@ -12,7 +12,7 @@
 //! rewritten can only make the log fail to verify.
 
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -226,8 +226,8 @@ pub(crate) fn make_dir(dir: &Path) -> io::Result<()> {
     sync_dir(super::parent_of(dir))
 }
 
-/// A file to write a sealed file's bytes into before it's renamed into
-/// place: new, with the sealed files' mode whatever the umask.
+/// A file to write a sealed file's bytes into before it's put in place
+/// ([`place`]): new, with the sealed files' mode whatever the umask.
 pub(crate) fn create_staged(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .write(true)
@@ -244,6 +244,51 @@ pub(crate) fn staged(path: &Path, suffix: u64) -> PathBuf {
     let mut name = std::ffi::OsString::from(".");
     name.push(path.file_name().unwrap_or_default());
     replacement(&super::parent_of(path).join(name), suffix)
+}
+
+/// Puts `tmp`, a sealed file staged and synced, in place at `path`, the
+/// file `what` names, never over a file already there: one a rotation that
+/// never committed left, which nothing removes or replaces. It stands, and
+/// `tmp` goes, when it holds the same bytes decompressed; when it holds
+/// others, nothing is sealed over it.
+pub(crate) fn place(tmp: &Path, path: &Path, what: &str) -> Result<(), LogError> {
+    match fs::hard_link(tmp, path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            // One that doesn't read holds other bytes too.
+            if !same_decompressed(tmp, path).unwrap_or(false) {
+                return Err(LogError::Sealed {
+                    what: what.to_owned(),
+                    reason: "a sealed file the manifest doesn't name is there, holding \
+                             other bytes: it's kept, and nothing is sealed over it"
+                        .into(),
+                });
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+    fs::remove_file(tmp)?;
+    sync_dir(super::parent_of(path))?;
+    Ok(())
+}
+
+/// Whether the zstd files `a` and `b` decompress to the same bytes, read a
+/// buffer at a time.
+fn same_decompressed(a: &Path, b: &Path) -> io::Result<bool> {
+    let mut a = BufReader::new(zstd::Decoder::new(File::open(a)?)?);
+    let mut b = BufReader::new(zstd::Decoder::new(File::open(b)?)?);
+    loop {
+        let (x, y) = (a.fill_buf()?, b.fill_buf()?);
+        if x.is_empty() || y.is_empty() {
+            return Ok(x.is_empty() && y.is_empty());
+        }
+        let n = x.len().min(y.len());
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+        a.consume(n);
+        b.consume(n);
+    }
 }
 
 impl Manifest {

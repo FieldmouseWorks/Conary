@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::id::OpId;
 
 use super::manifest::{self, CHECKPOINTS_DIR, Sealed, Segment, checkpoint_name};
-use super::{LogError, hex, parse_sig, sync_dir};
+use super::{LogError, hex, parse_sig};
 
 /// What a checkpoint's file holds, as this build writes and reads it.
 pub(crate) const FORMAT: u32 = 1;
@@ -127,7 +127,7 @@ pub(crate) fn write(
     let path = dir.join(&sealed.file);
     let suffix = getrandom::u64().map_err(|e| LogError::Io(io::Error::other(e)))?;
     let tmp = manifest::staged(&path, suffix);
-    let written = (|| {
+    let written = (|| -> Result<(), LogError> {
         let file = manifest::create_staged(&tmp)?;
         let mut zstd = zstd::Encoder::new(file, LEVEL)?;
         zstd.include_checksum(true)?;
@@ -136,8 +136,7 @@ pub(crate) fn write(
         zstd.write_all(state.as_bytes())?;
         zstd.write_all(b"\n")?;
         zstd.finish()?.sync_all()?;
-        fs::rename(&tmp, &path)?;
-        sync_dir(super::parent_of(&path))
+        manifest::place(&tmp, &path, &sealed.file)
     })();
     if written.is_err() {
         let _ = fs::remove_file(&tmp);

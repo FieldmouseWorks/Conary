@@ -99,6 +99,12 @@ fn first_parent(file: &mut File) -> io::Result<Option<Option<OpId>>> {
         .map(|f| f.op.parent))
 }
 
+/// Whether `file`, the active log, holds an op: a whole first line that
+/// reads. `file` is left at its start.
+pub(super) fn holds_an_op(file: &mut File) -> io::Result<bool> {
+    Ok(first_parent(file)?.is_some())
+}
+
 /// Where `file`, the active log, starts, given what's sealed: its first op
 /// comes after the base, or after an earlier segment's end; anything else
 /// isn't this log's.
@@ -154,6 +160,7 @@ impl Active {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
+        super::rotate::check_sealed(dir, base, file.as_mut())?;
         let start = match &mut file {
             Some(f) => start(f, manifest.as_ref(), base)?,
             None => Start { base, file: base },

@@ -232,11 +232,19 @@ adds no op, so `refs/conary/anchor` doesn't move.
   ```
 
 - **Crashes:** `manifest.json` renamed into place is the rotation's commit.
-  A writer stopped before it leaves files the manifest doesn't name, which
-  the next writer sweeps; one stopped after leaves an active log that still
-  holds what was sealed, which readers leave out and the next writer cuts,
-  once it holds exactly the segment's bytes and the segment hashes as its
-  checkpoint signed. Nothing is lost or read twice either way.
+  A writer stopped before it leaves sealed files the manifest doesn't name
+  beside an active log that still holds their ops; one stopped after leaves
+  an active log that still holds what was sealed, which readers leave out
+  and the next writer cuts, once it holds exactly the segment's bytes and
+  the segment hashes as its checkpoint signed. Nothing is lost or read twice
+  either way.
+- **Sealed files are never removed.** Only the staged `.…new` files a
+  rotation never put in place are swept. A sealed file the manifest doesn't
+  name is kept: a rotation that seals the same ops again keeps it when it
+  holds the same bytes, and refuses when it holds others. When the active
+  log holds no op and a sealed file seals ops past what the manifest names,
+  `manifest.json` is missing or older than it, and the ledger is refused,
+  for reads and writes alike, until it's restored.
 - **Readers** (`cn`, `conaryd`, the ledger index) start from the newest
   checkpoint, its signature and state hash checked, and read the active log
   after it; `cn at` starts from the newest checkpoint before its time. A
@@ -256,16 +264,17 @@ adds no op, so `refs/conary/anchor` doesn't move.
 - **Rolling back** to a build from before segments: stop every writer and
   run `cn ledger rotate` once with this build, which finishes a rotation a
   crash left half done and seals the rest. Then, as the ledger's user, put
-  the log back together as one file. The segments' names sort in log order,
-  and the result is byte for byte the log the ledger would have had without
-  them, one line per op: as many lines as the last segment's `last_seq` in
+  the log back together as one file from the segments `manifest.json`
+  names, in its order (a crash can leave others beside them). The result
+  is byte for byte the log the ledger would have had without them, one line
+  per op: as many lines as the last segment's `last_seq` in
   `cn ledger segments`. Keep the sealed files aside until the older build's
   `cn verify` passes; `verified` only lets an open skip signatures it
   checked before:
 
   ```sh
   cd /var/lib/conary
-  { for s in segments/ops-*.jsonl.zst; do zstd -dc "$s"; done; cat ops.jsonl; } > ops.jsonl.whole
+  { for s in $(jq -r '.segments[].file' manifest.json); do zstd -dc "$s"; done; cat ops.jsonl; } > ops.jsonl.whole
   wc -l < ops.jsonl.whole
   mkdir sealed && mv manifest.json segments checkpoints sealed/
   rm -f verified
