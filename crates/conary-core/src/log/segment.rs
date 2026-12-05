@@ -179,8 +179,6 @@ fn stream_one<E: From<LogError>>(
         what: segment.file.clone(),
         reason: reason.to_owned(),
     };
-    let sealed = &manifest.checkpoints[i];
-    sealed.header.verify(key, &sealed.file)?;
     let marked = signatures == Signatures::Sealed;
     if marked && hash(dir, segment)?.to_hex().as_str() != segment.blake3 {
         return Err(bad("its bytes don't hash as its checkpoint signed").into());

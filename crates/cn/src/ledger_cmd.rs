@@ -29,11 +29,12 @@ pub fn run(cli: &Cli, command: &LedgerCommand) -> Result<()> {
     match command {
         LedgerCommand::Rotate => {
             let key = log::load_signing_key(&log::key_path(&ledger))?;
+            let public = key.verifying_key();
             let lock = Lock::take(&ledger)?;
             let anchor = log::load_anchor(&ledger)?;
             let mut store = Store::open(lock, key, anchor)?;
             let sealed = store.rotate()?;
-            let manifest = Manifest::load(&ledger)?;
+            let manifest = Manifest::load(&ledger, &public)?;
             let segment = sealed.as_ref().and_then(|s| {
                 manifest
                     .as_ref()?
@@ -62,7 +63,8 @@ pub fn run(cli: &Cli, command: &LedgerCommand) -> Result<()> {
             }
         }
         LedgerCommand::Segments => {
-            let manifest = Manifest::load(&ledger)?;
+            let key = log::load_public_key(&log::public_path(&log::key_path(&ledger)))?;
+            let manifest = Manifest::load(&ledger, &key)?;
             let (segments, checkpoints) = manifest
                 .map(|m| (m.segments, m.checkpoints))
                 .unwrap_or_default();

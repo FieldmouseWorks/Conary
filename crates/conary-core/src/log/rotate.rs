@@ -88,8 +88,9 @@ impl Writer<'_> {
         let sealed_before = log.base.map_or(0, |b| b.seq);
         let first = (sealed_before + 1, first);
         let last = (sealed_before + log.ids.len(), last);
-        let mut manifest = Manifest::load(&log.dir)?.unwrap_or_else(Manifest::new);
-        if manifest.base(&log.key.verifying_key())? != log.base {
+        let mut manifest =
+            Manifest::load(&log.dir, &log.key.verifying_key())?.unwrap_or_else(Manifest::new);
+        if manifest.base() != log.base {
             // The lock's held and the log caught up under it: only a
             // manifest changed by something else gets here.
             return Err(LogError::Sealed {
@@ -101,7 +102,7 @@ impl Writer<'_> {
         let hash = log.hasher.finalize();
         let segment = segment::seal(&log.dir, &mut log.file, log.len, &hash, first, last)?;
         log.crash(Step::Sealed)?;
-        let prev = manifest.checkpoints.last().map(|c| c.header.seq);
+        let prev = manifest.checkpoints.last().map(|c| &c.header);
         let sealed = checkpoint::write(&log.dir, &log.key, &segment, prev, state)?;
         log.crash(Step::Checkpointed)?;
         manifest.segments.push(segment);
@@ -173,11 +174,8 @@ impl OpLog {
     pub(super) fn catch_up_sealed(&mut self) -> Result<Vec<Op>, LogError> {
         let key = self.key.verifying_key();
         let stamp = manifest::stamp(&self.dir);
-        let manifest = Manifest::load(&self.dir)?;
-        let base = match &manifest {
-            Some(m) => m.base(&key)?,
-            None => None,
-        };
+        let manifest = Manifest::load(&self.dir, &key)?;
+        let base = manifest.as_ref().and_then(Manifest::base);
         let head = self.head();
         settle(&self.dir, manifest.as_ref(), base)?;
         if base == self.base {

@@ -4,11 +4,14 @@
 //!
 //! Its file, `checkpoints/ckpt-<seq>.json.zst`, is compressed JSON: one line
 //! with its [`Header`], then the ledger's state ([`Ledger::state_json`]).
-//! The header names the op it was taken at (`seq`, `head_op_id`), the one
-//! before it (`prev_checkpoint`), the BLAKE3 of the segment it seals and of
+//! The header names the op it was taken at (`seq`, `head_op_id`), the
+//! checkpoint before it (`prev_checkpoint`) and the BLAKE3 of that one's
+//! signed message (`prev_blake3`), the BLAKE3 of the segment it seals and of
 //! the state's bytes, and the ledger key's signature over all of that under
-//! a header of its own, so it's never an op's or a mark's. The state comes
-//! after the header, so its hash is checked as it streams.
+//! a header of its own, so it's never an op's or a mark's. So the
+//! checkpoints are a chain: the newest, signed, vouches for every one
+//! before it, and through their segments' hashes for every sealed op. The
+//! state comes after the header, so its hash is checked as it streams.
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -41,6 +44,9 @@ pub struct Header {
     pub head_op_id: OpId,
     /// The checkpoint before it, by its seq.
     pub prev_checkpoint: Option<usize>,
+    /// BLAKE3 of that checkpoint's signed message ([`Header::digest`]), in
+    /// hex.
+    pub prev_blake3: Option<String>,
     /// BLAKE3 of the uncompressed bytes of the segment it seals, in hex.
     pub segment_blake3: String,
     /// The earliest and latest `at` of that segment's ops, which a read at
@@ -59,8 +65,9 @@ impl Header {
         let prev = self
             .prev_checkpoint
             .map_or_else(|| "none".to_owned(), |p| p.to_string());
+        let prev_blake3 = self.prev_blake3.as_deref().unwrap_or("none");
         format!(
-            "{DOMAIN}\nformat_version {}\nseq {}\nhead_op_id {}\nprev_checkpoint {prev}\nsegment_blake3 {}\nmin_at {}\nmax_at {}\nstate_blake3 {}\n",
+            "{DOMAIN}\nformat_version {}\nseq {}\nhead_op_id {}\nprev_checkpoint {prev}\nprev_blake3 {prev_blake3}\nsegment_blake3 {}\nmin_at {}\nmax_at {}\nstate_blake3 {}\n",
             self.format_version,
             self.seq,
             self.head_op_id,
@@ -69,6 +76,12 @@ impl Header {
             self.max_at,
             self.state_blake3
         )
+    }
+
+    /// BLAKE3 of its signed message, in hex: what the checkpoint after it
+    /// signs as its `prev_blake3`.
+    pub(crate) fn digest(&self) -> String {
+        blake3::hash(self.message().as_bytes()).to_hex().to_string()
     }
 
     /// Whether its signature verifies against `key`; `file` names it in the
@@ -95,14 +108,14 @@ fn state_hash(state: &str) -> blake3::Hash {
     hasher.finalize()
 }
 
-/// Writes the checkpoint sealing `segment`, at its last op, after the one
-/// at `prev`, holding `state`, and signs it with `key`. It's read back and
+/// Writes the checkpoint sealing `segment`, at its last op, after `prev`,
+/// the newest one before it, holding `state`, and signs it with `key`. It's read back and
 /// checked before it's returned, for the manifest to name.
 pub(crate) fn write(
     dir: &Path,
     key: &SigningKey,
     segment: &Segment,
-    prev: Option<usize>,
+    prev: Option<&Header>,
     state: &str,
 ) -> Result<Sealed, LogError> {
     let seq = segment.last_seq;
@@ -110,7 +123,8 @@ pub(crate) fn write(
         format_version: FORMAT,
         seq,
         head_op_id: segment.last_op_id,
-        prev_checkpoint: prev,
+        prev_checkpoint: prev.map(|h| h.seq),
+        prev_blake3: prev.map(Header::digest),
         segment_blake3: segment.blake3.clone(),
         min_at: segment.min_at,
         max_at: segment.max_at,

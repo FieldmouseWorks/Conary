@@ -299,11 +299,8 @@ impl OpLog {
         // What's sealed, and a rotation left half done finished, before
         // the active log is read.
         let stamp = manifest::stamp(&dir);
-        let manifest = Manifest::load(&dir)?;
-        let base = match &manifest {
-            Some(m) => m.base(&verifying)?,
-            None => None,
-        };
+        let manifest = Manifest::load(&dir, &verifying)?;
+        let base = manifest.as_ref().and_then(Manifest::base);
         rotate::settle(&dir, manifest.as_ref(), base)?;
         let mut file = OpenOptions::new()
             .create(true)

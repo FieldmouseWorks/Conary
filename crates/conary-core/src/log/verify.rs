@@ -87,14 +87,13 @@ pub fn verify(
         };
         if let Some(manifest) = &active.manifest {
             segments = manifest.segments.len();
-            for sealed in &manifest.checkpoints {
-                if full {
+            // Every checkpoint's signature, and the chain they make, were
+            // checked as the manifest loaded; here, their states.
+            if full {
+                for sealed in &manifest.checkpoints {
                     checkpoint::check(dir, sealed, key)?;
-                } else {
-                    sealed.header.verify(key, &sealed.file)?;
                 }
-            }
-            if !full && let Some(newest) = manifest.checkpoints.last() {
+            } else if let Some(newest) = manifest.checkpoints.last() {
                 checkpoint::check(dir, newest, key)?;
             }
             if full {

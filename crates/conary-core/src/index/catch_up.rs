@@ -208,11 +208,9 @@ pub(crate) fn try_incremental(
         op,
     });
     if now_stamp.manifest != meta.stamp.manifest {
-        let manifest = log::Manifest::load(ledger_dir)?;
-        let now = match &manifest {
-            Some(m) => m.base(key)?,
-            None => None,
-        };
+        let now = log::Manifest::load(ledger_dir, key)?
+            .as_ref()
+            .and_then(log::Manifest::base);
         if now != base {
             return sealed_since(conn, ledger_dir, key, now_stamp, meta);
         }

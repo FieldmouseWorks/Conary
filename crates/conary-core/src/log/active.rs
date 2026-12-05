@@ -150,11 +150,8 @@ impl Active {
     /// checkpoint's signature checked against `key`, then the log.
     pub(crate) fn open(dir: &Path, key: &VerifyingKey) -> Result<Self, LogError> {
         let stamp = manifest::stamp(dir);
-        let manifest = Manifest::load(dir)?;
-        let base = match &manifest {
-            Some(m) => m.base(key)?,
-            None => None,
-        };
+        let manifest = Manifest::load(dir, key)?;
+        let base = manifest.as_ref().and_then(Manifest::base);
         let mut file = match File::open(dir.join(LOG_FILE)) {
             Ok(file) => Some(file),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -350,7 +347,7 @@ pub(crate) fn check_anchors(
     if below.is_empty() {
         return Ok(());
     }
-    match Manifest::load(dir)? {
+    match Manifest::load(dir, key)? {
         Some(manifest) => segment::check_anchors(dir, key, &manifest, &below),
         None => Err(LogError::Unanchored(below[0])),
     }

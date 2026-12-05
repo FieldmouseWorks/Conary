@@ -110,11 +110,6 @@ fn read_at_once(
     let mut active = log::active::Active::open(dir, key)?;
     let manifest = active.manifest.take();
     let base = active.start.base;
-    // The times it picks a checkpoint by are the ones every checkpoint
-    // signed.
-    for sealed in manifest.iter().flat_map(|m| &m.checkpoints) {
-        sealed.header.verify(key, &sealed.file)?;
-    }
     let origin = log::Origin::at(dir, key, manifest.as_ref(), at);
     let mut ledger = origin.ledger()?;
     let mut invalid = None;

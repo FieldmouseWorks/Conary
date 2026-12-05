@@ -6,9 +6,11 @@
 //!
 //! The manifest is renamed into place whole, so it's what commits a
 //! rotation ([`super::rotate`]): a segment or checkpoint it doesn't name was
-//! never sealed. It's trusted for nothing on its own: the newest checkpoint
-//! it names is signed by the ledger's key, and every segment it names is
-//! held to the hash of its bytes that checkpoint signed, so a manifest
+//! never sealed. It isn't signed, so it's trusted for nothing on its own:
+//! [`Manifest::load`] checks every checkpoint it names against the ledger's
+//! key, each signing the BLAKE3 of the one before it, and every segment
+//! entry against the checkpoint that seals it, and a segment's bytes are
+//! held to the hash that checkpoint signed when it's read. So a manifest
 //! rewritten can only make the log fail to verify.
 
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
@@ -99,8 +101,10 @@ fn corrupt(reason: impl Into<String>) -> LogError {
 }
 
 impl Manifest {
-    /// The manifest beside the log at `dir`, if anything was ever sealed.
-    pub fn load(dir: &Path) -> Result<Option<Self>, LogError> {
+    /// The manifest beside the log at `dir`, if anything was ever sealed,
+    /// once every checkpoint it names verifies against `key` and the chain
+    /// they make holds.
+    pub fn load(dir: &Path, key: &VerifyingKey) -> Result<Option<Self>, LogError> {
         let text = match fs::read(dir.join(MANIFEST_FILE)) {
             Ok(text) => text,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -109,11 +113,15 @@ impl Manifest {
         let manifest: Self =
             serde_json::from_slice(&text).map_err(|e| corrupt(format!("doesn't read: {e}")))?;
         manifest.check_shape()?;
+        for sealed in &manifest.checkpoints {
+            sealed.header.verify(key, &sealed.file)?;
+        }
         Ok(Some(manifest))
     }
 
     /// Refuses a manifest whose format isn't this one's, or whose segments
-    /// don't run on from each other, each sealed by its checkpoint.
+    /// don't run on from each other, each sealed by its checkpoint, each
+    /// checkpoint naming the one before it by its seq and its digest.
     fn check_shape(&self) -> Result<(), LogError> {
         if self.format_version != FORMAT {
             return Err(corrupt(format!(
@@ -125,7 +133,7 @@ impl Manifest {
             return Err(corrupt("its segments and checkpoints don't pair up"));
         }
         let mut next = 1;
-        let mut prev = None;
+        let mut prev: Option<&Header> = None;
         for (s, c) in self.segments.iter().zip(&self.checkpoints) {
             let h = &c.header;
             if s.first_seq != next || s.last_seq < s.first_seq {
@@ -141,30 +149,27 @@ impl Manifest {
                 || h.head_op_id != s.last_op_id
                 || h.segment_blake3 != s.blake3
                 || (h.min_at, h.max_at) != (s.min_at, s.max_at)
-                || h.prev_checkpoint != prev
+                || h.prev_checkpoint != prev.map(|p| p.seq)
+                || h.prev_blake3 != prev.map(Header::digest)
             {
                 return Err(corrupt(format!(
                     "checkpoint {} doesn't seal segment {}",
                     c.file, s.file
                 )));
             }
-            prev = Some(h.seq);
+            prev = Some(h);
             next = s.last_seq + 1;
         }
         Ok(())
     }
 
-    /// The last op sealed, once the newest checkpoint's signature verifies
-    /// against `key`: what the active log comes after.
-    pub fn base(&self, key: &VerifyingKey) -> Result<Option<Anchor>, LogError> {
-        let Some(newest) = self.checkpoints.last() else {
-            return Ok(None);
-        };
-        newest.header.verify(key, &newest.file)?;
-        Ok(Some(Anchor {
+    /// The last op sealed, what the active log comes after: its
+    /// checkpoint's, verified when the manifest was loaded.
+    pub fn base(&self) -> Option<Anchor> {
+        self.checkpoints.last().map(|newest| Anchor {
             seq: newest.header.seq,
             op: newest.header.head_op_id,
-        }))
+        })
     }
 
     /// The segment holding op `seq`.
@@ -196,8 +201,8 @@ impl Manifest {
     /// latest a read of the ledger as it stood at `at` can start from. A
     /// clock that stepped back can put an op before an earlier one's time,
     /// so it goes by the latest time of every op up to it. The times are
-    /// the ones each checkpoint signed, once its caller has checked every
-    /// checkpoint's signature.
+    /// the ones each checkpoint signed, checked when the manifest was
+    /// loaded.
     pub(crate) fn checkpoint_by(&self, at: i64) -> Option<&Sealed> {
         let mut latest = i64::MIN;
         let mut found = None;

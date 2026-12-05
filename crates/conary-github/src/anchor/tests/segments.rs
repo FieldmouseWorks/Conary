@@ -39,7 +39,7 @@ fn every_move_on_the_anchor_is_checked_across_rotations() {
     write(dir, &f, &[100]).unwrap();
     let head = remote(&f).anchor.unwrap();
     assert_eq!(head.seq, 13);
-    let manifest = log::Manifest::load(dir).unwrap().unwrap();
+    let manifest = log::Manifest::load(dir, &made.key).unwrap().unwrap();
     assert_eq!(manifest.segments.len(), 4);
 
     assert_eq!(verify(dir, &made.key, &f, REPO).unwrap(), Some(head));
@@ -60,7 +60,7 @@ fn every_move_on_the_anchor_is_checked_across_rotations() {
     assert_eq!(remote(&f).anchor.unwrap().seq, 15);
 
     // A segment gone: only a full verification reads it.
-    let manifest = log::Manifest::load(dir).unwrap().unwrap();
+    let manifest = log::Manifest::load(dir, &made.key).unwrap().unwrap();
     std::fs::remove_file(dir.join(&manifest.segments[1].file)).unwrap();
     verify_log(dir, &made.key, &f, REPO, false).unwrap();
     assert!(verify(dir, &made.key, &f, REPO).is_err());
