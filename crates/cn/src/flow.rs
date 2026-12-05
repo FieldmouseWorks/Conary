@@ -2,11 +2,12 @@ use conary_core::op::Repo;
 use conary_core::{Policy, log};
 use conary_github::cache::{self, Cache};
 use conary_github::events::Runtime;
-use conary_github::flow::{self, Config, Pass, Pause, Scope, jobs, pause, schema};
+use conary_github::flow::{Config, Pass, Pause, Scope, jobs, pause, schema};
 use conary_github::{Api, Tokens, anchor};
 use std::path::PathBuf;
 
 mod db;
+mod status_cmd;
 
 #[derive(clap::Subcommand)]
 pub enum FlowCommand {
@@ -39,9 +40,9 @@ pub enum FlowCommand {
     /// repair by hand while conaryd runs, each change audited with its
     /// reason.
     Db(db::DbArgs),
-    /// Write `events.json` and `deliveries.json` from `flow.db`, every
-    /// field, for a conaryd from before it to run on: stop conaryd first.
-    /// A conaryd with `flow.db` imports them again as it starts.
+    /// Write legacy files (`events.json`, `deliveries.json`, open PR records,
+    /// and active job sidecars) from `flow.db` for an earlier conaryd: stop
+    /// conaryd first. A conaryd with `flow.db` imports them again as it starts.
     ExportLegacy(db::ExportArgs),
 }
 /// A repository, or with `--all` (or a quoted `'*'`) the whole machine.
@@ -83,9 +84,23 @@ impl TargetArgs {
 pub struct StatusArgs {
     #[command(flatten)]
     target: TargetArgs,
-    /// The repository's flow configuration; the machine's pause needs none.
+    /// Focus on one pull request number (open or closed).
+    #[arg(conflicts_with_all = ["all", "pr_flag"])]
+    pr: Option<u64>,
+    /// Focus on one pull request number (open or closed).
+    #[arg(long = "pr", conflicts_with_all = ["all", "pr"])]
+    pr_flag: Option<u64>,
+    /// The repository's flow configuration; resolved from `--events-config`
+    /// when omitted, or skipped cleanly if neither is given.
     #[arg(long, env = "CONARY_FLOW_CONFIG")]
     config: Option<PathBuf>,
+    /// Optional `conaryd` Unix socket for ledger fallback when
+    /// `ledger-index.db` isn't directly readable.
+    #[arg(long, env = "CONARY_SOCKET")]
+    socket: Option<PathBuf>,
+    /// Print JSON (even with `--human`).
+    #[arg(long)]
+    json: bool,
 }
 #[derive(clap::Args)]
 pub struct PauseArgs {
@@ -194,28 +209,7 @@ pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
             }
             .map_err(own);
         }
-        FlowCommand::Status(args) => {
-            let data = resolve_data(
-                args.target.data.as_deref(),
-                args.target.events_config.as_deref(),
-            )?;
-            let Some(repo) = args.target.repo() else {
-                let pause = pause::read_machine(&data).map_err(own)?;
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({ "pause": pause }))?
-                );
-                return Ok(());
-            };
-            let config = args
-                .config
-                .as_ref()
-                .ok_or("a repository's status needs its flow configuration: --config")?;
-            let config = Config::load(config).map_err(own)?;
-            let status = flow::status(&data, repo, &config, jobs::now()).map_err(own)?;
-            println!("{}", serde_json::to_string_pretty(&status)?);
-            return Ok(());
-        }
+        FlowCommand::Status(args) => return status_cmd::run(cli, args),
         FlowCommand::Pass(args) | FlowCommand::Kick(args) => args,
     };
     let ledger = cli.ledger();

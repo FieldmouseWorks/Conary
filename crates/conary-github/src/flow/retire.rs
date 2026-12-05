@@ -230,8 +230,7 @@ pub(crate) fn local(root: &Path, repo: &Repo) -> Result<Local> {
         let cancelled: Result<()> = (|| {
             let mut changed = false;
             for work in &record.jobs {
-                let answer: jobs::Completion = persist::load(&work.path.with_extension("answer"))?;
-                if answer.result.is_none() {
+                if !jobs::has_answer(work)? {
                     jobs::cancel(work, why)?;
                     changed |= record.memory.stopping.insert(work.job.id.clone());
                 }

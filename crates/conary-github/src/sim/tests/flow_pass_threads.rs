@@ -51,11 +51,7 @@ fn respond_to(path: &std::path::Path, at: u64, answer: Answer) {
                 answer,
             })),
         };
-        std::fs::write(
-            path.with_extension("answer"),
-            serde_json::to_vec(&completion).unwrap(),
-        )
-        .unwrap();
+        flow::jobs::test_db::write_answer(path, &completion);
     }
 }
 
@@ -68,8 +64,7 @@ pub(super) fn unchanged(c: &Case, at: u64, reply: &str) {
 /// What a fix that changes nothing and answers each finding it was handed,
 /// launched with `path`, answers.
 fn unchanged_answer(path: &std::path::Path, reply: &str) -> Answer {
-    let invocation: flow::jobs::Invocation =
-        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let invocation = flow::jobs::invocation(path).unwrap();
     let Task::Fix { problems, .. } = invocation.task else {
         panic!("not a fix");
     };
@@ -180,8 +175,7 @@ fn a_fix_answers_each_of_the_connectors_findings_on_exactly_its_own_thread() {
         ids.iter().cloned().map(Some).collect::<Vec<_>>()
     );
     let path = c.deferred.0.borrow()[0].clone();
-    let invocation: flow::jobs::Invocation =
-        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let invocation = flow::jobs::invocation(&path).unwrap();
     let Task::Fix { problems, .. } = invocation.task else {
         panic!("not a fix");
     };
@@ -386,10 +380,8 @@ fn a_superseded_fix_posts_nothing() {
     let mut later = last_fix(&c);
     record.sequence += 1;
     later.job.id = format!("3-{}", record.sequence);
-    let path = later
-        .path
-        .with_file_name(format!("later-{}.json", record.sequence));
-    std::fs::copy(&later.path, &path).unwrap();
+    let path = data.job_path(3, record.sequence);
+    flow::jobs::test_db::copy_job(&later.path, &path);
     c.deferred.0.borrow_mut().push(path.clone());
     later.path = path;
     record.jobs.push(later);

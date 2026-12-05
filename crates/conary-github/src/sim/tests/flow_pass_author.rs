@@ -65,8 +65,7 @@ fn an_app_opened_head_no_engine_names_is_judged_against_the_app() {
         .filter(|w| matches!(w.purpose, flow::jobs::Purpose::Judge))
         .collect();
     assert_eq!(judges.len(), 1);
-    let invocation: flow::jobs::Invocation =
-        serde_json::from_slice(&std::fs::read(&judges[0].path).unwrap()).unwrap();
+    let invocation = flow::jobs::invocation(&judges[0].path).unwrap();
     let Task::Judge { author, why, .. } = invocation.task else {
         panic!("not a judge");
     };

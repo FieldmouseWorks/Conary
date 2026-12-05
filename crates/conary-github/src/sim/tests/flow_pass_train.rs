@@ -81,8 +81,7 @@ fn fix_ended(c: &Case, result: FixResult) {
                 },
             })),
         };
-        let answer = serde_json::to_vec(&completion).unwrap();
-        std::fs::write(path.with_extension("answer"), answer).unwrap();
+        jobs::test_db::write_answer(&path, &completion);
     }
 }
 
@@ -270,6 +269,7 @@ fn a_pr_in_the_train_that_wasnt_seen_to_stops_the_step() {
     let c = train_repo();
     let (id, commit) = seated_and_gating(&c);
     gate(&c, &commit, "success");
+    c.hub.label(REPO, 3, &[]);
     c.hub.fail(Call::FlowStage);
     let reports = c.pass(jobs::now() + 1, false);
     assert!(reports[0].error.is_some());
@@ -460,7 +460,10 @@ fn a_failed_read_leaves_a_pr_in_its_gating_candidate_and_it_still_lands() {
         // Transient `FlowStage` failure triggers `Step::Retry` on the next pass.
         (
             "FlowStage retry",
-            |c, _| c.hub.fail(Call::FlowStage),
+            |c, _| {
+                c.hub.label(REPO, 3, &[]);
+                c.hub.fail(Call::FlowStage);
+            },
             |c| c.hub.heal(Call::FlowStage),
             120,
         ),

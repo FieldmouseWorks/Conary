@@ -7,7 +7,7 @@ use crate::flow::{self, *};
 use conary_core::plugin::{Answer, Finding, Problem, Severity, Task};
 
 fn invocation(work: &flow::jobs::Work) -> flow::jobs::Invocation {
-    serde_json::from_slice(&std::fs::read(&work.path).unwrap()).unwrap()
+    flow::jobs::invocation(&work.path).unwrap()
 }
 
 /// `flow::judging_context` over a fresh read of GitHub alone.
@@ -237,12 +237,12 @@ fn reasked(predates_reasons: bool) -> Vec<Trigger> {
     if predates_reasons {
         // What a judge invocation saved before v4 decodes to.
         let mut saved: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&first.path).unwrap()).unwrap();
+            serde_json::to_value(flow::jobs::invocation(&first.path).unwrap()).unwrap();
         let task = saved["task"].as_object_mut().unwrap();
         for field in ["pr", "why", "context"] {
             task.remove(field);
         }
-        std::fs::write(&first.path, saved.to_string()).unwrap();
+        flow::jobs::test_db::rewrite_request(&first.path, &saved.to_string());
     }
     engine("Session: none\n");
     c.hub

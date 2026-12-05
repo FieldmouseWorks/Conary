@@ -16,6 +16,23 @@ pub const EXCEEDED_DEADLINE: &str = "plugin exceeded deadline";
 /// [`WaitWatch::cap`].
 pub const EXCEEDED_WAIT: &str = "plugin's wait for a machine slot reached its cap";
 
+/// How a caller signals cancellation while a plugin is running.
+pub enum Cancel<'a> {
+    /// A marker file whose appearance cancels the plugin.
+    Path(&'a Path),
+    /// A predicate checked during execution; returning `true` cancels it.
+    Check(&'a mut dyn FnMut() -> bool),
+}
+
+impl Cancel<'_> {
+    fn triggered(&mut self) -> bool {
+        match self {
+            Self::Path(path) => path.exists(),
+            Self::Check(check) => check(),
+        }
+    }
+}
+
 /// Where a plugin reports that it is waiting for a machine slot, and how the
 /// caller observes wait transitions and accumulated wait duration.
 pub struct WaitWatch<'a> {
@@ -66,6 +83,15 @@ impl Plugin {
         path: &Path,
         limits: Limits,
         cancelled: Option<&Path>,
+    ) -> Result<Self, Failure> {
+        Self::describe_with_cancel(path, limits, cancelled.map(Cancel::Path))
+    }
+
+    /// Negotiate long-running work under a cancellation file or callback.
+    pub fn describe_with_cancel(
+        path: &Path,
+        limits: Limits,
+        cancelled: Option<Cancel<'_>>,
     ) -> Result<Self, Failure> {
         let response = execute(
             path,
@@ -199,6 +225,18 @@ impl Plugin {
         choice: Option<Choice>,
         context: Context,
         cancelled: Option<&Path>,
+        wait: Option<&mut WaitWatch<'_>>,
+    ) -> Result<Response, Failure> {
+        self.call_with_cancel(task, choice, context, cancelled.map(Cancel::Path), wait)
+    }
+
+    /// Like [`Self::call_watched`], accepting a cancellation file or callback.
+    pub fn call_with_cancel(
+        &self,
+        task: Task,
+        choice: Option<Choice>,
+        context: Context,
+        cancelled: Option<Cancel<'_>>,
         wait: Option<&mut WaitWatch<'_>>,
     ) -> Result<Response, Failure> {
         let _call = self
@@ -470,7 +508,7 @@ fn execute(
     limits: Limits,
     request: &Request,
     contract: &str,
-    cancelled: Option<&Path>,
+    mut cancelled: Option<Cancel<'_>>,
     mut wait: Option<&mut WaitWatch<'_>>,
 ) -> Result<Response, Failure> {
     // File-backed stdio avoids deadlocks from a child that never reads stdin,
@@ -507,7 +545,7 @@ fn execute(
             active = active.saturating_add(step);
         }
         let result = (|| {
-            if cancelled.is_some_and(Path::exists) {
+            if cancelled.as_mut().is_some_and(Cancel::triggered) {
                 return bad("plugin cancelled");
             }
             if active >= limits.deadline {

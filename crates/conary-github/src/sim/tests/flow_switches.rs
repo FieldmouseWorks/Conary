@@ -339,8 +339,8 @@ fn a_hold_stops_its_work_when_its_read_fails() {
     let reports = c.pass(now + 2, false);
     assert!(reports[0].error.is_some(), "{:?}", reports[0]);
     assert_eq!(
-        std::fs::read(proof.path.with_extension("cancel")).unwrap(),
-        b"held\n"
+        jobs::test_db::read_cancel(&proof.path).as_deref(),
+        Some("held")
     );
 }
 

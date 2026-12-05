@@ -1,7 +1,7 @@
 //! `cn flow db` and `cn flow export-legacy`: conaryd's `flow.db` looked
-//! into and repaired by hand, each change audited with its `--why`, a
-//! refusal exiting 65 with nothing done, and the mailbox handed back, every
-//! field, for a conaryd from before it.
+//! into and repaired by hand, each change audited with its `--reason`, a
+//! refusal exiting 65 with nothing done, and the mailbox and active flow
+//! state handed back for an earlier conaryd.
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -67,7 +67,7 @@ fn data() -> tempfile::TempDir {
 fn status_and_mailbox_show_read_the_whole_database() {
     let dir = data();
     let status = ok(dir.path(), &["db", "status"]);
-    assert_eq!(status["user_version"], 1);
+    assert_eq!(status["user_version"], 2);
     assert_eq!(status["counts"]["pending"], 1);
     assert_eq!(status["counts"]["recovery"], 1);
     assert_eq!(status["limited"], 700);
@@ -80,29 +80,56 @@ fn status_and_mailbox_show_read_the_whole_database() {
 }
 
 #[test]
-fn every_repair_needs_a_why_and_is_audited() {
+fn every_repair_needs_a_reason_and_is_audited() {
     let dir = data();
     let data = dir.path();
     let out = cn(data, &["db", "mailbox", "clear-limit"]);
-    assert_eq!(out.status.code(), Some(2), "clap refuses no --why: {out:?}");
-    let err = refused(data, &["db", "mailbox", "clear-limit", "--why", " "]);
-    assert!(err.contains("--why"), "{err}");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "clap refuses no --reason: {out:?}"
+    );
+    // Issue #724: `--why` is removed with no alias left behind.
+    let old_flag = cn(data, &["db", "mailbox", "clear-limit", "--why", "old flag"]);
+    assert_eq!(
+        old_flag.status.code(),
+        Some(2),
+        "clap refuses --why: {old_flag:?}"
+    );
+    let old_export = cn(data, &["export-legacy", "--why", "old flag"]);
+    assert_eq!(
+        old_export.status.code(),
+        Some(2),
+        "clap refuses export-legacy --why: {old_export:?}"
+    );
+    let err = refused(data, &["db", "mailbox", "clear-limit", "--reason", " "]);
+    assert!(err.contains("--reason"), "{err}");
 
     let cleared = ok(
         data,
-        &["db", "mailbox", "clear-limit", "--why", "reset early"],
+        &["db", "mailbox", "clear-limit", "--reason", "reset early"],
     );
     assert_eq!(cleared["cleared_until"], 700);
-    let err = refused(data, &["db", "mailbox", "clear-limit", "--why", "again"]);
+    let err = refused(data, &["db", "mailbox", "clear-limit", "--reason", "again"]);
     assert!(err.contains("holds no repository"), "{err}");
     let cleared = ok(
         data,
-        &["db", "mailbox", "clear-recovery", "o/r", "--why", "fixed"],
+        &[
+            "db",
+            "mailbox",
+            "clear-recovery",
+            "o/r",
+            "--reason",
+            "fixed",
+        ],
     );
     assert_eq!(cleared["cleared"]["attempts"], 1);
-    ok(data, &["db", "deliveries", "prune", "--why", "tidy"]);
-    ok(data, &["db", "deliveries", "clear", "--why", "start over"]);
-    let checkpoint = ok(data, &["db", "checkpoint", "--why", "backup"]);
+    ok(data, &["db", "deliveries", "prune", "--reason", "tidy"]);
+    ok(
+        data,
+        &["db", "deliveries", "clear", "--reason", "start over"],
+    );
+    let checkpoint = ok(data, &["db", "checkpoint", "--reason", "backup"]);
     assert_eq!(checkpoint["busy"], false);
     let audit = ok(data, &["db", "audit", "--limit", "10"]);
     let actions: Vec<&str> = audit
@@ -143,8 +170,8 @@ fn unstick_running_and_export_wait_for_the_worker_to_stop() {
         })
         .unwrap();
     queue.take(1).unwrap().unwrap();
-    let why = ["--why", "hung"];
-    let unstick = [&["db", "mailbox", "unstick-running", "o/r"][..], &why].concat();
+    let reason = ["--reason", "hung"];
+    let unstick = [&["db", "mailbox", "unstick-running", "o/r"][..], &reason].concat();
     assert!(refused(data, &unstick).contains("stop it first"));
     assert!(refused(data, &["export-legacy"]).contains("stop it first"));
     assert!(!data.join("events.json").exists());
@@ -192,4 +219,406 @@ fn human_output_is_indented_unless_json_is_asked() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8(both.stdout).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn records_and_jobs_admin_commands_are_audited_and_refuse_invalid_ops() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let repo_dir = data.join("flow/o/r");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    use conary_github::flow::{Job, JobState, Kind, Record, Revision, jobs};
+    // Seed open PR #3 (with running job 3-1) and closed PR #4 (with finished job 4-1).
+    let rec3 = Record {
+        sequence: 1,
+        jobs: vec![jobs::Work {
+            purpose: jobs::Purpose::Fix(Kind::Findings),
+            job: Job {
+                id: "3-1".into(),
+                revision: Revision {
+                    head: "a".repeat(40),
+                    base: "b".repeat(40),
+                    description: String::new(),
+                },
+                state: JobState::Running,
+                started: 1000,
+                repeated: false,
+            },
+            path: repo_dir.join("3-1.job"),
+            deadline: 2000,
+            posted: false,
+            recipes: Default::default(),
+            tree: None,
+            slotless: false,
+            sized: None,
+            wait_cap: None,
+            handed: Vec::new(),
+            sent: Default::default(),
+        }],
+        ..Default::default()
+    };
+    let rec4 = Record {
+        sequence: 1,
+        jobs: vec![jobs::Work {
+            purpose: jobs::Purpose::Proof,
+            job: Job {
+                id: "4-1".into(),
+                revision: Revision {
+                    head: "c".repeat(40),
+                    base: "b".repeat(40),
+                    description: String::new(),
+                },
+                state: JobState::Done,
+                started: 500,
+                repeated: false,
+            },
+            path: repo_dir.join("4-1.job"),
+            deadline: 1500,
+            posted: true,
+            recipes: Default::default(),
+            tree: None,
+            slotless: false,
+            sized: None,
+            wait_cap: None,
+            handed: Vec::new(),
+            sent: Default::default(),
+        }],
+        ..Default::default()
+    };
+    std::fs::write(repo_dir.join("3.json"), serde_json::to_vec(&rec3).unwrap()).unwrap();
+    std::fs::write(repo_dir.join("4.json"), serde_json::to_vec(&rec4).unwrap()).unwrap();
+    std::fs::write(repo_dir.join("open"), r#"{"at":1100,"prs":[3]}"#).unwrap();
+    let inv = serde_json::json!({
+        "executable": "/bin/true",
+        "task": {"kind": "describe"},
+        "choice": null,
+        "deadline": 2000,
+        "response_bytes": 65536
+    });
+    std::fs::write(repo_dir.join("3-1.job"), inv.to_string()).unwrap();
+    std::fs::write(repo_dir.join("4-1.job"), inv.to_string()).unwrap();
+    let ans = serde_json::json!({
+        "at": 600,
+        "waited": 0,
+        "result": {"Err": "done"}
+    });
+    std::fs::write(repo_dir.join("4-1.answer"), ans.to_string()).unwrap();
+
+    // Opening Queue imports legacy flow files into flow.db v2.
+    let queue = Queue::open(data).unwrap();
+    drop(queue);
+
+    // List & show records/jobs.
+    let open_only = ok(data, &["db", "records", "list", "--repo", "o/r"]);
+    assert_eq!(open_only.as_array().unwrap().len(), 1);
+    assert_eq!(open_only[0]["pr"], 3);
+    let all_records = ok(data, &["db", "records", "list", "--repo", "o/r", "--all"]);
+    assert_eq!(all_records.as_array().unwrap().len(), 2);
+    let show3 = ok(data, &["db", "records", "show", "o/r", "3"]);
+    assert_eq!(show3["open"], true);
+
+    let active_jobs = ok(
+        data,
+        &["db", "jobs", "list", "--repo", "o/r", "--state", "running"],
+    );
+    assert_eq!(active_jobs.as_array().unwrap().len(), 1);
+    assert_eq!(active_jobs[0]["job_id"], "o/r#3-1");
+    let show_job = ok(data, &["db", "jobs", "show", "o/r#3-1"]);
+    assert_eq!(show_job["state"], "running");
+
+    // Refusals (exit 65) on invalid operations:
+    assert!(
+        refused(
+            data,
+            &["db", "records", "reopen", "o/r", "3", "--reason", "open"]
+        )
+        .contains("already open")
+    );
+    assert!(
+        refused(
+            data,
+            &["db", "records", "delete", "o/r", "3", "--reason", "active"]
+        )
+        .contains("active")
+    );
+    assert!(
+        refused(
+            data,
+            &["db", "jobs", "cancel", "o/r#4-1", "--reason", "done"]
+        )
+        .contains("already ended")
+    );
+    assert!(
+        refused(
+            data,
+            &["db", "jobs", "delete", "o/r#3-1", "--reason", "active"]
+        )
+        .contains("active")
+    );
+    // Missing or blank --reason refused.
+    assert_eq!(
+        cn(data, &["db", "jobs", "cancel", "o/r#3-1"]).status.code(),
+        Some(2)
+    );
+    assert!(
+        refused(data, &["db", "jobs", "cancel", "o/r#3-1", "--reason", "  "]).contains("--reason")
+    );
+
+    // Valid audited mutations: cancel running job, reopen closed PR, delete closed job/record, prune.
+    let cancelled = ok(
+        data,
+        &[
+            "db",
+            "jobs",
+            "cancel",
+            "o/r#3-1",
+            "--reason",
+            "operator stop",
+        ],
+    );
+    assert_eq!(cancelled["cancelled"], "o/r#3-1");
+    assert_eq!(
+        ok(data, &["db", "jobs", "show", "o/r#3-1"])["cancel_reason"],
+        "operator"
+    );
+
+    let reopened = ok(
+        data,
+        &["db", "records", "reopen", "o/r", "4", "--reason", "recheck"],
+    );
+    assert_eq!(reopened["reopened"], "o/r#4");
+    assert_eq!(
+        ok(data, &["db", "records", "show", "o/r", "4"])["open"],
+        true
+    );
+    // Delete finished job on open PR is refused.
+    assert!(
+        refused(
+            data,
+            &["db", "jobs", "delete", "o/r#4-1", "--reason", "open pr"]
+        )
+        .contains("open PR")
+    );
+
+    // Prune with --older-than-days 0 works and audits.
+    ok(
+        data,
+        &[
+            "db",
+            "records",
+            "prune",
+            "--older-than-days",
+            "14",
+            "--reason",
+            "retention",
+        ],
+    );
+    ok(
+        data,
+        &[
+            "db",
+            "jobs",
+            "prune",
+            "--older-than-days",
+            "14",
+            "--reason",
+            "retention",
+        ],
+    );
+
+    let audit = ok(data, &["db", "audit", "--limit", "10"]);
+    let actions: Vec<&str> = audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["action"].as_str().unwrap())
+        .collect();
+    assert!(actions.contains(&"cancel-job"), "{actions:?}");
+    assert!(actions.contains(&"reopen-record"), "{actions:?}");
+    assert!(actions.contains(&"prune-records"), "{actions:?}");
+    assert!(actions.contains(&"prune-jobs"), "{actions:?}");
+}
+
+#[test]
+fn real_process_worker_leaves_zero_sidecar_files_and_caps_log_tail_at_64kib() {
+    use conary_github::events::store::LOG_TAIL_MAX;
+    use conary_github::flow::jobs::{self, Launch};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let repo_dir = data.join("flow/o/r");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let started = data.join("started.flag");
+    let release = data.join("release.go");
+    let plugin = data.join("plugin.sh");
+    let describe_resp = serde_json::to_string(&conary_core::plugin::Response {
+        contract: conary_core::plugin::CONTRACT_V1.into(),
+        by: conary_core::plugin::Identity {
+            engine: "fixture".into(),
+            session: Some("s1".into()),
+        },
+        execution: None,
+        answer: conary_core::plugin::Answer::Describe {
+            versions: conary_core::plugin::CONTRACTS.map(String::from).to_vec(),
+            kinds: vec![conary_core::plugin::Kind::Fix],
+            v2_kinds: Vec::new(),
+            v4_kinds: Vec::new(),
+            models: Vec::new(),
+            capabilities: Some(conary_core::plugin::Capabilities {
+                sandbox: conary_core::plugin::Sandbox::None,
+                network: false,
+                devices: Vec::new(),
+                mcp: false,
+            }),
+            meters: Vec::new(),
+        },
+    })
+    .unwrap();
+    let fix_resp = serde_json::to_string(&conary_core::plugin::Response {
+        contract: conary_core::plugin::CONTRACT.into(),
+        by: conary_core::plugin::Identity {
+            engine: "fixture".into(),
+            session: Some("s1".into()),
+        },
+        execution: Some(conary_core::plugin::Executed {
+            model: None,
+            effort: None,
+            context: conary_core::plugin::Context::Fresh,
+        }),
+        answer: conary_core::plugin::Answer::Fix {
+            result: conary_core::plugin::FixResult::Unable {
+                why: "fixture".into(),
+            },
+            answers: Some(Vec::new()),
+        },
+    })
+    .unwrap();
+    let script = format!(
+        "#!/bin/sh\n\
+         req=$(cat)\n\
+         case \"$req\" in\n\
+           *'\"describe\"'*)\n\
+             printf '%s\\n' '{describe_resp}'\n\
+             exit 0\n\
+             ;;\n\
+         esac\n\
+         python3 -c 'import sys; sys.stderr.write(\"Z\" * 90000 + \"END-TAIL\\n\")'\n\
+         touch '{}'\n\
+         while [ ! -f '{}' ]; do sleep 0.02; done\n\
+         printf '%s\\n' '{fix_resp}'\n",
+        started.display(),
+        release.display(),
+    );
+    std::fs::write(&plugin, script).unwrap();
+    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Seed PR #3 and job 3-1 via legacy import into flow.db v2.
+    let job_path = repo_dir.join("3-1.job");
+    let rec = conary_github::flow::Record {
+        sequence: 1,
+        jobs: vec![jobs::Work {
+            purpose: jobs::Purpose::Fix(conary_github::flow::Kind::Findings),
+            job: conary_github::flow::Job {
+                id: "3-1".into(),
+                revision: conary_github::flow::Revision {
+                    head: "a".repeat(40),
+                    base: "b".repeat(40),
+                    description: String::new(),
+                },
+                state: conary_github::flow::JobState::Running,
+                started: 1000,
+                repeated: false,
+            },
+            path: job_path.clone(),
+            deadline: jobs::now() + 60,
+            posted: false,
+            recipes: Default::default(),
+            tree: None,
+            slotless: false,
+            sized: None,
+            wait_cap: None,
+            handed: Vec::new(),
+            sent: Default::default(),
+        }],
+        ..Default::default()
+    };
+    let inv = serde_json::json!({
+        "executable": plugin,
+        "task": {"kind": "fix", "repo": "o/r", "pr": 3, "head": "a".repeat(40), "problems": []},
+        "choice": null,
+        "deadline": jobs::now() + 60,
+        "response_bytes": 65536
+    });
+    std::fs::write(repo_dir.join("3.json"), serde_json::to_vec(&rec).unwrap()).unwrap();
+    std::fs::write(repo_dir.join("open"), r#"{"at":1000,"prs":[3]}"#).unwrap();
+    std::fs::write(&job_path, inv.to_string()).unwrap();
+    let _queue = Queue::open(data).unwrap();
+    // Clean up migrated legacy files so we can assert zero lingering sidecars after Process::launch.
+    for entry in std::fs::read_dir(&repo_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains(".migrated")
+        {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let done_cb = Arc::clone(&done);
+    let launcher = jobs::Process {
+        worker: std::path::PathBuf::from(env!("CARGO_BIN_EXE_cn")),
+        ended: Some(Arc::new(move || {
+            let (lock, cvar) = &*done_cb;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        })),
+    };
+    launcher.launch(&job_path).unwrap();
+
+    // Wait for child plugin to start; assert `.running` exists & alive == true in `cn flow db jobs show`.
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !started.exists() {
+        assert!(std::time::Instant::now() < limit, "worker never started");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(job_path.with_extension("running").exists());
+    let live = ok(data, &["db", "jobs", "show", "o/r#3-1"]);
+    assert_eq!(live["alive"], true);
+
+    // Let worker finish and wait for reap callback.
+    std::fs::write(&release, b"go").unwrap();
+    let (lock, cvar) = &*done;
+    let mut finished = lock.lock().unwrap();
+    while !*finished {
+        let (guard, timeout) = cvar
+            .wait_timeout(finished, std::time::Duration::from_secs(10))
+            .unwrap();
+        assert!(!timeout.timed_out(), "worker never exited");
+        finished = guard;
+    }
+
+    // Zero sidecar files linger in data/flow/o/r!
+    let leftovers: Vec<String> = std::fs::read_dir(&repo_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "no sidecar files may linger after worker exit: {leftovers:?}"
+    );
+
+    // `cn flow db jobs show` returns completed answer and 64 KiB-capped log_tail.
+    let shown = ok(data, &["db", "jobs", "show", "o/r#3-1"]);
+    assert_eq!(shown["state"], "done", "shown={shown}");
+    assert_eq!(shown["alive"], false);
+    assert!(shown["answer"].is_object());
+    let tail = shown["log_tail"].as_str().expect("log_tail populated");
+    assert!(tail.len() <= LOG_TAIL_MAX, "tail len={}", tail.len());
+    assert!(tail.ends_with("END-TAIL\n"), "tail={tail}");
 }

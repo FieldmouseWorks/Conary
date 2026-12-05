@@ -132,7 +132,7 @@ fn stopped_work_counts_toward_no_stall() {
     let mut t = jobs::now();
     c.pass(t, false);
     let first = launched(&c, prepares).remove(0);
-    std::fs::write(first.path.with_extension("cancel"), b"obsolete\n").unwrap();
+    jobs::test_db::write_cancel_raw(&first.path, "obsolete");
     let next = drive(&c, &mut t, false, prepares, 4);
     let all = launched(&c, prepares);
     assert_eq!(all.len(), 3, "{next:?}");

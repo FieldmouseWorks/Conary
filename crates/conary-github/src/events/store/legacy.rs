@@ -30,6 +30,7 @@ use sha2::{Digest, Sha256};
 
 use super::admin::{self, Why};
 use super::deliveries::LIFETIME;
+use super::legacy_flow;
 use super::mailbox::{self, OWNED_LIFETIME, Recovery, State};
 use super::{FlowDbError, Result, WorkerLock, int};
 use crate::flow::{Pause, persist};
@@ -101,7 +102,7 @@ impl LegacyMailbox {
 }
 
 /// The `schema_meta` key of the digest of the last import of `name`.
-fn digest_key(name: &str) -> String {
+pub(super) fn digest_key(name: &str) -> String {
     format!("legacy_{name}_sha256")
 }
 
@@ -112,18 +113,21 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// The legacy files waiting in `data` to be imported at the next open.
+/// The legacy files waiting in `data` (both v1 mailbox/deliveries and v2
+/// flow PR records/job sidecars) to be imported at the next open.
 pub(crate) fn waiting(data: &Path) -> Vec<String> {
-    [EVENTS, DELIVERIES]
+    let mut out: Vec<String> = [EVENTS, DELIVERIES]
         .into_iter()
         .flat_map(|name| [name.to_owned(), format!("{name}.importing")])
         .filter(|name| fs::symlink_metadata(data.join(name)).is_ok())
-        .collect()
+        .collect();
+    out.extend(legacy_flow::waiting(data));
+    out
 }
 
 /// Whether a legacy file at `path` is one this uid may import: a regular
 /// file, not a symlink, of its own.
-fn check(path: &Path) -> Result<bool> {
+pub(super) fn check(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink()
@@ -143,20 +147,23 @@ fn check(path: &Path) -> Result<bool> {
 }
 
 /// A rename this import made, to undo if it doesn't commit.
-struct Moved {
-    from: PathBuf,
-    to: PathBuf,
+pub(super) struct Moved {
+    pub(super) from: PathBuf,
+    pub(super) to: PathBuf,
 }
 
-/// Imports the legacy files in `data` into the database, as the module
-/// says. Nothing when there are none.
+/// Imports the legacy files in `data` (v1 mailbox/deliveries and v2 flow PR
+/// records/job sidecars) into the database, as the module says. Nothing when
+/// there are none.
 pub(crate) fn import(data: &Path, conn: &mut Connection) -> Result<()> {
     if waiting(data).is_empty() {
         return Ok(());
     }
     let mut moved = Vec::new();
     let mut staged = Vec::new();
-    let done = import_in(data, conn, &mut moved, &mut staged);
+    let mut touched_dirs = BTreeSet::new();
+    touched_dirs.insert(data.to_path_buf());
+    let done = import_in(data, conn, &mut moved, &mut staged, &mut touched_dirs);
     if let Err(e) = done {
         // Put back what was renamed, newest first, unless a file has come
         // in its place since.
@@ -165,11 +172,15 @@ pub(crate) fn import(data: &Path, conn: &mut Connection) -> Result<()> {
         }
         return Err(e);
     }
-    sync_dir(data)?;
+    for dir in &touched_dirs {
+        sync_dir(dir)?;
+    }
     for (importing, migrated) in staged {
         aside(&importing, &migrated)?;
     }
-    sync_dir(data)?;
+    for dir in &touched_dirs {
+        sync_dir(dir)?;
+    }
     Ok(())
 }
 
@@ -178,8 +189,10 @@ fn import_in(
     conn: &mut Connection,
     moved: &mut Vec<Moved>,
     staged: &mut Vec<(PathBuf, PathBuf)>,
+    touched_dirs: &mut BTreeSet<PathBuf>,
 ) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = crate::flow::jobs::now();
     let mut details = Vec::new();
     for name in [EVENTS, DELIVERIES] {
         let live = data.join(name);
@@ -232,8 +245,11 @@ fn import_in(
         }
         staged.push((importing, migrated));
     }
+    if let Some(flow_detail) = legacy_flow::import_in(data, &tx, moved, staged, touched_dirs, now)?
+    {
+        details.push(flow_detail);
+    }
     if !details.is_empty() {
-        let now = crate::flow::jobs::now();
         tx.execute(
             "INSERT INTO schema_meta (key, value) VALUES ('legacy_imported_at', ?1)
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -241,7 +257,7 @@ fn import_in(
         )?;
         let why = Why::new(
             &format!("flow (uid {})", conary_core::private::euid()),
-            "the mailbox kept before flow.db, imported as flow.db is opened",
+            "the flow state kept before flow.db, imported as flow.db is opened",
         )?;
         admin::audit(&tx, now, &why, "import-legacy", &details.join("; "))?;
     }
@@ -297,7 +313,7 @@ fn replace_deliveries(conn: &Connection, deliveries: &LegacyDeliveries) -> Resul
 
 /// Moves `from` to `to`, or to `to` with `.1`, `.2` and on after it when
 /// that's taken: never over a file.
-fn aside(from: &Path, to: &Path) -> Result<()> {
+pub(super) fn aside(from: &Path, to: &Path) -> Result<()> {
     for n in 0u32.. {
         let target = match n {
             0 => to.to_path_buf(),
@@ -331,12 +347,14 @@ pub struct Exported {
     pub deliveries: PathBuf,
     pub repos: usize,
     pub delivery_count: usize,
+    pub pr_records: usize,
+    pub jobs: usize,
 }
 
-/// Writes `events.json` and `deliveries.json` in `data` from `conn`, each
-/// whole and renamed into place, for a conaryd from before `flow.db`.
-/// Refused while a worker runs the mailbox, and over legacy files already
-/// there unless `force`.
+/// Writes `events.json`, `deliveries.json`, and active v2 flow PR records and
+/// job sidecars in `data` from `conn`, each whole and renamed into place, for
+/// a conaryd from before `flow.db` (or `flow.db` v1). Refused while a worker
+/// runs the mailbox, and over legacy files already there unless `force`.
 pub(crate) fn export(
     data: &Path,
     conn: &mut Connection,
@@ -353,6 +371,7 @@ pub(crate) fn export(
         )));
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = crate::flow::jobs::now();
     let mailbox = LegacyMailbox::of(mailbox::load(&tx)?, mailbox::owned_all(&tx)?);
     let deliveries = all_deliveries(&tx)?;
     let (events_path, deliveries_path) = (data.join(EVENTS), data.join(DELIVERIES));
@@ -362,13 +381,14 @@ pub(crate) fn export(
     persist::save(&events_path, &mailbox).map_err(|e| FlowDbError::Io(io::Error::other(e)))?;
     persist::save(&deliveries_path, &deliveries)
         .map_err(|e| FlowDbError::Io(io::Error::other(e)))?;
+    let (pr_records, jobs) = legacy_flow::export_in(data, &tx, now)?;
     admin::audit(
         &tx,
-        crate::flow::jobs::now(),
+        now,
         why,
         "export-legacy",
         &format!(
-            "{} pending, {} running, {} deliveries",
+            "{} pending, {} running, {} deliveries, {pr_records} PR records, {jobs} jobs",
             mailbox.pending.len(),
             mailbox.running.len(),
             deliveries.len()
@@ -380,6 +400,8 @@ pub(crate) fn export(
         deliveries: deliveries_path,
         repos,
         delivery_count: deliveries.len(),
+        pr_records,
+        jobs,
     })
 }
 

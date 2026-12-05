@@ -79,19 +79,11 @@ fn answer_waited(c: &Case, work: &Work, verdict: Verdict, after: u64, waited: u6
             },
         })),
     };
-    std::fs::write(
-        work.path.with_extension("answer"),
-        serde_json::to_vec(&completion).unwrap(),
-    )
-    .unwrap();
+    jobs::test_db::write_answer(&work.path, &completion);
 }
-/// Writes `work`'s machine-slot wait file as the worker does on transitions.
+/// Writes `work`'s machine-slot wait state as the worker does on transitions.
 fn set_wait(work: &Work, wait: &jobs::Wait) {
-    std::fs::write(
-        work.path.with_extension("wait"),
-        serde_json::to_vec(wait).unwrap(),
-    )
-    .unwrap();
+    jobs::test_db::write_wait(&work.path, wait);
 }
 /// The repository's timed proofs file.
 fn file(c: &Case) -> std::path::PathBuf {
@@ -134,16 +126,13 @@ fn a_hung_proof_is_cut_at_its_history_sized_deadline() {
     let hung = start(&c, &mut t, 2);
     assert_eq!(hung.deadline, hung.job.started + 2 * RUN, "{hung:?}");
     // Its passes wake by that deadline, and the one after it cuts it.
-    let answered = hung.path.with_extension("answer");
-    while !answered.exists() {
+    while jobs::test_db::read_answer_raw(&hung.path).is_none() {
         let next = c.pass(t, false)[0].next.clone().unwrap();
         let wake = next.wait_until.filter(|w| *w > t).unwrap_or(t + 60);
         assert!(wake <= hung.deadline + 300, "{next:?}");
         t = wake;
     }
-    let cut: Completion =
-        serde_json::from_slice(&std::fs::read(hung.path.with_extension("answer")).unwrap())
-            .unwrap();
+    let cut = jobs::test_db::read_answer(&hung.path);
     assert!(matches!(cut.result, Some(Err(_))), "{cut:?}");
     assert!(cut.at < hung.job.started + TIMEOUT, "{cut:?}");
 }
@@ -344,8 +333,8 @@ fn a_proof_waiting_for_a_machine_slot_is_not_lost_and_is_timed_from_running() {
                 "{next:?}"
             );
         }
-        assert!(!proof.path.with_extension("answer").exists());
-        assert!(!proof.path.with_extension("cancel").exists());
+        assert!(jobs::test_db::read_answer_raw(&proof.path).is_none());
+        assert!(jobs::test_db::read_cancel(&proof.path).is_none());
     }
 
     // Slot acquired after 2000s: clock resumes with effective deadline +2000s.
@@ -366,7 +355,7 @@ fn a_proof_waiting_for_a_machine_slot_is_not_lost_and_is_timed_from_running() {
         Some(proof.deadline + slot_wait),
         "{running:?}"
     );
-    assert!(!proof.path.with_extension("answer").exists());
+    assert!(jobs::test_db::read_answer_raw(&proof.path).is_none());
 
     // Proof runs for 500s and passes within its 1200s sized deadline.
     let ran_secs = 500;
@@ -396,7 +385,7 @@ fn a_proof_waiting_for_a_machine_slot_is_not_lost_and_is_timed_from_running() {
         .unwrap();
     assert_eq!(queued.queued, Some(second.job.started + eval_secs));
     assert_eq!(queued.overdue_at, None);
-    assert!(!second.path.with_extension("answer").exists());
+    assert!(jobs::test_db::read_answer_raw(&second.path).is_none());
 
     set_wait(
         &second,
@@ -438,12 +427,10 @@ fn a_hung_proof_after_a_machine_slot_wait_is_cut_at_its_effective_deadline() {
     );
     let effective = hung.deadline + slot_wait;
     c.pass(effective - 1, false);
-    assert!(!hung.path.with_extension("answer").exists());
+    assert!(jobs::test_db::read_answer_raw(&hung.path).is_none());
 
     c.pass(effective, false);
-    let cut: Completion =
-        serde_json::from_slice(&std::fs::read(hung.path.with_extension("answer")).unwrap())
-            .unwrap();
+    let cut = jobs::test_db::read_answer(&hung.path);
     assert!(matches!(cut.result, Some(Err(_))), "{cut:?}");
     assert_eq!(cut.at, effective);
     assert_eq!(cut.waited, slot_wait);
@@ -477,11 +464,11 @@ fn a_lost_worker_that_exited_while_waiting_still_times_out() {
         },
     );
     // An existing unlocked `.running` file means the launched worker exited.
-    std::fs::write(lost.path.with_extension("running"), b"").unwrap();
+    let running = lost.path.with_extension("running");
+    std::fs::create_dir_all(running.parent().unwrap()).unwrap();
+    std::fs::write(&running, b"").unwrap();
     c.pass(lost.deadline, false);
-    let cut: Completion =
-        serde_json::from_slice(&std::fs::read(lost.path.with_extension("answer")).unwrap())
-            .unwrap();
+    let cut = jobs::test_db::read_answer(&lost.path);
     assert!(matches!(cut.result, Some(Err(_))), "{cut:?}");
     assert_eq!(cut.at, lost.deadline);
 }
@@ -493,7 +480,7 @@ fn an_unreadable_wait_file_is_degraded() {
     seed(&c, &timed(RUN));
     let mut t = jobs::now();
     let proof = start(&c, &mut t, 1);
-    std::fs::write(proof.path.with_extension("wait"), b"{not json").unwrap();
+    jobs::test_db::corrupt_wait(&proof.path);
     let next = c.pass(proof.deadline, false)[0].next.clone().unwrap();
     assert!(
         next.degraded.iter().any(|d| matches!(
@@ -502,7 +489,7 @@ fn an_unreadable_wait_file_is_degraded() {
         )),
         "{next:?}"
     );
-    assert!(!proof.path.with_extension("answer").exists());
+    assert!(jobs::test_db::read_answer_raw(&proof.path).is_none());
 }
 
 /// Issue #679: a wait for a machine slot is free only up to `proof_timeout`
@@ -527,12 +514,12 @@ fn a_proof_waiting_past_its_cap_is_lost_at_the_cap() {
     let queued = c.pass(cap - 1, false)[0].next.clone().unwrap();
     assert_eq!(queued.queued, Some(stuck.job.started), "{queued:?}");
     assert_eq!(queued.overdue_at, None, "{queued:?}");
-    assert!(!stuck.path.with_extension("answer").exists());
+    assert!(jobs::test_db::read_answer_raw(&stuck.path).is_none());
 
     // Past it the proof is lost, however long its marker stays.
     let past = c.pass(cap + 60, false)[0].next.clone().unwrap();
-    let cut: Completion = serde_json::from_slice(
-        &std::fs::read(stuck.path.with_extension("answer"))
+    let cut: Completion = serde_json::from_str(
+        &jobs::test_db::read_answer_raw(&stuck.path)
             .expect("a proof waiting past its cap must be lost"),
     )
     .unwrap();
@@ -550,7 +537,10 @@ fn a_proof_waiting_past_its_cap_is_lost_at_the_cap() {
         .next
         .clone()
         .unwrap();
-    assert!(hung.path.with_extension("answer").exists(), "{cut_at:?}");
+    assert!(
+        jobs::test_db::read_answer_raw(&hung.path).is_some(),
+        "{cut_at:?}"
+    );
     assert_eq!(past.stage, cut_at.stage, "{past:?} {cut_at:?}");
     assert_eq!(past.description, cut_at.description, "{past:?} {cut_at:?}");
     assert_eq!(past.queued, cut_at.queued, "{past:?} {cut_at:?}");
@@ -580,7 +570,10 @@ fn a_proof_waiting_past_its_cap_is_lost_at_the_cap() {
     );
     let again = retry.job.started + TIMEOUT + 60;
     let stalled = c.pass(again, false)[0].next.clone().unwrap();
-    assert!(retry.path.with_extension("answer").exists(), "{stalled:?}");
+    assert!(
+        jobs::test_db::read_answer_raw(&retry.path).is_some(),
+        "{stalled:?}"
+    );
     assert_eq!(stalled.queued, None, "{stalled:?}");
     assert!(
         stalled.overdue_at.is_some_and(|due| due <= again),

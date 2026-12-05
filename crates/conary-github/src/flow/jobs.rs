@@ -1,8 +1,12 @@
 //! A worker invokes the negotiated runner. A pass only starts or collects it.
+mod worker;
 use super::persist::{self, Result};
 use super::*;
-use conary_core::plugin::{self, Limits, Plugin, Task};
+use crate::events::store::{self, jobs as job_store};
+use conary_core::plugin::{self, Task};
+use rusqlite::TransactionBehavior;
 use serde::{Deserialize, Serialize};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -243,102 +247,14 @@ fn completion_timing(
 }
 
 /// Workers lock their own invocation: duplicate launches never run it twice.
+/// For flow-managed jobs (`<data>/flow/<owner>/<repo>/<pr>-<seq>.job` beside
+/// `<data>/flow.db`), all job state is read from and written directly to
+/// `flow.db` via SQLite WAL with only an ephemeral `.running` flock on disk.
 pub fn worker(path: &Path) -> Result<()> {
-    let _lock = persist::LocalLock::take(&path.with_extension("lock"))?;
-    if path.with_extension("answer").exists() {
-        return Ok(());
+    if let Some(loc) = job_store::JobLoc::from_path(path) {
+        return worker::run_db(&loc, path);
     }
-    let invocation: Invocation = serde_json::from_slice(&std::fs::read(path)?)?;
-    let wait_file = path.with_extension("wait");
-    let marker = path.with_extension("waiting");
-    let mut total_waited = Duration::ZERO;
-    let result = (|| {
-        let remaining = invocation.deadline.saturating_sub(now());
-        if remaining == 0 {
-            return Err(plugin::EXCEEDED_DEADLINE.into());
-        }
-        let limits = Limits {
-            deadline: Duration::from_secs(remaining),
-            response_bytes: invocation.response_bytes,
-        };
-        let plugin = Plugin::describe_cancellable(
-            &invocation.executable,
-            limits,
-            Some(&path.with_extension("cancel")),
-        )
-        .map_err(|e| e.to_string())?;
-        let remaining = invocation.deadline.saturating_sub(now());
-        if remaining == 0 {
-            return Err(plugin::EXCEEDED_DEADLINE.into());
-        }
-        // Describe and call share an absolute deadline.
-        let plugin = plugin.with_deadline(Duration::from_secs(remaining));
-        let cancel = path.with_extension("cancel");
-        // Work offered no wait gets no marker: its deadline never pauses.
-        let Some(cap) = invocation.wait_cap else {
-            return plugin
-                .call_with(
-                    invocation.task,
-                    invocation.choice,
-                    plugin::Context::Fresh,
-                    Some(&cancel),
-                )
-                .map_err(|e| e.to_string());
-        };
-        let mut on_change =
-            |waiting: bool, waited: Duration| -> std::result::Result<(), plugin::Failure> {
-                total_waited = waited;
-                let state = Wait {
-                    // Round fractional waited time up so `collect` and
-                    // `wake_deadline` never cut a still-valid worker short.
-                    waited: ceil_secs(waited),
-                    waiting_since: waiting.then(now),
-                };
-                persist::save(&wait_file, &state)
-                    .map_err(|e| plugin::Failure(format!("failed to persist wait state: {e}")))
-            };
-        let mut watch = plugin::WaitWatch {
-            marker: &marker,
-            cap: Duration::from_secs(cap),
-            on_change: &mut on_change,
-        };
-        plugin
-            .call_watched(
-                invocation.task,
-                invocation.choice,
-                plugin::Context::Fresh,
-                Some(&cancel),
-                Some(&mut watch),
-            )
-            .map_err(|e| e.to_string())
-    })();
-    let outcome = match &result {
-        Ok(_) => Outcome::Ok,
-        Err(why) if why == plugin::EXCEEDED_WAIT => Outcome::WaitRanOut,
-        Err(why)
-            if why == plugin::EXCEEDED_DEADLINE
-                || std::fs::read(path.with_extension("cancel")).is_ok_and(|m| m == DEADLINE) =>
-        {
-            Outcome::TimedOut
-        }
-        Err(_) => Outcome::Failed,
-    };
-    let (at, waited) = completion_timing(
-        total_waited,
-        now(),
-        invocation.deadline,
-        invocation.wait_cap.unwrap_or(0),
-        outcome,
-    );
-    let _ = std::fs::remove_file(&marker);
-    persist::save_once(
-        &path.with_extension("answer"),
-        &Completion {
-            at,
-            waited,
-            result: Some(result),
-        },
-    )
+    worker::run_file(path)
 }
 
 pub trait Launch {
@@ -357,24 +273,52 @@ pub struct Process {
 }
 impl Launch for Process {
     fn launch(&self, path: &Path) -> Result<()> {
-        let log = std::fs::File::create(path.with_extension("log"))?;
-        // Locked before the worker exists, and held by it as its standard
-        // input, which it never reads, until it exits: so a daemon that
-        // didn't launch it still sees it end (`watch`).
-        let running = running(path)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Unnamed temporary file for stdout/stderr: zero lingering `.log` files
+        // on disk; the final 64 KiB is saved into `jobs.log_tail` on exit.
+        let mut log = tempfile::tempfile()?;
+        // Ephemeral `.running` flock held by the worker as stdin for its entire
+        // lifetime and removed immediately on exit/reap so zero files linger.
+        let running_path = path.with_extension("running");
+        let running = running_create(path)?;
         running.try_lock()?;
-        let mut child = Command::new(&self.worker)
+        let mut child = match Command::new(&self.worker)
             .arg("flow-worker")
             .arg(path)
             .stdin(running)
             .stdout(log.try_clone()?)
-            .stderr(log)
-            .spawn()?;
-        // Reap fast workers while a large pass is still running. Rust does
-        // not wait for detached threads when the invoking CLI exits.
+            .stderr(log.try_clone()?)
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = std::fs::remove_file(&running_path);
+                return Err(e.into());
+            }
+        };
+        let path_owned = path.to_path_buf();
         let ended = self.ended.clone();
         std::thread::spawn(move || {
             let _ = child.wait();
+            if let Some(loc) = job_store::JobLoc::from_path(&path_owned) {
+                let log_tail = read_log_tail(&mut log);
+                if let Ok(mut conn) = store::connect_existing_rw(&loc.data)
+                    && let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+                {
+                    let ts = now();
+                    if !log_tail.is_empty() {
+                        let _ = job_store::update_log_tail(
+                            &tx, &loc.repo, loc.pr, loc.seq, &log_tail, ts,
+                        );
+                    }
+                    let _ =
+                        job_store::clear_waiting_if_unfinished(&tx, &loc.repo, loc.pr, loc.seq, ts);
+                    let _ = tx.commit();
+                }
+            }
+            let _ = std::fs::remove_file(&running_path);
             if let Some(ended) = ended {
                 ended();
             }
@@ -382,8 +326,32 @@ impl Launch for Process {
         Ok(())
     }
 }
-/// The lock a launched worker holds from before it starts until it exits.
-fn running(path: &Path) -> Result<std::fs::File> {
+
+fn read_log_tail(file: &mut std::fs::File) -> String {
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return String::new();
+    };
+    if len == 0 {
+        return String::new();
+    }
+    let start = len.saturating_sub(job_store::LOG_TAIL_MAX as u64);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    if file
+        .take((job_store::LOG_TAIL_MAX as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return String::new();
+    }
+    job_store::cap_log_tail(&buf)
+}
+
+/// Creates/opens the ephemeral `.running` lock file a launched worker holds
+/// until it exits.
+fn running_create(path: &Path) -> Result<std::fs::File> {
     Ok(std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -391,22 +359,46 @@ fn running(path: &Path) -> Result<std::fs::File> {
         .write(true)
         .open(path.with_extension("running"))?)
 }
+
 /// Tells `ended` once the worker launched for `path` has exited, however it
 /// ended, from a process that didn't launch it: a daemon started while its
 /// predecessor's workers still run. A worker that already exited, or never
-/// started, holds nothing, so `ended` hears of it at once.
+/// started, holds nothing, so `ended` hears of it at once without creating a
+/// lingering `.running` file.
 pub fn watch(path: &Path, ended: Ended) -> Result<()> {
-    let running = running(path)?;
+    let running_path = path.with_extension("running");
+    let running = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&running_path)
+    {
+        Ok(file) => Some(file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
     std::thread::Builder::new().spawn(move || {
-        let _ = running.lock();
-        let _ = running.unlock();
+        if let Some(running) = running {
+            let _ = running.lock();
+            let _ = running.unlock();
+            let _ = std::fs::remove_file(&running_path);
+        }
         ended();
     })?;
     Ok(())
 }
-/// The invocations saved in a repository's flow directory that have no
-/// answer yet: those whose workers may still be running.
+
+/// The invocations saved for a repository that have no answer yet: those whose
+/// workers may still be running.
 pub fn outstanding(dir: &Path) -> Result<Vec<PathBuf>> {
+    if let Some((data, repo)) = job_store::JobLoc::from_dir(dir)
+        && let Some((conn, version)) = store::connect_readonly(&data)?
+        && version >= 2
+    {
+        return Ok(job_store::outstanding(&conn, &repo)?
+            .into_iter()
+            .map(|(pr, seq)| dir.join(format!("{pr}-{seq}.job")))
+            .collect());
+    }
     let entries = match std::fs::read_dir(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         entries => entries?,
@@ -442,6 +434,44 @@ impl std::error::Error for Unreadable {
         Some(&*self.0)
     }
 }
+/// Whether an ephemeral `.running` flock is actively held by a live worker
+/// process right now (returns `false` when no `.running` file exists or it is
+/// unlocked).
+pub(crate) fn running_flock_held(path: &Path) -> bool {
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.with_extension("running"))
+    else {
+        return false;
+    };
+    match file.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+/// Removes a stale unlocked `.running` file left behind by a crashed worker
+/// whose parent daemon also died.
+fn reap_stale_running(path: &Path) {
+    let running_path = path.with_extension("running");
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&running_path)
+    else {
+        return;
+    };
+    if file.try_lock().is_ok() {
+        let _ = file.unlock();
+        let _ = std::fs::remove_file(&running_path);
+    }
+}
+
 /// Whether a launched worker process is still alive: `false` only when its
 /// `.running` lock file exists and is unlocked, meaning the worker exited.
 fn worker_alive(path: &Path) -> bool {
@@ -461,7 +491,56 @@ fn worker_alive(path: &Path) -> bool {
         Err(_) => true,
     }
 }
+
+/// Reads a job's [`Invocation`] from `flow.db` (or standalone file).
+pub(crate) fn invocation(path: &Path) -> Result<Invocation> {
+    if let Some(loc) = job_store::JobLoc::from_path(path)
+        && let Some((conn, version)) = store::connect_readonly(&loc.data)?
+        && version >= 2
+    {
+        let row = job_store::load(&conn, &loc.repo, loc.pr, loc.seq)?
+            .ok_or_else(|| format!("job {} not found in flow.db", loc.job_id()))?;
+        return Ok(serde_json::from_str(&row.request_json)?);
+    }
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+}
+
+/// Whether `work` already has a recorded completion result.
+pub(crate) fn has_answer(work: &Work) -> Result<bool> {
+    if let Some(loc) = job_store::JobLoc::from_path(&work.path)
+        && let Some((conn, version)) = store::connect_readonly(&loc.data)?
+        && version >= 2
+    {
+        let Some(row) = job_store::load(&conn, &loc.repo, loc.pr, loc.seq)? else {
+            return Ok(false);
+        };
+        let Some(raw) = row.answer_json else {
+            return Ok(false);
+        };
+        let answer: Completion = serde_json::from_str(&raw)?;
+        return Ok(answer.result.is_some());
+    }
+    let answer: Completion = persist::load(&work.path.with_extension("answer"))?;
+    Ok(answer.result.is_some())
+}
+
 fn read_wait(path: &Path, alive: bool) -> std::result::Result<Wait, Unreadable> {
+    if let Some(loc) = job_store::JobLoc::from_path(path) {
+        let conn = match store::connect_readonly(&loc.data) {
+            Ok(Some((c, v))) if v >= 2 => c,
+            Ok(_) => return Ok(Wait::default()),
+            Err(e) => return Err(Unreadable(Box::new(e))),
+        };
+        let row = job_store::load(&conn, &loc.repo, loc.pr, loc.seq)
+            .map_err(|e| Unreadable(Box::new(e)))?;
+        let Some(row) = row else {
+            return Ok(Wait::default());
+        };
+        return Ok(Wait {
+            waited: row.summary.waited,
+            waiting_since: alive.then_some(row.summary.waiting_since).flatten(),
+        });
+    }
     let mut wait: Wait = persist::load(&path.with_extension("wait")).map_err(Unreadable)?;
     if !alive {
         wait.waiting_since = None;
@@ -482,6 +561,109 @@ pub(crate) fn wake_deadline(work: &Work) -> u64 {
 /// The worker's answer, read only with its stop marker: what became of it
 /// is both.
 fn collect(work: &Work, now: u64, mutate: bool) -> Result<Completion> {
+    if let Some(loc) = job_store::JobLoc::from_path(&work.path) {
+        return collect_db(&loc, work, now, mutate);
+    }
+    collect_file(work, now, mutate)
+}
+
+fn collect_db(loc: &job_store::JobLoc, work: &Work, now: u64, mutate: bool) -> Result<Completion> {
+    let Some((conn, version)) = store::connect_readonly(&loc.data)? else {
+        return Ok(Completion::default());
+    };
+    if version < 2 {
+        return collect_file(work, now, mutate);
+    }
+    // Check liveness before reading answer so a worker that writes its answer
+    // and exits right after can never look dead without one.
+    let alive = worker_alive(&work.path);
+    let row =
+        job_store::load(&conn, &loc.repo, loc.pr, loc.seq).map_err(|e| Unreadable(Box::new(e)))?;
+    let Some(row) = row else {
+        return Ok(Completion::default());
+    };
+    if let Some(reason) = &row.summary.cancel_reason
+        && job_store::stop_from_cancel_reason(reason).is_err()
+    {
+        return Err(Unreadable(Box::new(super::degraded::Unparsed(
+            "its stop marker says neither a stop nor its deadline",
+        )))
+        .into());
+    }
+    let answer: Completion = match &row.answer_json {
+        Some(raw) => serde_json::from_str(raw).map_err(|e| Unreadable(Box::new(e)))?,
+        None => Completion::default(),
+    };
+    if let Some(Ok(response)) = &answer.result
+        && response.answer.kind() != Some(work.purpose.kind())
+    {
+        let unparsed = super::degraded::Unparsed("it answers another kind of work");
+        return Err(Unreadable(Box::new(unparsed)).into());
+    }
+    if answer.result.is_some() {
+        let deadline = work.effective_deadline(&answer);
+        if answer.at > deadline {
+            let timed_out = Completion {
+                at: deadline,
+                waited: answer.waited,
+                result: Some(Err("plugin exceeded deadline or worker was lost".into())),
+            };
+            if mutate {
+                record_timeout_db(loc, &timed_out, now)?;
+                if !alive {
+                    reap_stale_running(&work.path);
+                }
+            }
+            return Ok(timed_out);
+        }
+        if mutate && !alive {
+            reap_stale_running(&work.path);
+        }
+        return Ok(answer);
+    }
+    let wait = Wait {
+        waited: row.summary.waited,
+        waiting_since: alive.then_some(row.summary.waiting_since).flatten(),
+    };
+    let (deadline, waited) = work.runs_out(&wait);
+    if now >= deadline {
+        let timed_out = Completion {
+            at: deadline,
+            waited,
+            result: Some(Err("plugin exceeded deadline or worker was lost".into())),
+        };
+        if mutate {
+            record_timeout_db(loc, &timed_out, now)?;
+            if !alive {
+                reap_stale_running(&work.path);
+            }
+        }
+        return Ok(timed_out);
+    }
+    Ok(answer)
+}
+
+fn record_timeout_db(loc: &job_store::JobLoc, timed_out: &Completion, now: u64) -> Result<()> {
+    let mut conn = store::connect_existing_rw(&loc.data)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    job_store::cancel_once(&tx, &loc.repo, loc.pr, loc.seq, "deadline", now)?;
+    let json = serde_json::to_string(timed_out)?;
+    job_store::complete_once(
+        &tx,
+        &loc.repo,
+        loc.pr,
+        loc.seq,
+        "timed_out",
+        timed_out.at,
+        timed_out.waited,
+        &json,
+        now,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn collect_file(work: &Work, now: u64, mutate: bool) -> Result<Completion> {
     stopped(work)?;
     // Check liveness before reading `.answer` so a worker that writes its
     // answer and exits right after can never look dead without one.
@@ -529,6 +711,20 @@ fn collect(work: &Work, now: u64, mutate: bool) -> Result<Completion> {
 }
 /// Ask the worker to stop, recording why. The first reason asked stays.
 pub fn cancel(work: &Work, why: super::pause::Stop) -> Result<()> {
+    if let Some(loc) = job_store::JobLoc::from_path(&work.path) {
+        let mut conn = store::connect_existing_rw(&loc.data)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        job_store::cancel_once(
+            &tx,
+            &loc.repo,
+            loc.pr,
+            loc.seq,
+            job_store::cancel_reason_from_stop(why),
+            now(),
+        )?;
+        tx.commit()?;
+        return Ok(());
+    }
     mark(work, why.marker())
 }
 /// The marker a worker stopped at its deadline has.
@@ -537,6 +733,23 @@ const DEADLINE: &[u8] = b"deadline\n";
 /// its deadline. A marker that can't be read, or that says neither, is
 /// [`Unreadable`].
 pub(crate) fn stopped(work: &Work) -> std::result::Result<Option<super::pause::Stop>, Unreadable> {
+    if let Some(loc) = job_store::JobLoc::from_path(&work.path) {
+        let conn = match store::connect_readonly(&loc.data) {
+            Ok(Some((c, v))) if v >= 2 => c,
+            Ok(_) => return Ok(None),
+            Err(e) => return Err(Unreadable(Box::new(e))),
+        };
+        let row = job_store::load(&conn, &loc.repo, loc.pr, loc.seq)
+            .map_err(|e| Unreadable(Box::new(e)))?;
+        let Some(reason) = row.and_then(|r| r.summary.cancel_reason) else {
+            return Ok(None);
+        };
+        return job_store::stop_from_cancel_reason(&reason).map_err(|()| {
+            Unreadable(Box::new(super::degraded::Unparsed(
+                "its stop marker says neither a stop nor its deadline",
+            )))
+        });
+    }
     let marker = match std::fs::read(work.path.with_extension("cancel")) {
         Ok(marker) => marker,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -562,6 +775,269 @@ fn mark(work: &Work, marker: &[u8]) -> Result<()> {
         Ok(_) => Ok(()),
         Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_db {
+    use super::*;
+
+    /// Reads raw `answer_json` from `flow.db` (or `.answer` file if standalone).
+    pub(crate) fn read_answer_raw(path: &Path) -> Option<String> {
+        if let Some(loc) = job_store::JobLoc::from_path(path) {
+            let (conn, _) = store::connect_readonly(&loc.data).unwrap()?;
+            return rusqlite::OptionalExtension::optional(conn.query_row(
+                "SELECT answer_json FROM jobs WHERE repo = ?1 AND pr = ?2 AND seq = ?3",
+                rusqlite::params![loc.repo, loc.pr as i64, loc.seq as i64],
+                |row| row.get::<_, Option<String>>(0),
+            ))
+            .unwrap()
+            .flatten();
+        }
+        std::fs::read_to_string(path.with_extension("answer")).ok()
+    }
+
+    /// Reads and parses `Completion` from `flow.db` (or `.answer` file).
+    pub(crate) fn read_answer(path: &Path) -> Completion {
+        serde_json::from_str(&read_answer_raw(path).expect("answer present")).unwrap()
+    }
+
+    /// Writes raw `answer_json` into `flow.db` (replacing any existing answer,
+    /// including corrupt JSON for degraded-path tests).
+    pub(crate) fn write_answer_raw(path: &Path, raw: &str, state: &str, ended_at: u64) {
+        if let Some(loc) = job_store::JobLoc::from_path(path) {
+            let conn = store::connect_existing_rw(&loc.data).unwrap();
+            let updated = conn
+                .execute(
+                    "UPDATE jobs SET answer_json = ?1, state = ?2, ended_at = ?3, waiting_since = NULL, updated_at = ?4
+                     WHERE repo = ?5 AND pr = ?6 AND seq = ?7",
+                    rusqlite::params![
+                        raw,
+                        state,
+                        ended_at as i64,
+                        now() as i64,
+                        loc.repo,
+                        loc.pr as i64,
+                        loc.seq as i64,
+                    ],
+                )
+                .unwrap();
+            if updated == 0 {
+                // Insert a synthetic job row if the test constructed a `Work` without `Pass::start`.
+                let req = r#"{"executable":"/bin/true","task":{"kind":"describe"},"choice":null,"deadline":0,"response_bytes":65536}"#;
+                job_store::upsert(
+                    &conn,
+                    &job_store::NewJob {
+                        repo: &loc.repo,
+                        pr: loc.pr,
+                        seq: loc.seq,
+                        purpose: "proof",
+                        state,
+                        started_at: 0,
+                        ended_at: Some(ended_at),
+                        deadline: 0,
+                        wait_cap: None,
+                        waited: 0,
+                        waiting_since: None,
+                        posted: false,
+                        request_json: req,
+                        answer_json: Some(raw),
+                        cancel_reason: None,
+                        log_tail: None,
+                        updated_at: now(),
+                    },
+                )
+                .unwrap();
+            }
+            return;
+        }
+        std::fs::write(path.with_extension("answer"), raw).unwrap();
+    }
+
+    /// Writes a typed `Completion` into `flow.db` (or `.answer` file).
+    pub(crate) fn write_answer(path: &Path, completion: &Completion) {
+        let state = match &completion.result {
+            Some(Ok(_)) => "done",
+            Some(Err(_)) => "failed",
+            None => "running",
+        };
+        write_answer_raw(
+            path,
+            &serde_json::to_string(completion).unwrap(),
+            state,
+            completion.at,
+        );
+    }
+
+    /// Reads `cancel_reason` from `flow.db` (or `.cancel` file).
+    pub(crate) fn read_cancel(path: &Path) -> Option<String> {
+        if let Some(loc) = job_store::JobLoc::from_path(path) {
+            let (conn, _) = store::connect_readonly(&loc.data).unwrap()?;
+            return job_store::load(&conn, &loc.repo, loc.pr, loc.seq)
+                .unwrap()
+                .and_then(|r| r.summary.cancel_reason);
+        }
+        std::fs::read_to_string(path.with_extension("cancel"))
+            .ok()
+            .map(|s| s.trim_end().to_owned())
+    }
+
+    /// Writes `cancel_reason` into `flow.db` (allowing arbitrary strings for
+    /// corrupt-marker tests).
+    pub(crate) fn write_cancel_raw(path: &Path, reason: &str) {
+        if let Some(loc) = job_store::JobLoc::from_path(path) {
+            let conn = store::connect_existing_rw(&loc.data).unwrap();
+            conn.execute(
+                "UPDATE jobs SET cancel_reason = ?1, updated_at = ?2
+                 WHERE repo = ?3 AND pr = ?4 AND seq = ?5",
+                rusqlite::params![
+                    reason,
+                    now() as i64,
+                    loc.repo,
+                    loc.pr as i64,
+                    loc.seq as i64
+                ],
+            )
+            .unwrap();
+            return;
+        }
+        std::fs::write(path.with_extension("cancel"), format!("{reason}\n")).unwrap();
+    }
+
+    /// Writes `Wait` into `flow.db` (or `.wait` file).
+    pub(crate) fn write_wait(path: &Path, wait: &Wait) {
+        if let Some(loc) = job_store::JobLoc::from_path(path) {
+            let conn = store::connect_existing_rw(&loc.data).unwrap();
+            conn.execute(
+                "UPDATE jobs SET waited = ?1, waiting_since = ?2, updated_at = ?3
+                 WHERE repo = ?4 AND pr = ?5 AND seq = ?6",
+                rusqlite::params![
+                    wait.waited as i64,
+                    wait.waiting_since.map(|v| v as i64),
+                    now() as i64,
+                    loc.repo,
+                    loc.pr as i64,
+                    loc.seq as i64,
+                ],
+            )
+            .unwrap();
+            return;
+        }
+        std::fs::write(
+            path.with_extension("wait"),
+            serde_json::to_vec(wait).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Corrupts `record_json` directly in `flow.db` for degraded-record tests.
+    pub(crate) fn corrupt_record(root: &Path, repo: &str, pr: u64, bad_json: &str) {
+        let conn = store::connect_existing_rw(root).unwrap();
+        conn.execute(
+            "INSERT INTO pr_records (repo, pr, open, sequence, record_json, updated_at)
+             VALUES (?1, ?2, 1, 0, ?3, ?4)
+             ON CONFLICT (repo, pr) DO UPDATE SET record_json = excluded.record_json",
+            rusqlite::params![repo.to_lowercase(), pr as i64, bad_json, now() as i64],
+        )
+        .unwrap();
+    }
+
+    pub(crate) fn read_record_raw(root: &Path, repo: &str, pr: u64) -> String {
+        let (conn, _) = store::connect_readonly(root).unwrap().unwrap();
+        store::records::load_json(&conn, repo, pr).unwrap().unwrap()
+    }
+
+    pub(crate) fn clear_answer(path: &Path) {
+        if let Some(loc) = job_store::JobLoc::from_path(path) {
+            let conn = store::connect_existing_rw(&loc.data).unwrap();
+            conn.execute(
+                "UPDATE jobs SET answer_json = NULL, ended_at = NULL, state = 'running', updated_at = ?1
+                 WHERE repo = ?2 AND pr = ?3 AND seq = ?4",
+                rusqlite::params![now() as i64, loc.repo, loc.pr as i64, loc.seq as i64],
+            )
+            .unwrap();
+            return;
+        }
+        let _ = std::fs::remove_file(path.with_extension("answer"));
+    }
+
+    pub(crate) fn clear_cancel(path: &Path) {
+        if let Some(loc) = job_store::JobLoc::from_path(path) {
+            let conn = store::connect_existing_rw(&loc.data).unwrap();
+            conn.execute(
+                "UPDATE jobs SET cancel_reason = NULL, updated_at = ?1
+                 WHERE repo = ?2 AND pr = ?3 AND seq = ?4",
+                rusqlite::params![now() as i64, loc.repo, loc.pr as i64, loc.seq as i64],
+            )
+            .unwrap();
+            return;
+        }
+        let _ = std::fs::remove_file(path.with_extension("cancel"));
+    }
+
+    pub(crate) fn rewrite_request(path: &Path, json: &str) {
+        if let Some(loc) = job_store::JobLoc::from_path(path) {
+            let conn = store::connect_existing_rw(&loc.data).unwrap();
+            conn.execute(
+                "UPDATE jobs SET request_json = ?1, updated_at = ?2
+                 WHERE repo = ?3 AND pr = ?4 AND seq = ?5",
+                rusqlite::params![json, now() as i64, loc.repo, loc.pr as i64, loc.seq as i64],
+            )
+            .unwrap();
+            return;
+        }
+        std::fs::write(path, json).unwrap();
+    }
+
+    pub(crate) fn copy_job(from: &Path, to: &Path) {
+        if let (Some(src), Some(dst)) = (
+            job_store::JobLoc::from_path(from),
+            job_store::JobLoc::from_path(to),
+        ) {
+            let conn = store::connect_existing_rw(&src.data).unwrap();
+            let row = job_store::load(&conn, &src.repo, src.pr, src.seq)
+                .unwrap()
+                .unwrap();
+            job_store::upsert(
+                &conn,
+                &job_store::NewJob {
+                    repo: &dst.repo,
+                    pr: dst.pr,
+                    seq: dst.seq,
+                    purpose: &row.summary.purpose,
+                    state: &row.summary.state,
+                    started_at: row.summary.started_at,
+                    ended_at: row.summary.ended_at,
+                    deadline: row.summary.deadline,
+                    wait_cap: row.summary.wait_cap,
+                    waited: row.summary.waited,
+                    waiting_since: row.summary.waiting_since,
+                    posted: row.summary.posted,
+                    request_json: &row.request_json,
+                    answer_json: row.answer_json.as_deref(),
+                    cancel_reason: row.summary.cancel_reason.as_deref(),
+                    log_tail: row.log_tail.as_deref(),
+                    updated_at: now(),
+                },
+            )
+            .unwrap();
+            return;
+        }
+        std::fs::copy(from, to).unwrap();
+    }
+
+    pub(crate) fn corrupt_wait(path: &Path) {
+        if let Some(loc) = job_store::JobLoc::from_path(path) {
+            let conn = store::connect_existing_rw(&loc.data).unwrap();
+            conn.execute(
+                "UPDATE jobs SET waiting_since = -1, updated_at = ?1
+                 WHERE repo = ?2 AND pr = ?3 AND seq = ?4",
+                rusqlite::params![now() as i64, loc.repo, loc.pr as i64, loc.seq as i64],
+            )
+            .unwrap();
+            return;
+        }
+        std::fs::write(path.with_extension("wait"), b"{not json").unwrap();
     }
 }
 

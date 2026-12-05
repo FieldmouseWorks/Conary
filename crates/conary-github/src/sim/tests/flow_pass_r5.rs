@@ -177,8 +177,7 @@ fn github_findings_supply_the_current_fixer_problems_without_local_workers() {
             Step::HandFix(Kind::Findings)
         );
         let path = c.deferred.0.borrow()[0].clone();
-        let invocation: jobs::Invocation =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let invocation = jobs::invocation(&path).unwrap();
         let Task::Fix { problems, .. } = invocation.task else {
             panic!("fix")
         };

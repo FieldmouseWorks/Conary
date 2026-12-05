@@ -149,7 +149,7 @@ pub fn refuse(root: &Path, repos: &[Repo]) -> Result<()> {
 /// A record or answer that doesn't read says yes, so the pass that reads it
 /// says why.
 pub fn vacating(root: &Path, repo: &Repo, now: u64) -> bool {
-    let records = match persist::records(&persist::dir(root, repo)) {
+    let records = match persist::open_pr_numbers(root, repo) {
         Ok(records) => records,
         Err(_) => return true,
     };
@@ -236,8 +236,7 @@ pub(crate) fn cancel(
     };
     let mut changed = false;
     for work in &record.jobs {
-        let answer: super::jobs::Completion = persist::load(&work.path.with_extension("answer"))?;
-        if answer.result.is_none() {
+        if !super::jobs::has_answer(work)? {
             super::jobs::cancel(work, why)?;
             changed |= record.memory.stopping.insert(work.job.id.clone());
         }

@@ -157,6 +157,17 @@ pub fn identity(path: &Path) -> Option<(u64, u64)> {
         .map(|m| (m.dev(), m.ino()))
 }
 
+/// Which file standard input refers to, if it's a regular file: its device
+/// and inode. Used by flow workers to tell whether their launcher already
+/// holds the `.running` flock on stdin.
+pub fn stdin_identity() -> Option<(u64, u64)> {
+    let stat = rustix::fs::fstat(io::stdin()).ok()?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
+        return None;
+    }
+    Some((stat.st_dev, stat.st_ino))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

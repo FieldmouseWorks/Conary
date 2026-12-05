@@ -11,8 +11,7 @@ fn owned_failures_reach_a_scoped_fix_with_run_diagnostics() {
         let id = report(&c, &head(3), &dispatch_id(&c), conclusion);
         assert_eq!(step(&c, now + 1), Step::HandFix(Kind::Red));
         let paths = c.deferred.0.borrow();
-        let invocation: jobs::Invocation =
-            serde_json::from_slice(&std::fs::read(paths.last().unwrap()).unwrap()).unwrap();
+        let invocation = jobs::invocation(paths.last().unwrap()).unwrap();
         let Task::Fix {
             head: tested,
             problems,
@@ -432,9 +431,7 @@ fn failures_without_a_reviewer_or_a_reported_job_still_reach_repair() {
         let run = run_of(&c, &dispatch_id(&c)).unwrap();
         c.hub.finish_workflow(REPO, run, "failure");
         assert_eq!(step(&c, now + 1), Step::HandFix(Kind::Red));
-        let invocation: jobs::Invocation =
-            serde_json::from_slice(&std::fs::read(c.deferred.0.borrow().last().unwrap()).unwrap())
-                .unwrap();
+        let invocation = jobs::invocation(c.deferred.0.borrow().last().unwrap()).unwrap();
         let Task::Fix { problems, .. } = invocation.task else {
             panic!("expected fix")
         };
