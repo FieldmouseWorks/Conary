@@ -18,10 +18,14 @@ mod priority;
 pub use degraded::{Degradation, Degraded, Mark, ReadError, Reading, Reads};
 pub use priority::{DEFAULT_RED_FIX_BRANCH, Level, Rank, StallAfter, red_fix};
 mod proofs;
+mod proved;
+pub use proved::RunVerdict;
 mod read;
 mod recover;
 pub use recover::{Answer, Recovered, Recovery, RerunPolicy};
 mod uncertain;
+#[cfg(test)]
+pub(crate) use proved::hydrate as hydrate_proved_for_test;
 pub use uncertain::UncertainCheck;
 #[cfg(test)]
 pub(crate) use uncertain::hydrate as hydrate_uncertain_for_test;

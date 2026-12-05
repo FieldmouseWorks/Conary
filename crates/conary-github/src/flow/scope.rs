@@ -73,6 +73,7 @@ fn validate<G: Write>(
     fresh.dispatches.clone_from(&record.dispatches);
     super::deferred::hydrate(github, &mut fresh, pass.config.evidence.as_ref(), pass.now)?;
     super::uncertain::hydrate(github, &mut fresh, pass.config.evidence.as_ref());
+    super::proved::hydrate_kept(&mut fresh, pass.config.evidence.as_ref(), &record.proved);
     if fresh.changes_requested && !f.changes_requested {
         return Err(Box::new(super::degraded::Changed(
             "Review changes were requested before permission was used",
