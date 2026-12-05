@@ -155,7 +155,7 @@ fn a_panic_past_the_pass_stops_the_worker() {
         |_| Err("GitHub unavailable".into()),
         |_, _| panic!("the log can't be written"),
     );
-    let Err(error) = stopped;
+    let error = stopped.unwrap_err();
     assert!(error.is::<crate::events::Panicked>(), "{error}");
 }
 

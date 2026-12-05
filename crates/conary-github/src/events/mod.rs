@@ -231,9 +231,10 @@ impl Receiver {
 
 impl Drop for Receiver {
     /// Dropped, it moves the write-ahead log into the database and
-    /// truncates it. Only upkeep: it fails nothing. conaryd ends on a
-    /// signal, which drops nothing: what it committed stays in the log,
-    /// read at the next open.
+    /// truncates it. Only upkeep: it fails nothing. conaryd stopped by
+    /// SIGTERM or SIGINT drops it once the deliveries it took are answered;
+    /// one killed outright leaves what it committed in the log, read at the
+    /// next open.
     fn drop(&mut self) {
         _ = store::checkpoint(&self.db);
     }

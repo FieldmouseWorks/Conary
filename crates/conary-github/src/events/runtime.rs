@@ -203,8 +203,9 @@ impl Live {
 impl Live {
     /// The worker: each repository's pass runs as it comes due, beside the
     /// other repositories' and never beside another of its own. A failed
-    /// pass books its repository's recovery and the rest go on. Only the
-    /// mailbox's own errors, or a panic past a pass, stop it. Every pass reads GitHub on condition
+    /// pass books its repository's recovery and the rest go on. Only
+    /// [`Queue::stop`], the mailbox's own errors, or a panic past a pass,
+    /// stop it, once the passes running end. Every pass reads GitHub on condition
     /// from the flow's answers in its one cache, opened here, once, in
     /// `cache_dir` or else `cache` in the data directory (which takes effect
     /// only at a restart), and reads the
@@ -216,7 +217,7 @@ impl Live {
         ledger: &Path,
         cache_dir: Option<&Path>,
         queue: &std::sync::Arc<Queue>,
-    ) -> Result<std::convert::Infallible> {
+    ) -> Result<()> {
         self.started().restart(queue)?;
         // One copy of the ledger for every repository's passes, each read on
         // from where the last left it (FieldmouseWorks/Conary#699).
@@ -645,11 +646,16 @@ fn open_anchored(
 
 /// Kicks `repo` once a worker of it has exited. The kick is the mailbox's,
 /// durable once made; a worker's deadline stays booked as the backstop for
-/// one whose exit nobody saw.
+/// one whose exit nobody saw. It doesn't hold the mailbox: a worker may
+/// outlive the daemon's flow, which closes it as it stops, and the next
+/// daemon kicks every repository as it starts ([`Runtime::restart`]).
 fn ended(repo: &str, queue: &std::sync::Arc<Queue>) -> flow::jobs::Ended {
-    let queue = std::sync::Arc::clone(queue);
+    let queue = std::sync::Arc::downgrade(queue);
     let repo = repo.to_owned();
     std::sync::Arc::new(move || {
+        let Some(queue) = queue.upgrade() else {
+            return;
+        };
         let kick = super::Kick {
             repo: repo.clone(),
             pr: None,
