@@ -317,9 +317,7 @@ fn run_proof(
             "proof request requires a full Git object ID for head".into(),
         ));
     }
-    let materialized = if head.is_empty() {
-        materialize_tree_only(&entry.checkout, tree)?
-    } else {
+    if !head.is_empty() {
         if !ensure_commit_present(entry, head)? {
             return Err(Failure(format!(
                 "commit {head} is not present in checkout {}",
@@ -327,8 +325,7 @@ fn run_proof(
             )));
         }
         verify_commit_tree(&entry.checkout, head, tree)?;
-        materialize_worktree(&entry.checkout, head, tree)?
-    };
+    }
 
     let mut results = Vec::with_capacity(checks.len());
     for check in checks {
@@ -336,6 +333,13 @@ fn run_proof(
             .checks
             .get(check)
             .ok_or_else(|| Failure(format!("missing command for check '{check}'")))?;
+        // Materialize a fresh checkout for each check so tracked edits or
+        // untracked files left by one check can never affect the next.
+        let materialized = if head.is_empty() {
+            materialize_tree_only(&entry.checkout, tree)?
+        } else {
+            materialize_worktree(&entry.checkout, head, tree)?
+        };
         let (verdict, why) = run_check_command(
             &config.shell,
             cmd_str,

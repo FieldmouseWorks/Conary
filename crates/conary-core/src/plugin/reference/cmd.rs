@@ -312,7 +312,8 @@ fn dispatch(request: &Request, config: &CmdConfig) -> Result<Response, Failure> 
     let execution = request
         .execution
         .as_ref()
-        .map(|req_exec| resolve_executed(req_exec, &offers, parsed.model, parsed.effort));
+        .map(|req_exec| resolve_work_executed(req_exec, &offers, parsed.model, parsed.effort))
+        .transpose()?;
 
     Ok(Response {
         contract,
@@ -378,7 +379,7 @@ fn conformance_response(
     let execution = request
         .execution
         .as_ref()
-        .map(|req_exec| resolve_executed(req_exec, offers, None, None));
+        .map(|req_exec| resolve_conformance_executed(req_exec, offers));
     Ok(Response {
         contract: request.contract.clone(),
         by: Identity {
@@ -403,25 +404,47 @@ fn conformance_finding_answers(problems: &[Problem]) -> Vec<FindingAnswer> {
         .collect()
 }
 
-fn resolve_executed(
+fn resolve_conformance_executed(requested: &super::super::Execution, offers: &Offers) -> Executed {
+    let choice_model = requested.choice.as_ref().and_then(|c| c.model.clone());
+    let choice_effort = requested.choice.as_ref().and_then(|c| c.effort.clone());
+    let model = if offers.models.is_empty() {
+        None
+    } else {
+        choice_model.or_else(|| offers.models.first().map(|m| m.id.clone()))
+    };
+    Executed {
+        model,
+        effort: choice_effort,
+        context: requested.context.clone(),
+    }
+}
+
+fn resolve_work_executed(
     requested: &super::super::Execution,
     offers: &Offers,
     reported_model: Option<String>,
     reported_effort: Option<String>,
-) -> Executed {
+) -> Result<Executed, Failure> {
     let choice_model = requested.choice.as_ref().and_then(|c| c.model.clone());
     let choice_effort = requested.choice.as_ref().and_then(|c| c.effort.clone());
     let model = match reported_model {
         Some(m) => Some(m),
         None if offers.models.is_empty() => None,
-        None => choice_model.or_else(|| offers.models.first().map(|m| m.id.clone())),
+        None => match choice_model {
+            Some(m) => Some(m),
+            None => {
+                return Err(Failure(
+                    "wrapped command must report 'model' when models are offered and the request selects none".into(),
+                ));
+            }
+        },
     };
     let effort = reported_effort.or(choice_effort);
-    Executed {
+    Ok(Executed {
         model,
         effort,
         context: requested.context.clone(),
-    }
+    })
 }
 
 fn default_session_for(request: &Request, kind: Kind) -> Result<String, Failure> {
@@ -679,5 +702,26 @@ mod tests {
             }
         ));
         assert!(parse_command_output(br#"{"kind":"review","findings":[]}"#, Kind::Judge).is_err());
+    }
+
+    #[test]
+    fn resolve_work_executed_never_invents_model_when_request_selects_none() {
+        let offers = Offers {
+            models: vec![Model {
+                id: "m1".into(),
+                efforts: vec![],
+                context_tokens: None,
+                max_output_tokens: None,
+            }],
+            capabilities: default_capabilities(),
+            meters: vec![],
+        };
+        let requested = super::super::super::Execution {
+            choice: None,
+            context: Context::Fresh,
+        };
+        assert!(resolve_work_executed(&requested, &offers, None, None).is_err());
+        let ok = resolve_work_executed(&requested, &offers, Some("m1".into()), None).unwrap();
+        assert_eq!(ok.model.as_deref(), Some("m1"));
     }
 }

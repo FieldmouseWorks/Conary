@@ -344,7 +344,7 @@ body="$(cat)"
 [ -z "${CONARY_PLUGIN_WAITING:-}" ]
 [ "$CONARY_PLUGIN_KIND" = "review" ]
 printf '%s' "$body" | grep -q '"repo":"acme/widget"'
-printf '{"findings":[{"path":"src/lib.rs","line":7,"severity":"p2","text":"check bounds"}]}\n'
+printf '{"model":"ref-model","findings":[{"path":"src/lib.rs","line":7,"severity":"p2","text":"check bounds"}]}\n'
 "#,
     );
     let fix_script = write_executable(
@@ -354,7 +354,7 @@ printf '{"findings":[{"path":"src/lib.rs","line":7,"severity":"p2","text":"check
 set -eu
 [ -z "${CONARY_PLUGIN_WAITING:-}" ]
 [ "$CONARY_PLUGIN_KIND" = "fix" ]
-printf '{"result":{"status":"unchanged"},"answers":[{"problem":0,"fixed":false,"reply":"already guarded"}]}\n'
+printf '{"model":"ref-model","result":{"status":"unchanged"},"answers":[{"problem":0,"fixed":false,"reply":"already guarded"}]}\n'
 "#,
     );
     let judge_script = write_executable(
@@ -655,5 +655,152 @@ printf '{"summary":"finished cleanly","next":{"step":"done"}}\n'
                 context: digest,
             })
             .is_err()
+    );
+}
+
+#[test]
+fn proof_plugin_isolates_each_check_from_prior_check_mutations() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir(&repo_dir).unwrap();
+    git(&repo_dir, &["init"]);
+    git(&repo_dir, &["config", "user.name", "Test Operator"]);
+    git(&repo_dir, &["config", "user.email", "test@example.invalid"]);
+
+    std::fs::write(repo_dir.join("state.txt"), "original\n").unwrap();
+    git(&repo_dir, &["add", "state.txt"]);
+    git(&repo_dir, &["commit", "-m", "initial"]);
+    let head = git(&repo_dir, &["rev-parse", "HEAD"]);
+    let tree = git(&repo_dir, &["rev-parse", "HEAD^{tree}"]);
+
+    let cfg_path = dir.path().join("proof.json");
+    let cfg = serde_json::json!({
+        "repos": {
+            "acme/widget": {
+                "checkout": repo_dir,
+                "checks": {
+                    "mutator": "printf 'mutated\\n' > state.txt && printf 'junk\\n' > leaked.txt",
+                    "verifier": "[ \"$(cat state.txt)\" = \"original\" ] && [ ! -e leaked.txt ]"
+                }
+            }
+        }
+    });
+    std::fs::write(&cfg_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_conary-proof-plugin");
+    let wrapper = write_executable(
+        dir.path(),
+        "proof-isolation-wrapper.sh",
+        &format!(
+            "#!/bin/sh\nexport CONARY_PROOF_CONFIG={}\nexec {}\n",
+            sh_quote(&cfg_path.display().to_string()),
+            sh_quote(bin),
+        ),
+    );
+
+    let plugin = Plugin::describe(&wrapper, limits()).unwrap();
+    let response = plugin
+        .call(Task::Proof {
+            repo: "acme/widget".into(),
+            head,
+            tree,
+            checks: vec!["mutator".into(), "verifier".into()],
+        })
+        .unwrap();
+    match response.answer {
+        Answer::Proof { results, .. } => {
+            assert_eq!(results.len(), 2);
+            let mutator = results.iter().find(|r| r.check == "mutator").unwrap();
+            let verifier = results.iter().find(|r| r.check == "verifier").unwrap();
+            assert!(matches!(mutator.verdict, Verdict::Pass), "{mutator:?}");
+            assert!(
+                matches!(verifier.verdict, Verdict::Pass),
+                "second check saw mutations from first check: {verifier:?}"
+            );
+        }
+        other => panic!("unexpected proof answer: {other:?}"),
+    }
+
+    let worktrees = git(&repo_dir, &["worktree", "list", "--porcelain"]);
+    assert_eq!(
+        worktrees
+            .lines()
+            .filter(|l| l.starts_with("worktree "))
+            .count(),
+        1,
+        "{worktrees}"
+    );
+}
+
+#[test]
+fn cmd_plugin_requires_reported_model_when_models_offered_and_request_selects_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let omit_model = write_executable(
+        dir.path(),
+        "omit-model.sh",
+        "#!/bin/sh\nprintf '{\"verdict\":\"pass\",\"why\":\"omitted model\"}\\n'\n",
+    );
+    let report_second = write_executable(
+        dir.path(),
+        "report-second.sh",
+        "#!/bin/sh\nprintf '{\"verdict\":\"pass\",\"why\":\"explicit model\",\"model\":\"second-model\"}\\n'\n",
+    );
+
+    let bin = env!("CARGO_BIN_EXE_conary-cmd-plugin");
+    let make_wrapper = |name: &str, script: &Path| {
+        let cfg_path = dir.path().join(format!("{name}.json"));
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_vec(&serde_json::json!({
+                "models": [
+                    {"id": "first-model", "efforts": ["fast"]},
+                    {"id": "second-model", "efforts": ["deep"]}
+                ],
+                "commands": {"judge": [script]}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        write_executable(
+            dir.path(),
+            &format!("{name}.sh"),
+            &format!(
+                "#!/bin/sh\nexport CONARY_CMD_PLUGIN_CONFIG={}\nexec {}\n",
+                sh_quote(&cfg_path.display().to_string()),
+                sh_quote(bin),
+            ),
+        )
+    };
+
+    let task = Task::Judge {
+        repo: "acme/widget".into(),
+        pr: 42,
+        head: "2".repeat(40),
+        against: "criteria".into(),
+        author: Identity {
+            engine: "author-engine".into(),
+            session: Some("author-session".into()),
+        },
+        reviewers: vec![],
+        why: vec![Trigger::Asked],
+        context: "a".repeat(64),
+    };
+
+    // Omitting `model` when models are offered and choice is None must fail
+    // rather than inventing the first offered model.
+    let omit_wrapper = make_wrapper("omit", &omit_model);
+    let omit_plugin = Plugin::describe(&omit_wrapper, limits()).unwrap();
+    assert!(
+        omit_plugin.call(task.clone()).is_err(),
+        "omitted model must fail when models are offered and request selects none"
+    );
+
+    // Explicitly reporting an offered model succeeds and preserves provenance.
+    let explicit_wrapper = make_wrapper("explicit", &report_second);
+    let explicit_plugin = Plugin::describe(&explicit_wrapper, limits()).unwrap();
+    let response = explicit_plugin.call(task).unwrap();
+    assert_eq!(
+        response.execution.expect("v5 execution").model.as_deref(),
+        Some("second-model")
     );
 }

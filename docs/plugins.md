@@ -494,11 +494,12 @@ Set `CONARY_PROOF_CONFIG` to a JSON file (`deny_unknown_fields`):
   only if `"fetch": true`) and that `head^{tree}` equals the requested `tree`,
   returning `ready: false` if the commit is absent and failing closed on a tree
   mismatch.
-- `proof` verifies tree binding, checks out the exact requested commit/tree in
-  an isolated temporary detached worktree (never modifying the operator's
-  working tree), runs each requested check with `CONARY_REPO`, `CONARY_HEAD`,
-  `CONARY_TREE`, and `CONARY_CHECK` set and `CONARY_PLUGIN_WAITING` removed,
-  and cleans up the worktree on exit.
+- `proof` verifies tree binding, runs each requested check in its own fresh
+  isolated temporary detached worktree of the exact requested commit/tree
+  (never modifying the operator's working tree and never leaking edits or
+  untracked files between checks), sets `CONARY_REPO`, `CONARY_HEAD`,
+  `CONARY_TREE`, and `CONARY_CHECK` while removing `CONARY_PLUGIN_WAITING`, and
+  cleans up each worktree on exit.
 - **Attestation:** `conary-proof-plugin` reports `conary-plugin v5` results,
   which alone are not attested ledger evidence. For `conaryd`'s landing flow to
   count a proof as evidence, a trusted producer must still sign and publish the
@@ -543,7 +544,9 @@ For each real work invocation, `conary-cmd-plugin`:
 2. Reads one JSON answer object from the wrapped command's stdout (matching the
    requested kind's answer fields, with optional `"session"`, `"model"`, and
    `"effort"` fields; `"kind"` defaults to the requested kind if omitted and is
-   rejected if it disagrees).
+   rejected if it disagrees). When `models` are offered and the request does
+   not select one, the wrapped command must report its actual `"model"` (it is
+   never inferred from the offered list).
 3. Verifies session independence (rejecting any author/reviewer session reuse)
    and `Negotiated::verify` before writing the `conary-plugin` response.
 
