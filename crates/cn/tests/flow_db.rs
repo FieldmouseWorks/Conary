@@ -440,22 +440,8 @@ fn records_and_jobs_admin_commands_are_audited_and_refuse_invalid_ops() {
     assert!(actions.contains(&"prune-jobs"), "{actions:?}");
 }
 
-#[test]
-fn real_process_worker_leaves_zero_sidecar_files_and_caps_log_tail_at_64kib() {
-    use conary_github::events::store::LOG_TAIL_MAX;
-    use conary_github::flow::jobs::{self, Launch};
-    use std::os::unix::fs::PermissionsExt;
-    use std::sync::{Arc, Condvar, Mutex};
-
-    let dir = tempfile::tempdir().unwrap();
-    let data = dir.path();
-    let repo_dir = data.join("flow/o/r");
-    std::fs::create_dir_all(&repo_dir).unwrap();
-
-    let started = data.join("started.flag");
-    let release = data.join("release.go");
-    let plugin = data.join("plugin.sh");
-    let describe_resp = serde_json::to_string(&conary_core::plugin::Response {
+fn fixture_plugin_responses() -> (String, String) {
+    let describe = serde_json::to_string(&conary_core::plugin::Response {
         contract: conary_core::plugin::CONTRACT_V1.into(),
         by: conary_core::plugin::Identity {
             engine: "fixture".into(),
@@ -478,7 +464,7 @@ fn real_process_worker_leaves_zero_sidecar_files_and_caps_log_tail_at_64kib() {
         },
     })
     .unwrap();
-    let fix_resp = serde_json::to_string(&conary_core::plugin::Response {
+    let fix = serde_json::to_string(&conary_core::plugin::Response {
         contract: conary_core::plugin::CONTRACT.into(),
         by: conary_core::plugin::Identity {
             engine: "fixture".into(),
@@ -497,6 +483,25 @@ fn real_process_worker_leaves_zero_sidecar_files_and_caps_log_tail_at_64kib() {
         },
     })
     .unwrap();
+    (describe, fix)
+}
+
+#[test]
+fn real_process_worker_leaves_zero_sidecar_files_and_caps_log_tail_at_64kib() {
+    use conary_github::events::store::LOG_TAIL_MAX;
+    use conary_github::flow::jobs::{self, Launch};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let repo_dir = data.join("flow/o/r");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let started = data.join("started.flag");
+    let release = data.join("release.go");
+    let plugin = data.join("plugin.sh");
+    let (describe_resp, fix_resp) = fixture_plugin_responses();
     let script = format!(
         "#!/bin/sh\n\
          req=$(cat)\n\
@@ -836,4 +841,115 @@ fn delete_and_prune_refuse_open_or_uncleaned_records() {
         .map(|j| j["job_id"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(remaining_jobs, vec!["o/r#11-1"]);
+}
+
+#[test]
+fn detached_worker_without_reaper_persists_plugin_logs_to_flow_db() {
+    use conary_github::events::store::LOG_TAIL_MAX;
+    use conary_github::flow::jobs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let repo_dir = data.join("flow/o/r");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    // 1. Successful plugin emitting >64 KiB + sentinel to stderr.
+    let ok_plugin = data.join("ok-plugin.sh");
+    let (describe_resp, fix_resp) = fixture_plugin_responses();
+    std::fs::write(
+        &ok_plugin,
+        format!(
+            "#!/bin/sh\nreq=$(cat)\ncase \"$req\" in\n  *'\"describe\"'*)\n    printf '%s\\n' '{describe_resp}'\n    ;;\n  *)\n    dd if=/dev/zero bs=1024 count=80 2>/dev/null | tr '\\0' 'L' >&2\n    printf '\\nDETACHED-LOG-END\\n' >&2\n    printf '%s\\n' '{fix_resp}'\n    ;;\nesac\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ok_plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 2. Failing plugin emitting stderr before exiting non-zero.
+    let fail_plugin = data.join("fail-plugin.sh");
+    std::fs::write(
+        &fail_plugin,
+        format!(
+            "#!/bin/sh\nreq=$(cat)\ncase \"$req\" in\n  *'\"describe\"'*)\n    printf '%s\\n' '{describe_resp}'\n    ;;\n  *)\n    printf 'DETACHED-FAIL-TAIL\\n' >&2\n    exit 1\n    ;;\nesac\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fail_plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let now = jobs::now();
+    for (pr, plugin) in [(3u64, &ok_plugin), (4u64, &fail_plugin)] {
+        let rec = conary_github::flow::Record {
+            sequence: 1,
+            ..Default::default()
+        };
+        std::fs::write(
+            repo_dir.join(format!("{pr}.json")),
+            serde_json::to_vec(&rec).unwrap(),
+        )
+        .unwrap();
+        let inv = jobs::Invocation {
+            executable: plugin.clone(),
+            task: conary_core::plugin::Task::Fix {
+                repo: "o/r".into(),
+                pr,
+                head: "1111111111111111111111111111111111111111".into(),
+                problems: Vec::new(),
+            },
+            choice: None,
+            deadline: now + 60,
+            wait_cap: None,
+            response_bytes: 65_536,
+        };
+        std::fs::write(
+            repo_dir.join(format!("{pr}-1.job")),
+            serde_json::to_vec(&inv).unwrap(),
+        )
+        .unwrap();
+    }
+    std::fs::write(repo_dir.join("open"), r#"{"at":1100,"prs":[3,4]}"#).unwrap();
+
+    let queue = Queue::open(data).unwrap();
+    drop(queue);
+
+    // Spawn each worker directly WITHOUT a launcher reaper thread (simulating
+    // `cn flow pass` exiting immediately or `conaryd` restarting mid-job).
+    for pr in [3u64, 4u64] {
+        let job_path = repo_dir.join(format!("{pr}-1.job"));
+        let log = tempfile::tempfile().unwrap();
+        let status = Command::new(env!("CARGO_BIN_EXE_cn"))
+            .arg("flow-worker")
+            .arg(&job_path)
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .status()
+            .unwrap();
+        assert!(status.success(), "worker for PR {pr} failed: {status}");
+    }
+
+    // Zero `.log` or sidecar files linger in data/flow/o/r (only pre-existing `.migrated` backups).
+    let leftovers: Vec<String> = std::fs::read_dir(&repo_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.ends_with(".migrated"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "no sidecar or .log files may linger: {leftovers:?}"
+    );
+
+    let shown3 = ok(data, &["db", "jobs", "show", "o/r#3-1"]);
+    assert_eq!(shown3["state"], "done", "shown3={shown3}");
+    let tail3 = shown3["log_tail"]
+        .as_str()
+        .expect("detached worker must persist log_tail for completed job");
+    assert!(tail3.len() <= LOG_TAIL_MAX, "tail3 len={}", tail3.len());
+    assert!(tail3.ends_with("DETACHED-LOG-END\n"), "tail3={tail3}");
+
+    let shown4 = ok(data, &["db", "jobs", "show", "o/r#4-1"]);
+    assert_eq!(shown4["state"], "failed", "shown4={shown4}");
+    let tail4 = shown4["log_tail"]
+        .as_str()
+        .expect("detached worker must persist log_tail for failed job");
+    assert!(tail4.contains("DETACHED-FAIL-TAIL\n"), "tail4={tail4}");
 }

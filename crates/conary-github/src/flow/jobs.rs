@@ -316,7 +316,7 @@ impl Launch for Process {
     }
 }
 
-fn read_log_tail(file: &mut std::fs::File) -> String {
+pub(super) fn read_log_tail(file: &mut std::fs::File) -> String {
     let Ok(len) = file.metadata().map(|m| m.len()) else {
         return String::new();
     };
@@ -349,6 +349,28 @@ fn running_create(path: &Path) -> Result<std::fs::File> {
         .open(path.with_extension("running"))?)
 }
 
+/// Combines an existing `log_tail` with newly captured `extra` log output,
+/// avoiding duplication and capping the result at [`job_store::LOG_TAIL_MAX`].
+pub(super) fn merge_log_tails(existing: Option<&str>, extra: &str) -> String {
+    let existing = existing.unwrap_or("");
+    if extra.is_empty() {
+        return existing.to_owned();
+    }
+    if existing.is_empty() || extra.contains(existing) {
+        return job_store::cap_log_tail(extra.as_bytes());
+    }
+    if existing.contains(extra) {
+        return existing.to_owned();
+    }
+    let mut combined = String::with_capacity(existing.len() + extra.len() + 1);
+    combined.push_str(existing);
+    if !existing.ends_with('\n') {
+        combined.push('\n');
+    }
+    combined.push_str(extra);
+    job_store::cap_log_tail(combined.as_bytes())
+}
+
 /// Finalizes an exited worker's DB wait/log state and only unlinks `.running`
 /// once a terminal answer is already persisted. When a worker exits without
 /// writing an answer (e.g. `SIGKILL` or crash), `waiting_since` is cleared in
@@ -361,14 +383,19 @@ fn finish_exited_worker(path: &Path, running_path: &Path, log_tail: Option<&str>
             && let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate)
         {
             let ts = now();
-            if let Some(tail) = log_tail {
-                let _ = job_store::update_log_tail(&tx, &loc.repo, loc.pr, loc.seq, tail, ts);
+            let existing = job_store::load(&tx, &loc.repo, loc.pr, loc.seq)
+                .ok()
+                .flatten();
+            if let Some(tail) = log_tail.filter(|t| !t.is_empty()) {
+                let prev = existing.as_ref().and_then(|r| r.log_tail.as_deref());
+                let merged = merge_log_tails(prev, tail);
+                if !merged.is_empty() && prev != Some(merged.as_str()) {
+                    let _ =
+                        job_store::update_log_tail(&tx, &loc.repo, loc.pr, loc.seq, &merged, ts);
+                }
             }
             let _ = job_store::clear_waiting_if_unfinished(&tx, &loc.repo, loc.pr, loc.seq, ts);
-            let has_answer = job_store::load(&tx, &loc.repo, loc.pr, loc.seq)
-                .ok()
-                .flatten()
-                .is_some_and(|r| r.answer_json.is_some());
+            let has_answer = existing.is_some_and(|r| r.answer_json.is_some());
             if tx.commit().is_ok() {
                 answered = has_answer;
             }

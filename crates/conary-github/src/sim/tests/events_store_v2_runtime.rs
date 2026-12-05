@@ -838,3 +838,51 @@ fn delete_and_prune_fail_closed_on_corrupt_and_uncleaned_records() {
     assert_eq!(db.prune_records(0, &why).unwrap(), 0);
     assert_eq!(db.prune_jobs(0, &why).unwrap(), 0);
 }
+
+/// When a DB-backed worker fails before committing an answer (e.g., unreadable
+/// `request_json`) with no launcher reaper, it still persists its error message
+/// into `jobs.log_tail` while leaving `.running` unlocked as the exit signal.
+#[test]
+fn worker_error_without_answer_persists_log_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let queue = Queue::open(data).unwrap();
+    let repo: conary_core::op::Repo = "owner/repo".parse().unwrap();
+    let ds = Data::open(data, &repo).unwrap();
+    let now = jobs::now();
+    let job_path = ds.job_path(7, 1);
+    let rec = sample_record(7, 1, job_path.clone(), now);
+    save_work(
+        &ds,
+        "owner/repo",
+        7,
+        &rec,
+        &rec.jobs[0],
+        &sample_invocation(now + 60),
+    );
+    drop(ds);
+
+    {
+        let conn = Connection::open(store::path(data)).unwrap();
+        conn.execute(
+            "UPDATE jobs SET request_json = '{}' WHERE pr = 7 AND seq = 1",
+            [],
+        )
+        .unwrap();
+    }
+
+    assert!(jobs::worker(&job_path).is_err());
+    drop(queue);
+
+    let db = FlowDb::open(data).unwrap();
+    let detail = db.show_job("owner/repo#7-1").unwrap();
+    assert!(detail.answer.is_none());
+    let tail = detail
+        .log_tail
+        .as_deref()
+        .expect("worker error must be persisted to jobs.log_tail");
+    assert!(
+        !tail.trim().is_empty(),
+        "log_tail must contain worker error details"
+    );
+}

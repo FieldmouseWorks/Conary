@@ -65,6 +65,7 @@ pub struct Plugin {
     // Session observations must precede any later call's eligibility check,
     // including while a nonjudge call is running and has not reported its ID.
     calls: std::sync::Mutex<()>,
+    stderr: Option<std::fs::File>,
 }
 
 impl Plugin {
@@ -93,6 +94,18 @@ impl Plugin {
         limits: Limits,
         cancelled: Option<Cancel<'_>>,
     ) -> Result<Self, Failure> {
+        Self::describe_with_stderr(path, limits, cancelled, None)
+    }
+
+    /// Negotiate long-running work under a cancellation file or callback,
+    /// optionally redirecting plugin stderr for both `describe` and subsequent
+    /// `call` invocations into `stderr` instead of inheriting the process's.
+    pub fn describe_with_stderr(
+        path: &Path,
+        limits: Limits,
+        cancelled: Option<Cancel<'_>>,
+        stderr: Option<std::fs::File>,
+    ) -> Result<Self, Failure> {
         let response = execute(
             path,
             limits,
@@ -100,6 +113,7 @@ impl Plugin {
             CONTRACT_V1,
             cancelled,
             None,
+            stderr.as_ref(),
         )?;
         valid_identity(&response.by)?;
         let Answer::Describe {
@@ -179,6 +193,7 @@ impl Plugin {
             offers,
             sessions: Sessions::default(),
             calls: std::sync::Mutex::new(()),
+            stderr,
         })
     }
 
@@ -330,6 +345,7 @@ impl Plugin {
             self.contract,
             cancelled,
             wait,
+            self.stderr.as_ref(),
         ) {
             Ok(response) => {
                 if request.execution.is_some() {
@@ -489,6 +505,7 @@ impl Plugin {
                 offers: self.offers.clone(),
                 sessions,
                 calls: std::sync::Mutex::new(()),
+                stderr: self.stderr.as_ref().map(|f| f.try_clone()).transpose()?,
             };
             let response = handle.call(fixture.task.clone())?;
             sessions = handle.sessions.independent()?;
@@ -510,6 +527,7 @@ fn execute(
     contract: &str,
     mut cancelled: Option<Cancel<'_>>,
     mut wait: Option<&mut WaitWatch<'_>>,
+    stderr: Option<&std::fs::File>,
 ) -> Result<Response, Failure> {
     // File-backed stdio avoids deadlocks from a child that never reads stdin,
     // fills stdout before reading, or exits leaving a descendant holding a pipe.
@@ -518,11 +536,15 @@ fn execute(
     input.write_all(b"\n")?;
     input.rewind()?;
     let mut output = tempfile::tempfile()?;
+    let stderr_io = match stderr {
+        Some(file) => Stdio::from(file.try_clone()?),
+        None => Stdio::inherit(),
+    };
     let mut command = Command::new(path);
     command
         .stdin(input)
         .stdout(output.try_clone()?)
-        .stderr(Stdio::inherit());
+        .stderr(stderr_io);
     if let Some(w) = wait.as_deref() {
         let _ = std::fs::remove_file(w.marker);
         command.env(WAITING_ENV, w.marker);

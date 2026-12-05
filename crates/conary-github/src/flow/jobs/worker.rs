@@ -8,8 +8,8 @@ use rusqlite::TransactionBehavior;
 
 use super::super::persist::{self, Result};
 use super::{
-    Completion, DEADLINE, Invocation, Outcome, Wait, ceil_secs, completion_timing, now,
-    running_create,
+    Completion, DEADLINE, Invocation, Outcome, Wait, ceil_secs, completion_timing, merge_log_tails,
+    now, read_log_tail, running_create,
 };
 use crate::events::store::{self, jobs as job_store};
 
@@ -60,6 +60,24 @@ impl Drop for MarkerGuard {
     }
 }
 
+/// Collects the worker's captured log tail from (a) its own readable stderr
+/// tempfile when launched by `Process::launch`, (b) the unnamed `plugin_log`
+/// tempfile capturing plugin child stderr, and (c) an optional worker error
+/// message, merged and capped at [`job_store::LOG_TAIL_MAX`].
+fn collect_worker_log_tail(plugin_log: &mut std::fs::File, error: Option<&str>) -> String {
+    let mut combined = conary_core::private::stderr_tail(job_store::LOG_TAIL_MAX)
+        .map(|bytes| job_store::cap_log_tail(&bytes))
+        .unwrap_or_default();
+    let plugin_tail = read_log_tail(plugin_log);
+    if !plugin_tail.is_empty() {
+        combined = merge_log_tails(Some(&combined), &plugin_tail);
+    }
+    if let Some(err) = error.filter(|e| !e.is_empty()) {
+        combined = merge_log_tails(Some(&combined), err);
+    }
+    combined
+}
+
 pub(super) fn run_db(loc: &job_store::JobLoc, path: &Path) -> Result<()> {
     let running_path = path.with_extension("running");
     // If launched by `Process::launch`, stdin already holds the exclusive
@@ -80,6 +98,35 @@ pub(super) fn run_db(loc: &job_store::JobLoc, path: &Path) -> Result<()> {
             RunningGuard::owned(file, running_path)
         }
     };
+    let mut plugin_log = tempfile::tempfile()?;
+    let outcome = run_db_inner(loc, path, &mut plugin_log, &mut running_guard);
+    if let Err(ref err) = outcome {
+        let log_tail = collect_worker_log_tail(&mut plugin_log, Some(&err.to_string()));
+        if let Ok(mut conn) = store::connect_existing_rw(&loc.data)
+            && let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        {
+            let ts = now();
+            if !log_tail.is_empty() {
+                let prev = job_store::load(&tx, &loc.repo, loc.pr, loc.seq)
+                    .ok()
+                    .flatten()
+                    .and_then(|r| r.log_tail);
+                let merged = merge_log_tails(prev.as_deref(), &log_tail);
+                let _ = job_store::update_log_tail(&tx, &loc.repo, loc.pr, loc.seq, &merged, ts);
+            }
+            let _ = job_store::clear_waiting_if_unfinished(&tx, &loc.repo, loc.pr, loc.seq, ts);
+            let _ = tx.commit();
+        }
+    }
+    outcome
+}
+
+fn run_db_inner(
+    loc: &job_store::JobLoc,
+    path: &Path,
+    plugin_log: &mut std::fs::File,
+    running_guard: &mut RunningGuard,
+) -> Result<()> {
     let mut conn = store::connect_existing_rw(&loc.data)?;
     let Some(row) = job_store::load(&conn, &loc.repo, loc.pr, loc.seq)? else {
         return Err(format!("job {} not found in flow.db", loc.job_id()).into());
@@ -119,10 +166,14 @@ pub(super) fn run_db(loc: &job_store::JobLoc, path: &Path) -> Result<()> {
             deadline: Duration::from_secs(remaining),
             response_bytes: invocation.response_bytes,
         };
-        let plugin = Plugin::describe_with_cancel(
+        let plugin_stderr = plugin_log
+            .try_clone()
+            .map_err(|e| format!("failed to clone plugin log handle: {e}"))?;
+        let plugin = Plugin::describe_with_stderr(
             &invocation.executable,
             limits,
             Some(plugin::Cancel::Check(&mut check_cancelled)),
+            Some(plugin_stderr),
         )
         .map_err(|e| e.to_string())?;
         let remaining = invocation.deadline.saturating_sub(now());
@@ -209,7 +260,17 @@ pub(super) fn run_db(loc: &job_store::JobLoc, path: &Path) -> Result<()> {
         waited,
         result: Some(result),
     })?;
+    let log_tail = collect_worker_log_tail(plugin_log, None);
+    let ts = now();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !log_tail.is_empty() {
+        let prev = job_store::load(&tx, &loc.repo, loc.pr, loc.seq)
+            .ok()
+            .flatten()
+            .and_then(|r| r.log_tail);
+        let merged = merge_log_tails(prev.as_deref(), &log_tail);
+        job_store::update_log_tail(&tx, &loc.repo, loc.pr, loc.seq, &merged, ts)?;
+    }
     job_store::complete_once(
         &tx,
         &loc.repo,
@@ -219,7 +280,7 @@ pub(super) fn run_db(loc: &job_store::JobLoc, path: &Path) -> Result<()> {
         at,
         waited,
         &answer_json,
-        now(),
+        ts,
     )?;
     tx.commit()?;
     running_guard.mark_finished();
