@@ -452,6 +452,66 @@ pub(crate) fn complete_once(
     Ok(changed > 0)
 }
 
+/// Records a deadline timeout on `(repo, pr, seq)`.
+///
+/// When `override_late` is `true` (the flow rejected a late worker answer
+/// whose `answer.at > effective_deadline`), updates the row even though
+/// `answer_json` was already populated, remaining idempotent once already
+/// recorded as `timed_out` with matching `ended_at` and `answer_json`.
+/// When `override_late` is `false` (no answer was observed before `deadline`),
+/// updates only if no on-time answer (`ended_at <= deadline`) raced into place.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_timeout(
+    conn: &Connection,
+    repo: &str,
+    pr: u64,
+    seq: u64,
+    ended_at: u64,
+    waited: u64,
+    answer_json: &str,
+    override_late: bool,
+    now: u64,
+) -> Result<bool> {
+    let sql = if override_late {
+        "UPDATE jobs
+         SET state = 'timed_out',
+             ended_at = ?4,
+             waited = ?5,
+             waiting_since = NULL,
+             answer_json = ?6,
+             updated_at = ?7
+         WHERE repo = ?1 AND pr = ?2 AND seq = ?3
+           AND (answer_json IS NULL
+                OR state != 'timed_out'
+                OR ended_at IS NULL
+                OR ended_at != ?4
+                OR answer_json != ?6)"
+    } else {
+        "UPDATE jobs
+         SET state = 'timed_out',
+             ended_at = ?4,
+             waited = ?5,
+             waiting_since = NULL,
+             answer_json = ?6,
+             updated_at = ?7
+         WHERE repo = ?1 AND pr = ?2 AND seq = ?3
+           AND (answer_json IS NULL OR ended_at IS NULL OR ended_at > ?4)"
+    };
+    let changed = conn.execute(
+        sql,
+        params![
+            repo.to_lowercase(),
+            int(pr, "PR")?,
+            int(seq, "seq")?,
+            int(ended_at, "ended_at")?,
+            int(waited, "waited")?,
+            answer_json,
+            int(now, "updated_at")?,
+        ],
+    )?;
+    Ok(changed > 0)
+}
+
 /// Records `cancel_reason` if not already set (first reason asked stays).
 pub(crate) fn cancel_once(
     conn: &Connection,

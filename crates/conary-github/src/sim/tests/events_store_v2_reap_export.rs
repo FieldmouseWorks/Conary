@@ -365,3 +365,105 @@ fn delete_job_and_prune_jobs_never_leave_dangling_work_on_reopen() {
         record.jobs
     );
 }
+
+#[test]
+fn late_worker_answer_past_deadline_persists_timeout_in_flow_db_and_status() {
+    use conary_core::plugin::{Answer, CONTRACT, Context, Executed, FixResult, Identity, Response};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let queue = Queue::open(data).unwrap();
+    let repo: conary_core::op::Repo = "owner/repo".parse().unwrap();
+    let ds = Data::open(data, &repo).unwrap();
+    let started = 400u64;
+    let jp = ds.job_path(3, 1);
+    let rec = sample_record(3, 1, jp.clone(), started);
+    // `sample_record` sets deadline = started + 600 = 1000, wait_cap = Some(1600).
+    let work = rec.jobs[0].clone();
+    save_work(
+        &ds,
+        "owner/repo",
+        3,
+        &rec,
+        &work,
+        &sample_invocation(work.deadline),
+    );
+    drop(ds);
+    drop(queue);
+
+    // Worker persists a late successful `done` completion past effective deadline (1000 + 10 = 1010).
+    let late_resp = Response {
+        contract: CONTRACT.into(),
+        by: Identity {
+            engine: "fixture".into(),
+            session: Some("s1".into()),
+        },
+        execution: Some(Executed {
+            model: None,
+            effort: None,
+            context: Context::Fresh,
+        }),
+        answer: Answer::Fix {
+            result: FixResult::Unable {
+                why: "late fixture".into(),
+            },
+            answers: Some(Vec::new()),
+        },
+    };
+    let late_completion = jobs::Completion {
+        at: 1050,
+        waited: 10,
+        result: Some(Ok(late_resp)),
+    };
+    jobs::test_db::write_answer(&jp, &late_completion);
+
+    let db = FlowDb::open(data).unwrap();
+    let before = db.show_job("owner/repo#3-1").unwrap();
+    assert_eq!(before.summary.state, "done");
+    assert_eq!(before.summary.ended_at, Some(1050));
+
+    // Flow collects the completion at now = 1060: late answer is overridden as timed_out.
+    let cut = jobs::completion(&work, 1060).unwrap();
+    assert_eq!(cut.at, 1010);
+    assert_eq!(cut.waited, 10);
+    assert!(
+        matches!(cut.result, Some(Err(_))),
+        "expected timeout: {cut:?}"
+    );
+
+    // `cn flow db jobs show` must agree with the timeout consumed by the flow.
+    let after = db.show_job("owner/repo#3-1").unwrap();
+    assert_eq!(
+        after.summary.state, "timed_out",
+        "late-answer timeout must be persisted to jobs.state"
+    );
+    assert_eq!(after.summary.ended_at, Some(1010));
+    assert_eq!(after.summary.cancel_reason.as_deref(), Some("deadline"));
+    let stored: jobs::Completion = serde_json::from_value(after.answer.unwrap()).unwrap();
+    assert_eq!(stored.at, 1010);
+    assert!(matches!(stored.result, Some(Err(_))));
+
+    // `cn flow status` must also report `timed_out`, never `done`.
+    let report = store::status::inspect(&store::status::Query {
+        data,
+        repo: &repo,
+        pr: Some(3),
+        config: None,
+        index_dir: None,
+        socket: None,
+        now: 1060,
+    })
+    .unwrap();
+    let status_job = &report.details[0].jobs[0];
+    assert_eq!(status_job.job_id, "owner/repo#3-1");
+    assert_eq!(status_job.state, "timed_out");
+    assert_eq!(status_job.ended_at, Some(1010));
+
+    // Re-collecting is idempotent and does not bump `updated_at`.
+    let updated_before = after.summary.updated_at;
+    let cut2 = jobs::completion(&work, 1090).unwrap();
+    assert_eq!(cut2.at, 1010);
+    let after2 = db.show_job("owner/repo#3-1").unwrap();
+    assert_eq!(after2.summary.state, "timed_out");
+    assert_eq!(after2.summary.updated_at, updated_before);
+}

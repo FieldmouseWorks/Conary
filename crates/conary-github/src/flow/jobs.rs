@@ -666,7 +666,7 @@ fn collect_db(loc: &job_store::JobLoc, work: &Work, now: u64, mutate: bool) -> R
                 result: Some(Err("plugin exceeded deadline or worker was lost".into())),
             };
             if mutate {
-                record_timeout_db(loc, &timed_out, now)?;
+                record_timeout_db(loc, &timed_out, true, now)?;
                 if !alive {
                     reap_stale_running(&work.path);
                 }
@@ -696,7 +696,7 @@ fn collect_db(loc: &job_store::JobLoc, work: &Work, now: u64, mutate: bool) -> R
             result: Some(Err("plugin exceeded deadline or worker was lost".into())),
         };
         if mutate {
-            record_timeout_db(loc, &timed_out, now)?;
+            record_timeout_db(loc, &timed_out, false, now)?;
             if !alive {
                 reap_stale_running(&work.path);
             }
@@ -706,20 +706,25 @@ fn collect_db(loc: &job_store::JobLoc, work: &Work, now: u64, mutate: bool) -> R
     Ok(answer)
 }
 
-fn record_timeout_db(loc: &job_store::JobLoc, timed_out: &Completion, now: u64) -> Result<()> {
+fn record_timeout_db(
+    loc: &job_store::JobLoc,
+    timed_out: &Completion,
+    override_late: bool,
+    now: u64,
+) -> Result<()> {
     let mut conn = store::connect_existing_rw(&loc.data)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     job_store::cancel_once(&tx, &loc.repo, loc.pr, loc.seq, "deadline", now)?;
     let json = serde_json::to_string(timed_out)?;
-    job_store::complete_once(
+    job_store::record_timeout(
         &tx,
         &loc.repo,
         loc.pr,
         loc.seq,
-        "timed_out",
         timed_out.at,
         timed_out.waited,
         &json,
+        override_late,
         now,
     )?;
     tx.commit()?;
