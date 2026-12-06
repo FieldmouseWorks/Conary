@@ -157,10 +157,10 @@ A v4 judge request says why the flow asks, and what the judgment is on:
 
 - `context` is the flow's digest of the review findings and their answers
   that the judgment is on: 64 lowercase hex digits, computed by
-  `conary_github::flow::judging_context` from what GitHub shows alone.
+  `conary_flow::flow::judging_context` from what GitHub shows alone.
   Every finding the reviewer posts and every answer a fix gives is on
   GitHub, so a judge producer recomputes it over its own read of the PR:
-  `conary_github::flow::Discussion::read`, then `Discussion::digests` to
+  `conary_flow::flow::Discussion::read`, then `Discussion::digests` to
   check a request's `context` (`read_judging_context` gives the digest
   alone). It is the sha256 of the compact JSON object
   `{"version","threads","reviews"}`, keys in
@@ -174,7 +174,7 @@ A v4 judge request says why the flow asks, and what the judgment is on:
   judgment. Whether a thread is resolved doesn't count. `reviews` has one
   entry per submitted review with a nonblank body that isn't an approval,
   in order of its id: `{"id","author","body"}`, as
-  `conary_github::flow::review_bodies` keeps them.
+  `conary_flow::flow::review_bodies` keeps them.
 
   Requests and judgments from before encoding 2 carry encoding 1: the same
   JSON without `version`, each `author` the login. Such a judgment still

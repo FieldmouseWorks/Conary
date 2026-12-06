@@ -10,7 +10,7 @@
 //! name. Whoever changes `train/land.rs`, the step in `train.rs` or
 //! `flow/train.rs` runs the whole sweep before opening their PR:
 //!
-//! `cargo test -p conary-github --lib -- --include-ignored flow_train_leaving_sweep`
+//! `cargo test -p conary-flow --lib -- --include-ignored flow_train_leaving_sweep`
 use super::flow_pass_case::REPO;
 use super::flow_pass_train::{state, train_repo};
 use super::flow_train_leaving::{

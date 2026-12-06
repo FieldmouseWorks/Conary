@@ -618,5 +618,5 @@ in `crates/conary-github/src/api/`:
 
 For the exact list of webhook events to subscribe to when running
 `conaryd --events-config` (exported programmatically by
-`conary_github::events::hook_events()`), authentication requirements, and
+`conary_flow::events::hook_events()`), authentication requirements, and
 receiver configuration, see [the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md).
