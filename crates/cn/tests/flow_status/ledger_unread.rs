@@ -61,6 +61,8 @@ struct Fixture {
     data: PathBuf,
     ledger_dir: PathBuf,
     index_dir: PathBuf,
+    c4: ChangeId,
+    cand: CandidateId,
 }
 
 impl Fixture {
@@ -180,6 +182,8 @@ impl Fixture {
             data,
             ledger_dir,
             index_dir,
+            c4,
+            cand,
         }
     }
 
@@ -349,6 +353,92 @@ fn cli_reports_partial_index_by_pr_and_train_unread_in_json_and_human() {
         human
             .lines()
             .any(|l| l.starts_with("  train: unread (index error:")),
+        "{human}"
+    );
+}
+
+/// End-to-end CLI check for dangling internal train references (`train.joined`
+/// pointing to a missing change row, and `train.in_flight` pointing to a
+/// missing candidate row): non-fatal, `ledger_source` stays `"index"`, JSON
+/// and `--human` surface `train_unread` (and per-PR `ledger_unread` for the
+/// missing candidate), while clean top-level absence (PR 5) stays clean.
+#[test]
+fn cli_reports_dangling_train_change_and_candidate_references_in_json_and_human() {
+    let f = Fixture::new();
+    let db_path = f.index_dir.join(INDEX_DB);
+
+    // 1. Replace PR 4's change id inside `trains.data_json.joined` with a valid
+    //    fresh `ChangeId` absent from `changes`. (`c4` is not in `cand.changes`,
+    //    so `"change":"<c4>"` appears uniquely in `trains.data_json`.)
+    let missing_change = ChangeId::new().unwrap();
+    corrupt_unique_json_marker(
+        &db_path,
+        &format!("\"change\":\"{}\"", f.c4),
+        &format!("\"change\":\"{missing_change}\""),
+    );
+
+    let (json, human) = f.run_cn(&f.index_dir, None);
+    assert_eq!(json["ledger_source"], "index", "{json}");
+    assert_eq!(json["train"]["seated_prs"], json!([3]), "{json}");
+    assert!(
+        json["train_unread"]["index"]["error"]
+            .as_str()
+            .is_some_and(|m| m.contains("train references missing change")),
+        "{json}"
+    );
+    assert_eq!(json["details"][0].get("ledger_unread"), None, "{json}");
+    assert_eq!(json["details"][2].get("ledger_unread"), None, "{json}");
+    assert!(
+        human.lines().any(|l| {
+            l.starts_with("  train: seated [#3],")
+                && l.contains("[unread: index error: train references missing change")
+        }),
+        "{human}"
+    );
+    assert!(
+        human
+            .lines()
+            .any(|l| l.starts_with("  #5 ") && l.contains("class=-") && !l.contains("unread")),
+        "{human}"
+    );
+
+    // 2. Now also point `trains.data_json.in_flight` to a valid fresh
+    //    `CandidateId` absent from `candidates`.
+    let missing_cand = CandidateId::new().unwrap();
+    corrupt_unique_json_marker(
+        &db_path,
+        &format!("\"in_flight\":\"{}\"", f.cand),
+        &format!("\"in_flight\":\"{missing_cand}\""),
+    );
+
+    let (json, human) = f.run_cn(&f.index_dir, None);
+    assert_eq!(json["ledger_source"], "index", "{json}");
+    assert_eq!(json["train"].get("in_flight"), None, "{json}");
+    assert!(
+        json["details"][0]["ledger_unread"]["index"]["error"]
+            .as_str()
+            .is_some_and(|m| m.contains("train references missing candidate")),
+        "{json}"
+    );
+    assert!(
+        json["details"][1]["ledger_unread"]["index"]["error"]
+            .as_str()
+            .is_some_and(|m| m.contains("train references missing candidate")),
+        "{json}"
+    );
+    // Clean top-level absence (PR 5) still has no `ledger_unread`.
+    assert_eq!(json["details"][2].get("ledger_unread"), None, "{json}");
+    assert!(
+        human.lines().any(|l| {
+            l.starts_with("  #3 ")
+                && l.contains("[ledger unread: index error: train references missing candidate")
+        }),
+        "{human}"
+    );
+    assert!(
+        human
+            .lines()
+            .any(|l| l.starts_with("  #5 ") && l.contains("class=-") && !l.contains("unread")),
         "{human}"
     );
 }

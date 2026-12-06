@@ -434,14 +434,15 @@ reader at shutdown) can still leave committed pages in `flow.db-wal`: include
     ended the asking, when one did.
 
   When `ledger_source` is `"index"` or `"socket"` and a subsequent read or ask
-  fails (a corrupt or unreadable row in `ledger-index.db`, or a socket ask that
-  times out, is refused or errors after another ask succeeded), the affected
-  entry in `details[]` carries `ledger_unread` using the same vocabulary
-  (`{"index": {"error": "..."}}` or `{"socket": "timed_out"}`), and a failed or
-  partial repository train read carries top-level `train_unread`. Clean absence
-  (no change or train in the ledger, or `"result": null` from `conaryd`) omits
-  both fields. `--human` appends `[ledger unread: ...]` to the PR line and
-  prints `train: unread (...)` or `[unread: ...]` on the train line.
+  fails (a corrupt, unreadable, or missing referenced row in `ledger-index.db`,
+  or a socket ask that times out, is refused or errors after another ask
+  succeeded), the affected entry in `details[]` carries `ledger_unread` using
+  the same vocabulary (`{"index": {"error": "..."}}` or
+  `{"socket": "timed_out"}`), and a failed or partial repository train read
+  carries top-level `train_unread`. Clean absence (no change or train in the
+  ledger, or `"result": null` from `conaryd`) omits both fields. `--human`
+  appends `[ledger unread: ...]` to the PR line and prints `train: unread (...)`
+  or `[unread: ...]` on the train line.
 
   None is fatal: status still answers from `flow.db`.
 - **Repair:** `cn flow db` looks into `flow.db` and repairs it by hand, while

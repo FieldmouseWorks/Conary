@@ -293,9 +293,13 @@ pub fn inspect(q: &Query<'_>) -> Result<UnifiedStatus> {
         None => (None, None),
     };
     let in_flight_cand = match (ro_index, &ledger_train) {
-        (Some(idx), Some(t)) => t
-            .in_flight()
-            .map(|id| idx.candidate(id).map_err(IndexUnavailable::from)),
+        (Some(idx), Some(t)) => t.in_flight().map(|id| match idx.candidate(id) {
+            Ok(Some(cand)) => Ok(cand),
+            Ok(None) => Err(IndexUnavailable::Error(format!(
+                "train references missing candidate {id} in ledger index"
+            ))),
+            Err(e) => Err(IndexUnavailable::from(e)),
+        }),
         _ => None,
     };
     let train = match (ro_index, &ledger_train) {
@@ -474,26 +478,40 @@ fn build_train_status(
     idx: &ReadOnlyLedgerIndex,
     repo: &Repo,
     train: &Train,
-    in_flight_cand: Option<&std::result::Result<Option<Candidate>, IndexUnavailable>>,
+    in_flight_cand: Option<&std::result::Result<Candidate, IndexUnavailable>>,
 ) -> (TrainStatus, Option<LedgerUnread>) {
     let mut unread: Option<IndexUnavailable> = None;
     let mut seated_prs = Vec::new();
     for m in train.joined() {
         match idx.change(m.change) {
             Ok(Some(c)) => seated_prs.push(c.pr),
-            Ok(None) => {}
+            Ok(None) => {
+                unread.get_or_insert_with(|| {
+                    IndexUnavailable::Error(format!(
+                        "train references missing change {} in ledger index",
+                        m.change
+                    ))
+                });
+            }
             Err(e) => {
                 unread.get_or_insert_with(|| IndexUnavailable::from(e));
             }
         }
     }
     let in_flight = match in_flight_cand {
-        Some(Ok(Some(cand))) => {
+        Some(Ok(cand)) => {
             let mut prs = Vec::new();
             for m in &cand.changes {
                 match idx.change(m.change) {
                     Ok(Some(c)) => prs.push(c.pr),
-                    Ok(None) => {}
+                    Ok(None) => {
+                        unread.get_or_insert_with(|| {
+                            IndexUnavailable::Error(format!(
+                                "candidate {} references missing change {} in ledger index",
+                                cand.id, m.change
+                            ))
+                        });
+                    }
                     Err(e) => {
                         unread.get_or_insert_with(|| IndexUnavailable::from(e));
                     }
@@ -505,7 +523,7 @@ fn build_train_status(
                 prs,
             })
         }
-        Some(Ok(None)) | None => None,
+        None => None,
         Some(Err(why)) => {
             unread.get_or_insert_with(|| why.clone());
             None
@@ -530,7 +548,7 @@ fn build_train_status(
 
 fn build_pr_train(
     train: &Train,
-    in_flight_cand: Option<&std::result::Result<Option<Candidate>, IndexUnavailable>>,
+    in_flight_cand: Option<&std::result::Result<Candidate, IndexUnavailable>>,
     change: &Change,
     head: Option<&str>,
 ) -> (Option<PrTrainDetail>, Option<LedgerUnread>) {
@@ -551,8 +569,8 @@ fn build_pr_train(
             (i as u32, seat_head)
         });
     let (cand, unread) = match in_flight_cand {
-        Some(Ok(Some(c))) => (Some(c), None),
-        Some(Ok(None)) | None => (None, None),
+        Some(Ok(c)) => (Some(c), None),
+        None => (None, None),
         Some(Err(why)) => (None, Some(LedgerUnread::Index(why.clone()))),
     };
     let in_candidate = cand

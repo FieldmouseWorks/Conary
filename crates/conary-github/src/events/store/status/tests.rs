@@ -571,6 +571,137 @@ fn index_red_alone_read_failure_reports_train_unread() {
     }
 }
 
+/// A train whose `joined()` list references a missing change row (`idx.change`
+/// returning `Ok(None)`) reports `train_unread` rather than silently omitting
+/// the seat, while keeping readable seats and clean top-level absence intact.
+#[test]
+fn index_missing_joined_change_row_reports_train_unread() {
+    let s = Seeded::with_train();
+    s.exec_index(&format!("DELETE FROM changes WHERE id = '{}'", s.c4));
+
+    let status = s.inspect_index(None);
+    assert_eq!(status.ledger_source, LedgerSource::Index);
+    let train = status.train.as_ref().unwrap();
+    assert_eq!(train.seated_prs, vec![3]);
+    assert_eq!(train.in_flight.as_ref().unwrap().prs, vec![3]);
+    assert!(
+        matches!(
+            &status.train_unread,
+            Some(LedgerUnread::Index(IndexUnavailable::Error(msg)))
+                if msg.contains("train references missing change")
+                    && msg.contains(&s.c4.to_string())
+        ),
+        "{:?}",
+        status.train_unread
+    );
+    // PR 3 is still readable; PR 5 (clean top-level absence) has no unread.
+    let d3 = status.details.iter().find(|d| d.pr == 3).unwrap();
+    let d5 = status.details.iter().find(|d| d.pr == 5).unwrap();
+    assert_eq!(d3.class, Some(Class::R1));
+    assert_eq!(d3.ledger_unread, None);
+    assert_eq!(d5.class, None);
+    assert_eq!(d5.ledger_unread, None);
+}
+
+/// An in-flight candidate referencing a missing change row (`idx.change`
+/// returning `Ok(None)`) reports `train_unread` even when `train.joined()`
+/// itself has no dangling references.
+#[test]
+fn index_missing_in_flight_candidate_change_row_reports_train_unread() {
+    let s = Seeded::with_train();
+    // Remove c4 from `trains.data_json.joined` so `train.joined()` resolves
+    // cleanly, while `cand_in_flight.changes` still references c4.
+    let conn = Connection::open(s.index_db()).unwrap();
+    let train_json: String = conn
+        .query_row("SELECT data_json FROM trains LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    let mut train_val: Value = serde_json::from_str(&train_json).unwrap();
+    let c4_str = s.c4.to_string();
+    train_val["joined"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|m| m["change"].as_str() != Some(c4_str.as_str()));
+    conn.execute(
+        "UPDATE trains SET data_json = ?1",
+        [serde_json::to_string(&train_val).unwrap()],
+    )
+    .unwrap();
+    conn.execute("DELETE FROM changes WHERE id = ?1", [&c4_str])
+        .unwrap();
+    drop(conn);
+
+    let status = s.inspect_index(None);
+    assert_eq!(status.ledger_source, LedgerSource::Index);
+    let train = status.train.as_ref().unwrap();
+    assert_eq!(train.seated_prs, vec![3]);
+    assert_eq!(train.in_flight.as_ref().unwrap().prs, vec![3]);
+    assert!(
+        matches!(
+            &status.train_unread,
+            Some(LedgerUnread::Index(IndexUnavailable::Error(msg)))
+                if msg.contains("references missing change")
+                    && msg.contains(&s.cand_in_flight.to_string())
+                    && msg.contains(&c4_str)
+        ),
+        "{:?}",
+        status.train_unread
+    );
+}
+
+/// A train whose `in_flight` references a missing candidate row (`idx.candidate`
+/// returning `Ok(None)`) reports both top-level `train_unread` and per-PR
+/// `ledger_unread` for PRs in the ledger, while keeping clean top-level absence
+/// (`PR 5`) free of `ledger_unread`.
+#[test]
+fn index_missing_in_flight_candidate_row_reports_train_and_pr_unread() {
+    let s = Seeded::with_train();
+    s.exec_index(&format!(
+        "DELETE FROM candidates WHERE id = '{}'",
+        s.cand_in_flight
+    ));
+
+    let status = s.inspect_index(None);
+    assert_eq!(status.ledger_source, LedgerSource::Index);
+    let train = status.train.as_ref().unwrap();
+    assert_eq!(train.seated_prs, vec![3, 4]);
+    assert_eq!(train.in_flight, None);
+    assert!(
+        matches!(
+            &status.train_unread,
+            Some(LedgerUnread::Index(IndexUnavailable::Error(msg)))
+                if msg.contains("train references missing candidate")
+                    && msg.contains(&s.cand_in_flight.to_string())
+        ),
+        "{:?}",
+        status.train_unread
+    );
+
+    let d3 = status.details.iter().find(|d| d.pr == 3).unwrap();
+    let d4 = status.details.iter().find(|d| d.pr == 4).unwrap();
+    let d5 = status.details.iter().find(|d| d.pr == 5).unwrap();
+    assert_eq!(d3.class, Some(Class::R1));
+    assert!(
+        matches!(
+            &d3.ledger_unread,
+            Some(LedgerUnread::Index(IndexUnavailable::Error(msg)))
+                if msg.contains("train references missing candidate")
+        ),
+        "{:?}",
+        d3.ledger_unread
+    );
+    assert!(
+        matches!(
+            &d4.ledger_unread,
+            Some(LedgerUnread::Index(IndexUnavailable::Error(msg)))
+                if msg.contains("train references missing candidate")
+        ),
+        "{:?}",
+        d4.ledger_unread
+    );
+    assert_eq!(d5.class, None);
+    assert_eq!(d5.ledger_unread, None);
+}
+
 /// Helper: spawns a Unix socket server answering each JSON-RPC line `n` with
 /// `handler(n, line)`, waiting until the server thread is ready to accept
 /// before returning.
