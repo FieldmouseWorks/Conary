@@ -556,7 +556,7 @@ in `crates/conary-github/src/api/`:
   - **Commit statuses: Read** — `GET /repos/{repo}/commits/{sha}/statuses`
 - **CI attestation verification and gate reuse**
   ([`api/actions.rs`](../crates/conary-github/src/api/actions.rs), `Actions`;
-  plus `Source` and `Branches::tree` in [`reuse.rs`](../crates/conary-github/src/reuse.rs)):
+  plus `Source` and `Branches::tree` in [`reuse.rs`](../crates/conary-flow/src/reuse.rs)):
   - **Actions: Read** — `GET /repos/{repo}/actions/jobs/{job}`,
     `GET /repos/{repo}/actions/runs/{run}/artifacts`,
     `GET /repos/{repo}/actions/artifacts/{id}/zip`
@@ -618,5 +618,5 @@ in `crates/conary-github/src/api/`:
 
 For the exact list of webhook events to subscribe to when running
 `conaryd --events-config` (exported programmatically by
-`conary_github::events::hook_events()`), authentication requirements, and
+`conary_flow::events::hook_events()`), authentication requirements, and
 receiver configuration, see [the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md).

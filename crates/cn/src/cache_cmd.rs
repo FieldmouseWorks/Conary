@@ -1,5 +1,5 @@
 //! `cn cache`: GitHub's answers and merge bases kept in `cache.db`
-//! (conary-github's `cache`), to look into and repair by hand while
+//! (conary-flow's `cache`), to look into and repair by hand while
 //! conaryd and `cn` use it. Each change is one transaction with its audit
 //! row, and needs a reason.
 

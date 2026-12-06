@@ -164,58 +164,6 @@ struct ThreadComments {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ThreadNode {
-    author: Option<Account>,
-    body: String,
-    pull_request_review: Option<ReviewId>,
-}
-impl From<ThreadNode> for ThreadComment {
-    fn from(node: ThreadNode) -> Self {
-        Self {
-            author: node.author.and_then(Account::into_user),
-            body: node.body,
-        }
-    }
-}
-/// An account as GraphQL answers one. It names an App by its slug alone,
-/// which a user's login can be too, so the login says whose it is only
-/// beside the type: one without the type doesn't parse. Its `databaseId` is
-/// REST's `user.id` (an App's bot's is its bot user's), which is what says
-/// whose it is ([`crate::account`]).
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Account {
-    #[serde(rename = "__typename")]
-    kind: String,
-    login: String,
-    #[serde(default)]
-    database_id: Option<u64>,
-}
-impl Account {
-    /// The account as REST names it: its login as REST spells it, and its
-    /// id. One GraphQL gives no id for is no one's: it matches no account,
-    /// as a deleted one doesn't.
-    fn into_user(self) -> Option<User> {
-        let id = self.database_id?;
-        let login = if self.kind == "Bot" {
-            format!("{}[bot]", self.login)
-        } else {
-            self.login
-        };
-        Some(User {
-            login,
-            id,
-            kind: self.kind,
-        })
-    }
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReviewId {
-    database_id: u64,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct Count {
     total_count: usize,
 }
@@ -475,13 +423,7 @@ impl Read for Api {
         let mut resolved_reviews = std::collections::BTreeSet::new();
         let mut unresolved_reviews = std::collections::BTreeSet::new();
         for t in &p.review_threads.nodes {
-            if let Some(id) = t
-                .comments
-                .nodes
-                .first()
-                .and_then(|c| c.pull_request_review.as_ref())
-                .map(|r| r.database_id)
-            {
+            if let Some(id) = t.comments.nodes.first().and_then(ThreadNode::review) {
                 if t.is_resolved {
                     resolved_reviews.insert(id);
                 } else {
@@ -543,12 +485,7 @@ impl Read for Api {
                 .nodes
                 .into_iter()
                 .map(|t| {
-                    let review = t
-                        .comments
-                        .nodes
-                        .first()
-                        .and_then(|c| c.pull_request_review.as_ref())
-                        .map(|r| r.database_id);
+                    let review = t.comments.nodes.first().and_then(ThreadNode::review);
                     let thread = ReviewThread {
                         review,
                         resolved: t.is_resolved,
