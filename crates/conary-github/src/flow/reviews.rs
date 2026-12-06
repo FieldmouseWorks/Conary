@@ -262,11 +262,21 @@ pub(crate) struct Word<'a> {
     pub url: Option<&'a str>,
 }
 
+/// One thing the reviewer said of another head: that head's commit sha and
+/// the word it posted there.
+pub(crate) struct EarlierWord<'a> {
+    pub head: String,
+    pub word: Word<'a>,
+}
+
 /// Everything the reviewer said, as [`ReviewAdapter::words`] reads it.
 pub(crate) struct Said<'a> {
     /// What it said of the head, its summary comments first and then its
     /// reviews, each as GitHub lists them.
     pub words: Vec<Word<'a>>,
+    /// What it said of other heads, in the same order: evaluated only to carry
+    /// a clean review when the head now has no word of its own.
+    pub other: Vec<EarlierWord<'a>>,
     /// The rounds it took: its reviews with findings, at any head.
     pub rounds: u32,
     /// Those rounds GitHub gave an id and a commit, in GitHub's order.
@@ -276,19 +286,33 @@ pub(crate) struct Said<'a> {
     pub unparsed: Option<&'static str>,
 }
 
+/// What [`read`] needs to carry a clean review of an earlier head to the head
+/// now via [`super::carry::kept`].
+pub(super) struct Carry<'a> {
+    /// Whether the PR has anything open that forbids carrying (unresolved
+    /// review threads or requested changes).
+    pub blocked: bool,
+    /// Whether the carry rule holds between an earlier head and the head now,
+    /// memoized across callers in the same read.
+    pub kept: &'a mut dyn FnMut(&str, &mut super::Reads) -> bool,
+}
+
 /// What the reviewer last said of `head`, for each of the settings'
-/// reviewers: the newest of its [`ReviewAdapter::words`]. Fails on a time
-/// GitHub gave that isn't one.
+/// reviewers: the newest of its [`ReviewAdapter::words`], or a clean review
+/// carried from an earlier head via [`super::carry::kept`] when `carry` is
+/// supplied and every guard holds. Fails on a time GitHub gave that isn't one.
 pub(super) fn read(
     head: &str,
     records: &[GithubReview],
     comments: &[Comment],
     since: Since,
     settings: &Settings,
+    carry: Option<Carry<'_>>,
     reads: &mut super::Reads,
 ) -> Result<BTreeMap<String, Reviewer>, ApiError> {
     let Said {
         words,
+        other,
         rounds,
         raised,
         unparsed,
@@ -309,11 +333,78 @@ pub(super) fn read(
             said.source = Some(w.body.to_owned());
         }
     }
-    Ok(settings
+    let mut reviewers: BTreeMap<String, Reviewer> = settings
         .reviewers
         .iter()
         .map(|name| (name.clone(), said.clone()))
-        .collect())
+        .collect();
+    if let Some(carry) = carry {
+        carry_clean(
+            &mut reviewers,
+            &other,
+            since,
+            unparsed.is_some(),
+            carry,
+            reads,
+        );
+    }
+    Ok(reviewers)
+}
+
+/// The one earlier clean review that may carry to the head now, before the
+/// carry rule ([`super::carry::kept`]) checks its commit and diff: among all
+/// words on earlier heads, every word at the newest timestamp must be a clean
+/// review of the same head, and undated words mixed with dated ones carry
+/// nothing. Any newer finding or running review, or any same-second tie with
+/// a non-clean word or another head, carries nothing.
+fn newest_clean<'a>(other: &'a [EarlierWord<'a>]) -> Option<&'a EarlierWord<'a>> {
+    let newest = other.iter().map(|e| e.word.at).max()?;
+    if newest > 0 && other.iter().any(|e| e.word.at == 0) {
+        return None;
+    }
+    let mut chosen: Option<&EarlierWord<'a>> = None;
+    for entry in other.iter().filter(|e| e.word.at == newest) {
+        if entry.word.verdict != Verdict::Clean {
+            return None;
+        }
+        if let Some(prev) = chosen
+            && prev.head != entry.head
+        {
+            return None;
+        }
+        chosen = Some(entry);
+    }
+    chosen
+}
+
+/// Carry an earlier head's clean review into each reviewer that has no word of
+/// its own on the head now, failing closed on any blocking PR state, base
+/// retarget, description edit, unparsed review mark, or failed carry check.
+fn carry_clean(
+    reviewers: &mut BTreeMap<String, Reviewer>,
+    other: &[EarlierWord<'_>],
+    since: Since,
+    unparsed: bool,
+    carry: Carry<'_>,
+    reads: &mut super::Reads,
+) {
+    // A reviewer's post binds only its commit, never the base or description,
+    // and `since.pushed` dates only the current head, not an earlier one. So
+    // any retarget or edit on record, any unparsed review mark, or any
+    // unresolved thread or requested change blocks carrying.
+    if carry.blocked || unparsed || since.retargeted.is_some() || since.edited.is_some() {
+        return;
+    }
+    let Some(candidate) = newest_clean(other) else {
+        return;
+    };
+    for reviewer in reviewers.values_mut() {
+        if reviewer.verdict.is_none() && (carry.kept)(&candidate.head, reads) {
+            reviewer.verdict = Some(Verdict::Clean);
+            reviewer.at = candidate.word.at;
+            reviewer.source = Some(candidate.word.body.to_owned());
+        }
+    }
 }
 
 /// The latest native review state per account, shared by reading and the
@@ -358,6 +449,154 @@ mod tests {
             since(None, None, Some(2)),
         ] {
             assert!(!unchanged.changed(), "{unchanged:?}");
+        }
+    }
+
+    fn earlier(head: &str, verdict: Verdict, at: u64, body: &'static str) -> EarlierWord<'static> {
+        EarlierWord {
+            head: head.into(),
+            word: Word {
+                verdict,
+                at,
+                body,
+                url: None,
+            },
+        }
+    }
+
+    #[test]
+    fn newest_clean_rejects_findings_running_ties_and_mixed_undated_words() {
+        assert_eq!(newest_clean(&[]).map(|e| e.head.as_str()), None);
+        assert_eq!(
+            newest_clean(&[earlier("h1", Verdict::Clean, 100, "c1")]).map(|e| e.head.as_str()),
+            Some("h1")
+        );
+        // Newer clean supersedes earlier findings on the same head.
+        assert_eq!(
+            newest_clean(&[
+                earlier("h1", Verdict::Findings, 100, "f1"),
+                earlier("h1", Verdict::Clean, 200, "c1"),
+            ])
+            .map(|e| e.head.as_str()),
+            Some("h1")
+        );
+        // Newer findings or running refuse to carry.
+        for bad in [Verdict::Findings, Verdict::Running] {
+            assert!(
+                newest_clean(&[
+                    earlier("h1", Verdict::Clean, 100, "c1"),
+                    earlier("h1", bad, 200, "b1"),
+                ])
+                .is_none(),
+                "{bad:?}"
+            );
+            // Same-second tie with non-clean fails closed.
+            assert!(
+                newest_clean(&[
+                    earlier("h1", Verdict::Clean, 100, "c1"),
+                    earlier("h1", bad, 100, "b1"),
+                ])
+                .is_none(),
+                "tie {bad:?}"
+            );
+        }
+        // Same-second tie across two heads fails closed.
+        assert!(
+            newest_clean(&[
+                earlier("h1", Verdict::Clean, 100, "c1"),
+                earlier("h2", Verdict::Clean, 100, "c2"),
+            ])
+            .is_none()
+        );
+        // Undated word mixed with dated words fails closed.
+        assert!(
+            newest_clean(&[
+                earlier("h1", Verdict::Findings, 0, "f0"),
+                earlier("h1", Verdict::Clean, 100, "c1"),
+            ])
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn carry_clean_handles_each_reviewer_independently_and_fails_closed() {
+        let other = [earlier("h1", Verdict::Clean, 100, "clean body")];
+        let mut reviewers = BTreeMap::from([
+            (
+                "primary".into(),
+                Reviewer {
+                    verdict: Some(Verdict::Running),
+                    at: 200,
+                    source: Some("running body".into()),
+                    ..Reviewer::default()
+                },
+            ),
+            ("secondary".into(), Reviewer::default()),
+        ]);
+        let mut calls = 0usize;
+        carry_clean(
+            &mut reviewers,
+            &other,
+            Since::default(),
+            false,
+            Carry {
+                blocked: false,
+                kept: &mut |sha, _| {
+                    calls += 1;
+                    sha == "h1"
+                },
+            },
+            &mut Default::default(),
+        );
+        // Primary keeps its own verdict; secondary carries the earlier clean word.
+        assert_eq!(reviewers["primary"].verdict, Some(Verdict::Running));
+        assert_eq!(reviewers["primary"].at, 200);
+        assert_eq!(reviewers["secondary"].verdict, Some(Verdict::Clean));
+        assert_eq!(reviewers["secondary"].at, 100);
+        assert_eq!(reviewers["secondary"].source.as_deref(), Some("clean body"));
+        assert_eq!(calls, 1);
+
+        // Blocked, unparsed, retargeted, or edited never calls kept and carries nothing.
+        for (blocked, unparsed, since) in [
+            (true, false, Since::default()),
+            (false, true, Since::default()),
+            (
+                false,
+                false,
+                Since {
+                    retargeted: Some(50),
+                    pushed: Some(300),
+                    ..Since::default()
+                },
+            ),
+            (
+                false,
+                false,
+                Since {
+                    edited: Some(50),
+                    pushed: Some(300),
+                    ..Since::default()
+                },
+            ),
+        ] {
+            let mut r = BTreeMap::from([("reviewer".into(), Reviewer::default())]);
+            let mut called = 0usize;
+            carry_clean(
+                &mut r,
+                &other,
+                since,
+                unparsed,
+                Carry {
+                    blocked,
+                    kept: &mut |_, _| {
+                        called += 1;
+                        true
+                    },
+                },
+                &mut Default::default(),
+            );
+            assert_eq!(r["reviewer"].verdict, None);
+            assert_eq!(called, 0);
         }
     }
 }

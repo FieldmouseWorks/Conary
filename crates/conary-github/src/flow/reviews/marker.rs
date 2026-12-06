@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 
 use conary_core::plugin::Severity;
 
-use super::{ReviewerAdapter, Said, Word, timestamp};
+use super::{EarlierWord, ReviewerAdapter, Said, Word, timestamp};
 use crate::api::{ApiError, Comment, Review as GithubReview, User};
 use crate::flow::{Round, Verdict};
 
@@ -104,6 +104,7 @@ impl<'a> ReviewerAdapter<'a> for MarkerAdapter<'a> {
             Some(t) => timestamp(t),
         };
         let mut said = Vec::new();
+        let mut other = Vec::new();
         let mut unparsed = None;
         for c in comments {
             if !theirs(c.user.as_ref()) {
@@ -123,9 +124,9 @@ impl<'a> ReviewerAdapter<'a> for MarkerAdapter<'a> {
                 unparsed = Some("its summary's review mark isn't a review's state");
                 continue;
             };
-            if state.commit_sha.as_deref() != Some(head) {
+            let Some(sha) = state.commit_sha.filter(|s| !s.is_empty()) else {
                 continue;
-            }
+            };
             let verdict = match (state.status.as_deref(), state.has_any_findings) {
                 (Some("completed"), Some(false)) => Verdict::Clean,
                 (Some("completed"), Some(true)) => Verdict::Findings,
@@ -134,12 +135,17 @@ impl<'a> ReviewerAdapter<'a> for MarkerAdapter<'a> {
                 // is under way, so the head can be asked for again.
                 _ => continue,
             };
-            said.push(Word {
+            let word = Word {
                 verdict,
                 at: when(c.updated_at.as_deref())?,
                 body,
                 url: c.html_url.as_deref(),
-            });
+            };
+            if sha == head {
+                said.push(word);
+            } else {
+                other.push(EarlierWord { head: sha, word });
+            }
         }
         let mut rounds = 0u32;
         let mut raised = Vec::new();
@@ -164,17 +170,28 @@ impl<'a> ReviewerAdapter<'a> for MarkerAdapter<'a> {
                     head: commit.clone(),
                 });
             }
-            if r.commit_id.as_deref() == Some(head) && receipt.commit_sha == head {
-                said.push(Word {
+            if !receipt.commit_sha.is_empty()
+                && r.commit_id.as_deref() == Some(receipt.commit_sha.as_str())
+            {
+                let word = Word {
                     verdict: Verdict::Findings,
                     at: when(r.submitted_at.as_deref())?,
                     body,
                     url: r.html_url.as_deref(),
-                });
+                };
+                if receipt.commit_sha == head {
+                    said.push(word);
+                } else {
+                    other.push(EarlierWord {
+                        head: receipt.commit_sha,
+                        word,
+                    });
+                }
             }
         }
         Ok(Said {
             words: said,
+            other,
             rounds,
             raised,
             unparsed,
@@ -283,6 +300,7 @@ mod tests {
             &[codex_comment],
             Since::default(),
             &settings,
+            None,
             &mut Default::default(),
         )
         .unwrap()["reviewer"];
@@ -302,6 +320,7 @@ mod tests {
                 &[summary(CONARY_STATE_MARKER, HEAD, status, findings, T)],
                 Since::default(),
                 &settings,
+                None,
                 &mut Default::default(),
             )
             .unwrap()["reviewer"];
@@ -318,6 +337,7 @@ mod tests {
             &[],
             Since::default(),
             &settings,
+            None,
             &mut Default::default(),
         )
         .unwrap()["reviewer"];
@@ -350,6 +370,7 @@ mod tests {
             )],
             Since::default(),
             &settings,
+            None,
             &mut Default::default(),
         )
         .unwrap()["reviewer"];
@@ -368,6 +389,7 @@ mod tests {
             )],
             Since::default(),
             &settings,
+            None,
             &mut Default::default(),
         )
         .unwrap()["reviewer"];

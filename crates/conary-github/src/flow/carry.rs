@@ -30,11 +30,79 @@ use super::{Discussion, Facts, JudgeIssuance, Judged, Judgment, Revision};
 use crate::api::History;
 
 /// What the decision read of the head now that the rule reads too.
+#[derive(Clone, Copy)]
 pub(super) struct Head<'a> {
     /// Its commits its base doesn't reach, `None` when they didn't read.
     pub line: Option<&'a History>,
     /// The files it changes from its merge base with the base.
     pub files: &'a Paths,
+}
+
+/// Memoizes the head's diff and [`kept`] answers across every carry check in
+/// one pass read (gates, reviewers and the judge), so each commit's files and
+/// diff are read from GitHub at most once.
+pub(super) struct Checker<'a> {
+    source: &'a dyn super::Read,
+    repo: &'a str,
+    base: &'a str,
+    head_sha: &'a str,
+    head: Head<'a>,
+    diff: Option<Option<String>>,
+    kept: BTreeMap<String, bool>,
+}
+
+impl<'a> Checker<'a> {
+    pub(super) fn new(
+        source: &'a dyn super::Read,
+        repo: &'a str,
+        base: &'a str,
+        head_sha: &'a str,
+        head: Head<'a>,
+    ) -> Self {
+        Self {
+            source,
+            repo,
+            base,
+            head_sha,
+            head,
+            diff: None,
+            kept: BTreeMap::new(),
+        }
+    }
+
+    /// The head's diff from `base`, read at most once.
+    pub(super) fn diff(&mut self, reads: &mut Reads) -> Option<String> {
+        self.diff
+            .get_or_insert_with(|| {
+                reads.take(
+                    Reading::Diff,
+                    self.source.diff(self.repo, self.base, self.head_sha),
+                )
+            })
+            .clone()
+    }
+
+    /// Whether [`kept`] holds between `earlier` and the head now, evaluated at
+    /// most once per earlier commit.
+    pub(super) fn kept(&mut self, earlier: &str, reads: &mut Reads) -> bool {
+        if let Some(&answer) = self.kept.get(earlier) {
+            return answer;
+        }
+        let source = self.source;
+        let repo = self.repo;
+        let base = self.base;
+        let head_sha = self.head_sha;
+        let head = self.head;
+        let diff_cache = &mut self.diff;
+        let mut diff = |reads: &mut Reads| -> Option<String> {
+            diff_cache
+                .get_or_insert_with(|| reads.take(Reading::Diff, source.diff(repo, base, head_sha)))
+                .clone()
+        };
+        let answer = kept(source, repo, base, earlier, head, &mut diff, reads);
+        self.kept.insert(earlier.to_owned(), answer);
+        answer
+    }
 }
 
 /// The carry rule: whether the head now, read as `head` and its diff from
