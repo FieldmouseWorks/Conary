@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use conary_core::index::Unopened;
+use conary_core::index::{IndexError, Unopened};
 use serde::Serialize;
 
 /// Where ledger facts (class, raises, train seat/candidate/held-out) were
@@ -71,13 +71,42 @@ pub enum SocketUnavailable {
     Error(String),
 }
 
+/// Why one read from the ledger failed after the source itself was opened or
+/// answered an earlier ask. Reuses [`IndexUnavailable`] and
+/// [`SocketUnavailable`] so a partial read failure speaks the same vocabulary
+/// as [`LedgerUnavailable`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LedgerUnread {
+    Index(IndexUnavailable),
+    Socket(SocketUnavailable),
+}
+
+impl From<IndexError> for IndexUnavailable {
+    fn from(e: IndexError) -> Self {
+        Self::Error(e.to_string())
+    }
+}
+
 impl From<Unopened> for IndexUnavailable {
     fn from(why: Unopened) -> Self {
         match why {
             Unopened::Absent => Self::Absent,
             Unopened::NotReady => Self::NotReady,
-            Unopened::Failed(e) => Self::Error(e.to_string()),
+            Unopened::Failed(e) => Self::from(e),
         }
+    }
+}
+
+impl From<IndexError> for LedgerUnread {
+    fn from(e: IndexError) -> Self {
+        Self::Index(e.into())
+    }
+}
+
+impl From<SocketUnavailable> for LedgerUnread {
+    fn from(why: SocketUnavailable) -> Self {
+        Self::Socket(why)
     }
 }
 
@@ -95,6 +124,15 @@ impl fmt::Display for LedgerSource {
 impl fmt::Display for LedgerUnavailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "index {}; socket {}", self.index, self.socket)
+    }
+}
+
+impl fmt::Display for LedgerUnread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Index(why) => write!(f, "index {why}"),
+            Self::Socket(why) => write!(f, "socket {why}"),
+        }
     }
 }
 

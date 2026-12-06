@@ -4,6 +4,7 @@
 use std::process::Command;
 
 mod ledger_unavailable;
+mod ledger_unread;
 
 #[test]
 fn status_needs_nothing_but_the_data_directory_and_configuration() {

@@ -51,7 +51,7 @@ pub use admin::{AuditEntry, Checkpoint, Counts, FlowDb, Status, Why};
 pub use jobs::{JobDetail, JobSummary, LOG_TAIL_MAX};
 pub use legacy::{Exported, LegacyDeliveries, LegacyMailbox};
 pub use records::{PrRecordDetail, PrRecordSummary};
-pub use status::{LedgerSource, UnifiedStatus};
+pub use status::{LedgerSource, LedgerUnread, UnifiedStatus};
 
 /// The database's file, in the flow's data directory.
 pub const DB: &str = "flow.db";
