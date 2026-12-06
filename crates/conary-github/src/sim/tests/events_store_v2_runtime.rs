@@ -227,7 +227,7 @@ fn status_writes_record_and_update_last_status_stage_across_transitions() {
             repo: &repo,
             pr: Some(3),
             config: Some(&c.config),
-            index_dir: None,
+            index_dir: &c.dir.path().join("no-index"),
             socket: None,
             now: at,
         })

@@ -2,8 +2,9 @@
 //!
 //! Used by local diagnostic commands such as `cn flow status` that must answer
 //! in a few milliseconds without acquiring locks, mutating files, or rebuilding
-//! the index. Missing, incomplete, or mismatched-schema indexes degrade cleanly
-//! to `Ok(None)`.
+//! the index. An index that is missing, not ready (incomplete, or a schema not
+//! this build's) or fails to open says which, as [`Unopened`], so a caller can
+//! degrade cleanly and still say why.
 
 use std::fs;
 use std::path::Path;
@@ -21,20 +22,44 @@ pub struct ReadOnlyLedgerIndex {
     conn: Connection,
 }
 
+/// Why [`ReadOnlyLedgerIndex::open`] has no index to read.
+#[derive(Debug)]
+pub enum Unopened {
+    /// No `ledger-index.db` in the index directory.
+    Absent,
+    /// One not ready to read: not a regular file (a symlink, say), a schema
+    /// other than [`schema::SCHEMA_VERSION`], or a build not complete.
+    NotReady,
+    /// One that failed to open or read: an I/O or SQLite error.
+    Failed(IndexError),
+}
+
+impl From<std::io::Error> for Unopened {
+    fn from(e: std::io::Error) -> Self {
+        Self::Failed(e.into())
+    }
+}
+
+impl From<rusqlite::Error> for Unopened {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Failed(e.into())
+    }
+}
+
 impl ReadOnlyLedgerIndex {
     /// Opens `<index_dir>/ledger-index.db` in `SQLITE_OPEN_READ_ONLY` mode if
     /// it exists as a regular non-symlink file, matches [`schema::SCHEMA_VERSION`],
-    /// and has a complete metadata row. Returns `Ok(None)` when absent or not
-    /// ready (never creates or modifies anything on disk).
-    pub fn open(index_dir: &Path) -> Result<Option<Self>, IndexError> {
+    /// and has a complete metadata row; otherwise says why not (never creates
+    /// or modifies anything on disk).
+    pub fn open(index_dir: &Path) -> Result<Self, Unopened> {
         let db_path = index_dir.join(DB);
         let meta = match fs::symlink_metadata(&db_path) {
             Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Unopened::Absent),
             Err(e) => return Err(e.into()),
         };
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Ok(None);
+            return Err(Unopened::NotReady);
         }
         let conn = Connection::open_with_flags(
             &db_path,
@@ -43,15 +68,12 @@ impl ReadOnlyLedgerIndex {
         conn.busy_timeout(schema::BUSY_TIMEOUT)?;
         conn.pragma_update(None, "query_only", "ON")?;
         if !schema::has_current_schema(&conn)? {
-            return Ok(None);
+            return Err(Unopened::NotReady);
         }
-        let Some(index_meta) = schema::read_meta(&conn)? else {
-            return Ok(None);
-        };
-        if !index_meta.complete {
-            return Ok(None);
+        match schema::read_meta(&conn)? {
+            Some(index_meta) if index_meta.complete => Ok(Self { conn }),
+            _ => Err(Unopened::NotReady),
         }
-        Ok(Some(Self { conn }))
     }
 
     /// Looks up one change by repository and PR number (case-insensitive repo).
@@ -79,3 +101,6 @@ impl ReadOnlyLedgerIndex {
         query::query_red_alone(&self.conn, repo)
     }
 }
+
+#[cfg(test)]
+mod tests;

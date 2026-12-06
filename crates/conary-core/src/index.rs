@@ -41,7 +41,7 @@ mod tests;
 
 pub use admin::{Freshness, IndexCleared, IndexStatus, IndexVerify, clear, status, verify};
 pub use query::{SearchFilter, SearchHit};
-pub use readonly::ReadOnlyLedgerIndex;
+pub use readonly::{ReadOnlyLedgerIndex, Unopened};
 pub use schema::SCHEMA_VERSION;
 
 /// The index database filename inside its dedicated index directory.

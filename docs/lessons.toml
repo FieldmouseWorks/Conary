@@ -148,7 +148,7 @@ lesson = "A switch isn't real until something enforces it and a status shows it 
 from = ["https://github.com/FieldmouseWorks/burrow/issues/647"]
 applies = ["flow", "cn flow", "M6 slice 5d"]
 status = "built"
-where = ["https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md", "https://github.com/FieldmouseWorks/Conary/issues/312", "https://github.com/FieldmouseWorks/Conary/issues/313", "https://github.com/FieldmouseWorks/Conary/issues/314", "crates/conary-github/src/sim/tests/flow_switches.rs", "crates/cn/tests/flow_status.rs"]
+where = ["https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md", "https://github.com/FieldmouseWorks/Conary/issues/312", "https://github.com/FieldmouseWorks/Conary/issues/313", "https://github.com/FieldmouseWorks/Conary/issues/314", "crates/conary-github/src/sim/tests/flow_switches.rs", "crates/cn/tests/flow_status/main.rs"]
 
 [[lessons]]
 id = "limits-are-design-bugs"
