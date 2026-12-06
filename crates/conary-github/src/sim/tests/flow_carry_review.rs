@@ -3,7 +3,9 @@
 //! reviewed head's byte for byte (`flow::carry::kept`), under the same base.
 //! Findings, unresolved threads, a running review, a changed base, an edited
 //! description, or any degraded read never carries.
-use super::flow_carry::CHANGE;
+use super::flow_carry::{
+    BASE_ABOVE, BASE_OVERLAP, CHANGE, MODE_ONLY, PR_SHIFTED, PR_THEN, RENAME_ONLY,
+};
 use super::flow_case::Case;
 use super::{TRUNK, head};
 use crate::api::Source;
@@ -159,34 +161,49 @@ fn a_merge_whose_diff_differs_or_hides_content_does_not_carry_a_clean_review() {
     let binary = "diff --git a/src/lib.rs b/src/lib.rs\n\
          index 1111111..2222222 100644\n\
          Binary files a/src/lib.rs and b/src/lib.rs differ\n";
-    let mode_only = "diff --git a/src/lib.rs b/src/lib.rs\nold mode 100644\nnew mode 100755\n";
-    let rename_only = "diff --git a/src/old.rs b/src/lib.rs\nsimilarity index 100%\n\
-         rename from src/old.rs\nrename to src/lib.rs\n";
 
-    for (why, edits, reviewed_diff, now_diff) in [
+    for (why, edits, reviewed_diff, now_diff, base_file) in [
         (
             "a merge that edited the PR's line",
             &["edit-1"][..],
             CHANGE,
             edited.as_str(),
+            None,
         ),
         (
             "a merge that moved the PR's line",
             &["edit-1"],
             CHANGE,
             moved.as_str(),
+            None,
         ),
         (
             "a base that changed the PR's file",
             &[],
             CHANGE,
             base_changed.as_str(),
+            None,
         ),
-        ("a binary file", &[], binary, binary),
-        ("a mode change alone", &[], mode_only, mode_only),
-        ("a rename alone", &[], rename_only, rename_only),
+        ("a binary file", &[], binary, binary, None),
+        (
+            "a mode change alone with base edit",
+            &[],
+            MODE_ONLY,
+            MODE_ONLY,
+            Some("src/lib.rs"),
+        ),
+        (
+            "a rename alone with base edit",
+            &[],
+            RENAME_ONLY,
+            RENAME_ONLY,
+            Some("src/old.rs"),
+        ),
     ] {
         let r = reviewed(Verdict::Clean, 100);
+        if let Some(path) = base_file {
+            r.c.hub.touch("base-1", &[path]);
+        }
         let now = r.c.hub.update_branch(REMI, 3, edits);
         moved_to(&r, &now, now_diff);
         r.c.hub.flow_diff(&r.tip, &r.reviewed, reviewed_diff);
@@ -195,6 +212,64 @@ fn a_merge_whose_diff_differs_or_hides_content_does_not_carry_a_clean_review() {
         assert_eq!(f.reads.met, Vec::new(), "{why}");
         assert_eq!(r.c.view(4000).stage, Stage::Review, "{why}");
     }
+}
+
+#[test]
+fn non_overlapping_base_edit_and_untouched_rename_or_mode_carry_clean_review() {
+    // Non-overlapping base edit in the PR's file shifts the hunk and carries.
+    let mut r = reviewed(Verdict::Clean, 100);
+    r.c.hub.touch("base-1", &["src/lib.rs"]);
+    let now = r.c.hub.update_branch(REMI, 3, &[]);
+    moved_to(&r, &now, PR_SHIFTED);
+    r.c.hub.flow_diff(&r.tip, &r.reviewed, PR_THEN);
+    r.c.hub.flow_diff(TRUNK, &r.tip, BASE_ABOVE);
+    let f = r.c.facts();
+    assert_eq!(f.reviewers["reviewer"].verdict, Some(Verdict::Clean));
+    assert_eq!(f.reads.met, Vec::new());
+    assert_eq!(r.c.pass(4000).step, Step::Merge);
+
+    // Overlapping base edit does not carry.
+    let r = reviewed(Verdict::Clean, 100);
+    r.c.hub.touch("base-1", &["src/lib.rs"]);
+    let now = r.c.hub.update_branch(REMI, 3, &[]);
+    moved_to(&r, &now, PR_SHIFTED);
+    r.c.hub.flow_diff(&r.tip, &r.reviewed, PR_THEN);
+    r.c.hub.flow_diff(TRUNK, &r.tip, BASE_OVERLAP);
+    let f = r.c.facts();
+    assert_eq!(f.reviewers["reviewer"].verdict, None);
+    assert_eq!(f.reads.met, Vec::new());
+    assert_eq!(r.c.view(4000).stage, Stage::Review);
+
+    // Mode-only and rename-only carry when base touched only `docs/base.md`.
+    for (why, diff) in [("mode alone", MODE_ONLY), ("rename alone", RENAME_ONLY)] {
+        let mut r = reviewed(Verdict::Clean, 100);
+        let now = r.c.hub.update_branch(REMI, 3, &[]);
+        moved_to(&r, &now, diff);
+        r.c.hub.flow_diff(&r.tip, &r.reviewed, diff);
+        let f = r.c.facts();
+        assert_eq!(
+            f.reviewers["reviewer"].verdict,
+            Some(Verdict::Clean),
+            "{why}"
+        );
+        assert_eq!(f.reads.met, Vec::new(), "{why}");
+        assert_eq!(r.c.pass(4000).step, Step::Merge, "{why}");
+    }
+
+    // Cut base diff degrades and refuses to carry.
+    let cut_base = BASE_ABOVE.strip_suffix(" line3\n").unwrap();
+    let r = reviewed(Verdict::Clean, 100);
+    r.c.hub.touch("base-1", &["src/lib.rs"]);
+    let now = r.c.hub.update_branch(REMI, 3, &[]);
+    moved_to(&r, &now, PR_SHIFTED);
+    r.c.hub.flow_diff(&r.tip, &r.reviewed, PR_THEN);
+    r.c.hub.flow_diff(TRUNK, &r.tip, cut_base);
+    let f = r.c.facts();
+    assert_eq!(f.reviewers["reviewer"].verdict, None);
+    assert!(f.reads.met.iter().any(|d| d.what
+        == Degraded::Read {
+            read: Reading::Diff
+        }));
 }
 
 #[test]
@@ -469,5 +544,45 @@ fn multiple_reviewers_and_carried_judgment_share_one_carry_check() {
     // Files read once for current head and once for earlier head.
     assert_eq!(r.c.hub.count(Call::Files) - files_before, 2);
     assert_eq!(r.c.hub.count(Call::CompareCommits) - commits_before, 1);
+    assert_eq!(r.c.pass(4000).step, Step::Merge);
+}
+
+#[test]
+fn shifted_hunk_carry_is_memoized_across_reviewers_and_judgment() {
+    let mut r = reviewed_with(Verdict::Clean, 100, |c| {
+        c.roles(&["primary", "secondary"]);
+        c.settings.judge_engines = ["fixture-author".into()].into();
+        c.hub.commit_details(
+            &head(3),
+            Some("change: fixture\n\nEngine: fixture-author\n"),
+            Some("owner@example.org"),
+            Some("owner@example.org"),
+        );
+    });
+    let judged = Revision::from(&r.c.hub.pull(REMI, 3).unwrap());
+    let basis = Basis {
+        why: vec![Trigger::AuthorEngine],
+        context: r.c.context(),
+    };
+    r.c.judge_of(&judged, Judgment::Pass, basis);
+
+    r.c.hub.touch("base-1", &["src/lib.rs"]);
+    let now = r.c.hub.update_branch(REMI, 3, &[]);
+    moved_to(&r, &now, PR_SHIFTED);
+    r.c.hub.flow_diff(&r.tip, &r.reviewed, PR_THEN);
+    r.c.hub.flow_diff(TRUNK, &r.tip, BASE_ABOVE);
+
+    let diffs_before = r.c.hub.count(Call::Diff);
+    let files_before = r.c.hub.count(Call::Files);
+    let merge_bases_before = r.c.hub.count(Call::MergeBase);
+    let f = r.c.facts();
+    assert_eq!(f.reviewers["primary"].verdict, Some(Verdict::Clean));
+    assert_eq!(f.reviewers["secondary"].verdict, Some(Verdict::Clean));
+    assert!(f.carried.is_some());
+    // Shared Checker evaluates shifted carry once: 3 diffs (now, then, base),
+    // 3 file lists (now, then, base), and 3 merge_base calls (then, now, ancestry).
+    assert_eq!(r.c.hub.count(Call::Diff) - diffs_before, 3);
+    assert_eq!(r.c.hub.count(Call::Files) - files_before, 3);
+    assert_eq!(r.c.hub.count(Call::MergeBase) - merge_bases_before, 3);
     assert_eq!(r.c.pass(4000).step, Step::Merge);
 }

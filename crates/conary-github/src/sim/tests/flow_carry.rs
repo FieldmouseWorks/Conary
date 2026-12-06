@@ -1,7 +1,10 @@
 //! A judge's verdict carries to a head whose own change didn't move: the
 //! judged head with only merges of its base on top, its diff from its base
-//! the judged head's byte for byte ([`crate::flow::Carried`]). Anything
-//! else, a degraded read included, is judged afresh.
+//! matching the judged head's — byte for byte, shifted only by non-overlapping
+//! base edits in the same files, or rename/mode-only with the base leaving
+//! that file untouched ([`crate::flow::Carried`]). Anything else, an
+//! overlapping edit, conflict resolution, or degraded read included, is judged
+//! afresh.
 use super::flow_case::Case;
 use super::flow_judged::on;
 use super::{TRUNK, head};
@@ -19,6 +22,80 @@ pub(super) const CHANGE: &str = "diff --git a/src/lib.rs b/src/lib.rs\n\
     fn a() {}\n\
     +fn b() {}\n \
     fn c() {}\n";
+
+/// A PR edit around line 12 of `src/lib.rs`, leaving room above and below for
+/// non-overlapping base edits.
+pub(super) const PR_THEN: &str = "diff --git a/src/lib.rs b/src/lib.rs\n\
+    index 1111111..2222222 100644\n\
+    --- a/src/lib.rs\n\
+    +++ b/src/lib.rs\n\
+    @@ -10,4 +10,5 @@ fn mid() {\n \
+    line10\n \
+    line11\n\
+    +added_pr\n \
+    line12\n \
+    line13\n";
+
+/// A non-overlapping base edit above [`PR_THEN`] adding 3 lines.
+pub(super) const BASE_ABOVE: &str = "diff --git a/src/lib.rs b/src/lib.rs\n\
+    index 1111111..3333333 100644\n\
+    --- a/src/lib.rs\n\
+    +++ b/src/lib.rs\n\
+    @@ -1,3 +1,6 @@\n \
+    line1\n\
+    +base1\n\
+    +base2\n\
+    +base3\n \
+    line2\n \
+    line3\n";
+
+/// [`PR_THEN`] shifted by +3 lines after [`BASE_ABOVE`] merges cleanly.
+pub(super) const PR_SHIFTED: &str = "diff --git a/src/lib.rs b/src/lib.rs\n\
+    index 3333333..4444444 100644\n\
+    --- a/src/lib.rs\n\
+    +++ b/src/lib.rs\n\
+    @@ -13,4 +13,5 @@ fn mid() {\n \
+    line10\n \
+    line11\n\
+    +added_pr\n \
+    line12\n \
+    line13\n";
+
+/// A non-overlapping base edit strictly below [`PR_THEN`] (0 shift, new blob).
+pub(super) const BASE_BELOW: &str = "diff --git a/src/lib.rs b/src/lib.rs\n\
+    index 1111111..3333333 100644\n\
+    --- a/src/lib.rs\n\
+    +++ b/src/lib.rs\n\
+    @@ -14,3 +14,5 @@\n \
+    line14\n\
+    +base1\n\
+    +base2\n \
+    line15\n \
+    line16\n";
+
+/// A base edit overlapping [`PR_THEN`]'s insertion point directly.
+pub(super) const BASE_OVERLAP: &str = "diff --git a/src/lib.rs b/src/lib.rs\n\
+    index 1111111..3333333 100644\n\
+    --- a/src/lib.rs\n\
+    +++ b/src/lib.rs\n\
+    @@ -10,4 +10,7 @@\n \
+    line10\n \
+    line11\n\
+    +base1\n\
+    +base2\n\
+    +base3\n \
+    line12\n \
+    line13\n";
+
+/// A mode-only diff section on `src/lib.rs`.
+pub(super) const MODE_ONLY: &str =
+    "diff --git a/src/lib.rs b/src/lib.rs\nold mode 100644\nnew mode 100755\n";
+
+/// A pure rename diff section from `src/old.rs` to `src/lib.rs`.
+pub(super) const RENAME_ONLY: &str = "diff --git a/src/old.rs b/src/lib.rs\n\
+    similarity index 100%\n\
+    rename from src/old.rs\n\
+    rename to src/lib.rs\n";
 
 /// A judged PR whose head moved on.
 struct Moved {
@@ -332,27 +409,34 @@ fn a_judgment_of_the_head_now_keeps_an_earlier_one_from_carrying() {
 
 #[test]
 fn a_change_whose_diff_does_not_show_the_file_never_carries() {
-    // Alike in both diffs, and nothing in them shows what the file holds:
-    // a binary file's blobs named by abbreviated ids alone, or no blob at
-    // all, so the base may have changed the file under the rename or mode.
-    for (why, diff) in [
+    // A binary file's blobs are named by abbreviated ids alone, so it never
+    // carries even when the base left it alone; mode-only and rename-only
+    // refuse when the base touched the file under them.
+    let binary = "diff --git a/src/lib.rs b/src/lib.rs\n\
+        index 1111111..2222222 100644\n\
+        Binary files a/src/lib.rs and b/src/lib.rs differ\n";
+    for (why, diff, base_file) in [
+        ("a binary file", binary, None),
         (
-            "a binary file",
-            "diff --git a/src/lib.rs b/src/lib.rs\n\
-             index 1111111..2222222 100644\n\
-             Binary files a/src/lib.rs and b/src/lib.rs differ\n",
+            "a mode alone with edited base",
+            MODE_ONLY,
+            Some("src/lib.rs"),
         ),
         (
-            "a mode alone",
-            "diff --git a/src/lib.rs b/src/lib.rs\nold mode 100644\nnew mode 100755\n",
+            "a rename alone with edited source",
+            RENAME_ONLY,
+            Some("src/old.rs"),
         ),
         (
-            "a rename alone",
-            "diff --git a/src/old.rs b/src/lib.rs\nsimilarity index 100%\n\
-             rename from src/old.rs\nrename to src/lib.rs\n",
+            "a rename alone with edited target",
+            RENAME_ONLY,
+            Some("src/lib.rs"),
         ),
     ] {
         let m = judged(Judgment::Pass, &[Trigger::AuthorEngine]);
+        if let Some(path) = base_file {
+            m.c.hub.touch("base-1", &[path]);
+        }
         let now = m.c.hub.update_branch(REMI, 3, &[]);
         at(&m, &now, diff);
         m.c.hub.flow_diff(&m.tip, &m.judged.head, diff);
@@ -366,6 +450,209 @@ fn a_change_whose_diff_does_not_show_the_file_never_carries() {
             "{why}"
         );
     }
+}
+
+#[test]
+fn rename_or_mode_alone_carries_when_base_left_the_file_untouched() {
+    // Untouched base (`docs/base.md` only): both mode-only and rename-only carry.
+    for (why, diff) in [("mode alone", MODE_ONLY), ("rename alone", RENAME_ONLY)] {
+        let m = judged(Judgment::Pass, &[Trigger::AuthorEngine]);
+        let now = m.c.hub.update_branch(REMI, 3, &[]);
+        at(&m, &now, diff);
+        m.c.hub.flow_diff(&m.tip, &m.judged.head, diff);
+        let f = m.c.facts();
+        assert!(f.carried.is_some(), "{why}");
+        assert_eq!(f.reads.met, Vec::new(), "{why}");
+        assert_eq!(m.c.view(3).step, Step::Merge, "{why}");
+    }
+}
+
+#[test]
+fn a_non_overlapping_base_edit_in_a_pr_file_keeps_the_judgment() {
+    let pr_unshifted_new_blobs =
+        PR_THEN.replace("index 1111111..2222222", "index 3333333..4444444");
+    for (why, base_diff, now_diff) in [
+        ("base edit above PR hunk (+3 shift)", BASE_ABOVE, PR_SHIFTED),
+        (
+            "base edit below PR hunk (0 shift)",
+            BASE_BELOW,
+            pr_unshifted_new_blobs.as_str(),
+        ),
+    ] {
+        let m = judged(Judgment::Pass, &[Trigger::AuthorEngine]);
+        m.c.hub.touch("base-1", &["src/lib.rs"]);
+        let now = m.c.hub.update_branch(REMI, 3, &[]);
+        at(&m, &now, now_diff);
+        m.c.hub.flow_diff(&m.tip, &m.judged.head, PR_THEN);
+        m.c.hub.flow_diff(TRUNK, &m.tip, base_diff);
+        let f = m.c.facts();
+        let carried = f.carried.as_ref().unwrap_or_else(|| panic!("{why}"));
+        assert_eq!(carried.judged.revision, m.judged, "{why}");
+        assert_eq!(f.reads.met, Vec::new(), "{why}");
+        assert_eq!(m.c.view(3).step, Step::Merge, "{why}");
+    }
+
+    // An owner verdict also carries across a non-overlapping base edit.
+    let m = judged(Judgment::Owner, &[Trigger::AuthorEngine]);
+    m.c.hub.touch("base-1", &["src/lib.rs"]);
+    let now = m.c.hub.update_branch(REMI, 3, &[]);
+    at(&m, &now, PR_SHIFTED);
+    m.c.hub.flow_diff(&m.tip, &m.judged.head, PR_THEN);
+    m.c.hub.flow_diff(TRUNK, &m.tip, BASE_ABOVE);
+    assert_eq!(m.c.view(3).step, Step::ListOwner(Door::Judge));
+}
+
+#[test]
+fn an_overlapping_base_edit_or_conflict_resolution_is_judged_afresh() {
+    // Baseline: the same PR with a non-overlapping base edit carries.
+    let baseline = judged(Judgment::Pass, &[Trigger::AuthorEngine]);
+    baseline.c.hub.touch("base-1", &["src/lib.rs"]);
+    let now = baseline.c.hub.update_branch(REMI, 3, &[]);
+    at(&baseline, &now, PR_SHIFTED);
+    baseline
+        .c
+        .hub
+        .flow_diff(&baseline.tip, &baseline.judged.head, PR_THEN);
+    baseline.c.hub.flow_diff(TRUNK, &baseline.tip, BASE_ABOVE);
+    assert!(baseline.c.facts().carried.is_some());
+
+    let context_touch = "diff --git a/src/lib.rs b/src/lib.rs\n\
+        index 1111111..3333333 100644\n\
+        --- a/src/lib.rs\n\
+        +++ b/src/lib.rs\n\
+        @@ -8,4 +8,7 @@\n \
+        line8\n \
+        line9\n\
+        -line10\n\
+        +line10_a\n\
+        +line10_b\n\
+        +line10_c\n\
+        +line10_d\n \
+        line11\n";
+    let wrong_shift = PR_SHIFTED.replace("@@ -13,4 +13,5 @@", "@@ -14,4 +14,5 @@");
+    let conflict_edit = PR_SHIFTED.replace("+added_pr", "+resolved_conflict");
+    let wrong_blob = BASE_ABOVE.replace("3333333", "9999999");
+
+    for (why, base_diff, now_diff, extra_edits) in [
+        ("overlapping base edit", BASE_OVERLAP, PR_SHIFTED, &[][..]),
+        (
+            "base edit touching PR hunk context",
+            context_touch,
+            PR_SHIFTED,
+            &[],
+        ),
+        (
+            "shifted hunk at wrong line offset",
+            BASE_ABOVE,
+            wrong_shift.as_str(),
+            &["moved"],
+        ),
+        (
+            "conflict resolution altering PR line",
+            BASE_ABOVE,
+            conflict_edit.as_str(),
+            &["resolved"],
+        ),
+        (
+            "mismatched base blob chain",
+            wrong_blob.as_str(),
+            PR_SHIFTED,
+            &[],
+        ),
+    ] {
+        let m = judged(Judgment::Pass, &[Trigger::AuthorEngine]);
+        m.c.hub.touch("base-1", &["src/lib.rs"]);
+        let now = m.c.hub.update_branch(REMI, 3, extra_edits);
+        at(&m, &now, now_diff);
+        m.c.hub.flow_diff(&m.tip, &m.judged.head, PR_THEN);
+        m.c.hub.flow_diff(TRUNK, &m.tip, base_diff);
+        let f = m.c.facts();
+        assert_eq!(f.carried, None, "{why}");
+        assert_eq!(f.reads.met, Vec::new(), "{why}");
+        assert_eq!(
+            m.c.view(3).step,
+            Step::Judge(vec![Trigger::AuthorEngine]),
+            "{why}"
+        );
+    }
+
+    // Manual conflict-resolution merge commit (when base and PR clash) never carries.
+    let m = judged(Judgment::Pass, &[Trigger::AuthorEngine]);
+    m.c.hub.touch("base-1", &["src/lib.rs"]);
+    m.c.hub.clash("base-1", &head(3));
+    let resolved = head(99);
+    m.c.hub
+        .put_commit(&resolved, &[&m.judged.head, &m.tip], false);
+    m.c.hub.touch(&resolved, &["src/lib.rs"]);
+    at(&m, &resolved, PR_SHIFTED);
+    m.c.hub.flow_diff(&m.tip, &m.judged.head, PR_THEN);
+    m.c.hub.flow_diff(TRUNK, &m.tip, BASE_OVERLAP);
+    let f = m.c.facts();
+    assert_eq!(f.carried, None, "manual conflict resolution");
+    assert_eq!(f.reads.met, Vec::new(), "manual conflict resolution");
+    assert_eq!(m.c.view(3).step, Step::Judge(vec![Trigger::AuthorEngine]));
+}
+
+#[test]
+fn a_cut_or_failed_base_read_carries_nothing() {
+    let cut_base = BASE_ABOVE.strip_suffix(" line3\n").unwrap();
+    for (why, read) in [
+        ("base diff fails", Reading::Diff),
+        ("base diff stops short", Reading::Diff),
+        ("base files fail", Reading::Files),
+        ("base files cut at 300", Reading::Files),
+        ("merge base fails", Reading::Fork),
+    ] {
+        let m = judged(Judgment::Pass, &[Trigger::AuthorEngine]);
+        m.c.hub.touch("base-1", &["src/lib.rs"]);
+        let now = m.c.hub.update_branch(REMI, 3, &[]);
+        at(&m, &now, PR_SHIFTED);
+        m.c.hub.flow_diff(&m.tip, &m.judged.head, PR_THEN);
+        m.c.hub.flow_diff(TRUNK, &m.tip, BASE_ABOVE);
+        match why {
+            "base diff fails" => m.c.hub.fail(Call::Diff.with(TRUNK)),
+            "base diff stops short" => m.c.hub.flow_diff(TRUNK, &m.tip, cut_base),
+            "base files fail" => m.c.hub.fail(Call::Files.with(TRUNK)),
+            "base files cut at 300" => {
+                let many: Vec<String> = (0..crate::api::COMPARED_FILES)
+                    .map(|i| format!("src/f{i}.rs"))
+                    .collect();
+                let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+                m.c.hub.touch("base-1", &refs);
+            }
+            _ => m.c.hub.fail(Call::MergeBase),
+        }
+        let f = m.c.facts();
+        assert_eq!(f.carried, None, "{why}");
+        let met = Degraded::Read { read };
+        assert!(
+            f.reads.met.iter().any(|d| d.what == met),
+            "{why}: {:?}",
+            f.reads
+        );
+        assert_eq!(
+            m.c.view(3).step,
+            Step::Judge(vec![Trigger::AuthorEngine]),
+            "{why}"
+        );
+    }
+
+    // Rename-only also fails closed and records a degraded read when base files are cut.
+    let m = judged(Judgment::Pass, &[Trigger::AuthorEngine]);
+    let many: Vec<String> = (0..crate::api::COMPARED_FILES)
+        .map(|i| format!("docs/f{i}.md"))
+        .collect();
+    let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+    m.c.hub.touch("base-1", &refs);
+    let now = m.c.hub.update_branch(REMI, 3, &[]);
+    at(&m, &now, RENAME_ONLY);
+    m.c.hub.flow_diff(&m.tip, &m.judged.head, RENAME_ONLY);
+    let f = m.c.facts();
+    assert_eq!(f.carried, None);
+    assert!(f.reads.met.iter().any(|d| d.what
+        == Degraded::Read {
+            read: Reading::Files
+        }));
 }
 
 #[test]

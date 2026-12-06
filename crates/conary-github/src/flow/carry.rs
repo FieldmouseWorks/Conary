@@ -5,21 +5,30 @@
 //! An earlier head `H` carries to the head now, `T`, only when `T` is `H`
 //! with merges of the base branch on top of it and nothing else
 //! ([`merged`]), and `T`'s own change, its diff from its merge base with the
-//! base, is byte for byte `H`'s, each diff read whole ([`whole`]). A text
-//! file's section shows every line the change makes and names the file's
-//! blob before it, so equal sections mean the base left the file as `H`'s
-//! change found it, and `T` holds it exactly as `H` does: `T`'s tree is
-//! what git's three-way merge of `H`'s change onto `T`'s merge base gives.
-//! A merge that resolved a conflict, edited a line or moved an edit changes
-//! the diff, and so does a base that changed one of the PR's files: neither
-//! carries, and a judge reads the head afresh. Nor does a diff with a
-//! section that doesn't show what the file holds ([`hidden`]): a binary
-//! file's, named only by its blobs' abbreviated ids, which a PR's author
-//! can collide; or one that only renames a file or changes its mode, which
-//! names no blob, so the base may have changed the file under it. Trees are
-//! never compared, since equal trees alone carry nothing. A read that fails
-//! or stops short carries nothing, and is the decision's degraded read
-//! ([`super::degraded`]).
+//! base (`B_now`), matches `H`'s from `H`'s merge base (`B_then`), each diff
+//! read whole ([`diff::parse`]):
+//! - when both diffs are byte for byte equal and every section names its
+//!   non-binary blobs, the base left every PR file untouched and `T` holds it
+//!   as `H` does;
+//! - when the base edited a PR text file elsewhere (`B_then..B_now`, read
+//!   whole), every base hunk in that file must be strictly non-overlapping and
+//!   non-adjacent with every PR hunk and outside its context, the blob ids and
+//!   pre-image mode must chain, and every PR hunk in `T` must hold the exact
+//!   same lines shifted by the exact cumulative delta of base hunks above it,
+//!   proving both identical shifted PR hunks and that `T`'s tree is git's
+//!   clean three-way merge of `H`'s change onto `B_now`;
+//! - a rename or mode change alone (naming no blob) carries only when the
+//!   base's own comparison (`B_then..B_now`) confirms the base touched neither
+//!   path.
+//!
+//! A merge that resolved a conflict, edited a line, moved an edit without a
+//! matching base shift, or overlapped a base edit carries nothing; nor does a
+//! binary file (whose blobs are named only by abbreviated ids an author can
+//! collide). Trees are never compared directly, since equal trees alone carry
+//! nothing. Any read that fails or stops short carries nothing and is the
+//! decision's degraded read ([`super::degraded`]).
+mod diff;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use conary_core::Class;
@@ -38,9 +47,10 @@ pub(super) struct Head<'a> {
     pub files: &'a Paths,
 }
 
-/// Memoizes the head's diff and [`kept`] answers across every carry check in
-/// one pass read (gates, reviewers and the judge), so each commit's files and
-/// diff are read from GitHub at most once.
+/// Memoizes the head's diff, its merge base with `base`, and [`kept`] answers
+/// across every carry check in one pass read (gates, reviewers and the judge),
+/// so each commit's files, merge base and diff are read from GitHub at most
+/// once.
 pub(super) struct Checker<'a> {
     source: &'a dyn super::Read,
     repo: &'a str,
@@ -48,6 +58,7 @@ pub(super) struct Checker<'a> {
     head_sha: &'a str,
     head: Head<'a>,
     diff: Option<Option<String>>,
+    head_base: Option<Option<String>>,
     kept: BTreeMap<String, bool>,
 }
 
@@ -66,6 +77,7 @@ impl<'a> Checker<'a> {
             head_sha,
             head,
             diff: None,
+            head_base: None,
             kept: BTreeMap::new(),
         }
     }
@@ -99,16 +111,35 @@ impl<'a> Checker<'a> {
                 .get_or_insert_with(|| reads.take(Reading::Diff, source.diff(repo, base, head_sha)))
                 .clone()
         };
-        let answer = kept(source, repo, base, earlier, head, &mut diff, reads);
+        let head_base_cache = &mut self.head_base;
+        let mut head_base = |reads: &mut Reads| -> Option<String> {
+            head_base_cache
+                .get_or_insert_with(|| {
+                    reads.take(Reading::Fork, source.merge_base(repo, base, head_sha))
+                })
+                .clone()
+        };
+        let answer = kept(
+            source,
+            repo,
+            base,
+            earlier,
+            head,
+            &mut diff,
+            &mut head_base,
+            reads,
+        );
         self.kept.insert(earlier.to_owned(), answer);
         answer
     }
 }
 
-/// The carry rule: whether the head now, read as `head` and its diff from
-/// `base` (as `diff` reads it, at most once, for whoever else needs it),
-/// holds exactly the own change of its earlier head `judged`. Every read it
-/// makes that fails or stops short is met in `reads`.
+/// The carry rule: whether the head now, read as `head`, its diff from `base`
+/// (`diff`, read at most once), and its merge base with `base` (`head_base`,
+/// read at most once when needed), holds exactly the own change of its earlier
+/// head `judged` — unchanged or shifted only by non-overlapping base edits.
+/// Every read it makes that fails or stops short is met in `reads`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn kept(
     source: &dyn super::Read,
     repo: &str,
@@ -116,6 +147,7 @@ pub(super) fn kept(
     judged: &str,
     head: Head<'_>,
     diff: &mut dyn FnMut(&mut Reads) -> Option<String>,
+    head_base: &mut dyn FnMut(&mut Reads) -> Option<String>,
     reads: &mut Reads,
 ) -> bool {
     // A comparison that didn't read or stopped short is degraded already,
@@ -127,51 +159,98 @@ pub(super) fn kept(
     let Some(now) = diff(reads) else {
         return false;
     };
-    if let Err(why) = whole(&now, head.files) {
-        reads.met(Reading::Diff, why.into());
+    let now_sections = match diff::parse(&now, head.files) {
+        Ok(sections) => sections,
+        Err(why) => {
+            reads.met(Reading::Diff, why.into());
+            return false;
+        }
+    };
+    if now_sections.iter().any(|s| s.binary) {
         return false;
     }
-    if hidden(&now) {
-        return false;
-    }
-    let Some(files) = reads.take(Reading::Files, source.files(repo, base, judged)) else {
+    let Some(then_files) = reads.take(Reading::Files, source.files(repo, base, judged)) else {
         return false;
     };
-    if files.cut {
+    if then_files.cut {
         return false;
     }
     let Some(then) = reads.take(Reading::Diff, source.diff(repo, base, judged)) else {
         return false;
     };
-    if let Err(why) = whole(&then, &files) {
-        reads.met(Reading::Diff, why.into());
+    let then_sections = match diff::parse(&then, &then_files) {
+        Ok(sections) => sections,
+        Err(why) => {
+            reads.met(Reading::Diff, why.into());
+            return false;
+        }
+    };
+    if then_sections.iter().any(|s| s.binary) {
         return false;
     }
-    now == then
-}
-
-/// Whether a whole `diff` has a section that doesn't show what its file
-/// holds: a binary file's change, named by its blobs' abbreviated ids
-/// alone, which a PR's author can collide; or one that names no blob, a
-/// rename or mode change alone, under which the base may have changed the
-/// file.
-pub(super) fn hidden(diff: &str) -> bool {
-    // A whole diff's hunk lines begin with a space, `+`, `-` or `\`, so no
-    // line of one is a section's start, `index` or binary line.
-    let mut named = true;
-    for line in diff.lines() {
-        if line.starts_with("diff --git ") {
-            if !named {
-                return true;
-            }
-            named = false;
-        } else if line.starts_with("index ") {
-            named = true;
-        } else if line.starts_with("Binary files ") && line.ends_with(" differ") {
-            return true;
-        }
+    // Fast path: identical whole diffs with every section naming its blobs.
+    if now == then && now_sections.iter().all(|s| s.index.is_some()) {
+        return true;
     }
-    !named
+    // Check structural compatibility before spending base-comparison reads.
+    let Some(plan) = diff::plan(&then_sections, &now_sections) else {
+        return false;
+    };
+    let Some(b_then) = reads.take(Reading::Fork, source.merge_base(repo, base, judged)) else {
+        return false;
+    };
+    let Some(b_now) = head_base(reads) else {
+        return false;
+    };
+    // If the base didn't advance between the judged head and now, no hunk can
+    // have shifted, while rename/mode-only files are untouched by the base.
+    if b_then == b_now {
+        return plan.shifted.is_empty();
+    }
+    let Some(ancestor) = reads.take(Reading::Fork, source.merge_base(repo, &b_then, &b_now)) else {
+        return false;
+    };
+    if ancestor != b_then {
+        return false;
+    }
+    let Some(base_files) = reads.take(Reading::Files, source.files(repo, &b_then, &b_now)) else {
+        return false;
+    };
+    if base_files.cut {
+        reads.met(
+            Reading::Files,
+            "GitHub listed only so many of the comparison's files".into(),
+        );
+        return false;
+    }
+    if plan
+        .untouched
+        .iter()
+        .any(|path| diff::base_touched(&base_files, path))
+    {
+        return false;
+    }
+    if plan.shifted.is_empty() {
+        return true;
+    }
+    if !plan.shifted.iter().all(|(s_then, _)| {
+        s_then
+            .paths
+            .is_some_and(|(old, _)| diff::base_touched(&base_files, old))
+    }) {
+        return false;
+    }
+    let Some(base_diff) = reads.take(Reading::Diff, source.diff(repo, &b_then, &b_now)) else {
+        return false;
+    };
+    let base_sections = match diff::parse(&base_diff, &base_files) {
+        Ok(sections) => sections,
+        Err(why) => {
+            reads.met(Reading::Diff, why.into());
+            return false;
+        }
+    };
+    diff::verify_shifted(&plan.shifted, &base_sections)
 }
 
 /// Whether `line`, the head's commits its base doesn't reach (as GitHub
@@ -216,99 +295,15 @@ pub(super) fn merged(line: &History, judged: &str) -> Result<(), &'static str> {
     }
 }
 
-/// What every line of a diff holds that isn't a section's first, an
-/// `index`, a hunk or a binary file's.
-const HEADERS: [&str; 12] = [
-    "--- ",
-    "+++ ",
-    "old mode ",
-    "new mode ",
-    "new file mode ",
-    "deleted file mode ",
-    "similarity index ",
-    "dissimilarity index ",
-    "rename from ",
-    "rename to ",
-    "copy from ",
-    "copy to ",
-];
-
-/// Why a diff whose hunk ran out of lines, or held a line its header doesn't
-/// count, isn't whole.
-const SHORT: &str = "a hunk of GitHub's diff doesn't hold the lines its header counts";
-
-/// Why a section that changes a file's content without naming its blobs
-/// can't prove the change is the same.
-const UNNAMED: &str = "a file GitHub's diff changes doesn't name its blobs";
-
 /// Whether `diff`, a comparison GitHub gave as a diff, is whole: one
 /// section for each of the `files` the same comparison changes, which
 /// GitHub listed in full; every hunk holding the lines its header counts;
 /// and every section that changes a file's content naming its blobs (its
-/// `index` line), which the rule's equality rests on. A line no diff holds
-/// fails it too. Err is why, a fixed reason.
+/// `index` line). A line no diff holds fails it too. Err is why, a fixed
+/// reason.
+#[cfg(test)]
 pub(super) fn whole(diff: &str, files: &Paths) -> Result<(), &'static str> {
-    if files.cut {
-        return Err("GitHub listed only so many of the comparison's files");
-    }
-    let mut sections = 0;
-    // The section open now: whether it changes content, and names blobs.
-    let (mut content, mut named) = (false, false);
-    let mut lines = diff.lines().peekable();
-    while let Some(line) = lines.next() {
-        if line.starts_with("diff --git ") {
-            if content && !named {
-                return Err(UNNAMED);
-            }
-            sections += 1;
-            (content, named) = (false, false);
-        } else if sections == 0 {
-            return Err("GitHub's diff doesn't begin with a file's section");
-        } else if line.starts_with("index ") {
-            named = true;
-        } else if line.starts_with("Binary files ") && line.ends_with(" differ") {
-            content = true;
-        } else if let Some(header) = line.strip_prefix("@@ -") {
-            content = true;
-            let (mut old, mut new) = counts(header).ok_or(SHORT)?;
-            while old > 0 || new > 0 {
-                match lines.next().ok_or(SHORT)?.as_bytes().first() {
-                    Some(b' ') if old > 0 && new > 0 => (old, new) = (old - 1, new - 1),
-                    Some(b'-') if old > 0 => old -= 1,
-                    Some(b'+') if new > 0 => new -= 1,
-                    // `\ No newline at end of file`, of the line before it.
-                    Some(b'\\') => {}
-                    _ => return Err(SHORT),
-                }
-            }
-            while lines.next_if(|l| l.starts_with('\\')).is_some() {}
-        } else if !HEADERS.iter().any(|h| line.starts_with(h)) {
-            return Err("GitHub's diff holds a line no diff does");
-        }
-    }
-    if content && !named {
-        return Err(UNNAMED);
-    }
-    if sections != files.files.len() {
-        return Err("GitHub's diff doesn't hold a section for each file it changes");
-    }
-    Ok(())
-}
-
-/// The lines a hunk's header, after its `@@ -`, counts on each side.
-fn counts(header: &str) -> Option<(u64, u64)> {
-    let (old, rest) = header.split_once(" +")?;
-    let (new, _) = rest.split_once(" @@")?;
-    let count = |range: &str| -> Option<u64> {
-        match range.split_once(',') {
-            Some((start, count)) => {
-                start.parse::<u64>().ok()?;
-                count.parse().ok()
-            }
-            None => range.parse::<u64>().ok().map(|_| 1),
-        }
-    };
-    Some((count(old)?, count(new)?))
+    diff::parse(diff, files).map(|_| ())
 }
 
 /// Whether a judgment of `judged` may carry to the revision `now` at all:
@@ -518,20 +513,17 @@ mod tests {
         assert_eq!(whole("", &files(&[], false)), Ok(()));
         assert_eq!(whole(A, &files(&["a.rs"], false)), Ok(()));
         for diff in [binary, modes, renamed, no_newline, new_file] {
-            assert_eq!(whole(diff, &files(&["f"], false)), Ok(()), "{diff}");
-            // A binary file's change, a mode's or a rename's alone shows
-            // nothing of what the file holds.
-            let unshown = [binary, modes, renamed].contains(&diff);
-            assert_eq!(hidden(diff), unshown, "{diff}");
+            let parsed = diff::parse(diff, &files(&["f"], false)).expect(diff);
+            assert_eq!(parsed.len(), 1, "{diff}");
+            assert_eq!(parsed[0].binary, diff == binary, "{diff}");
+            assert_eq!(
+                parsed[0].index.is_none(),
+                [modes, renamed].contains(&diff),
+                "{diff}"
+            );
         }
         let both = format!("{A}{no_newline}");
         assert_eq!(whole(&both, &files(&["a.rs", "n"], false)), Ok(()));
-        assert!(!hidden(&both) && !hidden(""));
-        for unshown in [binary, modes, renamed] {
-            // First or last, beside a section that shows its file.
-            assert!(hidden(&format!("{A}{unshown}")), "{unshown}");
-            assert!(hidden(&format!("{unshown}{A}")), "{unshown}");
-        }
         let cut_hunk = A.strip_suffix(" four\n").unwrap();
         let unnamed = A.replace("index 1111111..2222222 100644\n", "");
         let unnamed_binary = binary.replace("index 3333333..4444444 100644\n", "");
