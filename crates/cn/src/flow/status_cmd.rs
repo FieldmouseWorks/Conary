@@ -1,5 +1,7 @@
 //! Human-readable rendering and execution for unified local `cn flow status`.
 
+use std::fmt::Write as _;
+
 use conary_github::events::Runtime;
 use conary_github::events::store::status::{self, UnifiedStatus};
 use conary_github::flow::{Config, jobs, pause, schema};
@@ -67,7 +69,13 @@ fn resolve_config_from_events(
 }
 
 fn print_human(s: &UnifiedStatus) {
-    println!(
+    print!("{}", format_human(s));
+}
+
+fn format_human(s: &UnifiedStatus) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
         "{} (last pass: {}, ledger: {})",
         s.base.repo,
         s.last_pass_at
@@ -81,7 +89,7 @@ fn print_human(s: &UnifiedStatus) {
             .iter()
             .map(|sw| format!("{:?} ({} PRs)", sw.switch, sw.prs.len()))
             .collect();
-        println!("  switches: {}", names.join(", "));
+        let _ = writeln!(out, "  switches: {}", names.join(", "));
     }
     if let Some(mb) = &s.mailbox {
         let mut parts = Vec::new();
@@ -101,20 +109,30 @@ fn print_human(s: &UnifiedStatus) {
             parts.push(format!("rate-limited for {secs}s"));
         }
         if !parts.is_empty() {
-            println!("  mailbox: {}", parts.join("; "));
+            let _ = writeln!(out, "  mailbox: {}", parts.join("; "));
         }
     }
-    if let Some(train) = &s.train {
-        let seated: Vec<String> = train.seated_prs.iter().map(|n| format!("#{n}")).collect();
-        let cand = train
-            .in_flight
-            .as_ref()
-            .map_or_else(|| "none".into(), |c| format!("{} ({})", c.id, c.state));
-        println!(
-            "  train: seated [{}], candidate {}",
-            seated.join(", "),
-            cand
-        );
+    match (&s.train, &s.train_unread) {
+        (Some(train), unread) => {
+            let seated: Vec<String> = train.seated_prs.iter().map(|n| format!("#{n}")).collect();
+            let cand = train
+                .in_flight
+                .as_ref()
+                .map_or_else(|| "none".into(), |c| format!("{} ({})", c.id, c.state));
+            let unread = unread
+                .as_ref()
+                .map_or_else(String::new, |why| format!(" [unread: {why}]"));
+            let _ = writeln!(
+                out,
+                "  train: seated [{}], candidate {}{unread}",
+                seated.join(", "),
+                cand
+            );
+        }
+        (None, Some(why)) => {
+            let _ = writeln!(out, "  train: unread ({why})");
+        }
+        (None, None) => {}
     }
     for pr in &s.details {
         let state = if pr.open { "open" } else { "closed" };
@@ -125,33 +143,179 @@ fn print_human(s: &UnifiedStatus) {
         } else {
             format!(" [raises: {}]", pr.raises.join(", "))
         };
-        println!("  #{} ({state}) stage={stage} class={class}{raises}", pr.pr);
+        let unread = pr
+            .ledger_unread
+            .as_ref()
+            .map_or_else(String::new, |why| format!(" [ledger unread: {why}]"));
+        let _ = writeln!(
+            out,
+            "  #{} ({state}) stage={stage} class={class}{raises}{unread}",
+            pr.pr
+        );
         if let Some(step) = &pr.step {
-            println!("    step: {step:?}");
+            let _ = writeln!(out, "    step: {step:?}");
         }
         if let Some(why) = &pr.why_waiting {
-            println!("    why: {why}");
+            let _ = writeln!(out, "    why: {why}");
         }
         if let Some(t) = &pr.train {
-            println!(
+            let _ = writeln!(
+                out,
                 "    train: seat_ahead={:?} in_candidate={} held_out={:?}",
                 t.seat_ahead, t.in_candidate, t.held_out
             );
         }
         for job in &pr.jobs {
-            println!(
+            let _ = writeln!(
+                out,
                 "    job {}: {} state={} alive={} waited={}s deadline_in={:?}s",
                 job.job_id, job.purpose, job.state, job.alive, job.waited, job.deadline_in_secs
             );
         }
         if !pr.degraded.is_empty() {
-            println!("    degraded: {}", pr.degraded.len());
+            let _ = writeln!(out, "    degraded: {}", pr.degraded.len());
         }
         if let Some(r) = &pr.retry {
-            println!(
+            let _ = writeln!(
+                out,
                 "    retry: kind={:?} in={:?}s wake_in={:?}s",
                 r.kind, r.in_secs, r.mailbox_wake_in_secs
             );
         }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use conary_core::policy::Class;
+    use conary_github::events::store::status::{
+        IndexUnavailable, LedgerSource, LedgerUnread, PrStatusDetail, SocketUnavailable,
+        TrainStatus, UnifiedStatus,
+    };
+    use conary_github::flow::{Stage, Status};
+
+    use super::format_human;
+
+    fn base_status() -> UnifiedStatus {
+        UnifiedStatus {
+            base: Status {
+                repo: "Owner/Repo".parse().unwrap(),
+                read_at: Some(100),
+                switches: Vec::new(),
+                degraded: Vec::new(),
+                prs: Vec::new(),
+            },
+            last_pass_at: Some(100),
+            ledger_source: LedgerSource::Index,
+            mailbox: None,
+            train: None,
+            train_unread: None,
+            details: Vec::new(),
+        }
+    }
+
+    fn pr_detail(pr: u64) -> PrStatusDetail {
+        PrStatusDetail {
+            pr,
+            open: true,
+            closed_at: None,
+            head: None,
+            stage: Some(Stage::Proof),
+            step: None,
+            why_waiting: None,
+            wait_on: None,
+            wait_until: None,
+            overdue_at: None,
+            class: None,
+            raises: Vec::new(),
+            train: None,
+            ledger_unread: None,
+            jobs: Vec::new(),
+            degraded: Vec::new(),
+            retry: None,
+            last_pass_at: None,
+            last_status: None,
+            last_label_stage: None,
+        }
+    }
+
+    #[test]
+    fn human_renders_train_unread_and_pr_ledger_unread_inline() {
+        let mut s = base_status();
+        s.train_unread = Some(LedgerUnread::Index(IndexUnavailable::Error(
+            "invalid train".into(),
+        )));
+        let mut pr3 = pr_detail(3);
+        pr3.class = Some(Class::R2);
+        pr3.raises = vec!["r2".into()];
+        let mut pr4 = pr_detail(4);
+        pr4.ledger_unread = Some(LedgerUnread::Index(IndexUnavailable::Error(
+            "invalid author".into(),
+        )));
+        let pr5 = pr_detail(5);
+        s.details = vec![pr3, pr4, pr5];
+
+        let text = format_human(&s);
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines[0], "Owner/Repo (last pass: 100, ledger: index)");
+        assert_eq!(lines[1], "  train: unread (index error: invalid train)");
+        assert_eq!(lines[2], "  #3 (open) stage=Proof class=R2 [raises: r2]");
+        assert_eq!(
+            lines[3],
+            "  #4 (open) stage=Proof class=- [ledger unread: index error: invalid author]"
+        );
+        assert_eq!(lines[4], "  #5 (open) stage=Proof class=-");
+    }
+
+    #[test]
+    fn human_renders_partial_train_unread_and_socket_ledger_unread() {
+        let mut s = base_status();
+        s.train = Some(TrainStatus {
+            seated_prs: vec![3],
+            in_flight: None,
+            red_alone: Vec::new(),
+        });
+        s.train_unread = Some(LedgerUnread::Index(IndexUnavailable::Error(
+            "invalid candidate".into(),
+        )));
+        let mut pr3 = pr_detail(3);
+        pr3.class = Some(Class::R2);
+        pr3.raises = vec!["r2".into()];
+        pr3.ledger_unread = Some(LedgerUnread::Index(IndexUnavailable::Error(
+            "invalid candidate".into(),
+        )));
+        let mut pr4 = pr_detail(4);
+        pr4.ledger_unread = Some(LedgerUnread::Socket(SocketUnavailable::TimedOut));
+        let mut pr5 = pr_detail(5);
+        pr5.ledger_unread = Some(LedgerUnread::Socket(SocketUnavailable::Refused));
+        let mut pr6 = pr_detail(6);
+        pr6.ledger_unread = Some(LedgerUnread::Socket(SocketUnavailable::Error(
+            "busy".into(),
+        )));
+        s.details = vec![pr3, pr4, pr5, pr6];
+
+        let text = format_human(&s);
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(
+            lines[1],
+            "  train: seated [#3], candidate none [unread: index error: invalid candidate]"
+        );
+        assert_eq!(
+            lines[2],
+            "  #3 (open) stage=Proof class=R2 [raises: r2] [ledger unread: index error: invalid candidate]"
+        );
+        assert_eq!(
+            lines[3],
+            "  #4 (open) stage=Proof class=- [ledger unread: socket timed out]"
+        );
+        assert_eq!(
+            lines[4],
+            "  #5 (open) stage=Proof class=- [ledger unread: socket refused]"
+        );
+        assert_eq!(
+            lines[5],
+            "  #6 (open) stage=Proof class=- [ledger unread: socket error: busy]"
+        );
     }
 }

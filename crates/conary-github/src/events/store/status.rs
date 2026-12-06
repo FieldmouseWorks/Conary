@@ -8,14 +8,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use conary_core::index::ReadOnlyLedgerIndex;
-use conary_core::ledger::{Change, Train};
+use conary_core::ledger::{Candidate, Change, Train};
 use conary_core::op::Repo;
 use conary_core::policy::Class;
 use serde::Serialize;
 
 mod ledger;
 mod socket;
-pub use ledger::{IndexUnavailable, LedgerSource, LedgerUnavailable, SocketUnavailable};
+pub use ledger::{
+    IndexUnavailable, LedgerSource, LedgerUnavailable, LedgerUnread, SocketUnavailable,
+};
 pub use socket::{SOCKET_BUDGET, Socket};
 
 use super::jobs;
@@ -173,6 +175,11 @@ pub struct PrStatusDetail {
     pub raises: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub train: Option<PrTrainDetail>,
+    /// Why this PR's ledger facts couldn't be read when `ledger_source` is
+    /// `"index"` or `"socket"`; absent on a clean miss (`Ok(None)` /
+    /// `"result": null`) or when the whole ledger is `"unavailable"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ledger_unread: Option<LedgerUnread>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<PrJobStatus>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -204,6 +211,11 @@ pub struct UnifiedStatus {
     pub mailbox: Option<MailboxStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub train: Option<TrainStatus>,
+    /// Why the repository's train state couldn't be read (or was only
+    /// partially read) from the ledger index; absent on a clean miss or when
+    /// the whole ledger is `"unavailable"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub train_unread: Option<LedgerUnread>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub details: Vec<PrStatusDetail>,
 }
@@ -273,9 +285,31 @@ pub fn inspect(q: &Query<'_>) -> Result<UnifiedStatus> {
     let index = ReadOnlyLedgerIndex::open(q.index_dir).map_err(IndexUnavailable::from);
     let ro_index = index.as_ref().ok();
 
-    let ledger_train = ro_index.and_then(|idx| idx.train(q.repo).ok().flatten());
+    let (ledger_train, mut train_unread) = match ro_index {
+        Some(idx) => match idx.train(q.repo) {
+            Ok(t) => (t, None),
+            Err(e) => (None, Some(LedgerUnread::from(e))),
+        },
+        None => (None, None),
+    };
+    let in_flight_cand = match (ro_index, &ledger_train) {
+        (Some(idx), Some(t)) => t.in_flight().map(|id| match idx.candidate(id) {
+            Ok(Some(cand)) => Ok(cand),
+            Ok(None) => Err(IndexUnavailable::Error(format!(
+                "train references missing candidate {id} in ledger index"
+            ))),
+            Err(e) => Err(IndexUnavailable::from(e)),
+        }),
+        _ => None,
+    };
     let train = match (ro_index, &ledger_train) {
-        (Some(idx), Some(t)) => Some(build_train_status(idx, q.repo, t)),
+        (Some(idx), Some(t)) => {
+            let (status, unread) = build_train_status(idx, q.repo, t, in_flight_cand.as_ref());
+            if train_unread.is_none() {
+                train_unread = unread;
+            }
+            Some(status)
+        }
         _ => None,
     };
 
@@ -301,21 +335,24 @@ pub fn inspect(q: &Query<'_>) -> Result<UnifiedStatus> {
                     .and_then(|j| serde_json::from_str(j).ok())
             });
 
-        let (change_opt, socket_info) = if let Some(idx) = ro_index {
-            (idx.by_pr(q.repo, pr).ok().flatten(), None)
+        let (change_opt, socket_info, mut ledger_unread) = if let Some(idx) = ro_index {
+            match idx.by_pr(q.repo, pr) {
+                Ok(change) => (change, None, None),
+                Err(e) => (None, None, Some(LedgerUnread::from(e))),
+            }
         } else if let Some(daemon) = daemon.as_mut() {
             match daemon.change(q.repo, pr) {
                 Ok(info) => {
                     socket_answered = true;
-                    (None, info)
+                    (None, info, None)
                 }
                 Err(why) => {
-                    socket_unavailable = why;
-                    (None, None)
+                    socket_unavailable = why.clone();
+                    (None, None, Some(LedgerUnread::Socket(why)))
                 }
             }
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let mut raises: BTreeSet<String> = parsed_record
@@ -344,10 +381,13 @@ pub fn inspect(q: &Query<'_>) -> Result<UnifiedStatus> {
             })
             .or_else(|| socket_info.as_ref().and_then(|info| info.head.clone()));
 
-        let pr_train = match (ro_index, &ledger_train, &change_opt) {
-            (Some(idx), Some(t), Some(c)) => build_pr_train(idx, t, c, head.as_deref()),
-            _ => None,
+        let (pr_train, pr_train_unread) = match (&ledger_train, &change_opt) {
+            (Some(t), Some(c)) => build_pr_train(t, in_flight_cand.as_ref(), c, head.as_deref()),
+            _ => (None, None),
         };
+        if ledger_unread.is_none() {
+            ledger_unread = pr_train_unread;
+        }
 
         let pr_jobs = match db_conn {
             Some(conn) => jobs::for_pr(conn, &repo_key, pr)?
@@ -397,6 +437,7 @@ pub fn inspect(q: &Query<'_>) -> Result<UnifiedStatus> {
             class,
             raises: raises.into_iter().collect(),
             train: pr_train,
+            ledger_unread,
             jobs: pr_jobs,
             degraded,
             retry,
@@ -409,10 +450,17 @@ pub fn inspect(q: &Query<'_>) -> Result<UnifiedStatus> {
     let ledger_source = match index {
         Ok(_) => LedgerSource::Index,
         Err(_) if socket_answered => LedgerSource::Socket,
-        Err(index) => LedgerSource::Unavailable(LedgerUnavailable {
-            index,
-            socket: socket_unavailable,
-        }),
+        Err(index) => {
+            // Whole-status `ledger_unavailable` already explains why no
+            // ledger source answered; don't repeat it on every PR detail.
+            for detail in &mut details {
+                detail.ledger_unread = None;
+            }
+            LedgerSource::Unavailable(LedgerUnavailable {
+                index,
+                socket: socket_unavailable,
+            })
+        }
     };
     let last_pass_at = db_last_pass.or(base.read_at);
     Ok(UnifiedStatus {
@@ -421,47 +469,89 @@ pub fn inspect(q: &Query<'_>) -> Result<UnifiedStatus> {
         ledger_source,
         mailbox,
         train,
+        train_unread,
         details,
     })
 }
 
-fn build_train_status(idx: &ReadOnlyLedgerIndex, repo: &Repo, train: &Train) -> TrainStatus {
-    let seated_prs: Vec<u64> = train
-        .joined()
-        .iter()
-        .filter_map(|m| idx.change(m.change).ok().flatten().map(|c| c.pr))
-        .collect();
-    let in_flight = train
-        .in_flight()
-        .and_then(|id| idx.candidate(id).ok().flatten())
-        .map(|cand| TrainCandidateInfo {
-            id: cand.id.to_string(),
-            state: format!("{:?}", cand.state),
-            prs: cand
-                .changes
-                .iter()
-                .filter_map(|m| idx.change(m.change).ok().flatten().map(|c| c.pr))
-                .collect(),
-        });
-    let red_alone = idx
-        .red_alone(repo)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|id| id.to_string())
-        .collect();
-    TrainStatus {
-        seated_prs,
-        in_flight,
-        red_alone,
+fn build_train_status(
+    idx: &ReadOnlyLedgerIndex,
+    repo: &Repo,
+    train: &Train,
+    in_flight_cand: Option<&std::result::Result<Candidate, IndexUnavailable>>,
+) -> (TrainStatus, Option<LedgerUnread>) {
+    let mut unread: Option<IndexUnavailable> = None;
+    let mut seated_prs = Vec::new();
+    for m in train.joined() {
+        match idx.change(m.change) {
+            Ok(Some(c)) => seated_prs.push(c.pr),
+            Ok(None) => {
+                unread.get_or_insert_with(|| {
+                    IndexUnavailable::Error(format!(
+                        "train references missing change {} in ledger index",
+                        m.change
+                    ))
+                });
+            }
+            Err(e) => {
+                unread.get_or_insert_with(|| IndexUnavailable::from(e));
+            }
+        }
     }
+    let in_flight = match in_flight_cand {
+        Some(Ok(cand)) => {
+            let mut prs = Vec::new();
+            for m in &cand.changes {
+                match idx.change(m.change) {
+                    Ok(Some(c)) => prs.push(c.pr),
+                    Ok(None) => {
+                        unread.get_or_insert_with(|| {
+                            IndexUnavailable::Error(format!(
+                                "candidate {} references missing change {} in ledger index",
+                                cand.id, m.change
+                            ))
+                        });
+                    }
+                    Err(e) => {
+                        unread.get_or_insert_with(|| IndexUnavailable::from(e));
+                    }
+                }
+            }
+            Some(TrainCandidateInfo {
+                id: cand.id.to_string(),
+                state: format!("{:?}", cand.state),
+                prs,
+            })
+        }
+        None => None,
+        Some(Err(why)) => {
+            unread.get_or_insert_with(|| why.clone());
+            None
+        }
+    };
+    let red_alone = match idx.red_alone(repo) {
+        Ok(ids) => ids.into_iter().map(|id| id.to_string()).collect(),
+        Err(e) => {
+            unread.get_or_insert_with(|| IndexUnavailable::from(e));
+            Vec::new()
+        }
+    };
+    (
+        TrainStatus {
+            seated_prs,
+            in_flight,
+            red_alone,
+        },
+        unread.map(LedgerUnread::Index),
+    )
 }
 
 fn build_pr_train(
-    idx: &ReadOnlyLedgerIndex,
     train: &Train,
+    in_flight_cand: Option<&std::result::Result<Candidate, IndexUnavailable>>,
     change: &Change,
     head: Option<&str>,
-) -> Option<PrTrainDetail> {
+) -> (Option<PrTrainDetail>, Option<LedgerUnread>) {
     let held_out = change.current.and_then(|rev_id| {
         let rev = change.revision(rev_id)?;
         if head.is_some_and(|h| h != rev.head.as_str()) {
@@ -478,23 +568,28 @@ fn build_pr_train(
             let seat_head = change.revision(m.revision).map(|r| r.head.to_string());
             (i as u32, seat_head)
         });
-    let cand = train
-        .in_flight()
-        .and_then(|id| idx.candidate(id).ok().flatten());
+    let (cand, unread) = match in_flight_cand {
+        Some(Ok(c)) => (Some(c), None),
+        None => (None, None),
+        Some(Err(why)) => (None, Some(LedgerUnread::Index(why.clone()))),
+    };
     let in_candidate = cand
         .as_ref()
         .is_some_and(|c| c.changes.iter().any(|m| m.change == change.id));
     if seat.is_none() && held_out.is_none() && !in_candidate {
-        return None;
+        return (None, unread);
     }
-    Some(PrTrainDetail {
-        seat_ahead: seat.as_ref().map(|(ahead, _)| *ahead),
-        seat_head: seat.and_then(|(_, h)| h),
-        candidate_id: cand.as_ref().map(|c| c.id.to_string()),
-        candidate_state: cand.as_ref().map(|c| format!("{:?}", c.state)),
-        in_candidate,
-        held_out,
-    })
+    (
+        Some(PrTrainDetail {
+            seat_ahead: seat.as_ref().map(|(ahead, _)| *ahead),
+            seat_head: seat.and_then(|(_, h)| h),
+            candidate_id: cand.as_ref().map(|c| c.id.to_string()),
+            candidate_state: cand.as_ref().map(|c| format!("{:?}", c.state)),
+            in_candidate,
+            held_out,
+        }),
+        unread,
+    )
 }
 
 fn build_job_status(data: &Path, row: jobs::JobRow, now: u64) -> PrJobStatus {
@@ -583,3 +678,6 @@ fn build_retry(
         mailbox_wake_in_secs: mailbox_wake_at.map(|at| at.saturating_sub(now)),
     })
 }
+
+#[cfg(test)]
+mod tests;

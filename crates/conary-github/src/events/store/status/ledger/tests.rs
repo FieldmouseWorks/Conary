@@ -114,3 +114,49 @@ fn each_unopened_index_keeps_its_reason() {
         IndexUnavailable::Error("ledger index: disk on fire".into())
     );
 }
+
+/// Every partial unread reason reuses `IndexUnavailable` / `SocketUnavailable`
+/// in both JSON and `--human` Display output.
+#[test]
+fn ledger_unread_reuses_unavailable_vocabulary_in_json_and_display() {
+    use IndexUnavailable as I;
+    use SocketUnavailable as S;
+
+    let cases = [
+        (
+            LedgerUnread::Index(I::Error("invalid train in ledger index".into())),
+            json!({"index": {"error": "invalid train in ledger index"}}),
+            "index error: invalid train in ledger index",
+        ),
+        (
+            LedgerUnread::Socket(S::TimedOut),
+            json!({"socket": "timed_out"}),
+            "socket timed out",
+        ),
+        (
+            LedgerUnread::Socket(S::Refused),
+            json!({"socket": "refused"}),
+            "socket refused",
+        ),
+        (
+            LedgerUnread::Socket(S::Error("busy".into())),
+            json!({"socket": {"error": "busy"}}),
+            "socket error: busy",
+        ),
+    ];
+
+    for (unread, expected_json, expected_display) in cases {
+        assert_eq!(serde_json::to_value(&unread).unwrap(), expected_json);
+        assert_eq!(unread.to_string(), expected_display);
+    }
+
+    let err: IndexError = std::io::Error::other("disk on fire").into();
+    assert_eq!(
+        LedgerUnread::from(err),
+        LedgerUnread::Index(I::Error("ledger index: disk on fire".into()))
+    );
+    assert_eq!(
+        LedgerUnread::from(S::TimedOut),
+        LedgerUnread::Socket(S::TimedOut)
+    );
+}
