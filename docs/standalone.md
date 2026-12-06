@@ -170,6 +170,52 @@ standard Linux paths managed by systemd:
      drop-in override.
    - Terminate TLS in front of the HTTP listener(s).
 
+## Two-tier standalone model
+
+A standalone Linux deployment without Nix or external infrastructure supports
+two clear operating tiers:
+
+- **Tier 1 — Core standalone (zero plugins):** `cn`, `conaryd`, and `conary-mcp`
+  work out of the box with no plugins configured. You get the signed,
+  GitHub-anchored ledger (`cn init`, `sync`, `ingest`, `backfill`, `verify`),
+  `cn why` (including from `refs/notes/conary` in a fresh clone), `cn search`,
+  `cn class`, `cn policy`, `cn undo`, `cn attest`, gate reuse
+  (`conaryd --gate-reuse-config`), and the merge train (`cn train`, plus
+  `conaryd --events-config` landing changes whose CI checks are green and need
+  no plugin step). In `conaryd --events-config`, any flow step whose executable
+  is omitted from `plugins` in `flow.json` simply waits with no plugin
+  configured.
+- **Tier 2 — Full automated landing flow (with plugins):** Configure
+  [`conary-plugin v5`](plugins.md) executables under `plugins` in `flow.json`
+  (`fix`, `judge`, `proof`, and optionally `job`). You can supply your own
+  executables, use an external plugin suite, or build Conary's distro-agnostic
+  reference plugins (`conary-proof-plugin` and `conary-cmd-plugin`) from source
+  with plain Cargo:
+
+  ```sh
+  cargo build --release --locked --bin conary-proof-plugin --bin conary-cmd-plugin
+  cn plugin check target/release/conary-proof-plugin
+  cn plugin check target/release/conary-cmd-plugin
+  ```
+
+  Point `plugins` in `flow.json` at small executable wrappers (or systemd
+  environment settings) that pass `CONARY_PROOF_CONFIG` and
+  `CONARY_CMD_PLUGIN_CONFIG` to those binaries:
+
+  ```json
+  {
+    "plugins": {
+      "proof": "/usr/local/lib/conary/proof-wrapper",
+      "fix": "/usr/local/lib/conary/cmd-wrapper",
+      "judge": "/usr/local/lib/conary/cmd-wrapper"
+    }
+  }
+  ```
+
+  See [`docs/plugins.md#standalone-reference-plugins`](plugins.md#standalone-reference-plugins)
+  for configuration schemas, tree-binding guarantees, and evidence attestation
+  requirements.
+
 ## The cache
 
 `cn` and `conaryd`'s flow keep GitHub's answers, each with its ETag, and the
@@ -322,10 +368,12 @@ database, `flow.db` (`user_version = 2`):
   `.job`/`.answer`/`.cancel`/`.wait`/`.log` sidecar files).
 
 It's the flow's working state, not a cache: it has no `CACHEDIR.TAG`, nothing
-rebuilds it, and it's backed up with the rest of `data`. A stopped `conaryd`
-can leave changes it committed in `flow.db-wal`: copy that with `flow.db`, or
-run `cn flow db checkpoint --reason "..."` first, after which `flow.db` alone
-holds them.
+rebuilds it, and it's backed up with the rest of `data`. A clean `SIGTERM` or
+`SIGINT` shutdown checkpoints `flow.db-wal` into `flow.db` via `TRUNCATE` once
+no other connection holds the log, while a crash or `SIGKILL` (or an active
+reader at shutdown) can still leave committed pages in `flow.db-wal`: include
+`flow.db-wal` when copying or backing up `flow.db`, or run
+`cn flow db checkpoint --reason "..."` first so `flow.db` alone holds them.
 
 - **Where and what stays on disk:** `flow.db`, with its `-wal` and `-shm`, in
   the events configuration's `data`. `conaryd` makes the directory mode `0700`;

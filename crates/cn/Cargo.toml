@@ -39,3 +39,11 @@ workspace = true
 [[bin]]
 name = "conary-example-plugin"
 path = "../conary-plugin/examples/plugin.rs"
+
+[[bin]]
+name = "conary-proof-plugin"
+path = "src/bin/conary-proof-plugin.rs"
+
+[[bin]]
+name = "conary-cmd-plugin"
+path = "src/bin/conary-cmd-plugin.rs"

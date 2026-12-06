@@ -453,6 +453,119 @@ forty-digit head `4`, answering each finding fixed. The simulation host applies 
 the executable still performs no real writes. Its fixer and reviewer use
 distinct known sessions, so the example exercises independence after a fix.
 
+## Standalone reference plugins
+
+Alongside the deterministic fixture-only template (`conary-example-plugin`),
+Conary ships two distro-agnostic reference plugins built from the workspace with
+plain Cargo (`cargo build --release --locked --bin conary-proof-plugin --bin conary-cmd-plugin`).
+Both speak `conary-plugin v1` through `conary-plugin v5`, recognize
+`conary-test/plugin-conformance` without configuration or external side effects
+so `cn plugin check` validates them immediately, strip `CONARY_PLUGIN_WAITING`
+from every child process, and fail closed on unconfigured repositories or
+invalid answers. See
+[`docs/standalone.md#two-tier-standalone-model`](standalone.md#two-tier-standalone-model)
+for how they fit into Tier 1 vs Tier 2 standalone deployments.
+
+### `conary-proof-plugin` (`proof` and `prepare`)
+
+Runs user-configured shell commands against a local Git checkout, advertising
+`kinds: ["proof"]`, `v4_kinds: ["prepare"]`, and `models: []`.
+
+Set `CONARY_PROOF_CONFIG` to a JSON file (`deny_unknown_fields`):
+
+```json
+{
+  "engine": "conary-proof",
+  "shell": "/bin/sh",
+  "repos": {
+    "owner/name": {
+      "checkout": "/var/lib/conary/checkouts/owner-name",
+      "fetch": false,
+      "checks": {
+        "test": "cargo test --workspace --locked",
+        "lint": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+        "integration": {
+          "command": "cargo test --test integration",
+          "network": true
+        }
+      }
+    }
+  }
+}
+```
+
+- Each entry in `checks` is either a shell command string (offline by default,
+  `network: false`) or an object `{"command": "...", "network": true|false}`.
+  `describe` advertises `capabilities.network: true` whenever any configured
+  repository sets `"fetch": true` or any configured check sets `"network": true`,
+  and `false` otherwise.
+
+- `prepare` verifies that `head` is present in `checkout` (fetching `origin`
+  only if `"fetch": true`) and that `head^{tree}` equals the requested `tree`,
+  returning `ready: false` if the commit is absent and failing closed on a tree
+  mismatch.
+- `proof` verifies tree binding, runs each requested check in its own fresh
+  isolated temporary detached worktree of the exact requested commit/tree
+  (never modifying the operator's working tree and never leaking edits or
+  untracked files between checks), sets `CONARY_REPO`, `CONARY_HEAD`,
+  `CONARY_TREE`, and `CONARY_CHECK` while removing `CONARY_PLUGIN_WAITING`, and
+  cleans up each worktree on exit.
+- **Attestation:** `conary-proof-plugin` reports `conary-plugin v5` results,
+  which alone are not attested ledger evidence. For `conaryd`'s landing flow to
+  count a proof as evidence, a trusted producer must still sign and publish the
+  attested check run ([`docs/ci-attestation.md#service-producer-attestations`](ci-attestation.md#service-producer-attestations)).
+
+### `conary-cmd-plugin` (`review`, `fix`, `judge`, and optional `job`)
+
+Delegates `review`, `fix`, `judge`, and optionally `job` to user-configured
+commands while enforcing the `conary-plugin v5` wire contract, `negotiated`
+provenance verification, and independent judge/review sessions.
+
+Configure it either with `CONARY_CMD_PLUGIN_CONFIG` pointing to a JSON file
+(`deny_unknown_fields`):
+
+```json
+{
+  "engine": "conary-cmd",
+  "models": [],
+  "capabilities": {"sandbox": "needs", "network": false, "devices": [], "mcp": false},
+  "meters": [],
+  "commands": {
+    "review": ["/usr/local/lib/conary/my-review"],
+    "fix": ["/usr/local/lib/conary/my-fix"],
+    "judge": ["/usr/local/lib/conary/my-judge"]
+  }
+}
+```
+
+or via per-kind shell command environment variables (`CONARY_CMD_REVIEW`,
+`CONARY_CMD_FIX`, `CONARY_CMD_JUDGE`, `CONARY_CMD_JOB`). Use
+`CONARY_CMD_PLUGIN_CONFIG` with `"capabilities": {"network": true, ...}` when
+any wrapped command needs network access (the environment-variable shortcuts
+default to `network: false`). When no commands are
+configured, `describe` advertises `["review", "fix", "judge"]` so
+`cn plugin check` validates conformance out of the box, while any real
+repository request fails closed.
+
+For each real work invocation, `conary-cmd-plugin`:
+
+1. Writes the incoming `conary-plugin` JSON request to the wrapped command's
+   stdin (file-backed) and sets `CONARY_PLUGIN_KIND`, `CONARY_PLUGIN_CONTRACT`,
+   `CONARY_PLUGIN_REPO`, `CONARY_PLUGIN_SESSION` (a fresh unique session ID, or
+   the continuation session), and optional `CONARY_PLUGIN_MODEL` /
+   `CONARY_PLUGIN_EFFORT`, while removing `CONARY_PLUGIN_WAITING`.
+2. Reads one JSON answer object from the wrapped command's stdout (matching the
+   requested kind's answer fields, with optional `"session"`, `"model"`, and
+   `"effort"` fields; `"kind"` defaults to the requested kind if omitted and is
+   rejected if it disagrees). When `models` are offered and the request does
+   not select one, the wrapped command must report its actual `"model"` (it is
+   never inferred from the offered list). For requests using
+   `context: {"kind": "continue", "session": "..."}`, omitting `"session"`
+   preserves the requested continuation session, and reporting a different
+   `"session"` fails closed.
+3. Verifies session independence (rejecting any author/reviewer session reuse)
+   and `Negotiated::verify` before writing the `conary-plugin` response.
+
 ## Crate versioning and publishing
 
 `crates/conary-plugin` is published independently (`publish = true`) so plugins
