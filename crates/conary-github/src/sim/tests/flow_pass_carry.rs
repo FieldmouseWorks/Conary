@@ -1,7 +1,7 @@
 //! A carried judgment lands its PR only on its own attested receipt, on the
 //! head it judged, as a judgment of the head now would on its own; the head
 //! now's CI and negative run bind it as they bind any landing.
-use super::flow_carry::CHANGE;
+use super::flow_carry::{BASE_ABOVE, CHANGE, PR_SHIFTED, PR_THEN};
 use super::flow_pass_case::{Case, REPO};
 use super::flow_pass_review::needs_judge;
 use super::{TRUNK, head};
@@ -165,4 +165,31 @@ fn a_carried_clean_review_refuses_to_land_when_scope_changes_before_merge() {
         assert!(!c.hub.pull(REPO, 3).unwrap().is_merged(), "{cause}");
         assert!(report[0].error.is_some(), "{cause}: {report:?}");
     }
+}
+
+#[test]
+fn a_shifted_hunk_base_merge_carries_both_review_and_judgment_to_landing() {
+    let mut c = Case::new();
+    c.clean_review();
+    needs_judge(&mut c);
+    let judged = Revision::from(&c.hub.pull(REPO, 3).unwrap());
+    let basis = super::judged_for_everything(&c.hub, REPO);
+    c.judgment_on(1, Judgment::Pass, true, basis);
+
+    let tip = c.hub.add(TRUNK, "base-1");
+    c.hub.touch("base-1", &["src/lib.rs"]);
+    c.hub.set_branch(REPO, "main", &tip);
+    let now = c.hub.update_branch(REPO, 3, &[]);
+    c.hub.refresh_flow(REPO, 3);
+    c.good_ci_from(&tip, &now);
+    c.hub.flow_diff(&tip, &judged.head, PR_THEN);
+    c.hub.flow_diff(&tip, &now, PR_SHIFTED);
+    c.hub.flow_diff(TRUNK, &tip, BASE_ABOVE);
+
+    let comments_before = c.hub.comments(REPO, 3).unwrap().len();
+    let report = c.pass(crate::flow::jobs::now(), false);
+    assert_eq!(report[0].error, None);
+    assert!(c.hub.pull(REPO, 3).unwrap().is_merged());
+    assert_eq!(judged_heads(&c), Vec::<String>::new());
+    assert_eq!(c.hub.comments(REPO, 3).unwrap().len(), comments_before);
 }
