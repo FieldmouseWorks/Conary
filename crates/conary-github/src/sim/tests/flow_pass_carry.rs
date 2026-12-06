@@ -116,3 +116,53 @@ fn a_carried_owner_verdict_is_permitted_only_on_the_owners_approval() {
     c.approve();
     assert_eq!(super::flow_pass_r4::authorized(&c), Ok(()));
 }
+
+#[test]
+fn a_carried_clean_review_lands_a_base_merged_pr_without_asking_for_review() {
+    let c = Case::new();
+    c.clean_review();
+    let reviewed = head(3);
+    let tip = c.hub.add(TRUNK, "base-1");
+    c.hub.touch("base-1", &["docs/base.md"]);
+    c.hub.set_branch(REPO, "main", &tip);
+    let now = c.hub.update_branch(REPO, 3, &[]);
+    c.hub.refresh_flow(REPO, 3);
+    c.good_ci_from(&tip, &now);
+    c.hub.flow_diff(&tip, &reviewed, CHANGE);
+    c.hub.flow_diff(&tip, &now, CHANGE);
+
+    let comments_before = c.hub.comments(REPO, 3).unwrap().len();
+    let report = c.pass(crate::flow::jobs::now(), false);
+    assert_eq!(report[0].error, None);
+    assert!(c.hub.pull(REPO, 3).unwrap().is_merged());
+    // No review ask comment was posted.
+    assert_eq!(c.hub.comments(REPO, 3).unwrap().len(), comments_before);
+}
+
+#[test]
+fn a_carried_clean_review_refuses_to_land_when_scope_changes_before_merge() {
+    for cause in ["late thread", "late diff failure"] {
+        let c = Case::new();
+        c.clean_review();
+        let reviewed = head(3);
+        let tip = c.hub.add(TRUNK, "base-1");
+        c.hub.touch("base-1", &["docs/base.md"]);
+        c.hub.set_branch(REPO, "main", &tip);
+        let now = c.hub.update_branch(REPO, 3, &[]);
+        c.hub.refresh_flow(REPO, 3);
+        c.good_ci_from(&tip, &now);
+        c.hub.flow_diff(&tip, &reviewed, CHANGE);
+        c.hub.flow_diff(&tip, &now, CHANGE);
+        // Trigger after the initial decision read, during evidence::authorize
+        // (which calls MergeBase), right before scope::current re-reads.
+        let head_now = now.clone();
+        c.hub
+            .race(crate::sim::Call::MergeBase, move |h| match cause {
+                "late thread" => h.flow_thread(REPO, 3, "late-thread", false),
+                _ => h.fail(crate::sim::Call::Diff.with(&head_now)),
+            });
+        let report = c.pass(crate::flow::jobs::now(), false);
+        assert!(!c.hub.pull(REPO, 3).unwrap().is_merged(), "{cause}");
+        assert!(report[0].error.is_some(), "{cause}: {report:?}");
+    }
+}

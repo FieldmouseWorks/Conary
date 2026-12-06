@@ -350,15 +350,6 @@ fn gather(
         &facts.settings.people,
         &facts.opened_by,
     );
-    facts.reviewers = super::reviews::read(
-        &pull.head.sha,
-        &records,
-        &comments,
-        extra.since,
-        &facts.settings,
-        reads,
-    )
-    .map_err(|e| ReadError::with(Reading::Reviews, UNPARSED.into(), e))?;
     facts.judgment = markers.judgment;
     facts.judgment_generation = markers.judgment_generation;
     facts.major_generation = markers.major_generation;
@@ -410,31 +401,39 @@ fn gather(
             .is_none_or(|b| b.ci != Ci::Red || tip.as_deref() != Some(&b.head));
     }
 
-    // The PR's diff, read at most once, for the gates and the carry rule.
-    let mut read_diff = None;
-    let mut diff = |reads: &mut Reads| -> Option<String> {
-        read_diff
-            .get_or_insert_with(|| {
-                reads.take(
-                    Reading::Diff,
-                    source.diff(&repository, base, &pull.head.sha),
-                )
-            })
-            .clone()
-    };
-    facts.gate_edited = super::gates::edited(&paths, || diff(reads));
+    // The PR's diff and carry rule, memoized once across gates, reviews and
+    // judgments so each commit's files and diff are read at most once.
+    let mut carry = super::carry::Checker::new(
+        source,
+        &repository,
+        base,
+        &pull.head.sha,
+        super::carry::Head {
+            line: history.as_ref(),
+            files: &paths,
+        },
+    );
+    facts.gate_edited = super::gates::edited(&paths, || carry.diff(reads));
+    facts.reviewers = super::reviews::read(
+        &pull.head.sha,
+        &records,
+        &comments,
+        extra.since,
+        &facts.settings,
+        Some(super::reviews::Carry {
+            blocked: facts.open_threads > 0
+                || facts.threads.values().any(|t| !t.resolved)
+                || facts.changes_requested,
+            kept: &mut |earlier, reads| carry.kept(earlier, reads),
+        }),
+        reads,
+    )
+    .map_err(|e| ReadError::with(Reading::Reviews, UNPARSED.into(), e))?;
     // An earlier head's judgment carries only to a head no judge read under
     // its base, and never to an R2 change ([`super::carry::resolve`]).
     if !facts.judge_asked && facts.classified.class != conary_core::Class::R2 {
         let earlier = super::carry::newest(&facts.other_judgments, &facts.revision);
-        facts.carried = earlier.filter(|earlier| {
-            let head = super::carry::Head {
-                line: history.as_ref(),
-                files: &paths,
-            };
-            let judged = &earlier.judged.revision.head;
-            super::carry::kept(source, &repository, base, judged, head, &mut diff, reads)
-        });
+        facts.carried = earlier.filter(|earlier| carry.kept(&earlier.judged.revision.head, reads));
     }
     facts.proof = if machine.is_empty() || ci.docs {
         Proof::NotNeeded

@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use conary_core::plugin::Severity;
 
-use super::{ReviewerAdapter, Said, Word, timestamp};
+use super::{EarlierWord, ReviewerAdapter, Said, Word, timestamp};
 use crate::api::{ApiError, Comment, Review as GithubReview, User};
 use crate::flow::{Round, Verdict};
 
@@ -60,6 +60,7 @@ impl<'a> ReviewerAdapter<'a> for CodexAdapter {
             Some(t) => timestamp(t),
         };
         let mut said = Vec::new();
+        let mut other = Vec::new();
         let mut unparsed = None;
         for c in comments {
             if !theirs(c.user.as_ref()) {
@@ -84,9 +85,9 @@ impl<'a> ReviewerAdapter<'a> for CodexAdapter {
                 unparsed = Some("its summary's code review isn't a review's state");
                 continue;
             };
-            if code.commit_sha.as_deref() != Some(head) {
+            let Some(sha) = code.commit_sha.filter(|s| !s.is_empty()) else {
                 continue;
-            }
+            };
             let verdict = match (code.status.as_deref(), code.has_any_findings) {
                 (Some("completed"), Some(false)) => Verdict::Clean,
                 (Some("completed"), Some(true)) => Verdict::Findings,
@@ -97,12 +98,17 @@ impl<'a> ReviewerAdapter<'a> for CodexAdapter {
                 // Waiting on it would wait forever.
                 _ => continue,
             };
-            said.push(Word {
+            let word = Word {
                 verdict,
                 at: when(c.updated_at.as_deref())?,
                 body,
                 url: c.html_url.as_deref(),
-            });
+            };
+            if sha == head {
+                said.push(word);
+            } else {
+                other.push(EarlierWord { head: sha, word });
+            }
         }
         let mut rounds = 0u32;
         let mut raised = Vec::new();
@@ -126,17 +132,29 @@ impl<'a> ReviewerAdapter<'a> for CodexAdapter {
             // A receipt names only a prefix of the commit, so it counts only on
             // the commit the review is on: findings there, never clean (the
             // summary says that).
-            if r.commit_id.as_deref() == Some(head) && head.starts_with(&read[1]) {
-                said.push(Word {
+            if let Some(commit) = r.commit_id.as_deref()
+                && !commit.is_empty()
+                && commit.starts_with(&read[1])
+            {
+                let word = Word {
                     verdict: Verdict::Findings,
                     at: when(r.submitted_at.as_deref())?,
                     body,
                     url: r.html_url.as_deref(),
-                });
+                };
+                if commit == head {
+                    said.push(word);
+                } else {
+                    other.push(EarlierWord {
+                        head: commit.to_owned(),
+                        word,
+                    });
+                }
             }
         }
         Ok(Said {
             words: said,
+            other,
             rounds,
             raised,
             unparsed,
@@ -219,6 +237,7 @@ mod tests {
             comments,
             Since::default(),
             &settings(),
+            None,
             &mut Default::default(),
         )
         .unwrap()["reviewer"];
@@ -299,6 +318,7 @@ mod tests {
             &comments,
             Since::default(),
             &settings(),
+            None,
             &mut Default::default(),
         )
         .unwrap()["reviewer"];
@@ -313,6 +333,7 @@ mod tests {
             &[],
             Since::default(),
             &settings(),
+            None,
             &mut Default::default(),
         )
         .unwrap()["reviewer"];
@@ -327,6 +348,7 @@ mod tests {
             &[],
             Since::default(),
             &settings(),
+            None,
             &mut Default::default(),
         )
         .unwrap()["reviewer"];
