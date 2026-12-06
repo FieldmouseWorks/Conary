@@ -10,7 +10,7 @@
 pub mod cmd;
 pub mod proof;
 
-use super::{CONTRACTS, Failure, Request, Response, version};
+use super::{CONTRACTS, Context, Execution, Failure, Request, Response, version};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::process::{Command, ExitStatus};
@@ -156,6 +156,14 @@ pub(crate) fn write_response(
     response: &Response,
     mut writer: impl Write,
 ) -> Result<(), Failure> {
+    if let Some(execution) = &response.execution
+        && let Context::Continue { session } = &execution.context
+        && (session.trim().is_empty() || response.by.session.as_deref() != Some(session.as_str()))
+    {
+        return Err(Failure(
+            "continuation response session does not match execution context".into(),
+        ));
+    }
     if let Some(negotiated) = &request.negotiated {
         let execution = request
             .execution
@@ -176,6 +184,30 @@ pub(crate) fn write_response(
 /// Every contract string the reference plugins advertise.
 pub(crate) fn supported_versions() -> Vec<String> {
     CONTRACTS.map(String::from).to_vec()
+}
+
+/// Resolves `by.session` for any work response, preserving the requested
+/// continuation session on `Context::Continue` and failing closed on blank or
+/// mismatched continuation sessions.
+pub(crate) fn resolve_session(
+    execution: Option<&Execution>,
+    reported_session: Option<String>,
+    fallback_session: String,
+) -> Result<String, Failure> {
+    if let Some(Context::Continue { session: requested }) = execution.map(|e| &e.context) {
+        if requested.trim().is_empty() {
+            return Err(Failure("continuation session must not be blank".into()));
+        }
+        return match reported_session {
+            None => Ok(requested.clone()),
+            Some(returned) if returned == *requested => Ok(returned),
+            Some(_) => Err(Failure(
+                "wrapped command returned a session that differs from the requested continuation session"
+                    .into(),
+            )),
+        };
+    }
+    Ok(reported_session.unwrap_or(fallback_session))
 }
 
 /// Generates a fresh, nonblank, collision-resistant session ID prefixed with

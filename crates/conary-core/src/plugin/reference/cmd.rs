@@ -20,8 +20,8 @@ use super::super::{
     valid_identity, version,
 };
 use super::{
-    CaptureMode, MAX_CMD_STDOUT_BYTES, fresh_session, read_request, run_bounded, run_stdio_with,
-    supported_versions, write_response,
+    CaptureMode, MAX_CMD_STDOUT_BYTES, fresh_session, read_request, resolve_session, run_bounded,
+    run_stdio_with, supported_versions, write_response,
 };
 use serde::Deserialize;
 use std::io::{Read, Seek, Write};
@@ -300,8 +300,7 @@ fn dispatch(request: &Request, config: &CmdConfig) -> Result<Response, Failure> 
     let output = run_wrapped_command(argv, request, kind, &default_session)?;
     let parsed = parse_command_output(&output, kind)?;
 
-    let session =
-        resolve_work_session(request.execution.as_ref(), parsed.session, default_session)?;
+    let session = resolve_session(request.execution.as_ref(), parsed.session, default_session)?;
     let by = Identity {
         engine,
         session: Some(session),
@@ -377,6 +376,7 @@ fn conformance_response(
             )));
         }
     };
+    let session = resolve_session(request.execution.as_ref(), None, session.into())?;
     let execution = request
         .execution
         .as_ref()
@@ -385,7 +385,7 @@ fn conformance_response(
         contract: request.contract.clone(),
         by: Identity {
             engine: engine.to_owned(),
-            session: Some(session.into()),
+            session: Some(session),
         },
         execution,
         answer,
@@ -446,24 +446,6 @@ fn resolve_work_executed(
         effort,
         context: requested.context.clone(),
     })
-}
-
-fn resolve_work_session(
-    execution: Option<&super::super::Execution>,
-    reported_session: Option<String>,
-    default_session: String,
-) -> Result<String, Failure> {
-    if let Some(Context::Continue { session: requested }) = execution.map(|e| &e.context) {
-        return match reported_session {
-            None => Ok(requested.clone()),
-            Some(returned) if returned == *requested => Ok(returned),
-            Some(_) => Err(Failure(
-                "wrapped command returned a session that differs from the requested continuation session"
-                    .into(),
-            )),
-        };
-    }
-    Ok(reported_session.unwrap_or(default_session))
 }
 
 fn default_session_for(request: &Request, kind: Kind) -> Result<String, Failure> {
@@ -761,23 +743,21 @@ mod tests {
             },
         };
         assert_eq!(
-            resolve_work_session(Some(&cont), None, "unused".into()).unwrap(),
+            resolve_session(Some(&cont), None, "unused".into()).unwrap(),
             "cont-42"
         );
         assert_eq!(
-            resolve_work_session(Some(&cont), Some("cont-42".into()), "unused".into()).unwrap(),
+            resolve_session(Some(&cont), Some("cont-42".into()), "unused".into()).unwrap(),
             "cont-42"
         );
-        assert!(
-            resolve_work_session(Some(&cont), Some("other-99".into()), "unused".into()).is_err()
-        );
+        assert!(resolve_session(Some(&cont), Some("other-99".into()), "unused".into()).is_err());
 
         let fresh = super::super::super::Execution {
             choice: None,
             context: Context::Fresh,
         };
         assert_eq!(
-            resolve_work_session(Some(&fresh), Some("custom-1".into()), "def-1".into()).unwrap(),
+            resolve_session(Some(&fresh), Some("custom-1".into()), "def-1".into()).unwrap(),
             "custom-1"
         );
     }

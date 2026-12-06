@@ -1,6 +1,8 @@
-//! End-to-end continuation-session tests for `conary-cmd-plugin`.
+//! End-to-end continuation-session tests for `conary-cmd-plugin` and `conary-proof-plugin`.
 
-use conary_core::plugin::{Answer, Context, FixResult, Limits, Plugin, Problem, Task};
+use conary_core::plugin::{
+    Answer, Context, FixResult, Limits, Plugin, Problem, REPOSITORY, Task, Verdict,
+};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -126,4 +128,140 @@ fn cmd_plugin_preserves_continuation_session_and_rejects_mismatch_on_non_judge()
         stderr_text.contains("continuation session"),
         "{stderr_text}"
     );
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[test]
+fn proof_plugin_preserves_continuation_session_on_prepare_and_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir(&repo_dir).unwrap();
+    git(&repo_dir, &["init"]);
+    git(&repo_dir, &["config", "user.name", "Test Operator"]);
+    git(&repo_dir, &["config", "user.email", "test@example.invalid"]);
+    std::fs::write(repo_dir.join("file.txt"), "ok\n").unwrap();
+    git(&repo_dir, &["add", "file.txt"]);
+    git(&repo_dir, &["commit", "-m", "initial"]);
+    let head = git(&repo_dir, &["rev-parse", "HEAD"]);
+    let tree = git(&repo_dir, &["rev-parse", "HEAD^{tree}"]);
+
+    let cfg_path = dir.path().join("proof.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_vec(&serde_json::json!({
+            "repos": {"acme/widget": {"checkout": repo_dir, "checks": {"ok": "true"}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_conary-proof-plugin");
+    let wrapper = write_executable(
+        dir.path(),
+        "proof-cont-wrap.sh",
+        &format!(
+            "#!/bin/sh\nexport CONARY_PROOF_CONFIG={}\nexec {}\n",
+            sh_quote(&cfg_path.display().to_string()),
+            sh_quote(bin),
+        ),
+    );
+    let plugin = Plugin::describe(&wrapper, limits()).unwrap();
+    let cont = Context::Continue {
+        session: "proof-cont-77".into(),
+    };
+
+    let prep = plugin
+        .call_with(
+            Task::Prepare {
+                repo: "acme/widget".into(),
+                head: head.clone(),
+                tree: tree.clone(),
+                checks: vec!["ok".into()],
+            },
+            None,
+            cont.clone(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(prep.by.session.as_deref(), Some("proof-cont-77"));
+    assert!(prep.provenance().expect("v5 provenance").valid());
+    assert!(matches!(prep.answer, Answer::Prepare { ready: true, .. }));
+
+    let proof = plugin
+        .call_with(
+            Task::Proof {
+                repo: "acme/widget".into(),
+                head,
+                tree,
+                checks: vec!["ok".into()],
+            },
+            None,
+            cont,
+            None,
+        )
+        .unwrap();
+    assert_eq!(proof.by.session.as_deref(), Some("proof-cont-77"));
+    assert!(proof.provenance().expect("v5 provenance").valid());
+    match proof.answer {
+        Answer::Proof { results, .. } => {
+            assert_eq!(results.len(), 1);
+            assert!(matches!(results[0].verdict, Verdict::Pass));
+        }
+        other => panic!("unexpected proof answer: {other:?}"),
+    }
+
+    // Conformance prepare and proof also preserve a requested continuation session.
+    let conf_plugin = Plugin::describe(Path::new(bin), limits()).unwrap();
+    let conf_cont = Context::Continue {
+        session: "conf-cont-88".into(),
+    };
+    let conf_prep = conf_plugin
+        .call_with(
+            Task::Prepare {
+                repo: REPOSITORY.into(),
+                head: "2".repeat(40),
+                tree: "1".repeat(40),
+                checks: vec!["fixture-pass".into()],
+            },
+            None,
+            conf_cont.clone(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(conf_prep.by.session.as_deref(), Some("conf-cont-88"));
+    assert!(conf_prep.provenance().expect("v5 provenance").valid());
+
+    let conf_proof = conf_plugin
+        .call_with(
+            Task::Proof {
+                repo: REPOSITORY.into(),
+                head: "2".repeat(40),
+                tree: "1".repeat(40),
+                checks: vec!["fixture-pass".into()],
+            },
+            None,
+            conf_cont,
+            None,
+        )
+        .unwrap();
+    assert_eq!(conf_proof.by.session.as_deref(), Some("conf-cont-88"));
+    assert!(conf_proof.provenance().expect("v5 provenance").valid());
 }

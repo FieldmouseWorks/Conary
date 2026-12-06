@@ -15,8 +15,8 @@ use super::super::{
     Response, Sandbox, Task, Verdict, WAITING_ENV, valid_git_oid, version,
 };
 use super::{
-    BoundedOutput, CaptureMode, MAX_CAPTURE_BYTES, fresh_session, read_request, run_bounded,
-    run_stdio_with, supported_versions, write_response,
+    BoundedOutput, CaptureMode, MAX_CAPTURE_BYTES, fresh_session, read_request, resolve_session,
+    run_bounded, run_stdio_with, supported_versions, write_response,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -224,7 +224,11 @@ fn dispatch(request: &Request, config: &ProofConfig) -> Result<Response, Failure
             },
         ),
         Task::Prepare { repo, .. } if repo == REPOSITORY => (
-            Some("conformance-prepare".into()),
+            Some(resolve_session(
+                request.execution.as_ref(),
+                None,
+                "conformance-prepare".into(),
+            )?),
             Answer::Prepare {
                 ready: true,
                 slot: false,
@@ -234,7 +238,11 @@ fn dispatch(request: &Request, config: &ProofConfig) -> Result<Response, Failure
         Task::Proof {
             repo, head, checks, ..
         } if repo == REPOSITORY => (
-            Some("conformance-proof".into()),
+            Some(resolve_session(
+                request.execution.as_ref(),
+                None,
+                "conformance-proof".into(),
+            )?),
             Answer::Proof {
                 head: v4.then(|| head.clone()),
                 results: checks
@@ -258,7 +266,12 @@ fn dispatch(request: &Request, config: &ProofConfig) -> Result<Response, Failure
             checks,
         } => {
             let answer = run_prepare(config, repo, head, tree, checks)?;
-            (Some(fresh_session("proof-prepare")?), answer)
+            let session = resolve_session(
+                request.execution.as_ref(),
+                None,
+                fresh_session("proof-prepare")?,
+            )?;
+            (Some(session), answer)
         }
         Task::Proof {
             repo,
@@ -267,7 +280,9 @@ fn dispatch(request: &Request, config: &ProofConfig) -> Result<Response, Failure
             checks,
         } => {
             let answer = run_proof(config, repo, head, tree, checks, v4)?;
-            (Some(fresh_session("proof")?), answer)
+            let session =
+                resolve_session(request.execution.as_ref(), None, fresh_session("proof")?)?;
+            (Some(session), answer)
         }
         other => {
             return Err(Failure(format!(
@@ -735,5 +750,41 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn proof_and_prepare_preserve_continuation_session_and_valid_provenance() {
+        let cfg = ProofConfig::default();
+        let make_req = |task: Task, session: &str| Request {
+            contract: super::super::super::CONTRACT.into(),
+            execution: Some(super::super::super::Execution {
+                choice: None,
+                context: super::super::super::Context::Continue {
+                    session: session.into(),
+                },
+            }),
+            negotiated: None,
+            task,
+        };
+
+        for task in [
+            Task::Prepare {
+                repo: REPOSITORY.into(),
+                head: "2".repeat(40),
+                tree: "1".repeat(40),
+                checks: vec!["fixture-pass".into()],
+            },
+            Task::Proof {
+                repo: REPOSITORY.into(),
+                head: "2".repeat(40),
+                tree: "1".repeat(40),
+                checks: vec!["fixture-pass".into()],
+            },
+        ] {
+            let resp = dispatch(&make_req(task.clone(), "cont-proof-1"), &cfg).unwrap();
+            assert_eq!(resp.by.session.as_deref(), Some("cont-proof-1"));
+            assert!(resp.provenance().expect("v5 provenance").valid());
+            assert!(dispatch(&make_req(task, "  "), &cfg).is_err());
+        }
     }
 }
