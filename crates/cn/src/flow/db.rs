@@ -1,5 +1,5 @@
 //! `cn flow db` and `cn flow export-legacy`: the flow's operational
-//! database, `flow.db` in conaryd's data directory (conary-github's
+//! database, `flow.db` in conaryd's data directory (conary-flow's
 //! `events::store`), to look into and repair by hand while conaryd runs,
 //! and to hand back to a conaryd from before it. Each change is one
 //! transaction with its audit row, and needs a reason.

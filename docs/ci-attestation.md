@@ -115,7 +115,7 @@ burrow's workflow makes it on same-repo PRs and attests it with a subject
 and predicate of its own.
 
 - **Test files.** A path is a test file when it matches one of the patterns
-  in [the trusted planner](../crates/conary-github/src/attest/ci.rs). They
+  in [the trusted planner](../crates/conary-flow/src/attest/ci.rs). They
   aren't an input: the caller's workflow comes from the PR, and a PR mustn't choose
   its own judge.
 - **Whether it needs one.** The PR's changes, from its merge base to its
@@ -228,7 +228,7 @@ states in full, with its limits: what a file the PR replaced is (a Rust
 module's other spelling, a file made a directory), and the controls that
 decide whether it stays away or goes back beside its replacement. burrow
 judges each flake check, and Conary's planner holds the same rule
-([the rule](../crates/conary-github/src/attest/ci/removal.rs)). The trees of
+([the rule](../crates/conary-flow/src/attest/ci/removal.rs)). The trees of
 old code alone run first, as far as a failure on the negative tree would need
 them, so no new test has run on the machine when they do: nothing one leaves
 behind (a process, a file) can make them pass. So where a PR deletes a test
@@ -244,7 +244,7 @@ fails closed.
 ## Checking one
 
 A verifier takes an attestation as evidence only when all of these hold.
-Conary's train checks a private repo's token this way (`conary-github`'s
+Conary's train checks a private repo's token this way (`conary-flow`'s
 `attest`): on its candidate's commit, and on a PR's negative run when it's
 asked to. The flow's landing gate checks each run of a check
 `evidence.require` names on a head that lands itself, and the flow's CI
@@ -478,7 +478,7 @@ or exemption from the train's trunk binding.
 
 ### Verification
 
-`cargo test -p conary-github service` exercises the shared verifier, simulated
+`cargo test -p conary-flow service` exercises the shared verifier, simulated
 flow and train. It accepts independent service evidence beside CI and
 rejects altered results, logs, revisions and trees, wrong repositories,
 checks and check definitions, rewritten or removed publications, unknown or author-held keys, malformed signatures, out-of-scope keys

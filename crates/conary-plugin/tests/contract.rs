@@ -1,5 +1,5 @@
-//! Standalone contract tests against `conary-plugin` with no `conary-core`
-//! or `conary-github` dependency.
+//! Standalone contract tests against `conary-plugin` with no `conary-core`,
+//! `conary-flow` or `conary-github` dependency.
 use conary_plugin::*;
 use serde_json::json;
 

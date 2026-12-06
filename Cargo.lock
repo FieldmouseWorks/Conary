@@ -234,7 +234,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "conary-github"
+name = "conary-flow"
 version = "0.0.0"
 dependencies = [
  "base64",
@@ -254,8 +254,22 @@ dependencies = [
  "sha2",
  "subtle",
  "tempfile",
- "ureq",
  "zip",
+]
+
+[[package]]
+name = "conary-github"
+version = "0.0.0"
+dependencies = [
+ "conary-core",
+ "conary-flow",
+ "jiff",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "ureq",
 ]
 
 [[package]]
