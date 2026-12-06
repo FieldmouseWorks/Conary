@@ -39,7 +39,7 @@ pub(super) fn run(cli: &Cli, args: &StatusArgs) -> Result<()> {
         repo,
         pr,
         config: config.as_ref(),
-        index_dir: Some(&index_dir),
+        index_dir: &index_dir,
         socket: args.socket.as_deref().map(|path| status::Socket {
             path,
             budget: status::SOCKET_BUDGET,
@@ -68,7 +68,7 @@ fn resolve_config_from_events(
 
 fn print_human(s: &UnifiedStatus) {
     println!(
-        "{} (last pass: {}, ledger: {:?})",
+        "{} (last pass: {}, ledger: {})",
         s.base.repo,
         s.last_pass_at
             .map_or_else(|| "never".into(), |at| at.to_string()),

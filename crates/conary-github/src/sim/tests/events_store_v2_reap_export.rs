@@ -449,7 +449,7 @@ fn late_worker_answer_past_deadline_persists_timeout_in_flow_db_and_status() {
         repo: &repo,
         pr: Some(3),
         config: None,
-        index_dir: None,
+        index_dir: &data.join("no-index"),
         socket: None,
         now: 1060,
     })
@@ -507,7 +507,7 @@ fn status_deadline_countdown_includes_in_progress_slot_wait_and_caps_at_wait_cap
         repo: &repo,
         pr: Some(3),
         config: None,
-        index_dir: None,
+        index_dir: &data.join("no-index"),
         socket: None,
         now: 1100,
     })
@@ -529,7 +529,7 @@ fn status_deadline_countdown_includes_in_progress_slot_wait_and_caps_at_wait_cap
         repo: &repo,
         pr: Some(3),
         config: None,
-        index_dir: None,
+        index_dir: &data.join("no-index"),
         socket: None,
         now: 1600,
     })
@@ -547,7 +547,7 @@ fn status_deadline_countdown_includes_in_progress_slot_wait_and_caps_at_wait_cap
         repo: &repo,
         pr: Some(3),
         config: None,
-        index_dir: None,
+        index_dir: &data.join("no-index"),
         socket: None,
         now: 1100,
     })

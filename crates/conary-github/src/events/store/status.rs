@@ -1,7 +1,8 @@
 //! Unified local `cn flow status`: joins `flow.db` (`READONLY`) with
 //! `ledger-index.db` (`READONLY`, or `conaryd` Unix socket if present,
-//! degrading cleanly when unavailable) locally, with zero GitHub API
-//! calls, while preserving the existing switch/pause/hold output shape.
+//! degrading cleanly when unavailable, and saying why) locally, with zero
+//! GitHub API calls, while preserving the existing switch/pause/hold output
+//! shape.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -12,7 +13,9 @@ use conary_core::op::Repo;
 use conary_core::policy::Class;
 use serde::Serialize;
 
+mod ledger;
 mod socket;
+pub use ledger::{IndexUnavailable, LedgerSource, LedgerUnavailable, SocketUnavailable};
 pub use socket::{SOCKET_BUDGET, Socket};
 
 use super::jobs;
@@ -20,16 +23,6 @@ use super::mailbox::{self, Recovery};
 use super::records;
 use super::{Result, connect_readonly};
 use crate::flow::{self, Config, Degradation, Failure, Record, Stage, Step, WaitOn};
-
-/// Where ledger facts (class, raises, train seat/candidate/held-out) were read
-/// from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LedgerSource {
-    Index,
-    Socket,
-    Unavailable,
-}
 
 /// Repository-level mailbox status and retry/rate-limit countdowns from
 /// `flow.db`.
@@ -203,6 +196,9 @@ pub struct UnifiedStatus {
     pub base: flow::Status,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_pass_at: Option<u64>,
+    /// `ledger_source`, and `ledger_unavailable` beside it when that's
+    /// `"unavailable"`.
+    #[serde(flatten)]
     pub ledger_source: LedgerSource,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mailbox: Option<MailboxStatus>,
@@ -218,7 +214,8 @@ pub struct Query<'a> {
     pub repo: &'a Repo,
     pub pr: Option<u64>,
     pub config: Option<&'a Config>,
-    pub index_dir: Option<&'a Path>,
+    /// Where `ledger-index.db` is read from, if it is there and ready.
+    pub index_dir: &'a Path,
     /// `conaryd`'s socket, asked for what `ledger-index.db` can't answer: on
     /// one connection, each ask within its budget, and no more asks once one
     /// goes unanswered.
@@ -229,7 +226,8 @@ pub struct Query<'a> {
 /// Reads unified local status from `flow.db` (`READONLY`) and
 /// `ledger-index.db` (`READONLY`, falling back to `conaryd` socket if present
 /// and degrading cleanly if unavailable: a daemon that stalls costs one
-/// ask's budget in all).
+/// ask's budget in all). Neither failing is an error: the status says why,
+/// as [`LedgerUnavailable`], and answers from `flow.db`.
 pub fn inspect(q: &Query<'_>) -> Result<UnifiedStatus> {
     let base = flow::switches::status_for(q.data, q.repo, q.config, q.pr, q.now)
         .map_err(|e| super::FlowDbError::Refused(e.to_string()))?;
@@ -272,25 +270,24 @@ pub fn inspect(q: &Query<'_>) -> Result<UnifiedStatus> {
     });
 
     // Open ledger-index.db read-only (never blocks, locks, or rebuilds).
-    let ro_index = q
-        .index_dir
-        .and_then(|dir| ReadOnlyLedgerIndex::open(dir).ok().flatten());
-    let mut ledger_source = if ro_index.is_some() {
-        LedgerSource::Index
-    } else {
-        LedgerSource::Unavailable
-    };
+    let index = ReadOnlyLedgerIndex::open(q.index_dir).map_err(IndexUnavailable::from);
+    let ro_index = index.as_ref().ok();
 
-    let ledger_train = ro_index
-        .as_ref()
-        .and_then(|idx| idx.train(q.repo).ok().flatten());
-    let train = match (&ro_index, &ledger_train) {
+    let ledger_train = ro_index.and_then(|idx| idx.train(q.repo).ok().flatten());
+    let train = match (ro_index, &ledger_train) {
         (Some(idx), Some(t)) => Some(build_train_status(idx, q.repo, t)),
         _ => None,
     };
 
-    // `conaryd`, asked on one connection for each PR the index can't answer.
+    // `conaryd`, asked on one connection for each PR the index can't answer;
+    // why it answered none, if it doesn't, is why its last ask went
+    // unanswered: the one that ended the asking, if one did.
     let mut daemon = q.socket.map(|s| socket::Daemon::new(s.path, s.budget));
+    let mut socket_answered = false;
+    let mut socket_unavailable = match q.socket {
+        Some(_) => SocketUnavailable::NotAsked,
+        None => SocketUnavailable::NotGiven,
+    };
     let mut details = Vec::with_capacity(raw_records.len());
     for raw in raw_records {
         let pr = raw.summary.pr;
@@ -304,15 +301,18 @@ pub fn inspect(q: &Query<'_>) -> Result<UnifiedStatus> {
                     .and_then(|j| serde_json::from_str(j).ok())
             });
 
-        let (change_opt, socket_info) = if let Some(idx) = &ro_index {
+        let (change_opt, socket_info) = if let Some(idx) = ro_index {
             (idx.by_pr(q.repo, pr).ok().flatten(), None)
         } else if let Some(daemon) = daemon.as_mut() {
             match daemon.change(q.repo, pr) {
-                Some(info) => {
-                    ledger_source = LedgerSource::Socket;
+                Ok(info) => {
+                    socket_answered = true;
                     (None, info)
                 }
-                None => (None, None),
+                Err(why) => {
+                    socket_unavailable = why;
+                    (None, None)
+                }
             }
         } else {
             (None, None)
@@ -344,7 +344,7 @@ pub fn inspect(q: &Query<'_>) -> Result<UnifiedStatus> {
             })
             .or_else(|| socket_info.as_ref().and_then(|info| info.head.clone()));
 
-        let pr_train = match (&ro_index, &ledger_train, &change_opt) {
+        let pr_train = match (ro_index, &ledger_train, &change_opt) {
             (Some(idx), Some(t), Some(c)) => build_pr_train(idx, t, c, head.as_deref()),
             _ => None,
         };
@@ -406,6 +406,14 @@ pub fn inspect(q: &Query<'_>) -> Result<UnifiedStatus> {
         });
     }
 
+    let ledger_source = match index {
+        Ok(_) => LedgerSource::Index,
+        Err(_) if socket_answered => LedgerSource::Socket,
+        Err(index) => LedgerSource::Unavailable(LedgerUnavailable {
+            index,
+            socket: socket_unavailable,
+        }),
+    };
     let last_pass_at = db_last_pass.or(base.read_at);
     Ok(UnifiedStatus {
         base,

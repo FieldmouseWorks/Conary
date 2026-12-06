@@ -3,6 +3,8 @@
 //! the repository's lock.
 use std::process::Command;
 
+mod ledger_unavailable;
+
 #[test]
 fn status_needs_nothing_but_the_data_directory_and_configuration() {
     let data = tempfile::tempdir().unwrap();
@@ -229,7 +231,9 @@ fn unified_local_status_joins_flow_db_and_ledger_index_and_socket_fallback() {
     use conary_core::op::{Actor, ActorKind, Body, Repo};
     use conary_core::policy::Class;
     use conary_core::{ChangeId, CommitId, RevisionId, Store, log::Lock};
-    use conary_github::events::store::status::{self as unified, LedgerSource};
+    use conary_github::events::store::status::{
+        self as unified, IndexUnavailable, LedgerSource, LedgerUnavailable, SocketUnavailable,
+    };
     use conary_github::events::{Kick, Queue};
     use conary_github::flow::*;
     use ed25519_dalek::SigningKey;
@@ -395,7 +399,7 @@ fn unified_local_status_joins_flow_db_and_ledger_index_and_socket_fallback() {
         repo: &repo,
         pr: Some(3),
         config: None,
-        index_dir: Some(&index_dir),
+        index_dir: &index_dir,
         socket: None,
         now,
     };
@@ -449,6 +453,7 @@ fn unified_local_status_joins_flow_db_and_ledger_index_and_socket_fallback() {
         );
         let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(parsed["ledger_source"], "index");
+        assert_eq!(parsed.get("ledger_unavailable"), None, "{parsed}");
         assert_eq!(parsed["details"][0]["pr"], 3);
         assert_eq!(parsed["details"][0]["class"], "R2");
         assert_eq!(parsed["details"][0]["jobs"][0]["job_id"], "owner/repo#3-1");
@@ -467,6 +472,10 @@ fn unified_local_status_joins_flow_db_and_ledger_index_and_socket_fallback() {
     assert!(human.status.success());
     let text = String::from_utf8(human.stdout).unwrap();
     assert!(text.contains("Owner/Repo"), "{text}");
+    assert!(
+        text.lines().next().unwrap().ends_with(", ledger: index)"),
+        "{text}"
+    );
     assert!(text.contains("#3"), "{text}");
     assert!(text.contains("R2"), "{text}");
     // Each `cn` has exited: a call it made would be waiting to be accepted.
@@ -486,12 +495,18 @@ fn unified_local_status_joins_flow_db_and_ledger_index_and_socket_fallback() {
         repo: &repo,
         pr: Some(3),
         config: None,
-        index_dir: Some(&missing_idx),
+        index_dir: &missing_idx,
         socket: None,
         now,
     })
     .unwrap();
-    assert_eq!(degraded.ledger_source, LedgerSource::Unavailable);
+    assert_eq!(
+        degraded.ledger_source,
+        LedgerSource::Unavailable(LedgerUnavailable {
+            index: IndexUnavailable::Absent,
+            socket: SocketUnavailable::NotGiven,
+        })
+    );
     assert_eq!(degraded.details.len(), 1);
     assert_eq!(degraded.details[0].class, None);
 
@@ -518,7 +533,7 @@ fn unified_local_status_joins_flow_db_and_ledger_index_and_socket_fallback() {
         repo: &repo,
         pr: Some(3),
         config: None,
-        index_dir: Some(&missing_idx),
+        index_dir: &missing_idx,
         // Time enough that only a hang runs it out: this server answers.
         socket: Some(unified::Socket {
             path: &sock_path,
@@ -529,17 +544,22 @@ fn unified_local_status_joins_flow_db_and_ledger_index_and_socket_fallback() {
     .unwrap();
     server.join().unwrap();
     assert_eq!(via_socket.ledger_source, LedgerSource::Socket);
+    let json = serde_json::to_value(&via_socket).unwrap();
+    assert_eq!(json["ledger_source"], "socket");
+    assert_eq!(json.get("ledger_unavailable"), None, "{json}");
     assert_eq!(via_socket.details[0].class, Some(Class::R2));
     assert_eq!(via_socket.details[0].raises, vec!["r2"]);
 }
 
 /// A `conaryd` that takes the connection and never answers (busy, or
-/// stalled) costs status one ask's budget and degrades it to `Unavailable`:
-/// asked on one connection, it isn't asked again for the next PR, and status
-/// answers rather than hanging.
+/// stalled) costs status one ask's budget and degrades it to `Unavailable`,
+/// timed out: asked on one connection, it isn't asked again for the next
+/// PR, and status answers rather than hanging.
 #[test]
 fn unified_status_gives_up_on_a_socket_that_never_answers_after_one_ask() {
-    use conary_github::events::store::status::{self as unified, LedgerSource};
+    use conary_github::events::store::status::{
+        self as unified, IndexUnavailable, LedgerSource, LedgerUnavailable, SocketUnavailable,
+    };
     use conary_github::flow::{Data, Record, jobs};
     use std::io::BufRead;
     use std::os::unix::net::UnixListener;
@@ -566,7 +586,7 @@ fn unified_status_gives_up_on_a_socket_that_never_answers_after_one_ask() {
             repo: &repo,
             pr: None,
             config: None,
-            index_dir: Some(&tmp.path().join("no-index")),
+            index_dir: &tmp.path().join("no-index"),
             socket: Some(unified::Socket {
                 path: &asked_sock,
                 budget: Duration::from_millis(200),
@@ -580,7 +600,13 @@ fn unified_status_gives_up_on_a_socket_that_never_answers_after_one_ask() {
     let (read, _tmp) = status
         .recv_timeout(Duration::from_secs(30))
         .expect("status hung on a socket that never answers");
-    assert_eq!(read.ledger_source, LedgerSource::Unavailable);
+    assert_eq!(
+        read.ledger_source,
+        LedgerSource::Unavailable(LedgerUnavailable {
+            index: IndexUnavailable::Absent,
+            socket: SocketUnavailable::TimedOut,
+        })
+    );
     let prs: Vec<_> = read.details.iter().map(|d| (d.pr, d.class)).collect();
     assert_eq!(prs, [(3, None), (4, None)]);
 

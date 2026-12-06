@@ -406,7 +406,34 @@ reader at shutdown) can still leave committed pages in `flow.db-wal`: include
   API calls; it asks `conaryd` on one connection, each ask within 2 s, and no
   more once one goes unanswered, showing stage, next step, wait/retry countdowns,
   class and raises, train seat/candidate state, active and recent jobs, and any
-  degraded paths.
+  degraded paths. Its `ledger_source` says where the ledger's facts came from:
+  `"index"`, `"socket"` (`conaryd` answered an ask, `"result": null` for a
+  change it doesn't hold included) or `"unavailable"`. Then, and only then,
+  `ledger_unavailable` beside it says why, for the index and the socket each,
+  and `--human` says the same on its first line, as
+  `ledger: unavailable (index absent; socket timed out)`:
+
+  ```json
+  "ledger_source": "unavailable",
+  "ledger_unavailable": {"index": {"error": "ledger index sqlite: file is not a database"}, "socket": "refused"}
+  ```
+
+  - `index`: `"absent"` (no `ledger-index.db` in the index directory),
+    `"not_ready"` (one that isn't a regular file, has a schema other than this
+    build's, or whose build isn't finished) or `{"error": "..."}` (one that
+    fails to open or read).
+  - `socket`: `"not_given"` (no `--socket` or `CONARY_SOCKET`), `"not_asked"`
+    (one given, but no PR with a record in `flow.db` to ask it about),
+    `"unreachable"` (nothing at the path, or nothing listening on it:
+    `ECONNREFUSED` from a socket file a daemon left behind is here, not under
+    `refused`), `"refused"` (`conaryd` turned the connection away: its backlog
+    full, or serving all the connections it takes), `"timed_out"` (an ask had
+    no reply within its 2 s) or `{"error": "..."}` (anything else: the error
+    `conaryd` answered with, a reply that doesn't read, or the connection
+    closed unanswered). It is the last unanswered ask's reason: the one that
+    ended the asking, when one did.
+
+  None is fatal: status still answers from `flow.db`.
 - **Repair:** `cn flow db` looks into `flow.db` and repairs it by hand, while
   `conaryd` runs: `status`, `mailbox show [--repo OWNER/REPO]`,
   `mailbox clear-recovery OWNER/REPO`, `mailbox clear-limit`,
