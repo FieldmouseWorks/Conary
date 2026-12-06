@@ -1,19 +1,19 @@
 //! Unified local `cn flow status`: joins `flow.db` (`READONLY`) with
 //! `ledger-index.db` (`READONLY`, or `conaryd` Unix socket if present,
-//! degrading cleanly when unavailable) in milliseconds with zero GitHub API
+//! degrading cleanly when unavailable) locally, with zero GitHub API
 //! calls, while preserving the existing switch/pause/hold output shape.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Write as _};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
 
 use conary_core::index::ReadOnlyLedgerIndex;
 use conary_core::ledger::{Change, Train};
 use conary_core::op::Repo;
 use conary_core::policy::Class;
 use serde::Serialize;
+
+mod socket;
+pub use socket::{SOCKET_BUDGET, Socket};
 
 use super::jobs;
 use super::mailbox::{self, Recovery};
@@ -219,13 +219,17 @@ pub struct Query<'a> {
     pub pr: Option<u64>,
     pub config: Option<&'a Config>,
     pub index_dir: Option<&'a Path>,
-    pub socket: Option<&'a Path>,
+    /// `conaryd`'s socket, asked for what `ledger-index.db` can't answer: on
+    /// one connection, each ask within its budget, and no more asks once one
+    /// goes unanswered.
+    pub socket: Option<Socket<'a>>,
     pub now: u64,
 }
 
 /// Reads unified local status from `flow.db` (`READONLY`) and
 /// `ledger-index.db` (`READONLY`, falling back to `conaryd` socket if present
-/// and degrading cleanly if unavailable).
+/// and degrading cleanly if unavailable: a daemon that stalls costs one
+/// ask's budget in all).
 pub fn inspect(q: &Query<'_>) -> Result<UnifiedStatus> {
     let base = flow::switches::status_for(q.data, q.repo, q.config, q.pr, q.now)
         .map_err(|e| super::FlowDbError::Refused(e.to_string()))?;
@@ -285,6 +289,8 @@ pub fn inspect(q: &Query<'_>) -> Result<UnifiedStatus> {
         _ => None,
     };
 
+    // `conaryd`, asked on one connection for each PR the index can't answer.
+    let mut daemon = q.socket.map(|s| socket::Daemon::new(s.path, s.budget));
     let mut details = Vec::with_capacity(raw_records.len());
     for raw in raw_records {
         let pr = raw.summary.pr;
@@ -300,8 +306,8 @@ pub fn inspect(q: &Query<'_>) -> Result<UnifiedStatus> {
 
         let (change_opt, socket_info) = if let Some(idx) = &ro_index {
             (idx.by_pr(q.repo, pr).ok().flatten(), None)
-        } else if let Some(sock) = q.socket {
-            match query_socket_pr(sock, q.repo, pr) {
+        } else if let Some(daemon) = daemon.as_mut() {
+            match daemon.change(q.repo, pr) {
                 Some(info) => {
                     ledger_source = LedgerSource::Socket;
                     (None, info)
@@ -568,82 +574,4 @@ fn build_retry(
         mailbox_wake_at,
         mailbox_wake_in_secs: mailbox_wake_at.map(|at| at.saturating_sub(now)),
     })
-}
-
-#[derive(serde::Deserialize)]
-struct SocketRevision {
-    id: conary_core::RevisionId,
-    head: conary_core::CommitId,
-}
-
-#[derive(serde::Deserialize)]
-struct SocketChange {
-    #[serde(default)]
-    revisions: Vec<SocketRevision>,
-    current: Option<conary_core::RevisionId>,
-    #[serde(default)]
-    classes: Vec<conary_core::ledger::Classed>,
-}
-
-#[derive(serde::Deserialize)]
-struct SocketRpcResponse {
-    result: Option<serde_json::Value>,
-    error: Option<serde_json::Value>,
-}
-
-struct SocketChangeInfo {
-    class: Option<Class>,
-    raises: Vec<String>,
-    head: Option<String>,
-}
-
-/// Best-effort single JSON-RPC `change.get` call to `conaryd`'s Unix socket
-/// when `ledger-index.db` isn't directly readable. Returns:
-/// - `None` if the socket is unreachable or returned a malformed/error reply,
-/// - `Some(None)` if `conaryd` answered `result: null` (PR not yet in ledger),
-/// - `Some(Some(info))` parsed from the real serialized `conary_core::ledger::Change`.
-fn query_socket_pr(socket: &Path, repo: &Repo, pr: u64) -> Option<Option<SocketChangeInfo>> {
-    let mut stream = UnixStream::connect(socket).ok()?;
-    let timeout = Duration::from_millis(250);
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let req = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "change.get",
-        "params": { "repo": repo.to_string(), "pr": pr }
-    });
-    writeln!(stream, "{req}").ok()?;
-    let mut line = String::new();
-    let mut reader = BufReader::new(stream);
-    reader.read_line(&mut line).ok()?;
-    let resp: SocketRpcResponse = serde_json::from_str(&line).ok()?;
-    if resp.error.is_some() {
-        return None;
-    }
-    let result = resp.result?;
-    if result.is_null() {
-        return Some(None);
-    }
-    let change: SocketChange = serde_json::from_value(result).ok()?;
-    let class = change
-        .current
-        .and_then(|rev| change.classes.iter().rev().find(|c| c.revision == rev))
-        .map(|cl| cl.class);
-    let raises = conary_core::policy::raises(
-        change
-            .classes
-            .iter()
-            .flat_map(|k| &k.raised)
-            .map(String::as_str),
-    );
-    let head = change
-        .current
-        .and_then(|rev| change.revisions.iter().find(|r| r.id == rev))
-        .map(|r| r.head.to_string());
-    Some(Some(SocketChangeInfo {
-        class,
-        raises,
-        head,
-    }))
 }

@@ -402,8 +402,9 @@ reader at shutdown) can still leave committed pages in `flow.db-wal`: include
 - **Unified local status:** `cn flow status OWNER/REPO [PR]` (or `--pr N`,
   `--json`, `--human`, `--socket`, optional `--config`) joins `flow.db`
   (`READONLY`) with `ledger-index.db` (`READONLY`, falling back to `conaryd`'s
-  Unix socket and degrading cleanly when unavailable) locally in milliseconds
-  with zero GitHub API calls, showing stage, next step, wait/retry countdowns,
+  Unix socket and degrading cleanly when unavailable) locally with zero GitHub
+  API calls; it asks `conaryd` on one connection, each ask within 2 s, and no
+  more once one goes unanswered, showing stage, next step, wait/retry countdowns,
   class and raises, train seat/candidate state, active and recent jobs, and any
   degraded paths.
 - **Repair:** `cn flow db` looks into `flow.db` and repairs it by hand, while

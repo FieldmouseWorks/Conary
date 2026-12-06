@@ -221,7 +221,8 @@ fn status_answers_when_the_producer_keys_file_doesnt_read() {
 /// Unified local `cn flow status OWNER/REPO [PR]`: joins `flow.db` (`READONLY`)
 /// with `ledger-index.db` (`READONLY`), works without `--config`, degrades
 /// cleanly when ledger is unavailable, supports `--socket` fallback, renders
-/// `--human`, and runs in <5 ms locally with 0 GitHub API calls.
+/// `--human`, reads the warm index without changing it, and makes no GitHub
+/// call even with a token to make one.
 #[test]
 fn unified_local_status_joins_flow_db_and_ledger_index_and_socket_fallback() {
     use conary_core::index::LedgerIndex;
@@ -386,7 +387,9 @@ fn unified_local_status_joins_flow_db_and_ledger_index_and_socket_fallback() {
             .unwrap();
     }
 
-    // 3. Library call latency check: joins flow.db + ledger-index.db locally with 0 GitHub calls.
+    // 3. The library call joins flow.db with the warm ledger-index.db: every
+    //    call reads the ledger's facts from the index, answers the same, and
+    //    leaves the index as it found it (read, never rebuilt or written).
     let opts = unified::Query {
         data: &data,
         repo: &repo,
@@ -396,22 +399,18 @@ fn unified_local_status_joins_flow_db_and_ledger_index_and_socket_fallback() {
         socket: None,
         now,
     };
-    let _warmup = unified::inspect(&opts).unwrap();
-    let mut best = std::time::Duration::MAX;
-    let mut res = None;
-    for _ in 0..5 {
-        let started = std::time::Instant::now();
-        let current = unified::inspect(&opts).unwrap();
-        let elapsed = started.elapsed();
-        if elapsed < best {
-            best = elapsed;
-        }
-        res = Some(current);
+    let index_db = index_dir.join(conary_core::index::DB);
+    let index_before = std::fs::read(&index_db).unwrap();
+    let res = unified::inspect(&opts).unwrap();
+    let answer = serde_json::to_value(&res).unwrap();
+    for _ in 0..3 {
+        let again = unified::inspect(&opts).unwrap();
+        assert_eq!(again.ledger_source, LedgerSource::Index);
+        assert_eq!(serde_json::to_value(&again).unwrap(), answer);
     }
-    let res = res.unwrap();
     assert!(
-        best < std::time::Duration::from_millis(50),
-        "unified local status best of 5 took {best:?}"
+        std::fs::read(&index_db).unwrap() == index_before,
+        "reading status changed ledger-index.db"
     );
     assert_eq!(res.ledger_source, LedgerSource::Index);
     assert_eq!(res.details.len(), 1);
@@ -424,7 +423,11 @@ fn unified_local_status_joins_flow_db_and_ledger_index_and_socket_fallback() {
     assert_eq!(pr3.degraded.len(), 1);
     assert!(pr3.retry.is_some());
 
-    // 4. CLI invocation: works without --config, supports positional PR and --pr, --json and --human.
+    // 4. CLI invocation: works without --config, supports positional PR and
+    //    --pr, --json and --human, and calls GitHub never: it has a token to
+    //    call with, and the address it would call takes no connection.
+    let github = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let github_url = format!("http://{}", github.local_addr().unwrap());
     for extra in [&["3"][..], &["--pr", "3"][..]] {
         let out = Command::new(env!("CARGO_BIN_EXE_cn"))
             .args(["flow", "status", "Owner/Repo"])
@@ -435,7 +438,8 @@ fn unified_local_status_joins_flow_db_and_ledger_index_and_socket_fallback() {
             .arg(&index_dir)
             .args(["--json"])
             .env_clear()
-            .env("GITHUB_API_URL", "http://127.0.0.1:1")
+            .env("GITHUB_API_URL", &github_url)
+            .env("GH_TOKEN", "a token")
             .output()
             .unwrap();
         assert!(
@@ -456,7 +460,8 @@ fn unified_local_status_joins_flow_db_and_ledger_index_and_socket_fallback() {
         .args(["--index-dir"])
         .arg(&index_dir)
         .env_clear()
-        .env("GITHUB_API_URL", "http://127.0.0.1:1")
+        .env("GITHUB_API_URL", &github_url)
+        .env("GH_TOKEN", "a token")
         .output()
         .unwrap();
     assert!(human.status.success());
@@ -464,6 +469,15 @@ fn unified_local_status_joins_flow_db_and_ledger_index_and_socket_fallback() {
     assert!(text.contains("Owner/Repo"), "{text}");
     assert!(text.contains("#3"), "{text}");
     assert!(text.contains("R2"), "{text}");
+    // Each `cn` has exited: a call it made would be waiting to be accepted.
+    github.set_nonblocking(true).unwrap();
+    let called = github.accept().map(|(_, from)| from);
+    assert!(
+        called
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock),
+        "cn flow status called GitHub: {called:?}"
+    );
 
     // 5. Graceful degradation when ledger-index.db and socket are both unavailable.
     let missing_idx = tmp.path().join("no-index");
@@ -484,12 +498,13 @@ fn unified_local_status_joins_flow_db_and_ledger_index_and_socket_fallback() {
     // 6. Socket fallback when ledger-index.db is unavailable, serving a real
     //    `conary_core::rpc::answer` (`change.get` returning a full `Change`
     //    with `current` + `classes` array + `raised`, NOT a mock `class` key).
+    //    The server's store is open before its socket is bound, so the
+    //    client that connects finds it ready to answer, not still opening.
     let sock_path = tmp.path().join("conaryd.sock");
+    let key = SigningKey::from_bytes(&[7u8; 32]);
+    let store = Store::open(Lock::take(&ledger_dir).unwrap(), key, None).unwrap();
     let listener = UnixListener::bind(&sock_path).unwrap();
-    let ledger_dir_for_srv = ledger_dir.clone();
     let server = std::thread::spawn(move || {
-        let key = SigningKey::from_bytes(&[7u8; 32]);
-        let store = Store::open(Lock::take(&ledger_dir_for_srv).unwrap(), key, None).unwrap();
         if let Ok((mut stream, _)) = listener.accept() {
             let mut line = String::new();
             let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
@@ -504,7 +519,11 @@ fn unified_local_status_joins_flow_db_and_ledger_index_and_socket_fallback() {
         pr: Some(3),
         config: None,
         index_dir: Some(&missing_idx),
-        socket: Some(&sock_path),
+        // Time enough that only a hang runs it out: this server answers.
+        socket: Some(unified::Socket {
+            path: &sock_path,
+            budget: std::time::Duration::from_secs(30),
+        }),
         now,
     })
     .unwrap();
@@ -512,4 +531,78 @@ fn unified_local_status_joins_flow_db_and_ledger_index_and_socket_fallback() {
     assert_eq!(via_socket.ledger_source, LedgerSource::Socket);
     assert_eq!(via_socket.details[0].class, Some(Class::R2));
     assert_eq!(via_socket.details[0].raises, vec!["r2"]);
+}
+
+/// A `conaryd` that takes the connection and never answers (busy, or
+/// stalled) costs status one ask's budget and degrades it to `Unavailable`:
+/// asked on one connection, it isn't asked again for the next PR, and status
+/// answers rather than hanging.
+#[test]
+fn unified_status_gives_up_on_a_socket_that_never_answers_after_one_ask() {
+    use conary_github::events::store::status::{self as unified, LedgerSource};
+    use conary_github::flow::{Data, Record, jobs};
+    use std::io::BufRead;
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let repo: conary_core::op::Repo = "Owner/Repo".parse().unwrap();
+    {
+        let store = Data::open(&data, &repo).unwrap();
+        store.save(3, &Record::default()).unwrap();
+        store.save(4, &Record::default()).unwrap();
+    }
+    // Nothing accepts while status asks: the connection waits in the
+    // listener's backlog, its request unread, as behind a busy daemon.
+    let sock_path = tmp.path().join("conaryd.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let (done, status) = std::sync::mpsc::channel();
+    let (asked_data, asked_sock) = (data.clone(), sock_path.clone());
+    std::thread::spawn(move || {
+        let read = unified::inspect(&unified::Query {
+            data: &asked_data,
+            repo: &repo,
+            pr: None,
+            config: None,
+            index_dir: Some(&tmp.path().join("no-index")),
+            socket: Some(unified::Socket {
+                path: &asked_sock,
+                budget: Duration::from_millis(200),
+            }),
+            now: jobs::now(),
+        })
+        .unwrap();
+        done.send((read, tmp)).unwrap();
+    });
+    // A bound on a hang, many budgets long: never a measure of speed.
+    let (read, _tmp) = status
+        .recv_timeout(Duration::from_secs(30))
+        .expect("status hung on a socket that never answers");
+    assert_eq!(read.ledger_source, LedgerSource::Unavailable);
+    let prs: Vec<_> = read.details.iter().map(|d| (d.pr, d.class)).collect();
+    assert_eq!(prs, [(3, None), (4, None)]);
+
+    // One connection, carrying one request: PR 3's, and none for PR 4.
+    listener.set_nonblocking(true).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let asked: Vec<serde_json::Value> = std::io::BufReader::new(stream)
+        .lines()
+        .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+        .collect();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0]["method"], "change.get");
+    assert_eq!(asked[0]["params"]["pr"], 3);
+    let again = listener.accept().map(|_| ());
+    assert!(
+        again
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock),
+        "status asked again on a new connection: {again:?}"
+    );
 }
