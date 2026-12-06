@@ -4,7 +4,7 @@ This is the published **conary-plugin v5** contract (older work contracts are
 accepted where they can enforce the request; see Versions). It is independent of
 language, harness and engine. The Rust wire contract types, validation helpers
 and conformance fixtures live in the publishable `conary-plugin` crate (with
-no dependency on `conary-core` or `conary-github`); `conary_core::plugin`
+no dependency on `conary-core`, `conary-flow` or `conary-github`); `conary_core::plugin`
 re-exports them alongside the process runner. Flow integration and
 engine-specific implementations are separate work. Plugin output alone is not
 attested ledger evidence.
@@ -572,7 +572,7 @@ For each real work invocation, `conary-cmd-plugin`:
 and external callers can depend on a versioned contract crate instead of a
 `conary-core` git revision. It depends only on `serde` and `serde_json`
 (with an optional `schemars` feature for JSON Schema generation) and never
-depends on `conary-core` or `conary-github`.
+depends on `conary-core`, `conary-flow` or `conary-github`.
 
 Its SemVer version tracks this wire contract:
 

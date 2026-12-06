@@ -1,6 +1,6 @@
 //! `cn`, Conary's command line: a thin layer over conary-core and
-//! conary-github. JSON on stdout by default, for agents; `--human` for
-//! people.
+//! conary-github, with the flow it re-exports from conary-flow. JSON on
+//! stdout by default, for agents; `--human` for people.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

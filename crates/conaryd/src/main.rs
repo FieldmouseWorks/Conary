@@ -184,8 +184,9 @@ fn flow(
     stop.on_ask(move || working.stop());
     // A failed pass, or one that panicked, books its repo's recovery; only
     // a stop, a mailbox that can't be written, or a panic past a pass,
-    // stops the worker, and with it conaryd.
-    let worked = live.run(ledger, cache_dir, &queue);
+    // stops the worker, and with it conaryd. Its passes reach GitHub over
+    // the REST API.
+    let worked = live.run(&conary_github::events::Rest, ledger, cache_dir, &queue);
     stop.ask();
     let listened = webhook
         .join()

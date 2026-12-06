@@ -5,7 +5,7 @@ conformance fixtures for Conary executable plugins (`conary-plugin v5`).
 
 This crate has minimal dependencies (`serde` and `serde_json`, plus an optional
 `schemars` feature for JSON Schema generation) and no dependency on
-`conary-core` or `conary-github`.
+`conary-core`, `conary-flow` or `conary-github`.
 
 ## Versioning
 
