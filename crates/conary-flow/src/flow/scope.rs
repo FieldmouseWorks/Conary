@@ -130,13 +130,14 @@ fn read_hydrated<G: Write>(
     cleanup: bool,
     known: impl Fn(&super::degraded::Degradation) -> bool,
 ) -> Result<Facts> {
-    let mut fresh = read(
+    let mut fresh = super::read::read_with_record(
         github,
         repo,
         pr,
         pass.policy,
         pass.config.settings(),
         &pass.config.trusted_authors,
+        Some(record),
     )
     .map_err(|e| -> super::persist::Error {
         let mut new = vec![(*e.degradation).clone()];

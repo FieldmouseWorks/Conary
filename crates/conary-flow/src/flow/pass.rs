@@ -265,13 +265,14 @@ impl Pass<'_> {
                     Some(data) => data.load(pr)?,
                     None => Data::read(self.root, repo, pr)?,
                 };
-                let read = read(
+                let read = super::read::read_with_record(
                     github,
                     repo,
                     pr,
                     self.policy,
                     self.config.settings(),
                     &self.config.trusted_authors,
+                    Some(&record),
                 );
                 // A read that met the limit is no fact: nothing is decided
                 // on it, not even that it degraded.

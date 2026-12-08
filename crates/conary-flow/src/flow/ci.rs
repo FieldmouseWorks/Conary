@@ -321,6 +321,7 @@ pub(super) fn checks(
     documentation: bool,
     suites: &BTreeMap<u64, Suite>,
     settings: &Settings,
+    prior_settled: &BTreeSet<String>,
     lands_itself: bool,
     reads: &mut Reads,
 ) -> std::result::Result<Result, ReadError> {
@@ -577,6 +578,7 @@ pub(super) fn checks(
     }
     let mut seen = BTreeSet::new();
     let settled_lower = settings.settled_context.to_lowercase();
+    let prior_lower: BTreeSet<String> = prior_settled.iter().map(|c| c.to_lowercase()).collect();
     let statuses = reads.ask(Reading::Checks, source.statuses(repo, head))?;
     let settled_state =
         crate::api::own_status_state(&statuses, &settings.settled_context, &settings.flow_authors);
@@ -601,6 +603,15 @@ pub(super) fn checks(
         // Authenticate reserved train results before choosing the newest one.
         // A forged newer result must not hide the steward's blocking word.
         if train && !settings.flow_authors.has(status.creator.as_ref()) {
+            continue;
+        }
+        // Prior settlement statuses written or revoked by the flow on this head
+        // stay out of ordinary CI, without hiding any external status on the
+        // same context.
+        if name != settled_lower
+            && prior_lower.contains(&name)
+            && settings.flow_authors.has(status.creator.as_ref())
+        {
             continue;
         }
         has_ci |= name != settled_lower && !train;

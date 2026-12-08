@@ -140,11 +140,17 @@ pub(crate) fn write<G: Write>(
     let state = if settled { "success" } else { "pending" };
     let statuses = github.statuses(repo, head)?;
     if crate::api::status_state_matches(&statuses, context, state, authors) {
+        if record.note_settled_context(head, context) {
+            data.save(pr, record)?;
+        }
         let _ = data.record_status(pr, head, settled, stage, text, super::jobs::now());
         return Ok(Outcome::Skipped);
     }
     match github.status(repo, head, context, settled, text) {
         Ok(()) => {
+            if record.note_settled_context(head, context) {
+                data.save(pr, record)?;
+            }
             let _ = data.record_status(pr, head, settled, stage, text, super::jobs::now());
             Ok(Outcome::Written)
         }

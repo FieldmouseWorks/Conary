@@ -586,6 +586,12 @@ fn observations<G: Write>(github: &G, f: &Facts, head: &str) -> Result<super::ci
         )
         .map_err(failed)?;
     let mut reads = super::Reads::default();
+    let empty = std::collections::BTreeSet::new();
+    let prior = if head == f.revision.head {
+        &f.prior_settled
+    } else {
+        &empty
+    };
     let observed = super::ci::checks(
         github,
         &repo,
@@ -597,6 +603,7 @@ fn observations<G: Write>(github: &G, f: &Facts, head: &str) -> Result<super::ci
         f.classified.docs,
         &snapshot.suites,
         &f.settings,
+        prior,
         !super::decide::by_train(f),
         &mut reads,
     )

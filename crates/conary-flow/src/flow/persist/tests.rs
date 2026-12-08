@@ -520,3 +520,53 @@ fn grant_entries_migrate_default_roundtrip_demote_and_reject_empty_context() {
         assert!(serde_json::from_value::<Grant>(bad).is_err());
     }
 }
+
+#[test]
+fn settled_contexts_track_written_grants_and_caps_per_head() {
+    let root = tempfile::tempdir().unwrap();
+    let repo: conary_core::op::Repo = "owner/repo".parse().unwrap();
+    let data = Data::open(root.path(), &repo).unwrap();
+
+    let mut rec = Record::default();
+    assert!(
+        serde_json::to_value(&rec)
+            .unwrap()
+            .get("settled_contexts")
+            .is_none()
+    );
+
+    assert!(!rec.note_settled_context("head-a", ""));
+    assert!(!rec.note_settled_context("head-a", "   "));
+    assert!(!rec.note_settled_context("head-a", crate::train::CONTEXT));
+    assert!(!rec.note_settled_context("head-a", "CONARY/TRAIN"));
+    assert!(rec.settled_contexts.is_empty());
+
+    assert!(rec.note_settled_context("head-a", "ci/written"));
+    assert!(!rec.note_settled_context("head-a", "ci/written"));
+    rec.live.insert(Grant::new("head-a", "ci/live"));
+    rec.cleanup.insert(Grant::new("head-a", "ci/cleanup"));
+    rec.live.insert(Grant::new("head-b", "ci/other-head"));
+    let capped = rec.capped.entry("head-a".into()).or_default();
+    capped.contexts.insert("ci/capped".into());
+    capped.contexts.insert(crate::train::CONTEXT.into());
+
+    let expected: BTreeSet<String> = ["ci/written", "ci/live", "ci/cleanup", "ci/capped"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(rec.settlement_contexts("head-a"), expected);
+    assert_eq!(
+        rec.settlement_contexts("head-b"),
+        BTreeSet::from(["ci/other-head".to_owned()])
+    );
+    assert!(rec.settlement_contexts("head-c").is_empty());
+
+    data.save(9, &rec).unwrap();
+    for loaded in [
+        data.load(9).unwrap(),
+        Data::read(root.path(), &repo, 9).unwrap(),
+    ] {
+        assert_eq!(loaded.settled_contexts, rec.settled_contexts);
+        assert_eq!(loaded.settlement_contexts("head-a"), expected);
+    }
+}

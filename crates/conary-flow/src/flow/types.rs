@@ -418,6 +418,10 @@ pub struct Facts {
     /// The `state` of the head's newest `review-settled` status on GitHub when
     /// written by one of `settings.flow_authors`, read with its checks.
     pub settled_state: Option<String>,
+    /// Settlement status contexts previously written or tracked by the flow on
+    /// this head ([`Record::settlement_contexts`]), excluded from ordinary CI
+    /// when authored by `settings.flow_authors`.
+    pub prior_settled: BTreeSet<String>,
     pub open_threads: u32,
     pub changes_requested: bool,
     pub owner_approved: bool,

@@ -75,6 +75,7 @@ pub(crate) fn act<G: Write>(
             // `read::gather` already read `statuses` for this head via `ci::checks`
             // and confirmed the newest settled status by a flow author is
             // already `pending`; skip a second `statuses` GET on non-granting passes.
+            record.note_settled_context(&f.revision.head, &f.settings.settled_context);
             let _ = data.record_status(
                 f.number,
                 &f.revision.head,

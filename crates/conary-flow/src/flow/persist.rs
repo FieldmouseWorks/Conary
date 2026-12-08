@@ -72,6 +72,12 @@ pub struct Record {
     /// keyed by head SHA.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub capped: std::collections::BTreeMap<String, CappedHead>,
+    /// Settlement status contexts the flow has written or revoked on each head
+    /// commit, keyed by head SHA. Retained after grants leave `live` and
+    /// `cleanup` so prior settlement contexts remain excluded from ordinary CI
+    /// checks after `settings.settled_context` changes.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub settled_contexts: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     /// The CI reader's verdict on each run of a required check on the head,
     /// by the run's id ([`super::proved`]): GitHub is asked of each run
     /// once. Only the reader's: the landing gate asks again.
@@ -107,6 +113,48 @@ impl Record {
                 .iter()
                 .any(|ctx| !ctx.eq_ignore_ascii_case(crate::train::CONTEXT))
         })
+    }
+
+    /// Records a settlement status `context` written or confirmed for `head`,
+    /// returning whether `settled_contexts` changed. Ignores empty contexts and
+    /// `conary/train`.
+    pub(crate) fn note_settled_context(&mut self, head: &str, context: &str) -> bool {
+        let context = context.trim();
+        if context.is_empty() || context.eq_ignore_ascii_case(crate::train::CONTEXT) {
+            return false;
+        }
+        self.settled_contexts
+            .entry(head.to_owned())
+            .or_default()
+            .insert(context.to_owned())
+    }
+
+    /// Returns all known settlement status contexts for `head` across
+    /// persisted history (`settled_contexts`), active/cleanup grants, and
+    /// recorded status caps (excluding `conary/train`).
+    pub fn settlement_contexts(&self, head: &str) -> BTreeSet<String> {
+        let mut contexts = BTreeSet::new();
+        if let Some(recorded) = self.settled_contexts.get(head) {
+            contexts.extend(
+                recorded
+                    .iter()
+                    .filter(|ctx| !ctx.eq_ignore_ascii_case(crate::train::CONTEXT))
+                    .cloned(),
+            );
+        }
+        for grant in self.live.iter().chain(&self.cleanup) {
+            if grant.head == head && !grant.context.eq_ignore_ascii_case(crate::train::CONTEXT) {
+                contexts.insert(grant.context.clone());
+            }
+        }
+        if let Some(capped) = self.capped.get(head) {
+            for ctx in &capped.contexts {
+                if !ctx.eq_ignore_ascii_case(crate::train::CONTEXT) {
+                    contexts.insert(ctx.clone());
+                }
+            }
+        }
+        contexts
     }
 
     /// Whether `live` holds at least one grant for `head`.
