@@ -260,12 +260,16 @@ fn held<G: Write>(
                 let statuses = github.statuses(&repo.to_string(), &facts.revision.head)?;
                 let settled = statuses
                     .iter()
-                    .find(|s| s.context == SETTLED)
+                    .find(|s| s.context == facts.settings.settled_context)
                     .is_some_and(|s| {
                         s.state == "success" && facts.settings.flow_authors.has(s.creator.as_ref())
                     });
                 if !settled {
-                    return Err("review-settled permission was not observed".into());
+                    return Err(format!(
+                        "{} permission was not observed",
+                        facts.settings.settled_context
+                    )
+                    .into());
                 }
             }
             Ok(())
@@ -381,6 +385,7 @@ fn held<G: Write>(
                         c.pr,
                         &c.head,
                         crate::train::CONTEXT,
+                        &pass.config.settings.settled_context,
                         &pass.config.settings.flow_authors,
                         data,
                         &mut record,

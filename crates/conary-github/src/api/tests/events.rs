@@ -77,7 +77,8 @@ fn status_echoes_before_and_after_write_responses_quiesce_without_hiding_externa
     let api = Api::through(&base, Tokens::given("t"), None, CALL_FOR)
         .with_event_queue(Arc::clone(&queue));
     for settled in [false, true, false] {
-        api.status("o/r", "h", settled, "same decision").unwrap();
+        api.status("o/r", "h", crate::flow::SETTLED, settled, "same decision")
+            .unwrap();
     }
     api.mark("o/r", "h", Mark::Landing, "land", None).unwrap();
     let (dir, mut receiver) = server.join().unwrap();

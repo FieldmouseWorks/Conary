@@ -791,14 +791,20 @@ fn a_422_status_cap_error_is_recognized_distinctly_from_other_422s() {
     let (base, _heads) = github(answers);
     let api = Api::new(&base, Tokens::given("t"));
 
-    let cap = api.status("o/r", "h", false, "pending").unwrap_err();
+    let cap = api
+        .status("o/r", "h", crate::flow::SETTLED, false, "pending")
+        .unwrap_err();
     assert!(cap.status_cap(), "{cap:?}");
     assert!(!cap.unavailable);
 
-    let other = api.status("o/r", "h", false, "pending").unwrap_err();
+    let other = api
+        .status("o/r", "h", crate::flow::SETTLED, false, "pending")
+        .unwrap_err();
     assert!(!other.status_cap(), "{other:?}");
 
-    let forbidden = api.status("o/r", "h", false, "pending").unwrap_err();
+    let forbidden = api
+        .status("o/r", "h", crate::flow::SETTLED, false, "pending")
+        .unwrap_err();
     assert!(!forbidden.status_cap(), "{forbidden:?}");
 }
 

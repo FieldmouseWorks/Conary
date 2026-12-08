@@ -15,7 +15,14 @@ pub trait Write: Read + crate::train::Forge {
         inputs: &std::collections::BTreeMap<String, String>,
     ) -> Result<(), ApiError>;
     fn cancel_run(&self, repo: &str, run: u64) -> Result<(), ApiError>;
-    fn status(&self, repo: &str, head: &str, settled: bool, text: &str) -> Result<(), ApiError>;
+    fn status(
+        &self,
+        repo: &str,
+        head: &str,
+        context: &str,
+        settled: bool,
+        text: &str,
+    ) -> Result<(), ApiError>;
     fn stage(
         &self,
         repo: &str,
@@ -195,6 +202,22 @@ impl Settings {
                 .into());
             }
             seen.push((field, value));
+        }
+        Ok(())
+    }
+
+    /// Check that `settled_context` is non-empty, has no leading/trailing
+    /// whitespace or control characters, and does not use the `conary/`
+    /// namespace reserved for train and verdict records.
+    /// Error messages name only the option, never its value (`schema::Consistent`).
+    pub(crate) fn validate_settled_context(&self) -> super::persist::Result<()> {
+        let context = &self.settled_context;
+        if context.is_empty() || context.trim() != context || context.chars().any(char::is_control)
+        {
+            return Err("settings.settled_context must be a non-empty status context".into());
+        }
+        if context.to_lowercase().starts_with("conary/") {
+            return Err("settings.settled_context must not use the reserved conary/ prefix".into());
         }
         Ok(())
     }

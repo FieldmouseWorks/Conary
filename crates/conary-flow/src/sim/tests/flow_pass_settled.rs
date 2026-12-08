@@ -4,6 +4,7 @@
 use super::flow_pass_case::{Case, REPO};
 use super::flow_pass_lock::{anchored, moves, pass};
 use crate::anchor;
+use crate::api::Source;
 use crate::sim::Call;
 use crate::sim::STEWARD;
 use crate::train::{CONTEXT, Mark};
@@ -83,4 +84,161 @@ fn a_merge_the_train_was_pending_on_is_one_verdict_for_every_writer() {
             );
         }
     });
+}
+
+#[test]
+fn custom_settled_context_is_posted_ignored_as_ci_and_observed_for_merge_and_train() {
+    const CUSTOM: &str = "ci/custom-settled";
+    let mut c = Case::new();
+    c.config.settings.settled_context = CUSTOM.into();
+    c.hub.put_statuses(&super::head(3), serde_json::json!([]));
+
+    // Unsettled pass writes pending under CUSTOM, never `review-settled`.
+    c.pass(crate::flow::jobs::now(), false);
+    let statuses = c.hub.statuses(REPO, &super::head(3)).unwrap();
+    assert!(
+        statuses
+            .iter()
+            .any(|s| s.context == CUSTOM && s.state == "pending"),
+        "{statuses:?}"
+    );
+    assert!(
+        !statuses.iter().any(|s| s.context == crate::flow::SETTLED),
+        "default settled context must not be posted: {statuses:?}"
+    );
+
+    // An external `review-settled` status is treated as normal CI, while CUSTOM is ignored as CI.
+    c.clean_review();
+    c.hub.put_statuses(
+        &super::head(3),
+        serde_json::json!([
+            {
+                "context": "ci/build",
+                "state": "success"
+            },
+            {
+                "context": crate::flow::SETTLED,
+                "state": "pending",
+                "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "Bot"}
+            },
+            {
+                "context": CUSTOM,
+                "state": "pending",
+                "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "Bot"}
+            }
+        ]),
+    );
+    let reports = c.pass(crate::flow::jobs::now() + 1, false);
+    let next = reports[0].next.as_ref().unwrap();
+    assert_eq!(next.stage, crate::flow::Stage::Ci, "{reports:?}");
+    assert!(
+        next.description.contains(crate::flow::SETTLED),
+        "external pending on old default context must count as CI: {reports:?}"
+    );
+
+    // Once CI is green, direct merge posts CUSTOM=success, observes it, and lands into the ledger.
+    c.hub.put_statuses(
+        &super::head(3),
+        serde_json::json!([
+            {
+                "context": "ci/build",
+                "state": "success"
+            },
+            {
+                "context": CUSTOM,
+                "state": "pending",
+                "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "Bot"}
+            }
+        ]),
+    );
+    let reports = c.pass(crate::flow::jobs::now() + 2, false);
+    assert_eq!(reports[0].error, None, "{reports:?}");
+    assert_eq!(
+        reports[0].next.as_ref().unwrap().step,
+        crate::flow::Step::Merge,
+        "{reports:?}"
+    );
+    assert!(
+        c.hub
+            .statuses(REPO, &super::head(3))
+            .unwrap()
+            .iter()
+            .any(|s| s.context == CUSTOM && s.state == "success")
+    );
+    assert!(
+        c.store
+            .borrow()
+            .ledger()
+            .by_pr(&REPO.parse().unwrap(), 3)
+            .unwrap()
+            .landing
+            .is_some(),
+        "landing with custom settled_context must record cleanly in the ledger"
+    );
+}
+
+#[test]
+fn custom_settled_context_joins_and_lands_through_the_train() {
+    const CUSTOM: &str = "ci/train-settled";
+    let mut c = super::flow_pass_train::train_repo();
+    c.config.settings.settled_context = CUSTOM.into();
+    c.hub.put_statuses(&super::head(3), serde_json::json!([]));
+    let (id, commit) = super::flow_pass_train::seated_and_gating(&c);
+    assert!(
+        c.hub
+            .statuses(REPO, &super::head(3))
+            .unwrap()
+            .iter()
+            .any(|s| s.context == CUSTOM && s.state == "success")
+    );
+    assert!(
+        !c.hub
+            .statuses(REPO, &super::head(3))
+            .unwrap()
+            .iter()
+            .any(|s| s.context == crate::flow::SETTLED)
+    );
+    super::flow_pass_train::gate(&c, &commit, "success");
+    let reports = c.pass(crate::flow::jobs::now() + 10, false);
+    assert_eq!(reports[0].error, None, "{reports:?}");
+    assert_eq!(
+        c.store
+            .borrow()
+            .ledger()
+            .by_pr(&REPO.parse().unwrap(), 3)
+            .unwrap()
+            .status(),
+        conary_core::ledger::Status::Landed
+    );
+    assert!(matches!(
+        super::flow_pass_train::state(&c, id),
+        conary_core::ledger::State::Finished { .. }
+    ));
+}
+
+#[test]
+fn custom_settled_context_respects_status_cap() {
+    const CUSTOM: &str = "ci/capped-settled";
+    let mut c = Case::new();
+    c.config.settings.settled_context = CUSTOM.into();
+    c.hub.put_statuses(&super::head(3), serde_json::json!([]));
+    c.hub.refuse_status(
+        crate::sim::On::from(Call::FlowStatus).with(&super::head(3)),
+        422,
+        "This SHA and context has reached the maximum number of statuses.",
+    );
+    let reports = c.pass(crate::flow::jobs::now(), false);
+    assert_eq!(reports[0].error, None, "{reports:?}");
+    assert!(c.record().is_capped(&super::head(3), CUSTOM));
+    assert!(!c.record().is_capped(&super::head(3), crate::flow::SETTLED));
+    assert!(!c.record().live.contains(&super::head(3)));
+    assert!(!c.record().cleanup.contains(&super::head(3)));
+
+    c.clean_review();
+    let reports = c.pass(crate::flow::jobs::now() + 1, false);
+    assert_eq!(
+        reports[0].next.as_ref().unwrap().step,
+        crate::flow::Step::Wait { until: None }
+    );
+    assert_eq!(c.hub.count(Call::Land), 0);
 }

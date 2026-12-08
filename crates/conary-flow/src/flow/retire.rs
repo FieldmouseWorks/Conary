@@ -296,7 +296,15 @@ pub(crate) fn remote<G: Write>(
             Ok(())
         };
         let withdrawn = ledger::withdraw_live(pr, &data, &mut record);
-        let cleaned = ledger::cleanup(github, repo, pr, &data, &mut record, &settings.flow_authors);
+        let cleaned = ledger::cleanup(
+            github,
+            repo,
+            pr,
+            &data,
+            &mut record,
+            &settings.flow_authors,
+            &settings.settled_context,
+        );
         let abandoned = if record.dispatches.is_empty() {
             Ok(())
         } else {

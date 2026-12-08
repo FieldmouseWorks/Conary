@@ -7,6 +7,7 @@ pub mod group;
 pub mod id;
 pub mod index;
 pub mod kept;
+pub mod layout;
 pub mod ledger;
 pub mod leftover;
 pub mod lessons;

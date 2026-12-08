@@ -37,7 +37,8 @@ pub(crate) fn lock_path(dir: &Path, repo: &Repo) -> PathBuf {
     for b in digest {
         let _ = write!(hex, "{b:02x}");
     }
-    dir.join("train").join(format!("{hex}.lock"))
+    dir.join(conary_core::layout::TRAIN_DIR)
+        .join(format!("{hex}.lock"))
 }
 
 struct RepoLock {

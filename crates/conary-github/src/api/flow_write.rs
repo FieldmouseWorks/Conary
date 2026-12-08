@@ -88,11 +88,18 @@ impl Write for Api {
             json!({}),
         )
     }
-    fn status(&self, repo: &str, head: &str, settled: bool, text: &str) -> Result<(), ApiError> {
+    fn status(
+        &self,
+        repo: &str,
+        head: &str,
+        context: &str,
+        settled: bool,
+        text: &str,
+    ) -> Result<(), ApiError> {
         let _: Value = self.send(
             false,
             &format!("/repos/{repo}/statuses/{head}"),
-            &json!({"context":crate::flow::SETTLED,"state":if settled {"success"} else {"pending"},
+            &json!({"context":context,"state":if settled {"success"} else {"pending"},
                 "description":text.chars().take(140).collect::<String>()}),
         )?;
         Ok(())

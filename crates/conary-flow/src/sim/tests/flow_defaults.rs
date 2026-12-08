@@ -21,6 +21,7 @@ fn defaults_name_no_machine_and_start_no_paid_work() {
         review_adapter,
         review_authors,
         flow_authors,
+        settled_context,
         verdict_authors,
         judge_key,
         judge_key_file,
@@ -51,6 +52,7 @@ fn defaults_name_no_machine_and_start_no_paid_work() {
         train_stall_after: _,
         renovate_run: _,
         renovate_sweep,
+        renovate_lock_wait,
         deferred,
         producers,
         required,
@@ -60,6 +62,9 @@ fn defaults_name_no_machine_and_start_no_paid_work() {
     assert_eq!(proof_slots, Some(0));
     assert!(proofs.is_empty());
     assert!(!renovate_sweep);
+    assert_eq!(renovate_lock_wait, RenovateLockWait::default());
+    assert_eq!(settled_context, SETTLED);
+    assert_eq!(settled_context, "review-settled");
     assert!(deferred.checks.is_empty());
     // Nothing breaks a loop the owner didn't ask to, and a disputed P2
     // blocks, as it always has.

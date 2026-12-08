@@ -826,6 +826,7 @@ fn stopped_landing_cap_does_not_block_vacating_the_seated_pr() {
             3,
             &head(3),
             CONTEXT,
+            SETTLED,
             &c.config.settings.flow_authors,
             &data,
             &mut rec,

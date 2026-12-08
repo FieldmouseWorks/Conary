@@ -39,6 +39,7 @@ impl Pass<'_> {
     ) -> Result<Vec<Report>> {
         self.config.settings.validate_stage_labels()?;
         self.config.settings.validate_red_fix_branch()?;
+        self.config.settings.validate_settled_context()?;
         self.config.settings.validate_proof_names()?;
         self.config.settings.review_adapter.validate()?;
         // Said once a pass, so the journal shows it: each PR that needs the
@@ -144,6 +145,7 @@ impl Pass<'_> {
                         data,
                         &mut record,
                         &self.config.settings.flow_authors,
+                        &self.config.settings.settled_context,
                     );
                     // A cancellation/read error must not preserve a live
                     // permission: revocation and cleanup still run above.
@@ -538,7 +540,7 @@ impl Pass<'_> {
                 // arrives, or vacate its train seat so it does not stall other
                 // PRs.
                 if (grants(&next, &facts) && super::status::blocked_by_cap(&record, &facts, &next))
-                    || (record.is_capped(&facts.revision.head, SETTLED)
+                    || (record.is_capped(&facts.revision.head, &facts.settings.settled_context)
                         && !super::status::cap_allows_cleanup(&next.step))
                 {
                     next.stage = Stage::None;
@@ -571,6 +573,7 @@ impl Pass<'_> {
                                         data,
                                         &mut record,
                                         &self.config.settings.flow_authors,
+                                        &self.config.settings.settled_context,
                                     )
                                 });
                         }
@@ -741,6 +744,7 @@ impl Pass<'_> {
                         data,
                         &mut record,
                         &self.config.settings.flow_authors,
+                        &self.config.settings.settled_context,
                     )
                 });
                 if let Err(e) = withdrawn {

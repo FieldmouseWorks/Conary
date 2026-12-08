@@ -109,19 +109,20 @@ pub enum ProofPlan {
 impl Settings {
     /// A proof is read from the check runs of its name, and statuses of its
     /// name are ignored ([`super::ci`]). The flow keeps some contexts for its
-    /// own word: `review-settled`, and every `conary/` name (the train's
-    /// status, the judge's and the dependency sweep's receipts). A proof
-    /// named after one, in any case, would hide that word, so no proof may
-    /// take one. The error names the option, never its value
-    /// ([`super::schema::Consistent`]).
+    /// own word: `settings.settled_context` (`review-settled` by default), and
+    /// every `conary/` name (the train's status, the judge's and the
+    /// dependency sweep's receipts). A proof named after one, in any case,
+    /// would hide that word, so no proof may take one. The error names the
+    /// option, never its value ([`super::schema::Consistent`]).
     pub(crate) fn validate_proof_names(&self) -> super::persist::Result<()> {
+        let settled = self.settled_context.to_lowercase();
         if self.proofs.keys().any(|name| {
             let name = name.to_lowercase();
-            name == super::SETTLED || name.starts_with("conary/")
+            name == settled || name.starts_with("conary/")
         }) {
             return Err(
                 "settings.proofs names a context the flow keeps for its own word: \
-                        review-settled, or a conary/ name"
+                        settings.settled_context, or a conary/ name"
                     .into(),
             );
         }

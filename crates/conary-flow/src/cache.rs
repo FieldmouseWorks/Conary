@@ -66,7 +66,7 @@ pub const DB: &str = "cache.db";
 const LOCK: &str = "cache.lock";
 
 /// The cache's directory in its reader's own when none is given.
-pub const DIR: &str = "cache";
+pub const DIR: &str = conary_core::layout::CACHE_DIR;
 
 /// The schema this build reads and writes, kept as the database's
 /// `user_version`. Any other is made again, empty.

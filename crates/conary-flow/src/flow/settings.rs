@@ -55,10 +55,17 @@ pub struct Settings {
     #[schemars(extend("x-spender" = false))]
     pub review_authors: Accounts,
     /// The accounts the flow posts as, each a `{login, id}` matched by its
-    /// id: `review-settled`, the train's status and its answers to findings
-    /// are read only from these. None set, none of them counts.
+    /// id: `settled_context` (`review-settled` by default), the train's status
+    /// and its answers to findings are read only from these. None set, none
+    /// of them counts.
     #[schemars(extend("x-spender" = false))]
     pub flow_authors: Accounts,
+    /// The commit status context the flow posts and reads for landing
+    /// settlement (defaults to `review-settled`). Must be non-empty without
+    /// leading/trailing whitespace or control characters, and may not start
+    /// with `conary/`.
+    #[schemars(extend("x-spender" = false))]
+    pub settled_context: String,
     /// The accounts whose sealed judge and dependency verdicts are read, each
     /// a `{login, id}` matched by its id.
     #[schemars(extend("x-spender" = false))]
@@ -123,7 +130,7 @@ pub struct Settings {
     #[schemars(extend("x-spender" = false))]
     pub require_ci: bool,
     /// The machine's proofs, by check name: what each one runs. No proof
-    /// takes `review-settled` or a `conary/` name, which are the flow's own.
+    /// takes `settled_context` or a `conary/` name, which are the flow's own.
     #[schemars(extend("x-spender" = true))]
     pub proofs: BTreeMap<String, Recipe>,
     /// The checks `evidence.require` names, as a read of a PR takes them
@@ -200,6 +207,10 @@ pub struct Settings {
     /// Whether dependency PRs wait on the machine's Renovate sweep.
     #[schemars(extend("x-spender" = true))]
     pub renovate_sweep: bool,
+    /// Timing bounds of the machine's Renovate sweep while it refreshes a
+    /// lock-file PR, used to size stall-clock grace.
+    #[schemars(extend("x-spender" = false))]
+    pub renovate_lock_wait: RenovateLockWait,
     /// Heavy checks started only once review is ready, through a dispatched
     /// workflow, and needed to land. Its `checks` say which start paid work.
     #[schemars(extend("x-spender" = false))]
@@ -257,6 +268,7 @@ impl Default for Settings {
             review_adapter: super::ReviewAdapter::default(),
             review_authors: Accounts::default(),
             flow_authors: Accounts::default(),
+            settled_context: super::SETTLED.into(),
             verdict_authors: Accounts::default(),
             judge_key: None,
             judge_key_file: None,
@@ -293,7 +305,81 @@ impl Default for Settings {
             train_stall_after: 7200,
             renovate_run: 7200,
             renovate_sweep: false,
+            renovate_lock_wait: RenovateLockWait::default(),
             deferred: Default::default(),
+        }
+    }
+}
+
+/// Timing bounds of the machine's Renovate sweep when refreshing a lock-file
+/// PR (`lock_wait` in `renovate-sweep`), used to size stall-clock grace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RenovateLockWait {
+    /// Event-queue spacing between two passes of the sweep, in seconds.
+    #[schemars(extend("x-spender" = false))]
+    pub event_gap: u64,
+    /// Maximum seconds between scheduled passes of the sweep.
+    #[schemars(extend("x-spender" = false))]
+    pub pass: u64,
+    /// Maximum refresh asks the sweep makes on one head.
+    #[schemars(extend("x-spender" = false))]
+    pub asks: u64,
+    /// Seconds each refresh ask may stand before being retried.
+    #[schemars(extend("x-spender" = false))]
+    pub standing: u64,
+    /// Maximum attempts to take a refresh ask back.
+    #[schemars(extend("x-spender" = false))]
+    pub releases: u64,
+    /// Minimum seconds between attempts to take a refresh ask back.
+    #[schemars(extend("x-spender" = false))]
+    pub release_gap: u64,
+}
+
+impl Default for RenovateLockWait {
+    fn default() -> Self {
+        Self {
+            event_gap: 20,
+            pass: 3600,
+            asks: 3,
+            standing: 6 * 3600,
+            releases: 3,
+            release_gap: 600,
+        }
+    }
+}
+
+impl RenovateLockWait {
+    /// Longest seconds from booking a sweep pass to its completion, given a
+    /// `run`-second Renovate run ahead of it.
+    pub fn interval(&self, run: u64) -> u64 {
+        self.pass.saturating_add(self.event_gap).saturating_add(run)
+    }
+
+    /// Longest seconds from the sweep seeing a request to a job's push being
+    /// safe.
+    pub fn drain(&self, run: u64) -> u64 {
+        self.releases
+            .saturating_add(1)
+            .saturating_mul(self.interval(run).max(self.release_gap))
+            .saturating_add(run)
+    }
+
+    /// Full lock-file refresh recovery allowance in seconds when waiting for a
+    /// release age.
+    pub fn recovery(&self, run: u64) -> u64 {
+        self.asks
+            .saturating_mul(self.standing.saturating_add(self.interval(run)))
+            .saturating_add(self.drain(run))
+    }
+
+    /// Stall-clock grace in seconds while `renovate-sweep` refreshes a
+    /// lock-file PR.
+    pub fn grace(&self, run: u64, release_wait: bool) -> u64 {
+        if release_wait {
+            self.recovery(run)
+        } else {
+            self.drain(run)
         }
     }
 }

@@ -51,7 +51,14 @@ impl Write for Hub {
             },
         )
     }
-    fn status(&self, repo: &str, head: &str, settled: bool, text: &str) -> Result<(), ApiError> {
+    fn status(
+        &self,
+        repo: &str,
+        head: &str,
+        context: &str,
+        settled: bool,
+        text: &str,
+    ) -> Result<(), ApiError> {
         self.write(
             Asked::new(Call::FlowStatus, repo).mark(if settled {
                 crate::train::Mark::Landing
@@ -64,7 +71,7 @@ impl Write for Hub {
                 world.statuses.entry(head.into()).or_default().insert(
                 0,
                 json!({
-                    "context":crate::flow::SETTLED, "state":if settled {"success"} else {"pending"},
+                    "context":context, "state":if settled {"success"} else {"pending"},
                     "created_at":self.now(),"description":text,"creator":super::fixtures::user(STEWARD,"Bot")
                 }),
             );

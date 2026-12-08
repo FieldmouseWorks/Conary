@@ -16,10 +16,13 @@ use super::bases::is_commit;
 use super::{Cache, SIGNATURE, TAG, now_ms};
 
 /// The stores of a file per answer.
-const STORES: [&str; 2] = ["etags", "flow-etags"];
+const STORES: [&str; 2] = [
+    conary_core::layout::LEGACY_ETAGS_DIR,
+    conary_core::layout::LEGACY_FLOW_ETAGS_DIR,
+];
 
 /// The merge bases' file.
-const BASES: &str = "merge-bases";
+const BASES: &str = conary_core::layout::LEGACY_MERGE_BASES_FILE;
 
 /// Retires what came before the cache in `home`, moving the merge bases
 /// into `cache` when there's one; with none, their file stays.

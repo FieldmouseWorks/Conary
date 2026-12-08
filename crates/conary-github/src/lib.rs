@@ -15,5 +15,6 @@ pub use conary_flow::{account, anchor, branches, cache, class, flow, ingest, not
 
 pub use api::{Api, ApiError, Source};
 pub use cache::{Cache, Etags};
+pub use conary_core::layout;
 pub use ingest::{Config, IngestError, Ingested, Synced};
 pub use tokens::Tokens;

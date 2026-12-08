@@ -179,7 +179,7 @@ fn pass_refused_settled_write_never_merges_and_third_strike_is_overdue() {
 fn pass_merges_only_after_observing_settled_permission() {
     let c = Case::new();
     c.clean_review();
-    flow::Write::status(&c.hub, REPO, &head(3), false, "unsettled").unwrap();
+    flow::Write::status(&c.hub, REPO, &head(3), flow::SETTLED, false, "unsettled").unwrap();
     // The write succeeds, but GitHub's status endpoint has not caught up.
     c.hub.stale(Call::Statuses);
     let result = c.pass(flow::jobs::now(), false);

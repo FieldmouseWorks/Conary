@@ -9,7 +9,7 @@ pub(crate) fn config(settings: &Settings) -> crate::Config {
         reviewers: settings.flow_authors.clone(),
         review_authors: settings.review_authors.clone(),
         review_adapter: settings.review_adapter.clone(),
-        own_contexts: vec![SETTLED.into()],
+        own_contexts: vec![settings.settled_context.clone()],
     }
 }
 pub(crate) fn raised(f: &mut Facts, memory: &mut Memory, ledger: Option<&Ledger>) {
@@ -134,6 +134,7 @@ pub(crate) fn intent(f: &Facts) -> Result<Landing> {
         retry: false,
     })
 }
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cleanup<G: Write>(
     github: &G,
     repo: &conary_core::op::Repo,
@@ -141,6 +142,7 @@ pub(crate) fn cleanup<G: Write>(
     data: &Data,
     record: &mut Record,
     authors: &crate::account::Accounts,
+    settled_context: &str,
 ) -> Result<()> {
     let full = repo.to_string();
     for head in record.cleanup.clone() {
@@ -149,6 +151,7 @@ pub(crate) fn cleanup<G: Write>(
             &full,
             pr,
             &head,
+            settled_context,
             false,
             None,
             crate::ingest::CLEANUP,

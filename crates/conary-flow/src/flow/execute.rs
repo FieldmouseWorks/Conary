@@ -56,11 +56,11 @@ pub(crate) fn act<G: Write>(
         &next.description
     };
     let revoke = if !super::pass::grants(next, f)
-        && !record.is_capped(&f.revision.head, SETTLED)
+        && !record.is_capped(&f.revision.head, &f.settings.settled_context)
         && f.settled_state.as_deref() == Some("pending")
     {
         // `read::gather` already read `statuses` for this head via `ci::checks`
-        // and confirmed the newest `review-settled` status by a flow author is
+        // and confirmed the newest settled status by a flow author is
         // already `pending`; skip a second `statuses` GET on non-granting passes.
         let _ = data.record_status(
             f.number,
@@ -77,6 +77,7 @@ pub(crate) fn act<G: Write>(
             &repo,
             f.number,
             &f.revision.head,
+            &f.settings.settled_context,
             false,
             Some(next.stage),
             text,
@@ -111,6 +112,7 @@ pub(crate) fn act<G: Write>(
                             f.number,
                             &f.revision.head,
                             crate::train::CONTEXT,
+                            &f.settings.settled_context,
                             &f.settings.flow_authors,
                             data,
                             record,
@@ -179,6 +181,7 @@ pub(crate) fn act<G: Write>(
                 &repo,
                 f.number,
                 &f.revision.head,
+                &f.settings.settled_context,
                 true,
                 Some(next.stage),
                 &next.description,
@@ -207,6 +210,7 @@ pub(crate) fn act<G: Write>(
                 data,
                 record,
                 &f.settings.flow_authors,
+                &f.settings.settled_context,
             );
             return Err((Failure::Status, cleanup.err().unwrap_or(error)));
         }
@@ -454,6 +458,7 @@ pub(crate) fn act<G: Write>(
                         &repo,
                         f.number,
                         &f.revision.head,
+                        &f.settings.settled_context,
                         false,
                         Some(next.stage),
                         &text,
@@ -490,11 +495,13 @@ pub(crate) fn act<G: Write>(
                     let statuses = github.statuses(&repo, &f.revision.head)?;
                     let status = statuses
                         .iter()
-                        .find(|s| s.context == SETTLED)
+                        .find(|s| s.context == f.settings.settled_context)
                         .filter(|s| {
                             s.state == "success" && f.settings.flow_authors.has(s.creator.as_ref())
                         })
-                        .ok_or("review-settled permission was not observed")?;
+                        .ok_or_else(|| {
+                            format!("{} permission was not observed", f.settings.settled_context)
+                        })?;
                     // The last look before the merge's intent is saved.
                     permission(
                         pass,
@@ -531,6 +538,7 @@ pub(crate) fn act<G: Write>(
                         &repo,
                         f.number,
                         &f.revision.head,
+                        &f.settings.settled_context,
                         false,
                         None,
                         WITHDRAWN,
@@ -606,6 +614,7 @@ pub(crate) fn act<G: Write>(
                                     f.number,
                                     &f.revision.head,
                                     crate::train::CONTEXT,
+                                    &f.settings.settled_context,
                                     &f.settings.flow_authors,
                                     data,
                                     record,
@@ -624,6 +633,7 @@ pub(crate) fn act<G: Write>(
                         data,
                         record,
                         &f.settings.flow_authors,
+                        &f.settings.settled_context,
                     )?;
                     capped_in_run = true;
                     return Ok(vec![]);
@@ -656,6 +666,7 @@ pub(crate) fn act<G: Write>(
                         f.number,
                         &f.revision.head,
                         crate::train::CONTEXT,
+                        &f.settings.settled_context,
                         &f.settings.flow_authors,
                         data,
                         record,
@@ -700,6 +711,7 @@ pub(crate) fn act<G: Write>(
             data,
             record,
             &f.settings.flow_authors,
+            &f.settings.settled_context,
         ) {
             return Err((Failure::Status, error));
         }
@@ -817,6 +829,7 @@ pub(super) fn permission<G: Write>(
             &f.repo.to_string(),
             f.number,
             &f.revision.head,
+            &f.settings.settled_context,
             false,
             None,
             WITHDRAWN,
