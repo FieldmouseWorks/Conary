@@ -542,7 +542,7 @@ impl Pass<'_> {
                 // arrives, or vacate its train seat so it does not stall other
                 // PRs.
                 if (grants(&next, &facts) && super::status::blocked_by_cap(&record, &facts, &next))
-                    || (record.is_capped(&facts.revision.head, &facts.settings.settled_context)
+                    || (record.is_settlement_capped(&facts.revision.head)
                         && !super::status::cap_allows_cleanup(&next.step))
                 {
                     next.stage = Stage::None;
@@ -895,6 +895,7 @@ fn renews(record: &Record, f: &Facts, next: &Next) -> bool {
         && record
             .live
             .contains(&Grant::new(&f.revision.head, &f.settings.settled_context))
+        && !record.is_settlement_capped(&f.revision.head)
         && grants(next, f)
         && next.stage == Stage::Train
         && matches!(next.step, Step::Wait { .. })

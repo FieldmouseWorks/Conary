@@ -101,11 +101,13 @@ pub(crate) fn act<G: Write>(
         };
         record.cleanup.remove(&current);
         data.save(f.number, record)?;
-        Ok(if prior_capped {
-            super::status::Outcome::Capped
-        } else {
-            current_outcome
-        })
+        Ok(
+            if prior_capped || record.is_settlement_capped(&f.revision.head) {
+                super::status::Outcome::Capped
+            } else {
+                current_outcome
+            },
+        )
     };
     let revoke = match revoke_all() {
         Ok(outcome) => outcome,

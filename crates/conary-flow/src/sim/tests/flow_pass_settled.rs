@@ -508,3 +508,254 @@ fn active_revocation_revokes_prior_context_and_cap_preserves_other_contexts() {
         "{statuses:?}"
     );
 }
+
+#[test]
+fn prior_settlement_context_cap_blocks_grants_after_context_change() {
+    use crate::flow::{Data, Grant, Step, status::CAP_WAIT};
+
+    const OLD: &str = "ci/old-settled";
+    const NEW: &str = "ci/new-settled";
+
+    // Part A — Direct merge: a head capped on OLD cannot be granted NEW when
+    // `settled_context` changes, even after `FlowStatus` heals, until a new commit lands.
+    {
+        let mut c = Case::new();
+        c.clean_review();
+        let repo: conary_core::op::Repo = REPO.parse().unwrap();
+        c.hub.put_statuses(
+            &super::head(3),
+            serde_json::json!([
+                {"context": "ci/build", "state": "success"},
+                {
+                    "context": OLD,
+                    "state": "success",
+                    "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "Bot"}
+                },
+                {
+                    "context": NEW,
+                    "state": "pending",
+                    "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "Bot"}
+                }
+            ]),
+        );
+        {
+            let data = Data::open(c.dir.path(), &repo).unwrap();
+            let mut rec = data.load(3).unwrap();
+            rec.cleanup.insert(Grant::new(super::head(3), OLD));
+            data.save(3, &rec).unwrap();
+        }
+        c.config.settings.settled_context = NEW.into();
+        c.hub.refuse_status(
+            crate::sim::On::from(Call::FlowStatus).with(&super::head(3)),
+            422,
+            "This SHA and context has reached the maximum number of statuses.",
+        );
+
+        let now = crate::flow::jobs::now();
+        let r1 = c.pass(now, false);
+        assert_eq!(r1[0].error, None, "{r1:?}");
+        let next1 = r1[0].next.as_ref().unwrap();
+        assert_eq!(next1.step, Step::Wait { until: None });
+        assert_eq!(next1.description, CAP_WAIT);
+        let rec = c.record();
+        assert!(rec.is_capped(&super::head(3), OLD));
+        assert!(rec.is_settlement_capped(&super::head(3)));
+        assert!(!rec.is_capped(&super::head(3), NEW));
+        assert!(rec.cleanup.is_empty(), "{:?}", rec.cleanup);
+        assert_eq!(c.hub.count(Call::Land), 0);
+
+        // Heal FlowStatus and remove NEW from GitHub so NEW has never been capped
+        // or written: prior settlement cap on OLD must still block NEW on live
+        // and dry-run passes.
+        c.hub.heal(Call::FlowStatus);
+        c.hub.put_statuses(
+            &super::head(3),
+            serde_json::json!([
+                {"context": "ci/build", "state": "success"},
+                {
+                    "context": OLD,
+                    "state": "success",
+                    "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "Bot"}
+                }
+            ]),
+        );
+        for (offset, dry_run) in [(1, false), (2, true)] {
+            let reports = c.pass(now + offset, dry_run);
+            assert_eq!(reports[0].error, None, "{reports:?}");
+            let next = reports[0].next.as_ref().unwrap();
+            assert_eq!(next.step, Step::Wait { until: None });
+            assert_eq!(next.description, CAP_WAIT);
+        }
+        assert_eq!(c.hub.count(Call::Land), 0);
+        let statuses = c.hub.statuses(REPO, &super::head(3)).unwrap();
+        assert!(
+            !statuses
+                .iter()
+                .any(|s| s.context == NEW && s.state == "success"),
+            "NEW must not be granted while OLD success cannot be revoked: {statuses:?}"
+        );
+        assert_eq!(
+            statuses
+                .iter()
+                .find(|s| s.context == OLD)
+                .map(|s| s.state.as_str()),
+            Some("success")
+        );
+
+        // Pushing a new commit lifts the settlement cap cleanly.
+        c.hub.push(REPO, 3, &super::head(4));
+        c.hub.refresh_flow(REPO, 3);
+        c.good_ci(&super::head(4));
+        c.clean_review();
+        let r4 = c.pass(now + 3, false);
+        assert_eq!(r4[0].error, None, "{r4:?}");
+        assert_eq!(r4[0].next.as_ref().unwrap().step, Step::Merge, "{r4:?}");
+        assert_eq!(c.hub.count(Call::Land), 1);
+        assert!(
+            c.hub
+                .statuses(REPO, &super::head(4))
+                .unwrap()
+                .iter()
+                .any(|s| s.context == NEW && s.state == "success")
+        );
+    }
+
+    // Part B — Train seating/renewal: a seat granted under OLD whose revoke hits
+    // 422 leaves the train and stays blocked even after `settled_context` changes to NEW.
+    {
+        let mut c = super::flow_pass_train::train_repo();
+        c.config.settings.settled_context = OLD.into();
+        c.hub.put_statuses(&super::head(3), serde_json::json!([]));
+        let (_id, _commit) = super::flow_pass_train::seated_and_gating(&c);
+
+        c.hub.post_status(
+            &super::head(3),
+            serde_json::json!({
+                "context": NEW,
+                "state": "pending",
+                "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "Bot"}
+            }),
+        );
+        c.config.settings.settled_context = NEW.into();
+        c.hub.refuse_status(
+            crate::sim::On::from(Call::FlowStatus).with(&super::head(3)),
+            422,
+            "This SHA and context has reached the maximum number of statuses.",
+        );
+
+        let now = crate::flow::jobs::now();
+        let r1 = c.pass(now + 5, false);
+        assert_eq!(r1[0].error, None, "{r1:?}");
+        assert_eq!(super::flow_pass_train::joined(&c), 0);
+        assert!(c.record().live.is_empty());
+        assert!(c.record().cleanup.is_empty());
+        assert!(c.record().is_capped(&super::head(3), OLD));
+        assert!(!c.record().is_capped(&super::head(3), NEW));
+        assert!(c.record().is_settlement_capped(&super::head(3)));
+
+        c.hub.heal(Call::FlowStatus);
+        c.hub.put_statuses(
+            &super::head(3),
+            serde_json::json!([
+                {
+                    "context": OLD,
+                    "state": "success",
+                    "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "Bot"}
+                }
+            ]),
+        );
+        let r2 = c.pass(now + 6, false);
+        assert_eq!(r2[0].error, None, "{r2:?}");
+        let next2 = r2[0].next.as_ref().unwrap();
+        assert_eq!(next2.step, Step::Wait { until: None });
+        assert_eq!(next2.description, CAP_WAIT);
+        assert_eq!(super::flow_pass_train::joined(&c), 0);
+        assert!(
+            !c.hub
+                .statuses(REPO, &super::head(3))
+                .unwrap()
+                .iter()
+                .any(|s| s.context == NEW && s.state == "success")
+        );
+    }
+}
+
+#[test]
+fn train_context_cap_stays_independent_of_settlement_cap() {
+    use crate::flow::{Data, Step, status};
+
+    const NEW: &str = "ci/new-settled";
+
+    // Part A — Direct merge still grants NEW and lands when only `conary/train` is capped.
+    {
+        let mut c = Case::new();
+        c.clean_review();
+        c.config.settings.settled_context = NEW.into();
+        c.hub.put_statuses(
+            &super::head(3),
+            serde_json::json!([{"context": "ci/build", "state": "success"}]),
+        );
+        {
+            let repo: conary_core::op::Repo = REPO.parse().unwrap();
+            let data = Data::open(c.dir.path(), &repo).unwrap();
+            let mut rec = data.load(3).unwrap();
+            status::record_cap(
+                &c.hub,
+                REPO,
+                3,
+                &super::head(3),
+                CONTEXT,
+                &c.config.settings.flow_authors,
+                &data,
+                &mut rec,
+            )
+            .unwrap();
+        }
+        assert!(c.record().is_capped(&super::head(3), CONTEXT));
+        assert!(!c.record().is_settlement_capped(&super::head(3)));
+
+        let reports = c.pass(crate::flow::jobs::now(), false);
+        assert_eq!(reports[0].error, None, "{reports:?}");
+        assert_eq!(reports[0].next.as_ref().unwrap().step, Step::Merge);
+        assert_eq!(c.hub.count(Call::Land), 1);
+        assert!(
+            c.hub
+                .statuses(REPO, &super::head(3))
+                .unwrap()
+                .iter()
+                .any(|s| s.context == NEW && s.state == "success")
+        );
+    }
+
+    // Part B — Joining the train is still blocked when only `conary/train` is capped.
+    {
+        let mut c = super::flow_pass_train::train_repo();
+        c.config.settings.settled_context = NEW.into();
+        c.hub.put_statuses(&super::head(3), serde_json::json!([]));
+        {
+            let repo: conary_core::op::Repo = REPO.parse().unwrap();
+            let data = Data::open(c.dir.path(), &repo).unwrap();
+            let mut rec = data.load(3).unwrap();
+            status::record_cap(
+                &c.hub,
+                REPO,
+                3,
+                &super::head(3),
+                CONTEXT,
+                &c.config.settings.flow_authors,
+                &data,
+                &mut rec,
+            )
+            .unwrap();
+        }
+        assert!(c.record().is_capped(&super::head(3), CONTEXT));
+        assert!(!c.record().is_settlement_capped(&super::head(3)));
+
+        let reports = c.pass(crate::flow::jobs::now(), false);
+        assert_eq!(reports[0].error, None, "{reports:?}");
+        let next = reports[0].next.as_ref().unwrap();
+        assert_eq!(next.step, Step::Wait { until: None });
+        assert_eq!(next.description, status::CAP_WAIT);
+        assert_eq!(super::flow_pass_train::joined(&c), 0);
+    }
+}

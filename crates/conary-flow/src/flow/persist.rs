@@ -98,6 +98,17 @@ impl Record {
             .is_some_and(|c| c.contexts.contains(context))
     }
 
+    /// Whether `head` already hit GitHub's permanent 1,000-status cap on any
+    /// settlement status context (current or prior, distinct from the train's
+    /// `conary/train` context).
+    pub fn is_settlement_capped(&self, head: &str) -> bool {
+        self.capped.get(head).is_some_and(|c| {
+            c.contexts
+                .iter()
+                .any(|ctx| !ctx.eq_ignore_ascii_case(crate::train::CONTEXT))
+        })
+    }
+
     /// Whether `live` holds at least one grant for `head`.
     pub fn has_live_head(&self, head: &str) -> bool {
         self.live.iter().any(|g| g.head == head)

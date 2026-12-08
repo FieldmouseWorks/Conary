@@ -40,7 +40,7 @@ fn cap_comment(head: &str, context: &str) -> String {
 /// permission on `f.revision.head`.
 pub(crate) fn blocked_by_cap(record: &Record, f: &Facts, next: &Next) -> bool {
     let head = &f.revision.head;
-    if record.is_capped(head, &f.settings.settled_context) {
+    if record.is_settlement_capped(head) {
         return true;
     }
     (matches!(next.step, Step::JoinTrain) || f.train.seat.is_some())
