@@ -134,7 +134,6 @@ pub(crate) fn intent(f: &Facts) -> Result<Landing> {
         retry: false,
     })
 }
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cleanup<G: Write>(
     github: &G,
     repo: &conary_core::op::Repo,
@@ -142,16 +141,15 @@ pub(crate) fn cleanup<G: Write>(
     data: &Data,
     record: &mut Record,
     authors: &crate::account::Accounts,
-    settled_context: &str,
 ) -> Result<()> {
     let full = repo.to_string();
-    for head in record.cleanup.clone() {
+    for grant in record.cleanup.clone() {
         super::status::write(
             github,
             &full,
             pr,
-            &head,
-            settled_context,
+            &grant.head,
+            &grant.context,
             false,
             None,
             crate::ingest::CLEANUP,
@@ -159,7 +157,7 @@ pub(crate) fn cleanup<G: Write>(
             data,
             record,
         )?;
-        record.cleanup.remove(&head);
+        record.cleanup.remove(&grant);
         data.save(pr, record)?;
     }
     Ok(())

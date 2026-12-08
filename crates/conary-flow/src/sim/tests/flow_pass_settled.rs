@@ -231,8 +231,8 @@ fn custom_settled_context_respects_status_cap() {
     assert_eq!(reports[0].error, None, "{reports:?}");
     assert!(c.record().is_capped(&super::head(3), CUSTOM));
     assert!(!c.record().is_capped(&super::head(3), crate::flow::SETTLED));
-    assert!(!c.record().live.contains(&super::head(3)));
-    assert!(!c.record().cleanup.contains(&super::head(3)));
+    assert!(!c.record().has_live_head(&super::head(3)));
+    assert!(!c.record().has_cleanup_head(&super::head(3)));
 
     c.clean_review();
     let reports = c.pass(crate::flow::jobs::now() + 1, false);
@@ -241,4 +241,270 @@ fn custom_settled_context_respects_status_cap() {
         crate::flow::Step::Wait { until: None }
     );
     assert_eq!(c.hub.count(Call::Land), 0);
+}
+
+#[test]
+fn cleanup_revokes_previous_settled_context_after_config_change() {
+    const OLD: &str = "ci/old-settled";
+    const NEW: &str = "ci/new-settled";
+    let mut c = super::flow_pass_train::train_repo();
+    c.config.settings.settled_context = OLD.into();
+    c.hub.put_statuses(&super::head(3), serde_json::json!([]));
+
+    let (_id, _commit) = super::flow_pass_train::seated_and_gating(&c);
+    assert!(
+        c.record()
+            .live
+            .contains(&crate::flow::Grant::new(super::head(3), OLD))
+    );
+
+    // Switch settled_context and fail the status write while the pass withdraws
+    // the previous seat grant: `(head, OLD)` stays in cleanup, not forgotten.
+    c.config.settings.settled_context = NEW.into();
+    c.hub.fail(Call::FlowStatus);
+    let reports = c.pass(crate::flow::jobs::now() + 5, false);
+    assert!(reports[0].error.is_some(), "{reports:?}");
+    let mid = c.record();
+    assert!(mid.live.is_empty(), "{mid:?}");
+    assert!(
+        mid.cleanup
+            .contains(&crate::flow::Grant::new(super::head(3), OLD)),
+        "{mid:?}"
+    );
+    let old_status = c
+        .hub
+        .statuses(REPO, &super::head(3))
+        .unwrap()
+        .into_iter()
+        .find(|s| s.context == OLD)
+        .unwrap();
+    assert_eq!(old_status.state, "success");
+
+    // Once GitHub recovers, cleanup revokes OLD (not just NEW) before clearing `cleanup`.
+    c.hub.heal(Call::FlowStatus);
+    c.pass(crate::flow::jobs::now() + 6, false);
+    assert!(c.record().cleanup.is_empty(), "{:?}", c.record().cleanup);
+    let statuses = c.hub.statuses(REPO, &super::head(3)).unwrap();
+    assert_eq!(
+        statuses
+            .iter()
+            .find(|s| s.context == OLD)
+            .map(|s| s.state.as_str()),
+        Some("pending"),
+        "{statuses:?}"
+    );
+}
+
+#[test]
+fn legacy_persisted_cleanup_entry_revokes_default_review_settled_after_context_change() {
+    const NEW: &str = "ci/new-settled";
+    let mut c = Case::new();
+    let repo: conary_core::op::Repo = REPO.parse().unwrap();
+
+    // Seed an active `review-settled` = success on GitHub and persist a legacy
+    // record whose `cleanup` uses the pre-migration bare-string format.
+    c.hub.put_statuses(
+        &super::head(3),
+        serde_json::json!([
+            {
+                "context": crate::flow::SETTLED,
+                "state": "success",
+                "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "Bot"}
+            }
+        ]),
+    );
+    let data = crate::flow::Data::open(c.dir.path(), &repo).unwrap();
+    data.save(3, &crate::flow::Record::default()).unwrap();
+    drop(data);
+    let mut legacy = serde_json::to_value(crate::flow::Record::default()).unwrap();
+    legacy["cleanup"] = serde_json::json!([super::head(3)]);
+    crate::flow::jobs::test_db::corrupt_record(
+        c.dir.path(),
+        &repo.canonical(),
+        3,
+        &legacy.to_string(),
+    );
+
+    c.config.settings.settled_context = NEW.into();
+    c.pass(crate::flow::jobs::now(), false);
+
+    assert!(c.record().cleanup.is_empty(), "{:?}", c.record().cleanup);
+    let statuses = c.hub.statuses(REPO, &super::head(3)).unwrap();
+    assert_eq!(
+        statuses
+            .iter()
+            .find(|s| s.context == crate::flow::SETTLED)
+            .map(|s| s.state.as_str()),
+        Some("pending"),
+        "legacy cleanup must revoke default `review-settled`: {statuses:?}"
+    );
+}
+
+#[test]
+fn active_revocation_revokes_prior_context_and_cap_preserves_other_contexts() {
+    use crate::flow::{
+        Data, Grant, Level, Next, Pass, Record, Stage, Step, execute_for_test, read_scope_for_test,
+        status,
+    };
+
+    const OLD: &str = "ci/old-settled";
+    const NEW: &str = "ci/new-settled";
+    let mut c = Case::new();
+    c.config.settings.settled_context = NEW.into();
+    let repo: conary_core::op::Repo = REPO.parse().unwrap();
+
+    // Part A: Active revocation in `execute::act` when `NEW` already reads as
+    // `pending` (skip optimization) must still revoke `OLD` from `record.live`.
+    c.hub.put_statuses(
+        &super::head(3),
+        serde_json::json!([
+            {
+                "context": OLD,
+                "state": "success",
+                "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "Bot"}
+            },
+            {
+                "context": NEW,
+                "state": "pending",
+                "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "Bot"}
+            }
+        ]),
+    );
+    let data = Data::open(c.dir.path(), &repo).unwrap();
+    let pass = Pass {
+        config: &c.config,
+        policy: &c.policy,
+        root: c.dir.path(),
+        launcher: &c.deferred,
+        now: crate::flow::jobs::now(),
+        dry_run: false,
+        ledger: None,
+    };
+    let mut record = Record::default();
+    record.live.insert(Grant::new(super::head(3), OLD));
+    data.save(3, &record).unwrap();
+
+    let mut store = c.store.borrow_mut();
+    let facts =
+        read_scope_for_test(&pass, &c.hub, &repo, 3, &record, Some(store.ledger())).unwrap();
+    assert_eq!(facts.settled_state.as_deref(), Some("pending"));
+
+    let mut next = Next {
+        stage: Stage::Review,
+        step: Step::Wait { until: None },
+        description: "Waiting on review".into(),
+        wait_until: None,
+        overdue_at: None,
+        queued: None,
+        proof: None,
+        deadline: None,
+        wait_on: None,
+        on_usage: false,
+        owner_notice: None,
+        switches: Vec::new(),
+        priority: Level::Medium,
+        degraded: Vec::new(),
+        recovery: None,
+        owner: None,
+    };
+    let (kind, err) = execute_for_test(
+        &pass,
+        &c.hub,
+        &facts,
+        &mut next,
+        &mut record,
+        &data,
+        Some(&mut *store),
+    )
+    .unwrap_err();
+    assert_eq!(kind, crate::flow::Failure::Status);
+    assert!(err.is::<crate::flow::degraded::Changed>(), "{err}");
+    assert!(!record.has_live_head(&super::head(3)));
+    assert!(!record.has_cleanup_head(&super::head(3)));
+    assert_eq!(c.hub.count(Call::FlowStatus), 1);
+    assert_eq!(
+        c.hub
+            .statuses(REPO, &super::head(3))
+            .unwrap()
+            .iter()
+            .find(|s| s.context == OLD)
+            .map(|s| s.state.as_str()),
+        Some("pending"),
+        "active revocation must revoke prior context even when new context already reads pending"
+    );
+
+    // Re-reading fresh facts now sees `OLD` as pending, so `execute_for_test`
+    // completes cleanly with no extra status writes.
+    let facts =
+        read_scope_for_test(&pass, &c.hub, &repo, 3, &record, Some(store.ledger())).unwrap();
+    execute_for_test(
+        &pass,
+        &c.hub,
+        &facts,
+        &mut next,
+        &mut record,
+        &data,
+        Some(&mut *store),
+    )
+    .unwrap();
+    drop(store);
+    assert_eq!(c.hub.count(Call::FlowStatus), 1);
+
+    // Part B: 422 cap on NEW removes only (head, NEW), keeping (head, OLD) queued for cleanup.
+    c.hub.put_statuses(
+        &super::head(3),
+        serde_json::json!([
+            {
+                "context": OLD,
+                "state": "success",
+                "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "Bot"}
+            },
+            {
+                "context": NEW,
+                "state": "success",
+                "creator": {"login": STEWARD, "id": crate::sim::id(STEWARD), "type": "Bot"}
+            }
+        ]),
+    );
+    record.cleanup.insert(Grant::new(super::head(3), OLD));
+    record.cleanup.insert(Grant::new(super::head(3), NEW));
+    data.save(3, &record).unwrap();
+
+    status::record_cap(
+        &c.hub,
+        REPO,
+        3,
+        &super::head(3),
+        NEW,
+        &c.config.settings.flow_authors,
+        &data,
+        &mut record,
+    )
+    .unwrap();
+    assert!(record.is_capped(&super::head(3), NEW));
+    assert!(!record.is_capped(&super::head(3), OLD));
+    assert!(!record.cleanup.contains(&Grant::new(super::head(3), NEW)));
+    assert!(record.cleanup.contains(&Grant::new(super::head(3), OLD)));
+
+    // Running a pass drains `(head, OLD)` cleanup to `pending` while leaving capped `NEW` alone.
+    drop(data);
+    c.pass(crate::flow::jobs::now() + 1, false);
+    assert!(c.record().cleanup.is_empty(), "{:?}", c.record().cleanup);
+    let statuses = c.hub.statuses(REPO, &super::head(3)).unwrap();
+    assert_eq!(
+        statuses
+            .iter()
+            .find(|s| s.context == OLD)
+            .map(|s| s.state.as_str()),
+        Some("pending"),
+        "{statuses:?}"
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .find(|s| s.context == NEW)
+            .map(|s| s.state.as_str()),
+        Some("success"),
+        "{statuses:?}"
+    );
 }

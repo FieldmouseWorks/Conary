@@ -126,7 +126,10 @@ impl Pass<'_> {
                         };
                     // A seated PR's grant waits for its decision, which reads
                     // it afresh (Conary#680); any other's is withdrawn now.
-                    if selected && cancelled.is_ok() && reconciled.is_ok() && seat_granted(&record)
+                    if selected
+                        && cancelled.is_ok()
+                        && reconciled.is_ok()
+                        && seat_granted(&record, &self.config.settings.settled_context)
                     {
                         held_over.insert(pr);
                     } else if selected || closed {
@@ -145,7 +148,6 @@ impl Pass<'_> {
                         data,
                         &mut record,
                         &self.config.settings.flow_authors,
-                        &self.config.settings.settled_context,
                     );
                     // A cancellation/read error must not preserve a live
                     // permission: revocation and cleanup still run above.
@@ -573,7 +575,6 @@ impl Pass<'_> {
                                         data,
                                         &mut record,
                                         &self.config.settings.flow_authors,
-                                        &self.config.settings.settled_context,
                                     )
                                 });
                         }
@@ -744,7 +745,6 @@ impl Pass<'_> {
                         data,
                         &mut record,
                         &self.config.settings.flow_authors,
-                        &self.config.settings.settled_context,
                     )
                 });
                 if let Err(e) = withdrawn {
@@ -873,10 +873,12 @@ fn labelled(f: &Facts) -> bool {
             .all(|l| train.is_some_and(|t| l.eq_ignore_ascii_case(t)))
 }
 
-/// Whether `record`'s live grant is a seat's in its train: its last decision
-/// was the wait a seated PR is granted ([`grants`]).
-fn seat_granted(record: &Record) -> bool {
+/// Whether `record`'s live grant is a seat's in its train under the
+/// current `settled_context`: its last decision was the wait a seated PR is
+/// granted ([`grants`]).
+fn seat_granted(record: &Record, settled_context: &str) -> bool {
     !record.live.is_empty()
+        && record.live.iter().all(|g| g.context == settled_context)
         && record
             .decision
             .as_ref()
@@ -885,11 +887,14 @@ fn seat_granted(record: &Record) -> bool {
 
 /// Whether `next`, decided on this pass's read of `f`, gives the seat's
 /// grant `record` holds again with unchanged state: the same head, the same
-/// wait in its train, granted, and `review-settled` still `success` by one of
-/// the flow's own authors on GitHub (`f.settled_state`). Description changes
-/// alone never trigger a withdraw/republish cycle (Conary#689).
+/// wait in its train, granted under `f.settings.settled_context`, and still
+/// `success` by one of the flow's own authors on GitHub (`f.settled_state`).
+/// Description changes alone never trigger a withdraw/republish cycle (Conary#689).
 fn renews(record: &Record, f: &Facts, next: &Next) -> bool {
-    record.live.contains(&f.revision.head)
+    record.live.len() == 1
+        && record
+            .live
+            .contains(&Grant::new(&f.revision.head, &f.settings.settled_context))
         && grants(next, f)
         && next.stage == Stage::Train
         && matches!(next.step, Step::Wait { .. })

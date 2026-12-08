@@ -10,9 +10,12 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+pub(super) mod grant;
 pub(super) mod judge_issuance;
 pub(super) mod proof_plan;
 pub(super) mod step;
+
+pub use grant::Grant;
 
 #[cfg(test)]
 mod tests;
@@ -46,9 +49,9 @@ pub(crate) mod pairs {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Record {
     #[serde(default)]
-    pub live: std::collections::BTreeSet<String>,
+    pub live: std::collections::BTreeSet<Grant>,
     #[serde(default)]
-    pub cleanup: std::collections::BTreeSet<String>,
+    pub cleanup: std::collections::BTreeSet<Grant>,
     #[serde(default)]
     pub landing: Option<Landing>,
     #[serde(default)]
@@ -93,6 +96,33 @@ impl Record {
         self.capped
             .get(head)
             .is_some_and(|c| c.contexts.contains(context))
+    }
+
+    /// Whether `live` holds at least one grant for `head`.
+    pub fn has_live_head(&self, head: &str) -> bool {
+        self.live.iter().any(|g| g.head == head)
+    }
+
+    /// Whether `cleanup` holds at least one grant for `head`.
+    pub fn has_cleanup_head(&self, head: &str) -> bool {
+        self.cleanup.iter().any(|g| g.head == head)
+    }
+
+    /// Moves every live grant for `head` into `cleanup`, returning whether any
+    /// entry was moved.
+    pub(crate) fn demote_live_head(&mut self, head: &str) -> bool {
+        let moving: Vec<Grant> = self
+            .live
+            .iter()
+            .filter(|g| g.head == head)
+            .cloned()
+            .collect();
+        let moved = !moving.is_empty();
+        for grant in moving {
+            self.live.remove(&grant);
+            self.cleanup.insert(grant);
+        }
+        moved
     }
 
     /// Returns the first reason this record still holds live permissions or

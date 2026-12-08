@@ -282,7 +282,7 @@ fn an_unvisited_pr_whose_read_fails_loses_its_grant() {
     c.clean_review();
     let now = jobs::now();
     c.pass(now, false);
-    assert!(c.record().live.contains(&head(3)));
+    assert!(c.record().has_live_head(&head(3)));
     c.hub.fail(Call::Pull.pr(3));
     kick(&c, now + 1);
     assert!(c.record().live.is_empty());

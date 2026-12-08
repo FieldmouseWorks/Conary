@@ -235,7 +235,7 @@ fn ambiguous_success_writes_are_revoked_immediately_and_recovery_survives_restar
         assert!(c.pass(jobs::now(), false)[0].error.is_some());
         assert_eq!(c.hub.count(Call::Land), 0);
         if cleanup_fails {
-            assert!(c.record().cleanup.contains(&head(3)));
+            assert!(c.record().has_cleanup_head(&head(3)));
         } else {
             pending(&c);
         }
@@ -276,7 +276,7 @@ fn a_later_read_failure_still_revokes_the_previous_seated_permission() {
     c.config.settings.train = true;
     c.clean_review();
     c.pass(jobs::now(), false);
-    assert!(c.record().live.contains(&head(3)));
+    assert!(c.record().has_live_head(&head(3)));
     c.hub.fail(Call::Pull);
     let report = c.pass(jobs::now() + 1, false);
     assert!(report[0].error.is_some());

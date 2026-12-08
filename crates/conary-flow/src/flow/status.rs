@@ -60,7 +60,7 @@ pub(crate) fn cap_allows_cleanup(step: &Step) -> bool {
 }
 
 /// Records that `(head, context)` hit GitHub's permanent 422 status cap,
-/// removes `head` from local live/cleanup sets when `settled_context` is capped,
+/// removes any matching grant `(head, context)` from local live/cleanup sets,
 /// and ensures the PR has its one comment for `head`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_cap<G: Write>(
@@ -69,17 +69,15 @@ pub(crate) fn record_cap<G: Write>(
     pr: u64,
     head: &str,
     context: &str,
-    settled_context: &str,
     authors: &Accounts,
     data: &Data,
     record: &mut Record,
 ) -> Result<()> {
     let entry = record.capped.entry(head.to_owned()).or_default();
     let mut dirty = entry.contexts.insert(context.to_owned());
-    if context == settled_context {
-        dirty |= record.cleanup.remove(head);
-        dirty |= record.live.remove(head);
-    }
+    let grant = Grant::new(head, context);
+    dirty |= record.cleanup.remove(&grant);
+    dirty |= record.live.remove(&grant);
     if dirty {
         data.save(pr, record)?;
     }
@@ -151,9 +149,7 @@ pub(crate) fn write<G: Write>(
             Ok(Outcome::Written)
         }
         Err(e) if e.status_cap() => {
-            record_cap(
-                github, repo, pr, head, context, context, authors, data, record,
-            )?;
+            record_cap(github, repo, pr, head, context, authors, data, record)?;
             Ok(Outcome::Capped)
         }
         Err(e) => Err(Box::new(e)),

@@ -286,7 +286,10 @@ fn held<G: Write>(
             // unchanged (Conary#680): that one publishes it afresh.
             let head = &facts.revision.head;
             if let Err(e) = data.load(pr).and_then(|mut record| {
-                if record.live.remove(head) {
+                let current = Grant::new(head, &facts.settings.settled_context);
+                let mut changed = record.live.remove(&current);
+                changed |= record.demote_live_head(head);
+                if changed {
                     data.save(pr, &record)?;
                 }
                 Ok(())
@@ -385,7 +388,6 @@ fn held<G: Write>(
                         c.pr,
                         &c.head,
                         crate::train::CONTEXT,
-                        &pass.config.settings.settled_context,
                         &pass.config.settings.flow_authors,
                         data,
                         &mut record,

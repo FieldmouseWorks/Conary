@@ -36,6 +36,8 @@ fn canonical_record() -> Value {
     for field in DROPPED_MEMORY {
         value["memory"].as_object_mut().unwrap().remove(field);
     }
+    value["live"] = json!([{"head": "judge", "context": crate::flow::SETTLED}]);
+    value["cleanup"] = json!([{"head": "obsolete", "context": crate::flow::SETTLED}]);
     value.as_object_mut().unwrap().remove("failed_review");
     // A landing Renovate was to merge loads as one the flow merges: Renovate
     // merges nothing in a repository conaryd lands.
@@ -447,5 +449,74 @@ fn saved_proof_plans_load_from_before_proofs_were_prepared() {
         write_raw_record(root.path(), &repo, 3, &value.to_string());
         assert!(data.load(3).is_err());
         assert!(Data::read(root.path(), &repo, 3).is_err());
+    }
+}
+
+#[test]
+fn grant_entries_migrate_default_roundtrip_demote_and_reject_empty_context() {
+    let root = tempfile::tempdir().unwrap();
+    let repo: conary_core::op::Repo = "owner/repo".parse().unwrap();
+    let data = Data::open(root.path(), &repo).unwrap();
+
+    // Legacy bare strings and objects missing `context` both default to `review-settled`,
+    // while explicit `{"head", "context"}` entries survive round-trip.
+    let mut raw_value = serde_json::to_value(Record::default()).unwrap();
+    raw_value["live"] = json!([
+        "legacy-head",
+        {"head": "object-default"},
+        {"head": "multi-head", "context": "ci/custom-a"},
+        {"head": "multi-head", "context": "ci/custom-b"},
+        {"head": "other-head", "context": "ci/other"}
+    ]);
+    raw_value["cleanup"] = json!([
+        "legacy-cleanup",
+        {"head": "old-cleanup", "context": "ci/old"}
+    ]);
+    write_raw_record(root.path(), &repo, 7, &raw_value.to_string());
+
+    let mut rec = data.load(7).unwrap();
+    assert!(
+        rec.live
+            .contains(&Grant::new("legacy-head", crate::flow::SETTLED))
+    );
+    assert!(
+        rec.live
+            .contains(&Grant::new("object-default", crate::flow::SETTLED))
+    );
+    assert!(rec.live.contains(&Grant::new("multi-head", "ci/custom-a")));
+    assert!(rec.live.contains(&Grant::new("multi-head", "ci/custom-b")));
+    assert!(
+        rec.cleanup
+            .contains(&Grant::new("legacy-cleanup", crate::flow::SETTLED))
+    );
+    assert!(rec.cleanup.contains(&Grant::new("old-cleanup", "ci/old")));
+    assert!(rec.has_live_head("multi-head"));
+    assert!(rec.has_cleanup_head("old-cleanup"));
+
+    // Multi-context grants on the same head coexist, and `demote_live_head` moves all of them.
+    assert!(rec.demote_live_head("multi-head"));
+    assert!(!rec.has_live_head("multi-head"));
+    assert!(
+        rec.cleanup
+            .contains(&Grant::new("multi-head", "ci/custom-a"))
+    );
+    assert!(
+        rec.cleanup
+            .contains(&Grant::new("multi-head", "ci/custom-b"))
+    );
+    assert!(rec.live.contains(&Grant::new("other-head", "ci/other")));
+    assert!(!rec.demote_live_head("multi-head"));
+
+    data.save(8, &rec).unwrap();
+    let roundtripped = data.load(8).unwrap();
+    assert_eq!(roundtripped.live, rec.live);
+    assert_eq!(roundtripped.cleanup, rec.cleanup);
+
+    // Explicit empty `context` or unknown fields on a Grant object must be rejected.
+    for bad in [
+        json!({"head": "h", "context": ""}),
+        json!({"head": "h", "context": "ok", "extra": 1}),
+    ] {
+        assert!(serde_json::from_value::<Grant>(bad).is_err());
     }
 }

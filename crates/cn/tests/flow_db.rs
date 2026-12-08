@@ -651,9 +651,15 @@ fn delete_and_prune_refuse_open_or_uncleaned_records() {
         ..Default::default()
     };
     let mut rec_live = conary_github::flow::Record::default();
-    rec_live.live.insert("head-11".into());
+    rec_live.live.insert(conary_github::flow::Grant::new(
+        "head-11",
+        conary_github::flow::SETTLED,
+    ));
     let mut rec_cleanup = conary_github::flow::Record::default();
-    rec_cleanup.cleanup.insert("head-12".into());
+    rec_cleanup.cleanup.insert(conary_github::flow::Grant::new(
+        "head-12",
+        conary_github::flow::SETTLED,
+    ));
     let mut rec_landing = serde_json::to_value(conary_github::flow::Record::default()).unwrap();
     rec_landing["landing"] = landing_json("head-13");
     let mut rec_pending = serde_json::to_value(conary_github::flow::Record::default()).unwrap();
