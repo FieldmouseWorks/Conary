@@ -113,6 +113,12 @@
             touch $out
           '';
 
+      packageBins = [
+        "cn"
+        "conaryd"
+        "conary-mcp"
+      ];
+
       packageFor =
         pkgs:
         let
@@ -125,22 +131,50 @@
             strictDeps = true;
             cargoExtraArgs = "--locked --workspace";
           };
+          unwrapped = craneLib.buildPackage {
+            pname = "conary-unwrapped";
+            version = "0.0.0";
+            inherit src cargoArtifacts;
+            strictDeps = true;
+            cargoExtraArgs = "--locked " + lib.concatMapStringsSep " " (b: "--bin ${b}") packageBins;
+            doCheck = false;
+            passthru = {
+              inherit rev;
+              binaries = packageBins;
+            };
+          };
+          wrap = lib.makeOverridable (
+            {
+              git ? pkgs.git,
+            }:
+            pkgs.runCommand "conary-0.0.0"
+              {
+                pname = "conary";
+                version = "0.0.0";
+                nativeBuildInputs = [ pkgs.makeWrapper ];
+                meta.mainProgram = "cn";
+                passthru = {
+                  inherit rev git unwrapped;
+                  binaries = packageBins;
+                  withGit = g: wrap { git = g; };
+                };
+              }
+              ''
+                mkdir -p "$out/bin"
+                expected=$(printf '%s\n' ${lib.escapeShellArgs packageBins} | LC_ALL=C sort)
+                actual=$(find "${unwrapped}/bin" -maxdepth 1 \( -type f -o -type l \) -printf '%f\n' | LC_ALL=C sort)
+                if [ "$actual" != "$expected" ]; then
+                  echo "expected binaries: $expected" >&2
+                  echo "actual binaries: $actual" >&2
+                  exit 1
+                fi
+                for name in ${lib.escapeShellArgs packageBins}; do
+                  makeWrapper "${unwrapped}/bin/$name" "$out/bin/$name" --prefix PATH : ${lib.makeBinPath [ git ]}
+                done
+              ''
+          );
         in
-        craneLib.buildPackage {
-          pname = "conary";
-          version = "0.0.0";
-          inherit src cargoArtifacts;
-          strictDeps = true;
-          cargoExtraArgs = "--locked --bin cn --bin conaryd --bin conary-mcp";
-          doCheck = false;
-          nativeBuildInputs = [ pkgs.makeWrapper ];
-          postInstall = ''
-            for p in $out/bin/*; do
-              wrapProgram "$p" --prefix PATH : ${lib.makeBinPath [ pkgs.git ]}
-            done
-          '';
-          passthru = { inherit rev; };
-        };
+        wrap { };
 
       checksFor =
         pkgs:

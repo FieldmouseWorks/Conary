@@ -40,7 +40,7 @@ fn pass_rechecks_same_head_scope_after_publication() {
 #[test]
 fn pass_revokes_permission_even_when_stage_fails_and_on_retry() {
     let c = Case::new();
-    flow::Write::status(&c.hub, REPO, &head(3), true, "old permission").unwrap();
+    flow::Write::status(&c.hub, REPO, &head(3), SETTLED, true, "old permission").unwrap();
     c.hub.fail(Call::FlowStage);
     let now = flow::jobs::now();
     for offset in [0, 1, 2] {

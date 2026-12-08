@@ -698,7 +698,7 @@ fn delete_and_prune_fail_closed_on_corrupt_and_uncleaned_records() {
     // PR 1: closed >14d ago, granted live permission, finished job >14d ago.
     let j1 = ds.job_path(1, 1);
     let mut r1 = sample_record(1, 1, j1.clone(), old);
-    r1.live.insert(head(1));
+    r1.live.insert(flow::Grant::new(head(1), flow::SETTLED));
     save_work(
         &ds,
         "owner/repo",
@@ -731,7 +731,7 @@ fn delete_and_prune_fail_closed_on_corrupt_and_uncleaned_records() {
     );
     // PR 4: closed >14d ago, pending cleanup remaining.
     let mut r4 = flow::Record::default();
-    r4.cleanup.insert(head(4));
+    r4.cleanup.insert(flow::Grant::new(head(4), flow::SETTLED));
     ds.save(4, &r4).unwrap();
     // PR 5: closed >14d ago, landing intent still recorded.
     let r5 = flow::Record {

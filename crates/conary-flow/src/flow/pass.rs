@@ -39,6 +39,7 @@ impl Pass<'_> {
     ) -> Result<Vec<Report>> {
         self.config.settings.validate_stage_labels()?;
         self.config.settings.validate_red_fix_branch()?;
+        self.config.settings.validate_settled_context()?;
         self.config.settings.validate_proof_names()?;
         self.config.settings.review_adapter.validate()?;
         // Said once a pass, so the journal shows it: each PR that needs the
@@ -125,7 +126,10 @@ impl Pass<'_> {
                         };
                     // A seated PR's grant waits for its decision, which reads
                     // it afresh (Conary#680); any other's is withdrawn now.
-                    if selected && cancelled.is_ok() && reconciled.is_ok() && seat_granted(&record)
+                    if selected
+                        && cancelled.is_ok()
+                        && reconciled.is_ok()
+                        && seat_granted(&record, &self.config.settings.settled_context)
                     {
                         held_over.insert(pr);
                     } else if selected || closed {
@@ -261,13 +265,14 @@ impl Pass<'_> {
                     Some(data) => data.load(pr)?,
                     None => Data::read(self.root, repo, pr)?,
                 };
-                let read = read(
+                let read = super::read::read_with_record(
                     github,
                     repo,
                     pr,
                     self.policy,
                     self.config.settings(),
                     &self.config.trusted_authors,
+                    Some(&record),
                 );
                 // A read that met the limit is no fact: nothing is decided
                 // on it, not even that it degraded.
@@ -538,7 +543,7 @@ impl Pass<'_> {
                 // arrives, or vacate its train seat so it does not stall other
                 // PRs.
                 if (grants(&next, &facts) && super::status::blocked_by_cap(&record, &facts, &next))
-                    || (record.is_capped(&facts.revision.head, SETTLED)
+                    || (record.is_settlement_capped(&facts.revision.head)
                         && !super::status::cap_allows_cleanup(&next.step))
                 {
                     next.stage = Stage::None;
@@ -869,10 +874,12 @@ fn labelled(f: &Facts) -> bool {
             .all(|l| train.is_some_and(|t| l.eq_ignore_ascii_case(t)))
 }
 
-/// Whether `record`'s live grant is a seat's in its train: its last decision
-/// was the wait a seated PR is granted ([`grants`]).
-fn seat_granted(record: &Record) -> bool {
+/// Whether `record`'s live grant is a seat's in its train under the
+/// current `settled_context`: its last decision was the wait a seated PR is
+/// granted ([`grants`]).
+fn seat_granted(record: &Record, settled_context: &str) -> bool {
     !record.live.is_empty()
+        && record.live.iter().all(|g| g.context == settled_context)
         && record
             .decision
             .as_ref()
@@ -881,11 +888,15 @@ fn seat_granted(record: &Record) -> bool {
 
 /// Whether `next`, decided on this pass's read of `f`, gives the seat's
 /// grant `record` holds again with unchanged state: the same head, the same
-/// wait in its train, granted, and `review-settled` still `success` by one of
-/// the flow's own authors on GitHub (`f.settled_state`). Description changes
-/// alone never trigger a withdraw/republish cycle (Conary#689).
+/// wait in its train, granted under `f.settings.settled_context`, and still
+/// `success` by one of the flow's own authors on GitHub (`f.settled_state`).
+/// Description changes alone never trigger a withdraw/republish cycle (Conary#689).
 fn renews(record: &Record, f: &Facts, next: &Next) -> bool {
-    record.live.contains(&f.revision.head)
+    record.live.len() == 1
+        && record
+            .live
+            .contains(&Grant::new(&f.revision.head, &f.settings.settled_context))
+        && !record.is_settlement_capped(&f.revision.head)
         && grants(next, f)
         && next.stage == Stage::Train
         && matches!(next.step, Step::Wait { .. })

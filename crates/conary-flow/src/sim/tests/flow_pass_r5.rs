@@ -47,7 +47,9 @@ fn cleanup_with_a_tied_merge_timestamp_preserves_submitted_authority() {
         if mode == "restart-cleanup" {
             let data = Data::open(c.dir.path(), &REPO.parse().unwrap()).unwrap();
             let mut record = data.load(3).unwrap();
-            record.cleanup.insert(head(3));
+            record
+                .cleanup
+                .insert(crate::flow::Grant::new(head(3), SETTLED));
             data.save(3, &record).unwrap();
         }
         let mut statuses = c.hub.statuses_json(&head(3));

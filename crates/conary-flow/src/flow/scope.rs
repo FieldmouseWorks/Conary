@@ -45,35 +45,9 @@ fn validate<G: Write>(
             .chain(&f.reads.met)
             .any(|o| o.what == d.what)
     };
-    // A read the decision can't go on without that fails now withdraws it
-    // whatever it met before: the decision went on past it.
-    let mut fresh = read(
-        github,
-        &f.repo,
-        f.number,
-        pass.policy,
-        pass.config.settings(),
-        &pass.config.trusted_authors,
-    )
-    .map_err(|e| -> super::persist::Error {
-        let mut new = vec![(*e.degradation).clone()];
-        new.extend(e.met().into_iter().skip(1).filter(|d| !known(d)));
-        Box::new(super::degraded::Withdrawn(new))
-    })?;
-    super::approval::labeller(github, &mut fresh, &record.memory);
-    if cleanup {
-        super::observe::hydrate_cleanup(&mut fresh, record, pass.now, &f.working)?;
-    } else {
-        super::observe::hydrate(&mut fresh, record, pass.now, true)?;
-    }
-    // Raised first: the class decides whether a judgment carries.
-    let mut memory = record.memory.clone();
-    super::ledger::raised(&mut fresh, &mut memory, ledger);
-    super::observe::issuances(&mut fresh, &memory);
-    fresh.dispatches.clone_from(&record.dispatches);
-    super::deferred::hydrate(github, &mut fresh, pass.config.evidence.as_ref(), pass.now)?;
-    super::uncertain::hydrate(github, &mut fresh, pass.config.evidence.as_ref());
-    super::proved::hydrate_kept(&mut fresh, pass.config.evidence.as_ref(), &record.proved);
+    let fresh = read_hydrated(
+        pass, github, &f.repo, f.number, record, ledger, &f.working, cleanup, known,
+    )?;
     if fresh.changes_requested && !f.changes_requested {
         return Err(Box::new(super::degraded::Changed(
             "Review changes were requested before permission was used",
@@ -142,4 +116,68 @@ fn validate<G: Write>(
         )));
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_hydrated<G: Write>(
+    pass: &Pass<'_>,
+    github: &G,
+    repo: &conary_core::op::Repo,
+    pr: u64,
+    record: &Record,
+    ledger: Option<&Ledger>,
+    working: &std::collections::BTreeSet<String>,
+    cleanup: bool,
+    known: impl Fn(&super::degraded::Degradation) -> bool,
+) -> Result<Facts> {
+    let mut fresh = super::read::read_with_record(
+        github,
+        repo,
+        pr,
+        pass.policy,
+        pass.config.settings(),
+        &pass.config.trusted_authors,
+        Some(record),
+    )
+    .map_err(|e| -> super::persist::Error {
+        let mut new = vec![(*e.degradation).clone()];
+        new.extend(e.met().into_iter().skip(1).filter(|d| !known(d)));
+        Box::new(super::degraded::Withdrawn(new))
+    })?;
+    super::approval::labeller(github, &mut fresh, &record.memory);
+    if cleanup {
+        super::observe::hydrate_cleanup(&mut fresh, record, pass.now, working)?;
+    } else {
+        super::observe::hydrate(&mut fresh, record, pass.now, true)?;
+    }
+    let mut memory = record.memory.clone();
+    super::ledger::raised(&mut fresh, &mut memory, ledger);
+    super::observe::issuances(&mut fresh, &memory);
+    fresh.dispatches.clone_from(&record.dispatches);
+    super::deferred::hydrate(github, &mut fresh, pass.config.evidence.as_ref(), pass.now)?;
+    super::uncertain::hydrate(github, &mut fresh, pass.config.evidence.as_ref());
+    super::proved::hydrate_kept(&mut fresh, pass.config.evidence.as_ref(), &record.proved);
+    Ok(fresh)
+}
+
+#[cfg(test)]
+pub(crate) fn read_for_test<G: Write>(
+    pass: &Pass<'_>,
+    github: &G,
+    repo: &conary_core::op::Repo,
+    pr: u64,
+    record: &Record,
+    ledger: Option<&Ledger>,
+) -> Result<Facts> {
+    read_hydrated(
+        pass,
+        github,
+        repo,
+        pr,
+        record,
+        ledger,
+        &Default::default(),
+        false,
+        |_| false,
+    )
 }

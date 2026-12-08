@@ -40,7 +40,7 @@ fn cap_comment(head: &str, context: &str) -> String {
 /// permission on `f.revision.head`.
 pub(crate) fn blocked_by_cap(record: &Record, f: &Facts, next: &Next) -> bool {
     let head = &f.revision.head;
-    if record.is_capped(head, SETTLED) {
+    if record.is_settlement_capped(head) {
         return true;
     }
     (matches!(next.step, Step::JoinTrain) || f.train.seat.is_some())
@@ -60,8 +60,8 @@ pub(crate) fn cap_allows_cleanup(step: &Step) -> bool {
 }
 
 /// Records that `(head, context)` hit GitHub's permanent 422 status cap,
-/// removes `head` from local live/cleanup sets when `SETTLED` is capped, and
-/// ensures the PR has its one comment for `head`.
+/// removes any matching grant `(head, context)` from local live/cleanup sets,
+/// and ensures the PR has its one comment for `head`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_cap<G: Write>(
     github: &G,
@@ -75,10 +75,9 @@ pub(crate) fn record_cap<G: Write>(
 ) -> Result<()> {
     let entry = record.capped.entry(head.to_owned()).or_default();
     let mut dirty = entry.contexts.insert(context.to_owned());
-    if context == SETTLED {
-        dirty |= record.cleanup.remove(head);
-        dirty |= record.live.remove(head);
-    }
+    let grant = Grant::new(head, context);
+    dirty |= record.cleanup.remove(&grant);
+    dirty |= record.live.remove(&grant);
     if dirty {
         data.save(pr, record)?;
     }
@@ -115,10 +114,10 @@ pub(crate) fn notify_capped<G: Write>(
     Ok(())
 }
 
-/// Writes `review-settled` on `head` unless:
-/// - `(head, SETTLED)` already hit GitHub's permanent 422 cap (in which case
+/// Writes `context` on `head` unless:
+/// - `(head, context)` already hit GitHub's permanent 422 cap (in which case
 ///   no status write is retried and the one cap comment is ensured), or
-/// - `head`'s newest `review-settled` status by one of `authors` already has
+/// - `head`'s newest `context` status by one of `authors` already has
 ///   the target state (`success` when `settled`, `pending` otherwise).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write<G: Write>(
@@ -126,6 +125,7 @@ pub(crate) fn write<G: Write>(
     repo: &str,
     pr: u64,
     head: &str,
+    context: &str,
     settled: bool,
     stage: Option<Stage>,
     text: &str,
@@ -133,23 +133,29 @@ pub(crate) fn write<G: Write>(
     data: &Data,
     record: &mut Record,
 ) -> Result<Outcome> {
-    if record.is_capped(head, SETTLED) {
-        notify_capped(github, repo, pr, head, SETTLED, authors, data, record)?;
+    if record.is_capped(head, context) {
+        notify_capped(github, repo, pr, head, context, authors, data, record)?;
         return Ok(Outcome::Capped);
     }
     let state = if settled { "success" } else { "pending" };
     let statuses = github.statuses(repo, head)?;
-    if crate::api::status_state_matches(&statuses, SETTLED, state, authors) {
+    if crate::api::status_state_matches(&statuses, context, state, authors) {
+        if record.note_settled_context(head, context) {
+            data.save(pr, record)?;
+        }
         let _ = data.record_status(pr, head, settled, stage, text, super::jobs::now());
         return Ok(Outcome::Skipped);
     }
-    match github.status(repo, head, settled, text) {
+    match github.status(repo, head, context, settled, text) {
         Ok(()) => {
+            if record.note_settled_context(head, context) {
+                data.save(pr, record)?;
+            }
             let _ = data.record_status(pr, head, settled, stage, text, super::jobs::now());
             Ok(Outcome::Written)
         }
         Err(e) if e.status_cap() => {
-            record_cap(github, repo, pr, head, SETTLED, authors, data, record)?;
+            record_cap(github, repo, pr, head, context, authors, data, record)?;
             Ok(Outcome::Capped)
         }
         Err(e) => Err(Box::new(e)),

@@ -380,11 +380,22 @@ fn a_legacy_retire_state_without_fallback_cleans_up_statuses_and_upgrades_on_liv
     let case = Case::new();
     let root = case.dir.path();
     let repo: conary_core::op::Repo = REPO.parse().unwrap();
-    crate::flow::Write::status(&case.hub, REPO, &super::head(3), true, "settled").unwrap();
+    crate::flow::Write::status(
+        &case.hub,
+        REPO,
+        &super::head(3),
+        crate::flow::SETTLED,
+        true,
+        "settled",
+    )
+    .unwrap();
     {
         let data = Data::open(root, &repo).unwrap();
         let mut record = Record::default();
-        record.cleanup.insert(super::head(3));
+        record.cleanup.insert(crate::flow::Grant::new(
+            super::head(3),
+            crate::flow::SETTLED,
+        ));
         data.save(3, &record).unwrap();
     }
     let retire_path = crate::flow::persist::dir(root, &repo).join("retire.json");

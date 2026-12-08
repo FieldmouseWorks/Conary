@@ -151,7 +151,7 @@ pub fn resolve_dir(given: Option<&Path>, ledger_dir: &Path) -> PathBuf {
     }
     let euid = rustix::process::geteuid().as_raw();
     if fs::metadata(ledger_dir).is_ok_and(|m| m.uid() == euid) {
-        let local = ledger_dir.join("index");
+        let local = ledger_dir.join(crate::layout::INDEX_DIR);
         if can_use_local_index(ledger_dir, &local, euid) {
             return local;
         }
@@ -160,9 +160,12 @@ pub fn resolve_dir(given: Option<&Path>, ledger_dir: &Path) -> PathBuf {
         let canonical = fs::canonicalize(ledger_dir).unwrap_or_else(|_| ledger_dir.to_path_buf());
         let digest = blake3::hash(canonical.as_os_str().as_encoded_bytes());
         let short = &digest.to_hex()[..16];
-        return cache_home.join("conary").join("index").join(short);
+        return cache_home
+            .join("conary")
+            .join(crate::layout::INDEX_DIR)
+            .join(short);
     }
-    ledger_dir.join("index")
+    ledger_dir.join(crate::layout::INDEX_DIR)
 }
 
 fn can_use_local_index(ledger_dir: &Path, local: &Path, euid: u32) -> bool {

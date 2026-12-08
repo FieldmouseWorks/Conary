@@ -4,7 +4,7 @@
 use super::Given;
 use super::events_concurrent::kick;
 use crate::events::Queue;
-use crate::flow::{Data, Pause, Record, Scope};
+use crate::flow::{Data, Grant, Pause, Record, SETTLED, Scope};
 use std::sync::Arc;
 
 /// The machine paused, as an owner pauses it while it moves.
@@ -75,7 +75,7 @@ fn an_unlisted_repo_drains_local_workers_and_live_permissions_before_retiring() 
     let data = Data::open(root, &repo).unwrap();
     let worker_path = root.join("worker-1");
     let mut record = Record::default();
-    record.live.insert("h".into());
+    record.live.insert(Grant::new("h", SETTLED));
     record.jobs.push(unfinished_work(worker_path.clone()));
     data.save(3, &record).unwrap();
     drop(data);
@@ -143,7 +143,7 @@ fn an_unlisted_repo_retries_failed_retirement_cleanup_until_github_recovers() {
     let data = Data::open(root, &repo).unwrap();
     let worker_path = root.join("worker-2");
     let mut record = Record::default();
-    record.live.insert("h".into());
+    record.live.insert(Grant::new("h", SETTLED));
     record.jobs.push(unfinished_work(worker_path.clone()));
     data.save(3, &record).unwrap();
     drop(data);
@@ -170,7 +170,7 @@ fn an_unlisted_repo_retries_failed_retirement_cleanup_until_github_recovers() {
     );
     let mid = Data::read(root, &repo, 3).unwrap();
     assert!(mid.live.is_empty());
-    assert!(mid.cleanup.contains("h"));
+    assert!(mid.has_cleanup_head("h"));
 
     queue.finish(&work, &reports, now).unwrap();
     assert_eq!(queue.take(now + 1).unwrap(), None);

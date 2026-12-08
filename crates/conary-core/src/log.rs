@@ -47,10 +47,10 @@ pub(crate) use verified::Mark;
 pub use verify::{Verified, verify};
 pub use write::{OpLog, Writer};
 
-const LOG_FILE: &str = "ops.jsonl";
-const LOCK_FILE: &str = "lock";
-const ANCHOR_FILE: &str = "anchor";
-const KEY_FILE: &str = "key";
+const LOG_FILE: &str = crate::layout::LOG_FILE;
+const LOCK_FILE: &str = crate::layout::LOCK_FILE;
+const ANCHOR_FILE: &str = crate::layout::ANCHOR_FILE;
+const KEY_FILE: &str = crate::layout::KEY_FILE;
 const PUBLIC_SUFFIX: &str = ".pub";
 
 #[derive(Debug)]

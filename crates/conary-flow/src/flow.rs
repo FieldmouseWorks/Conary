@@ -55,7 +55,7 @@ pub use state::next;
 pub use types::*;
 
 pub(crate) mod persist;
-pub use persist::{Data, Landing, Record};
+pub use persist::{Data, Grant, Landing, Record};
 pub mod jobs;
 
 mod write;
@@ -82,6 +82,8 @@ pub use evidence::{
 };
 
 mod scope;
+#[cfg(test)]
+pub(crate) use scope::read_for_test as read_scope_for_test;
 
 pub mod degraded;
 mod occupancy;

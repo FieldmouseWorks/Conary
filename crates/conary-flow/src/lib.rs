@@ -30,4 +30,5 @@ pub mod undo;
 
 pub use api::{ApiError, Source};
 pub use cache::{Cache, Etags};
+pub use conary_core::layout;
 pub use ingest::{Config, IngestError, Ingested, Synced};

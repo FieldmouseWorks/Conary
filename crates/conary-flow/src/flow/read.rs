@@ -102,8 +102,32 @@ pub fn read(
     settings: Settings,
     trusted_authors: &crate::account::Accounts,
 ) -> Result<Facts, ReadError> {
+    read_with_record(source, repo, pr, policy, settings, trusted_authors, None)
+}
+
+/// [`read`], enriched with local persisted [`Record`] state when available so
+/// prior flow-authored settlement contexts on the PR head stay excluded from
+/// ordinary CI classification.
+pub(crate) fn read_with_record(
+    source: &dyn Read,
+    repo: &Repo,
+    pr: u64,
+    policy: &Policy,
+    settings: Settings,
+    trusted_authors: &crate::account::Accounts,
+    record: Option<&Record>,
+) -> Result<Facts, ReadError> {
     let reads = &mut Reads::default();
-    match gather(source, repo, pr, policy, settings, trusted_authors, reads) {
+    match gather(
+        source,
+        repo,
+        pr,
+        policy,
+        settings,
+        trusted_authors,
+        record,
+        reads,
+    ) {
         Ok(mut facts) => {
             facts.reads = std::mem::take(reads);
             Ok(facts)
@@ -117,6 +141,7 @@ pub fn read(
 }
 
 /// [`read`]'s reads, each one's outcome kept in `reads`.
+#[allow(clippy::too_many_arguments)]
 fn gather(
     source: &dyn Read,
     repo: &Repo,
@@ -124,6 +149,7 @@ fn gather(
     policy: &Policy,
     settings: Settings,
     trusted_authors: &crate::account::Accounts,
+    record: Option<&Record>,
     reads: &mut Reads,
 ) -> Result<Facts, ReadError> {
     let repository = repo.to_string();
@@ -187,6 +213,9 @@ fn gather(
         timed_out: BTreeMap::new(),
         has_ci: false,
         settled_state: None,
+        prior_settled: record
+            .map(|r| r.settlement_contexts(&pull.head.sha))
+            .unwrap_or_default(),
         open_threads: extra.open_threads,
         changes_requested: false,
         owner_approved: false,
@@ -313,6 +342,7 @@ fn gather(
         facts.classified.docs,
         &extra.suites,
         &facts.settings,
+        &facts.prior_settled,
         !super::decide::by_train(&facts),
         reads,
     )?;

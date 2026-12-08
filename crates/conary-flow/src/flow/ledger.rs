@@ -9,7 +9,7 @@ pub(crate) fn config(settings: &Settings) -> crate::Config {
         reviewers: settings.flow_authors.clone(),
         review_authors: settings.review_authors.clone(),
         review_adapter: settings.review_adapter.clone(),
-        own_contexts: vec![SETTLED.into()],
+        own_contexts: vec![settings.settled_context.clone()],
     }
 }
 pub(crate) fn raised(f: &mut Facts, memory: &mut Memory, ledger: Option<&Ledger>) {
@@ -143,12 +143,13 @@ pub(crate) fn cleanup<G: Write>(
     authors: &crate::account::Accounts,
 ) -> Result<()> {
     let full = repo.to_string();
-    for head in record.cleanup.clone() {
+    for grant in record.cleanup.clone() {
         super::status::write(
             github,
             &full,
             pr,
-            &head,
+            &grant.head,
+            &grant.context,
             false,
             None,
             crate::ingest::CLEANUP,
@@ -156,7 +157,7 @@ pub(crate) fn cleanup<G: Write>(
             data,
             record,
         )?;
-        record.cleanup.remove(&head);
+        record.cleanup.remove(&grant);
         data.save(pr, record)?;
     }
     Ok(())

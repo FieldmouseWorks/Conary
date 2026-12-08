@@ -26,9 +26,9 @@ use crate::id::OpId;
 use super::checkpoint::Header;
 use super::{Anchor, LogError, replacement, sync_dir};
 
-pub(crate) const MANIFEST_FILE: &str = "manifest.json";
-pub(crate) const SEGMENTS_DIR: &str = "segments";
-pub(crate) const CHECKPOINTS_DIR: &str = "checkpoints";
+pub(crate) const MANIFEST_FILE: &str = crate::layout::MANIFEST_FILE;
+pub(crate) const SEGMENTS_DIR: &str = crate::layout::SEGMENTS_DIR;
+pub(crate) const CHECKPOINTS_DIR: &str = crate::layout::CHECKPOINTS_DIR;
 /// The manifest's own format.
 pub(crate) const FORMAT: u32 = 1;
 /// What the sealed files and their directories are made with, whatever the
@@ -225,8 +225,9 @@ pub(crate) fn make_dir(dir: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {}
         Err(e) => return Err(e),
     }
-    if fs::metadata(dir)?.permissions().mode() & 0o7777 != DIR_MODE {
-        fs::set_permissions(dir, Permissions::from_mode(DIR_MODE))?;
+    let mode = fs::metadata(dir)?.permissions().mode() & 0o7777;
+    if mode & DIR_MODE != DIR_MODE {
+        fs::set_permissions(dir, Permissions::from_mode(mode | DIR_MODE))?;
     }
     sync_dir(super::parent_of(dir))
 }

@@ -179,7 +179,7 @@ fn a_targeted_kick_preserves_an_excluded_live_permission() {
     let first = run(&c, Some(3), false);
     assert_eq!(first[0].error, None, "{:?}", first[0]);
     assert_eq!(state(&c, 3), "success");
-    assert!(c.record().live.contains(&head(3)));
+    assert!(c.record().has_live_head(&head(3)));
     another(&c);
     run(&c, Some(5), false);
     assert_eq!(state(&c, 3), "success");
@@ -197,10 +197,20 @@ fn a_targeted_kick_preserves_an_excluded_live_permission() {
 fn a_targeted_kick_recovers_uncertain_permission_on_an_excluded_pr() {
     let c = Case::new();
     another(&c);
-    Write::status(&c.hub, REPO, &head(3), true, "unconfirmed").unwrap();
+    Write::status(
+        &c.hub,
+        REPO,
+        &head(3),
+        crate::flow::SETTLED,
+        true,
+        "unconfirmed",
+    )
+    .unwrap();
     let data = Data::open(c.dir.path(), &REPO.parse().unwrap()).unwrap();
     let mut record = Record::default();
-    record.cleanup.insert(head(3));
+    record
+        .cleanup
+        .insert(crate::flow::Grant::new(head(3), crate::flow::SETTLED));
     data.save(3, &record).unwrap();
     drop(data);
     run(&c, Some(5), false);

@@ -83,8 +83,8 @@ impl DeferredConfig {
             }
             if settings.proofs.keys().any(|p| p.eq_ignore_ascii_case(name))
                 || negative == Some(name.as_str())
-                || name.starts_with("conary/")
-                || name == super::SETTLED
+                || name.to_lowercase().starts_with("conary/")
+                || name.eq_ignore_ascii_case(&settings.settled_context)
             {
                 return Err(format!("deferred check {name:?} collides with another gate").into());
             }

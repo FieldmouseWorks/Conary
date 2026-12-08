@@ -30,7 +30,9 @@ pub(super) fn pause(root: &std::path::Path) {
 fn granted(root: &std::path::Path, repo: &str) {
     let data = Data::open(root, &repo.parse().unwrap()).unwrap();
     let mut record = Record::default();
-    record.live.insert("h".into());
+    record
+        .live
+        .insert(crate::flow::Grant::new("h", crate::flow::SETTLED));
     data.save(3, &record).unwrap();
 }
 

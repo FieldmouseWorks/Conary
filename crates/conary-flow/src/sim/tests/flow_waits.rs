@@ -169,3 +169,57 @@ fn a_new_head_starts_a_new_deadline_even_when_its_phase_is_identical() {
     c.hub.edit_pull(REMI, 3, |p| p["state"] = json!("closed"));
     assert_eq!(c.pass(270).overdue_at, None);
 }
+
+#[test]
+fn custom_renovate_lock_wait_bounds_scale_overdue_deadline() {
+    let mut c = Case::new();
+    c.settings.renovate_sweep = true;
+    c.settings.renovate_run = 1000;
+    c.settings.renovate_lock_wait = RenovateLockWait {
+        event_gap: 15,
+        pass: 500,
+        asks: 2,
+        standing: 3000,
+        releases: 1,
+        release_gap: 200,
+    };
+    c.settings.renovate_login = Some(crate::sim::account("renovate[bot]"));
+    c.settings.renovate_email = Some("bot@example.org".into());
+    c.hub.edit_pull(REMI, 3, |p| {
+        p["head"]["ref"] = json!("renovate/cargo-lock-file-maintenance");
+        p["title"] = json!("Lock file maintenance (cargo)");
+    });
+    c.hub.refresh_flow(REMI, 3);
+    c.hub.commit_details(
+        &c.scope().head,
+        Some("deps: refresh"),
+        Some("bot@example.org"),
+        Some("bot@example.org"),
+    );
+    c.hub.put_statuses(
+        &c.scope().head,
+        json!([{"context":"renovate/artifacts","state":"failure"}]),
+    );
+    c.hub.flow_comment(
+        REMI,
+        3,
+        "renovate[bot]",
+        "Artifact update problem\n```\nlock-age: nothing in the refresh is old enough until 2030-01-02T00:00:00Z\n```",
+    );
+
+    let interval = 500 + 15 + 1000;
+    let drain = 2 * interval + 1000;
+    let recovery = 2 * (3000 + interval) + drain;
+
+    let n = c.pass(700);
+    let ripe = c.facts().release_at.unwrap();
+    assert_eq!(n.overdue_at, Some(ripe + recovery + 7200));
+
+    c.hub.flow_comment(
+        REMI,
+        3,
+        "renovate[bot]",
+        "Artifact update problem\n```\nnetwork failed\n```",
+    );
+    assert_eq!(c.pass(800).overdue_at, Some(800 + drain + 7200));
+}

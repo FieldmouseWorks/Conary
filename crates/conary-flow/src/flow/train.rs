@@ -260,12 +260,16 @@ fn held<G: Write>(
                 let statuses = github.statuses(&repo.to_string(), &facts.revision.head)?;
                 let settled = statuses
                     .iter()
-                    .find(|s| s.context == SETTLED)
+                    .find(|s| s.context == facts.settings.settled_context)
                     .is_some_and(|s| {
                         s.state == "success" && facts.settings.flow_authors.has(s.creator.as_ref())
                     });
                 if !settled {
-                    return Err("review-settled permission was not observed".into());
+                    return Err(format!(
+                        "{} permission was not observed",
+                        facts.settings.settled_context
+                    )
+                    .into());
                 }
             }
             Ok(())
@@ -282,7 +286,10 @@ fn held<G: Write>(
             // unchanged (Conary#680): that one publishes it afresh.
             let head = &facts.revision.head;
             if let Err(e) = data.load(pr).and_then(|mut record| {
-                if record.live.remove(head) {
+                let current = Grant::new(head, &facts.settings.settled_context);
+                let mut changed = record.live.remove(&current);
+                changed |= record.demote_live_head(head);
+                if changed {
                     data.save(pr, &record)?;
                 }
                 Ok(())

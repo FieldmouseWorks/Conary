@@ -36,10 +36,11 @@ pub(crate) fn act<G: Write>(
         super::pause::effect(pass.root, &f.repo, f.number).map_err(|e| (kind, e))?;
     }
     let repo = f.repo.to_string();
+    let current = Grant::new(&f.revision.head, &f.settings.settled_context);
     // Revocation is safety critical; cosmetic label failure must never
     // preserve an earlier success, including while a retry is booked.
-    record.live.remove(&f.revision.head);
-    record.cleanup.insert(f.revision.head.clone());
+    record.demote_live_head(&f.revision.head);
+    record.cleanup.insert(current.clone());
     data.save(f.number, record)
         .map_err(|e| (Failure::Status, e))?;
     // While a submitted request is unresolved, waiting withdraws future
@@ -55,75 +56,97 @@ pub(crate) fn act<G: Write>(
     } else {
         &next.description
     };
-    let revoke = if !super::pass::grants(next, f)
-        && !record.is_capped(&f.revision.head, SETTLED)
-        && f.settled_state.as_deref() == Some("pending")
-    {
-        // `read::gather` already read `statuses` for this head via `ci::checks`
-        // and confirmed the newest `review-settled` status by a flow author is
-        // already `pending`; skip a second `statuses` GET on non-granting passes.
-        let _ = data.record_status(
-            f.number,
-            &f.revision.head,
-            false,
-            Some(next.stage),
-            text,
-            pass.now,
-        );
-        super::status::Outcome::Skipped
-    } else {
-        match super::status::write(
+    let mut revoke_all = || -> Result<super::status::Outcome> {
+        let prior_capped = revoke_head_grants(
             github,
             &repo,
             f.number,
             &f.revision.head,
-            false,
-            Some(next.stage),
-            text,
+            Some(&f.settings.settled_context),
+            crate::ingest::CLEANUP,
             &f.settings.flow_authors,
             data,
             record,
-        ) {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                // Leaving the train takes nothing forward, so a status GitHub won't
-                // take doesn't keep a PR in it and stall the train behind it
-                // (Conary#678). The status is still owed: the error books it again.
-                if next.step == Step::LeaveTrain
-                    && let Some(store) = store.as_deref_mut()
-                {
-                    let config = super::ledger::config(&f.settings);
-                    let left = crate::train::leave_checked(
-                        store,
+        )?;
+        let current_outcome = if !super::pass::grants(next, f)
+            && !record.is_capped(&f.revision.head, &f.settings.settled_context)
+            && f.settled_state.as_deref() == Some("pending")
+        {
+            // `read::gather` already read `statuses` for this head via `ci::checks`
+            // and confirmed the newest settled status by a flow author is
+            // already `pending`; skip a second `statuses` GET on non-granting passes.
+            record.note_settled_context(&f.revision.head, &f.settings.settled_context);
+            let _ = data.record_status(
+                f.number,
+                &f.revision.head,
+                false,
+                Some(next.stage),
+                text,
+                pass.now,
+            );
+            super::status::Outcome::Skipped
+        } else {
+            super::status::write(
+                github,
+                &repo,
+                f.number,
+                &current.head,
+                &current.context,
+                false,
+                Some(next.stage),
+                text,
+                &f.settings.flow_authors,
+                data,
+                record,
+            )?
+        };
+        record.cleanup.remove(&current);
+        data.save(f.number, record)?;
+        Ok(
+            if prior_capped || record.is_settlement_capped(&f.revision.head) {
+                super::status::Outcome::Capped
+            } else {
+                current_outcome
+            },
+        )
+    };
+    let revoke = match revoke_all() {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            // Leaving the train takes nothing forward, so a status GitHub won't
+            // take doesn't keep a PR in it and stall the train behind it
+            // (Conary#678). The status is still owed: the error books it again.
+            if next.step == Step::LeaveTrain
+                && let Some(store) = store.as_deref_mut()
+            {
+                let config = super::ledger::config(&f.settings);
+                let left = crate::train::leave_checked(
+                    store,
+                    github,
+                    github,
+                    &config,
+                    &f.repo,
+                    f.number,
+                    conary_core::op::Left::Unready,
+                    &mut |pr, head| is_train_capped(data, f.number, record, pr, head),
+                )
+                .map_err(|e| (Failure::Merge, Box::new(e) as Error))?;
+                if left == crate::train::Leaving::LeftCapped {
+                    let _ = super::status::record_cap(
                         github,
-                        github,
-                        &config,
-                        &f.repo,
+                        &repo,
                         f.number,
-                        conary_core::op::Left::Unready,
-                        &mut |pr, head| is_train_capped(data, f.number, record, pr, head),
-                    )
-                    .map_err(|e| (Failure::Merge, Box::new(e) as Error))?;
-                    if left == crate::train::Leaving::LeftCapped {
-                        let _ = super::status::record_cap(
-                            github,
-                            &repo,
-                            f.number,
-                            &f.revision.head,
-                            crate::train::CONTEXT,
-                            &f.settings.flow_authors,
-                            data,
-                            record,
-                        );
-                    }
+                        &f.revision.head,
+                        crate::train::CONTEXT,
+                        &f.settings.flow_authors,
+                        data,
+                        record,
+                    );
                 }
-                return Err((Failure::Status, e));
             }
+            return Err((Failure::Status, e));
         }
     };
-    record.cleanup.remove(&f.revision.head);
-    data.save(f.number, record)
-        .map_err(|e| (Failure::Status, e))?;
     // A revoke GitHub won't take leaves the head's older success standing:
     // - A seated PR can't keep its seat (the train's landing reads it), so it
     //   leaves via `Step::LeaveTrain` and the pass takes it out.
@@ -172,13 +195,14 @@ pub(crate) fn act<G: Write>(
             // Every grant, including a seated train's Wait, revalidates
             // after preparatory calls and immediately before publication.
             permission(pass, github, f, &next.step, data, record, &mut store)?;
-            record.cleanup.insert(f.revision.head.clone());
+            record.cleanup.insert(current.clone());
             data.save(f.number, record)?;
             let outcome = super::status::write(
                 github,
                 &repo,
                 f.number,
                 &f.revision.head,
+                &f.settings.settled_context,
                 true,
                 Some(next.stage),
                 &next.description,
@@ -454,6 +478,7 @@ pub(crate) fn act<G: Write>(
                         &repo,
                         f.number,
                         &f.revision.head,
+                        &f.settings.settled_context,
                         false,
                         Some(next.stage),
                         &text,
@@ -490,11 +515,13 @@ pub(crate) fn act<G: Write>(
                     let statuses = github.statuses(&repo, &f.revision.head)?;
                     let status = statuses
                         .iter()
-                        .find(|s| s.context == SETTLED)
+                        .find(|s| s.context == f.settings.settled_context)
                         .filter(|s| {
                             s.state == "success" && f.settings.flow_authors.has(s.creator.as_ref())
                         })
-                        .ok_or("review-settled permission was not observed")?;
+                        .ok_or_else(|| {
+                            format!("{} permission was not observed", f.settings.settled_context)
+                        })?;
                     // The last look before the merge's intent is saved.
                     permission(
                         pass,
@@ -531,6 +558,7 @@ pub(crate) fn act<G: Write>(
                         &repo,
                         f.number,
                         &f.revision.head,
+                        &f.settings.settled_context,
                         false,
                         None,
                         WITHDRAWN,
@@ -706,9 +734,9 @@ pub(crate) fn act<G: Write>(
     } else if capped_in_run {
         wait_for_cap(next);
     } else {
-        record.cleanup.remove(&f.revision.head);
+        record.cleanup.remove(&current);
         if next.step != Step::Merge && super::pass::grants(next, f) {
-            record.live.insert(f.revision.head.clone());
+            record.live.insert(current);
         }
     }
     result.map_err(|error| (kind, error))
@@ -812,12 +840,16 @@ pub(super) fn permission<G: Write>(
     };
     let result = look();
     if result.is_err() {
-        super::status::write(
+        record.demote_live_head(&f.revision.head);
+        record
+            .cleanup
+            .insert(Grant::new(&f.revision.head, &f.settings.settled_context));
+        data.save(f.number, record)?;
+        revoke_head_grants(
             github,
             &f.repo.to_string(),
             f.number,
             &f.revision.head,
-            false,
             None,
             WITHDRAWN,
             &f.settings.flow_authors,
@@ -826,6 +858,49 @@ pub(super) fn permission<G: Write>(
         )?;
     }
     result
+}
+
+/// Revokes recorded cleanup grants for `head`, optionally skipping
+/// `exclude_context`, removing and saving each entry only after revocation
+/// succeeds (or hits the permanent status cap).
+#[allow(clippy::too_many_arguments)]
+fn revoke_head_grants<G: Write>(
+    github: &G,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    exclude_context: Option<&str>,
+    text: &str,
+    authors: &crate::account::Accounts,
+    data: &Data,
+    record: &mut Record,
+) -> Result<bool> {
+    let grants: Vec<Grant> = record
+        .cleanup
+        .iter()
+        .filter(|g| g.head == head && exclude_context != Some(g.context.as_str()))
+        .cloned()
+        .collect();
+    let mut capped = false;
+    for grant in grants {
+        let outcome = super::status::write(
+            github,
+            repo,
+            pr,
+            &grant.head,
+            &grant.context,
+            false,
+            None,
+            text,
+            authors,
+            data,
+            record,
+        )?;
+        capped |= outcome == super::status::Outcome::Capped;
+        record.cleanup.remove(&grant);
+        data.save(pr, record)?;
+    }
+    Ok(capped)
 }
 
 fn is_train_capped(data: &Data, current_pr: u64, current: &Record, pr: u64, head: &str) -> bool {
