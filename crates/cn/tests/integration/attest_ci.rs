@@ -314,23 +314,20 @@ fn a_moved_test_module_is_judged_by_trees_with_it_put_back() {
         let plan_file = dir.path().join("plan.json");
         std::fs::write(&plan_file, made(plan).to_string()).unwrap();
         // Each planned tree in a checkout of its own, as the workflow has it.
-        let runner = dir.path().join("run-tree");
         // No /usr/bin/env in a build sandbox: the bash on PATH.
         let bash = std::env::split_paths(&std::env::var_os("PATH").unwrap())
             .map(|d| d.join("bash"))
             .find(|b| b.is_file())
             .unwrap();
-        std::fs::write(
-            &runner,
-            format!(
+        let runner = crate::write_executable(
+            dir.path(),
+            "run-tree",
+            &format!(
                 "#!{}\nset -u\nw={}\nrm -rf \"$w/t\" && mkdir \"$w/t\" || exit 2\ngit -C \"$w/candidate\" archive \"$1\" | tar -x -C \"$w/t\" || exit 2\ncd \"$w/t\" && while read -r t; do bash \"$t\" || exit 1; done < suite\n",
                 bash.display(),
                 dir.path().display()
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         cn(&[
             "judge-negative",
             "--plan",

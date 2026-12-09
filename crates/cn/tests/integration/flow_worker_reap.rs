@@ -1,6 +1,5 @@
 //! Regression tests for one-shot detached flow workers inheriting a `.running`
 //! flock via stdin (no launcher reaper thread alive).
-use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 use conary_github::events::Queue;
@@ -56,15 +55,13 @@ fn detached_worker_inheriting_running_unlinks_it_after_answer_and_keeps_it_on_er
     })
     .unwrap();
 
-    let plugin = data.join("plugin.sh");
-    std::fs::write(
-        &plugin,
-        format!(
+    let plugin = crate::write_executable(
+        data,
+        "plugin.sh",
+        &format!(
             "#!/bin/sh\nreq=$(cat)\ncase \"$req\" in\n  *'\"describe\"'*)\n    printf '%s\\n' '{describe_resp}'\n    ;;\n  *)\n    printf '%s\\n' '{fix_resp}'\n    ;;\nesac\n"
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let now = jobs::now();
     let rec = conary_github::flow::Record {
