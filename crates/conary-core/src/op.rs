@@ -148,26 +148,28 @@ pub struct Actor {
     pub session: Option<String>,
 }
 
-/// What a check is, as the design's evidence record names its kinds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CheckKind {
-    Ci,
-    Review,
-    Proof,
-    Judge,
-    Negative,
+crate::names::named! {
+    /// What a check is, as the design's evidence record names its kinds.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum CheckKind {
+        Ci = "ci",
+        Review = "review",
+        Proof = "proof",
+        Judge = "judge",
+        Negative = "negative",
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Outcome {
-    Pass,
-    Fail,
-    Error,
-    /// Nothing to run: a `negative` check's change adds no test to code
-    /// (`docs/ci-attestation.md`, "Negative runs"), so it needs none.
-    None,
+crate::names::named! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Outcome {
+        Pass = "pass",
+        Fail = "fail",
+        Error = "error",
+        /// Nothing to run: a `negative` check's change adds no test to code
+        /// (`docs/ci-attestation.md`, "Negative runs"), so it needs none.
+        None = "none",
+    }
 }
 
 /// What a landing's authorization rests on, as strong as it is and no more.

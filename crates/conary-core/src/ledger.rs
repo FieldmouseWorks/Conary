@@ -86,24 +86,17 @@ pub struct Landing {
     pub candidate: Option<CandidateId>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Status {
-    Open,
-    Closed,
-    Landed,
-    /// Landed, and an undo of it has landed since, itself not undone.
-    Reverted,
-}
-
-impl Status {
-    /// Every status, as the RPC's filter takes them.
-    pub const ALL: [Status; 4] = [
-        Status::Open,
-        Status::Closed,
-        Status::Landed,
-        Status::Reverted,
-    ];
+crate::names::named! {
+    /// Where a change stands. `ALL` is every status, as the RPC's filter
+    /// takes them.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Status {
+        Open = "open",
+        Closed = "closed",
+        Landed = "landed",
+        /// Landed, and an undo of it has landed since, itself not undone.
+        Reverted = "reverted",
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -15,7 +15,7 @@ use crate::op::{Actor, Attest, CheckKind, Degraded, Outcome, Repo};
 use crate::policy::Class;
 
 use super::IndexError;
-use super::schema::{StoredLanding, status_str};
+use super::schema::StoredLanding;
 
 /// Filter parameters for [`super::LedgerIndex::search`].
 #[derive(Debug, Clone, Default)]
@@ -45,8 +45,12 @@ fn decode_err(what: &str, err: impl std::fmt::Display) -> IndexError {
     IndexError::CorruptIndex(format!("invalid {what} in ledger index: {err}"))
 }
 
-fn parse_enum<T: serde::de::DeserializeOwned>(text: &str, what: &str) -> Result<T, IndexError> {
-    serde_json::from_value(Value::String(text.to_owned())).map_err(|e| decode_err(what, e))
+/// One of the enums the index stores by name ([`crate::names`]).
+fn parse_enum<T>(text: &str, what: &str) -> Result<T, IndexError>
+where
+    T: std::str::FromStr<Err = crate::names::UnknownName>,
+{
+    text.parse().map_err(|e| decode_err(what, e))
 }
 
 /// Loads one [`Change`] by id along with its revisions, evidence, classes, and
@@ -393,7 +397,7 @@ pub(crate) fn list_change_summaries(
         sql.push_str(&format!(" AND author_session = ?{}", values.len()));
     }
     if let Some(st) = status {
-        values.push(status_str(st).to_owned().into());
+        values.push(st.as_str().to_owned().into());
         sql.push_str(&format!(" AND status = ?{}", values.len()));
     }
     if let Some(t) = since {
@@ -683,7 +687,7 @@ pub(crate) fn search_intents(
         sql.push_str(&format!(" AND c.repo = ?{} COLLATE NOCASE", values.len()));
     }
     if let Some(status) = filter.status {
-        values.push(status_str(status).to_owned().into());
+        values.push(status.as_str().to_owned().into());
         sql.push_str(&format!(" AND c.status = ?{}", values.len()));
     }
     values.push((limit as i64).into());
