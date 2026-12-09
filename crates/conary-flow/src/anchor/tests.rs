@@ -21,6 +21,7 @@ struct Fake {
     refs: RefCell<HashMap<String, Kept>>,
     commits: RefCell<HashMap<String, Kept>>,
     commit_calls: RefCell<Vec<String>>,
+    commit_err: RefCell<Option<ApiError>>,
     moves: RefCell<usize>,
     ledger: RefCell<Option<std::path::PathBuf>>,
     fail: RefCell<bool>,
@@ -48,11 +49,13 @@ impl Anchors for Fake {
 
     fn commit(&self, _: &str, sha: &str) -> Result<Kept, ApiError> {
         self.commit_calls.borrow_mut().push(sha.to_owned());
-        self.commits
-            .borrow()
-            .get(sha)
-            .cloned()
-            .ok_or_else(|| ApiError::new(format!("no commit {sha}")))
+        if let Some(err) = self.commit_err.borrow_mut().take() {
+            return Err(err);
+        }
+        self.commits.borrow().get(sha).cloned().ok_or_else(|| {
+            ApiError::new(format!("no commit {sha}"))
+                .with_cause(crate::api::ApiCause::HttpStatus(404))
+        })
     }
 
     fn set(
@@ -990,5 +993,67 @@ fn keep_upgraded_anchor_recovers_unkept_descendants_below_anchor_seq() {
     assert!(matches!(
         write(dir.path(), &f, &[]),
         Err(AnchorError::Lost(why)) if why.contains("went back")
+    ));
+}
+
+#[test]
+fn missing_checked_commit_is_lost_while_other_api_errors_propagate() {
+    use crate::api::ApiCause;
+
+    let f = Fake::default();
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path(), &key_path(dir.path()), &f, REPO).unwrap();
+    write(dir.path(), &f, &[1]).unwrap();
+    write(dir.path(), &f, &[2]).unwrap();
+    let parent_sha = f.refs.borrow()[REF].commit.clone();
+    write(dir.path(), &f, &[3]).unwrap();
+    let checked_sha = f.refs.borrow()[REF].commit.clone();
+
+    // Ref put back to an ancestor while the checked commit is missing (404,
+    // e.g. force-push + GC or lagging replica).
+    let stale_tip = f.commits.borrow()[&parent_sha].clone();
+    f.refs.borrow_mut().insert(REF.into(), stale_tip);
+    f.commits.borrow_mut().remove(&checked_sha);
+    f.commit_calls.borrow_mut().clear();
+
+    assert!(matches!(
+        write(dir.path(), &f, &[]),
+        Err(AnchorError::Lost(why)) if why.contains("never passed that commit")
+    ));
+    assert_eq!(*f.commit_calls.borrow(), vec![checked_sha.clone()]);
+
+    // Malformed commit token in the local anchor file (GitHub HTTP 422).
+    *f.commit_err.borrow_mut() =
+        Some(ApiError::new("422 invalid sha").with_cause(ApiCause::HttpStatus(422)));
+    assert!(matches!(
+        write(dir.path(), &f, &[]),
+        Err(AnchorError::Lost(why)) if why.contains("never passed that commit")
+    ));
+
+    // Transient/unavailable, rate-limit, and auth failures still propagate as
+    // `AnchorError::Api`.
+    *f.commit_err.borrow_mut() = Some(ApiError::unavailable(
+        ApiCause::HttpStatus(503),
+        "503 unavailable",
+    ));
+    assert!(matches!(
+        write(dir.path(), &f, &[]),
+        Err(AnchorError::Api(e)) if e.unavailable
+    ));
+
+    *f.commit_err.borrow_mut() = Some(ApiError::unavailable(
+        ApiCause::PrimaryRateLimit(403),
+        "rate limited",
+    ));
+    assert!(matches!(
+        write(dir.path(), &f, &[]),
+        Err(AnchorError::Api(e)) if e.limited()
+    ));
+
+    *f.commit_err.borrow_mut() =
+        Some(ApiError::new("401 unauthorized").with_cause(ApiCause::HttpStatus(401)));
+    assert!(matches!(
+        write(dir.path(), &f, &[]),
+        Err(AnchorError::Api(e)) if e.cause() == Some(&ApiCause::HttpStatus(401))
     ));
 }

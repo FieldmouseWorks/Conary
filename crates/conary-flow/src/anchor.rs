@@ -22,7 +22,7 @@ use conary_core::Store;
 use conary_core::log::{self, Anchor, Checked, Lock, LogError};
 use conary_core::store::{Prepared, StoreError};
 
-use crate::api::ApiError;
+use crate::api::{ApiCause, ApiError};
 
 /// An anchor as GitHub keeps it: a commit on the ref, its message, and its
 /// parents, the move before it (a move is never a merge).
@@ -238,7 +238,13 @@ fn checkpoints(
             let min = if checked_seq_verified {
                 min
             } else {
-                let checked_commit = anchors.commit(repo, checked_at)?;
+                let checked_commit = match anchors.commit(repo, checked_at) {
+                    Ok(commit) => commit,
+                    Err(e) if matches!(e.cause(), Some(ApiCause::HttpStatus(404 | 422))) => {
+                        return Err(lost("never passed that commit".into()));
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 let checked_remote = parse(&checked_commit)?;
                 same_ledger(repo, &checked_remote, &remote.key)?;
                 let actual = checked_remote.anchor.map_or(0, |a| a.seq);
