@@ -374,5 +374,101 @@ fn publishes_answers_and_comments_in_githubs_own_requests() {
             .contains("resolveReviewThread(input:{threadId:$thread})")
     );
     assert_eq!(request["variables"], json!({"thread":"PRRT_1"}));
-    assert!(api.resolve("o/r", 7, "PRRT_2").is_err());
+    let err = api.resolve("o/r", 7, "PRRT_2").unwrap_err();
+    assert_eq!(err.cause(), Some(&ApiCause::GraphQlErrors));
+    assert!(err.to_string().contains("not a thread"), "{err}");
+    assert_eq!(err.said(), Some("not a thread"));
+}
+
+#[test]
+fn graphql_mutation_errors_include_formatted_and_truncated_messages() {
+    use crate::flow::Write;
+
+    let long_msg = "x".repeat(400);
+    let (base, _requests) = github(vec![
+        answer(json!({
+            "errors": [
+                {"type": "FORBIDDEN", "message": "Resource not accessible by integration"},
+                {"message": "Could not resolve to a PullRequestReviewThread"}
+            ]
+        })),
+        answer(json!({"errors": [{"message": long_msg}]})),
+    ]);
+    let api = Api::new(&base, Tokens::given("t"));
+
+    let err = api.resolve("o/r", 7, "PRRT_1").unwrap_err();
+    assert_eq!(err.cause(), Some(&ApiCause::GraphQlErrors));
+    let rendered = err.to_string();
+    assert!(
+        rendered.contains("FORBIDDEN: Resource not accessible by integration; Could not resolve to a PullRequestReviewThread"),
+        "{rendered}"
+    );
+
+    let err = api.resolve("o/r", 7, "PRRT_2").unwrap_err();
+    assert_eq!(err.cause(), Some(&ApiCause::GraphQlErrors));
+    let rendered = err.to_string();
+    assert!(rendered.ends_with('…'), "expected truncation: {rendered}");
+    assert!(rendered.chars().count() < 380, "too long: {rendered}");
+    assert_eq!(err.said().map(str::len), Some(400));
+}
+
+#[test]
+fn snapshot_marks_rest_fallback_only_when_incomplete_solely_due_to_reviews_or_comments() {
+    // Under cap: complete=true, rest_reviews_comments_fallback=false.
+    let (base, _) = github(vec![answer(snapshot())]);
+    let s = Api::new(&base, Tokens::given("t"))
+        .snapshot("o/r", 7)
+        .unwrap();
+    assert!(s.complete);
+    assert!(!s.rest_reviews_comments_fallback);
+
+    // Solely > 100 reviews or comments: complete=false, rest_reviews_comments_fallback=true.
+    for field in ["reviews", "comments"] {
+        let mut v = snapshot();
+        v["data"]["repository"]["pullRequest"][field]["totalCount"] = json!(101);
+        let (base, _) = github(vec![answer(v)]);
+        let s = Api::new(&base, Tokens::given("t"))
+            .snapshot("o/r", 7)
+            .unwrap();
+        assert!(!s.complete, "{field}");
+        assert!(s.rest_reviews_comments_fallback, "{field}");
+    }
+
+    // Labels or review threads truncated (even together with > 100 reviews/comments):
+    // complete=false, rest_reviews_comments_fallback=false.
+    for (field, also_over_cap) in [
+        ("labels", false),
+        ("labels", true),
+        ("reviewThreads", false),
+        ("reviewThreads", true),
+    ] {
+        let mut v = snapshot();
+        let p = &mut v["data"]["repository"]["pullRequest"];
+        p[field]["pageInfo"]["hasNextPage"] = json!(true);
+        if also_over_cap {
+            p["reviews"]["totalCount"] = json!(150);
+            p["comments"]["totalCount"] = json!(150);
+        }
+        let (base, _) = github(vec![answer(v)]);
+        let s = Api::new(&base, Tokens::given("t"))
+            .snapshot("o/r", 7)
+            .unwrap();
+        assert!(!s.complete, "{field} also_over_cap={also_over_cap}");
+        assert!(
+            !s.rest_reviews_comments_fallback,
+            "{field} also_over_cap={also_over_cap}"
+        );
+    }
+
+    // A thread's own comments truncated + > 100 PR comments: fallback must stay false.
+    let mut v = snapshot();
+    let p = &mut v["data"]["repository"]["pullRequest"];
+    p["reviewThreads"]["nodes"][0]["comments"]["pageInfo"]["hasNextPage"] = json!(true);
+    p["comments"]["totalCount"] = json!(150);
+    let (base, _) = github(vec![answer(v)]);
+    let s = Api::new(&base, Tokens::given("t"))
+        .snapshot("o/r", 7)
+        .unwrap();
+    assert!(!s.complete);
+    assert!(!s.rest_reviews_comments_fallback);
 }

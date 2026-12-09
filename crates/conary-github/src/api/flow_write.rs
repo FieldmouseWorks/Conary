@@ -3,6 +3,39 @@ use super::*;
 use crate::flow::{Stage, StageLabels, Write};
 use serde_json::{Value, json};
 
+fn format_graphql_errors(errors: &Value) -> Option<String> {
+    let parts: Vec<String> = match errors.as_array() {
+        Some(arr) => arr
+            .iter()
+            .map(|e| {
+                let msg = e
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let kind = e
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match (kind, msg) {
+                    (Some(t), Some(m)) => format!("{t}: {m}"),
+                    (None, Some(m)) => m.to_owned(),
+                    (Some(t), None) => t.to_owned(),
+                    (None, None) => e.to_string(),
+                }
+            })
+            .collect(),
+        None if !errors.is_null() => vec![errors.to_string()],
+        None => Vec::new(),
+    };
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
 impl Api {
     /// A GraphQL mutation about PR `pr`, with the repository's token. Any
     /// error GitHub returns is a refusal, but for its rate limit, which is
@@ -27,8 +60,18 @@ impl Api {
         {
             return Err(self.met(limit));
         }
-        if result.get("errors").is_some() {
-            return Err(ApiError::new("GitHub refused a GraphQL mutation"));
+        if let Some(errors) = result.get("errors") {
+            let err = match format_graphql_errors(errors) {
+                Some(said) => ApiError::new(format!(
+                    "GitHub refused a GraphQL mutation: {}",
+                    brief(&said)
+                ))
+                .with_cause(ApiCause::GraphQlErrors)
+                .saying(said),
+                None => ApiError::new("GitHub refused a GraphQL mutation")
+                    .with_cause(ApiCause::GraphQlErrors),
+            };
+            return Err(err);
         }
         Ok(())
     }

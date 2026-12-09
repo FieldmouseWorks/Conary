@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -75,11 +75,7 @@ pub(crate) fn holding_repo<T>(
     if HELD.with(|held| held.borrow().contains(&key)) {
         return Ok(then(store));
     }
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)?;
+    let file = conary_core::private::lock_file(&path)?;
     file.lock()?;
     HELD.with(|held| {
         held.borrow_mut().insert(key.clone());

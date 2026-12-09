@@ -363,3 +363,31 @@ fn class_write_waits_for_a_running_step_of_the_same_repository_while_other_repo_
     assert!(class_done.load(SeqCst));
     assert!(!classified_while_active.load(SeqCst));
 }
+
+#[test]
+fn train_repo_lock_refuses_symlinks_and_enforces_private_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = store(&dir);
+    let r = repo();
+    let lock = crate::train::held::lock_path(s.dir(), &r);
+
+    // Pre-plant a symlink at the repo train lock path: holding_repo must refuse
+    // without touching the target.
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let target = dir.path().join("outside-target");
+    std::os::unix::fs::symlink(&target, &lock).unwrap();
+    assert!(crate::train::held::holding_repo(&mut s, &r, |_| ()).is_err());
+    assert!(!target.exists(), "train lock followed symlink");
+
+    // Remove the symlink and verify normal acquisition creates a 0600 lockfile.
+    std::fs::remove_file(&lock).unwrap();
+    crate::train::held::holding_repo(&mut s, &r, |_| ()).unwrap();
+    let mode = std::fs::symlink_metadata(&lock)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+}

@@ -4,7 +4,7 @@ use crate::events::store::{self, Open};
 use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -265,12 +265,7 @@ impl LocalLock {
         self.0.try_clone().unwrap()
     }
     pub(crate) fn take(path: &Path) -> Result<Self> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)?;
+        let file = conary_core::private::lock_file(path)?;
         file.try_lock()?;
         Ok(Self(file))
     }

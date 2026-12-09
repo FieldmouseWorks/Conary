@@ -349,12 +349,9 @@ pub(super) fn read_log_tail(file: &mut std::fs::File) -> String {
 /// Creates/opens the ephemeral `.running` lock file a launched worker holds
 /// until it exits.
 fn running_create(path: &Path) -> Result<std::fs::File> {
-    Ok(std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path.with_extension("running"))?)
+    Ok(conary_core::private::lock_file(
+        &path.with_extension("running"),
+    )?)
 }
 
 /// Combines an existing `log_tail` with newly captured `extra` log output,

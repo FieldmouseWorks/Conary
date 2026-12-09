@@ -570,3 +570,25 @@ fn settled_contexts_track_written_grants_and_caps_per_head() {
         assert_eq!(loaded.settlement_contexts("head-a"), expected);
     }
 }
+
+#[test]
+fn local_lock_refuses_symlinks_and_enforces_private_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let lock_path = dir.path().join("lock");
+    let guard = LocalLock::take(&lock_path).unwrap();
+    let mode = fs::symlink_metadata(&lock_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    drop(guard);
+
+    let symlink_path = dir.path().join("symlink.lock");
+    let target = dir.path().join("outside");
+    std::os::unix::fs::symlink(&target, &symlink_path).unwrap();
+    assert!(LocalLock::take(&symlink_path).is_err());
+    assert!(!target.exists(), "LocalLock followed symlink");
+}

@@ -917,6 +917,50 @@ fn a_comparison_listing_as_many_files_as_github_lists_may_be_cut_short() {
     assert!(!shorter.cut && shorter.files.is_empty());
 }
 
+#[test]
+fn delete_branch_only_ignores_422_for_missing_reference() {
+    use crate::branches::Branches;
+
+    let answers: Vec<&'static str> = vec![
+        whole(
+            "422 Unprocessable Entity",
+            r#"{"message":"Reference does not exist"}"#,
+        )
+        .leak(),
+        whole(
+            "422 Unprocessable Entity",
+            r#"{"message":"Cannot delete protected branch"}"#,
+        )
+        .leak(),
+        whole(
+            "422 Unprocessable Entity",
+            r#"{"message":"Validation Failed"}"#,
+        )
+        .leak(),
+        whole("422 Unprocessable Entity", "").leak(),
+    ];
+    let (base, _heads) = github(answers);
+    let api = Api::new(&base, Tokens::given("t"));
+
+    // Reference does not exist -> Ok(())
+    api.delete_branch("o/r", "gone").unwrap();
+
+    // Protected branch / other validation 422 / empty 422 -> Err
+    let err = api.delete_branch("o/r", "protected").unwrap_err();
+    assert_eq!(err.cause(), Some(&ApiCause::HttpStatus(422)));
+    assert!(
+        err.to_string().contains("Cannot delete protected branch"),
+        "{err}"
+    );
+
+    let err = api.delete_branch("o/r", "bad").unwrap_err();
+    assert_eq!(err.cause(), Some(&ApiCause::HttpStatus(422)));
+    assert!(err.to_string().contains("Validation Failed"), "{err}");
+
+    let err = api.delete_branch("o/r", "empty").unwrap_err();
+    assert_eq!(err.cause(), Some(&ApiCause::HttpStatus(422)));
+}
+
 mod flow;
 
 #[path = "tests/events.rs"]

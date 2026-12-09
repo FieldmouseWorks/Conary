@@ -5,6 +5,7 @@
 //! anchor in another's.
 
 use std::collections::HashMap;
+use std::io::Read as _;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -14,6 +15,12 @@ use crate::api::{ApiCause, ApiError};
 /// How long a token the command printed is used before it's asked again. A
 /// token it prints must stay good at least this long.
 pub const KEPT: Duration = Duration::from_secs(5 * 60);
+
+/// How long an external token command may run before it is killed.
+pub const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum bytes read from a token command's stdout.
+const MAX_STDOUT: u64 = 64 * 1024;
 
 /// The command's exit status when GitHub can't be asked just now, as cn's own.
 const UNAVAILABLE: i32 = 75;
@@ -25,6 +32,7 @@ enum Source {
     Command {
         argv: Vec<String>,
         kept_for: Duration,
+        timeout: Duration,
         kept: Mutex<HashMap<String, (String, Instant)>>,
     },
 }
@@ -44,6 +52,10 @@ impl Tokens {
     }
 
     fn kept_for(command: &str, kept_for: Duration) -> Result<Self, ApiError> {
+        Self::with_limits(command, kept_for, TIMEOUT)
+    }
+
+    fn with_limits(command: &str, kept_for: Duration, timeout: Duration) -> Result<Self, ApiError> {
         let argv: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
         if argv.is_empty() {
             return Err(ApiError::new("the token command is empty"));
@@ -51,6 +63,7 @@ impl Tokens {
         Ok(Self(Source::Command {
             argv,
             kept_for,
+            timeout,
             kept: Mutex::new(HashMap::new()),
         }))
     }
@@ -62,16 +75,21 @@ impl Tokens {
             Source::Command {
                 argv,
                 kept_for,
+                timeout,
                 kept,
             } => {
-                let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((token, at)) = kept.get(repo)
-                    && at.elapsed() < *kept_for
+                let key = repo.to_ascii_lowercase();
                 {
-                    return Ok(token.clone());
+                    let kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((token, at)) = kept.get(&key)
+                        && at.elapsed() < *kept_for
+                    {
+                        return Ok(token.clone());
+                    }
                 }
-                let token = run(argv, repo)?;
-                kept.insert(repo.to_owned(), (token.clone(), Instant::now()));
+                let token = run(argv, repo, *timeout)?;
+                let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+                kept.insert(key, (token.clone(), Instant::now()));
                 Ok(token)
             }
         }
@@ -81,16 +99,57 @@ impl Tokens {
 /// What the command printed for `repo`: one token, nothing else. Errors name
 /// the program and the repository, never the program's arguments (a
 /// credential can be one) or what it printed.
-fn run(argv: &[String], repo: &str) -> Result<String, ApiError> {
+fn run(argv: &[String], repo: &str, timeout: Duration) -> Result<String, ApiError> {
     let asked = format!("the token command ({}) for {repo}", argv[0]);
-    let out = Command::new(&argv[0])
+    let mut child = Command::new(&argv[0])
         .args(&argv[1..])
         .arg(repo)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
-        .output()
+        .spawn()
         .map_err(|e| ApiError::new(format!("{asked}: {e}")).with_cause(ApiCause::TokenFailed))?;
-    match out.status.code() {
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = stdout
+            .take(MAX_STDOUT + 1)
+            .read_to_end(&mut buf)
+            .map(|_| buf);
+        let _ = tx.send(res);
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut poll = Duration::from_millis(1);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ApiError::unavailable(
+                        ApiCause::Timeout,
+                        format!("{asked}: timed out"),
+                    ));
+                }
+                std::thread::sleep(poll.min(deadline - now));
+                poll = (poll * 2).min(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(
+                    ApiError::new(format!("{asked}: {e}")).with_cause(ApiCause::TokenFailed)
+                );
+            }
+        }
+    };
+
+    match status.code() {
         Some(0) => {}
         Some(UNAVAILABLE) => {
             return Err(ApiError::unavailable(
@@ -100,11 +159,30 @@ fn run(argv: &[String], repo: &str) -> Result<String, ApiError> {
         }
         _ => {
             return Err(
-                ApiError::new(format!("{asked}: {}", out.status)).with_cause(ApiCause::TokenFailed)
+                ApiError::new(format!("{asked}: {status}")).with_cause(ApiCause::TokenFailed)
             );
         }
     }
-    let token = String::from_utf8(out.stdout).unwrap_or_default();
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stdout_bytes = match rx.recv_timeout(remaining.max(Duration::from_millis(50))) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(e)) => {
+            return Err(ApiError::new(format!("{asked}: {e}")).with_cause(ApiCause::TokenFailed));
+        }
+        Err(_) => {
+            return Err(ApiError::unavailable(
+                ApiCause::Timeout,
+                format!("{asked}: timed out reading stdout"),
+            ));
+        }
+    };
+    if stdout_bytes.len() as u64 > MAX_STDOUT {
+        return Err(
+            ApiError::new(format!("{asked}: printed no token")).with_cause(ApiCause::TokenFailed)
+        );
+    }
+    let token = String::from_utf8(stdout_bytes).unwrap_or_default();
     let token = token.trim();
     if token.is_empty() || token.contains(char::is_whitespace) {
         return Err(
@@ -250,5 +328,87 @@ pub(crate) mod tests {
         for command in ["", "  "] {
             assert!(Tokens::command(command).is_err(), "{command:?}");
         }
+    }
+
+    #[test]
+    fn repo_cache_keys_are_case_insensitive() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = Tokens::command(&counting(dir.path(), "")).unwrap();
+        let first = tokens.of("FieldmouseWorks/Conary").unwrap();
+        assert_eq!(tokens.of("fieldmouseworks/conary").unwrap(), first);
+        assert_eq!(tokens.of("FIELDMOUSEWORKS/CONARY").unwrap(), first);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("count"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+    }
+
+    #[test]
+    fn mutex_is_released_while_running_external_token_command() {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        let release = dir.path().join("release");
+        let cmd = script(
+            dir.path(),
+            &format!(
+                "if [ \"$1\" = \"slow/repo\" ]; then\n\
+                 touch {started}\n\
+                 while [ ! -e {release} ]; do sleep 0.01; done\n\
+                 echo slow-token\n\
+                 else\n\
+                 echo cached-token\n\
+                 fi",
+                started = started.display(),
+                release = release.display(),
+            ),
+        );
+        let tokens = Arc::new(Tokens::with_limits(&cmd, KEPT, Duration::from_secs(5)).unwrap());
+        assert_eq!(tokens.of("cached/repo").unwrap(), "cached-token");
+
+        let tokens_bg = Arc::clone(&tokens);
+        let slow = std::thread::spawn(move || tokens_bg.of("slow/repo"));
+
+        // Wait until the slow external command has actually started.
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !started.exists() {
+            assert!(
+                Instant::now() < wait_deadline,
+                "slow token command never started"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // If the cache mutex were held across command execution, this call
+        // would deadlock because only releasing it creates the `release` file.
+        assert_eq!(tokens.of("CACHED/REPO").unwrap(), "cached-token");
+        std::fs::write(&release, b"go").unwrap();
+
+        assert_eq!(slow.join().unwrap().unwrap(), "slow-token");
+    }
+
+    #[test]
+    fn a_hanging_token_command_times_out_and_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = script(dir.path(), "exec sleep 60");
+        let secret = "ghs_secret_arg";
+        let tokens =
+            Tokens::with_limits(&format!("{cmd} {secret}"), KEPT, Duration::from_millis(150))
+                .unwrap();
+        let start = Instant::now();
+        let err = tokens.of("o/r").unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "timeout took too long: {:?}",
+            start.elapsed()
+        );
+        assert!(err.unavailable, "{err}");
+        assert_eq!(err.cause(), Some(&ApiCause::Timeout));
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(err.to_string().contains("o/r"), "{err}");
+        assert!(!err.to_string().contains(secret), "{err}");
     }
 }

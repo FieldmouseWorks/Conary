@@ -155,3 +155,26 @@ fn work_runs_out_at_its_deadline_or_its_wait_cap() {
     };
     assert!(!work(1_200, None).reached_deadline(&old));
 }
+
+#[test]
+fn running_lock_refuses_symlinks_and_enforces_private_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let job = dir.path().join("1-1.job");
+    let file = running_create(&job).unwrap();
+    let running = job.with_extension("running");
+    let mode = std::fs::symlink_metadata(&running)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    drop(file);
+
+    let sym_job = dir.path().join("2-1.job");
+    let target = dir.path().join("outside");
+    std::os::unix::fs::symlink(&target, sym_job.with_extension("running")).unwrap();
+    assert!(running_create(&sym_job).is_err());
+    assert!(!target.exists(), "running_create followed symlink");
+}

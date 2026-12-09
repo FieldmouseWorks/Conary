@@ -2,9 +2,14 @@
 //! because Source's REST reads do not expose resolved review threads.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 use conary_core::Policy;
 use conary_core::op::Repo;
+use regex::Regex;
+
+static VERSION_BUMP_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"from v?(\d+)\S* to v?(\d+)").expect("constant regex"));
 
 use super::degraded::{ReadError, Reading, Reads};
 use super::*;
@@ -26,6 +31,11 @@ pub struct Snapshot {
     pub default_branch: Option<BaseObservation>,
     pub draft: bool,
     pub complete: bool,
+    /// `true` when `complete` is `false` solely because the PR has more than
+    /// 100 reviews or issue comments (labels, review threads, and thread
+    /// comments were all read whole), so [`read`] can fall back to paginated
+    /// REST `source.reviews()` and `source.comments()`.
+    pub rest_reviews_comments_fallback: bool,
     pub merge_state: String,
     /// Lines its diff adds and deletes, when GitHub said.
     pub diff: Option<u64>,
@@ -163,13 +173,13 @@ fn gather(
             ApiError::new("PR moved between flow reads"),
         ));
     }
+    let rest_fallback = !extra.complete && extra.rest_reviews_comments_fallback;
     if extra.complete {
         reads.answered(Reading::Snapshot);
-    } else {
+    } else if !rest_fallback {
         reads.met(
             Reading::Snapshot,
-            "GitHub's snapshot stopped short of the PR's reviews, comments, labels or threads"
-                .into(),
+            "GitHub's snapshot stopped short of the PR's labels or threads".into(),
         );
     }
     let labels = pull.labels.iter().map(|l| l.name.clone()).collect();
@@ -290,9 +300,11 @@ fn gather(
         deferred_wake: None,
     };
     // These PRs do not enter the pipeline. In particular, do not spend
-    // thousands of review/comment reads after GitHub already said the cap
-    // was exceeded, or fail a draft because its unfinished checks fail.
-    if excluded(&facts) {
+    // thousands of review/comment reads after GitHub already said labels or
+    // review threads were truncated, or fail a draft because its unfinished
+    // checks fail. When `complete` is false solely due to > 100 reviews or
+    // comments, proceed and fall back to paginated REST `reviews()`/`comments()`.
+    if excluded(&facts) && !(rest_fallback && facts.open && !facts.draft && facts.trusted) {
         return Ok(facts);
     }
     let open = reads.ask(
@@ -323,6 +335,9 @@ fn gather(
         })
         .map(|p| p.number);
     if facts.stacked_on.is_some() {
+        if rest_fallback {
+            facts.complete = true;
+        }
         return Ok(facts);
     }
     let tip = reads.ask(Reading::Base, source.branch(&repository, &pull.base.name))?;
@@ -368,6 +383,10 @@ fn gather(
     facts.head_by_app = super::review::by_app(&pull.user, facts.pushes.get(&pull.head.sha));
     let records = reads.ask(Reading::Reviews, source.reviews(&repository, pr))?;
     let comments = reads.ask(Reading::Reviews, source.comments(&repository, pr))?;
+    if rest_fallback {
+        facts.complete = true;
+        reads.answered(Reading::Snapshot);
+    }
     let markers = super::markers::read(&repository, &pull, &comments, &facts.settings);
     reads.mark(super::Mark::Verdict, markers.unparsed);
     facts.changes_requested = super::reviews::changes_requested(&records);
@@ -528,8 +547,10 @@ fn dependency(branch: &str, title: &str, labels: &[crate::api::Label]) -> Option
     if branch.starts_with("renovate/") && label("security") {
         return Some(Dependency::Minor);
     }
-    let versions = regex::Regex::new(r"from v?(\d+)\S* to v?(\d+)").expect("constant regex");
-    let major = label("major") || versions.captures(title).is_some_and(|c| c[1] != c[2]);
+    let major = label("major")
+        || VERSION_BUMP_RE
+            .captures(title)
+            .is_some_and(|c| c[1] != c[2]);
     Some(if major {
         Dependency::Major
     } else {
