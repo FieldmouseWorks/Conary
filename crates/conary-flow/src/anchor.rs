@@ -189,10 +189,14 @@ fn checkpoints(
     repo: &str,
     tip: &Kept,
     remote: &Remote,
-    checked: Option<&str>,
+    checked: Option<&Checked>,
 ) -> Result<Vec<Anchor>, AnchorError> {
+    let checked_at = checked.and_then(|c| c.at.as_deref());
+    let checked_seq = checked
+        .filter(|c| c.at.is_some())
+        .and_then(|c| c.anchor.map(|a| a.seq));
     let lost = |what: String| {
-        let since = checked.map_or_else(|| "never".to_owned(), |c| format!("at commit {c}"));
+        let since = checked_at.map_or_else(|| "never".to_owned(), |c| format!("at commit {c}"));
         AnchorError::Lost(format!(
             "{repo}'s {REF} {what}, and the log was last checked {since}"
         ))
@@ -218,12 +222,18 @@ fn checkpoints(
         if newer.is_some() {
             held.extend(r.anchor);
         }
-        if checked == Some(at.commit.as_str()) {
+        if checked_at == Some(at.commit.as_str()) {
             return Ok(held);
+        }
+        // `seq` strictly increases along the ref, so any commit at or below
+        // `checked`'s sequence without matching `checked`'s commit can never
+        // have `checked`'s commit as an ancestor.
+        if checked_seq.is_some_and(|min| seq <= min) {
+            return Err(lost(format!("went back at commit {}", at.commit)));
         }
         newer = Some(seq);
         let Some(parent) = at.parents.first().cloned() else {
-            return match (checked, r.anchor) {
+            return match (checked_at, r.anchor) {
                 (None, None) => Ok(held),
                 (None, Some(_)) => Err(lost(format!(
                     "starts at commit {}, not a new ledger",
@@ -350,7 +360,7 @@ pub fn open_from(
     let (kept, remote) = fetch(anchors, repo)?.ok_or_else(|| not_set_up(repo))?;
     same_ledger(repo, &remote, &key.verifying_key())?;
     let checked = log::load_checked(dir)?;
-    let held = checkpoints(anchors, repo, &kept, &remote, checked.at.as_deref())?;
+    let held = checkpoints(anchors, repo, &kept, &remote, Some(&checked))?;
     let opening = Store::open_prepared(prepared.take(), lock, key)?;
     opening.check_all(&held)?;
     if let Some(a) = remote.anchor {
@@ -426,7 +436,7 @@ fn check(
     let checked = log::load_checked(writer.lock().dir())?;
     let (tip, remote) = fetch(anchors, repo)?.ok_or_else(|| not_set_up(repo))?;
     same_ledger(repo, &remote, key)?;
-    let held: Vec<Anchor> = checkpoints(anchors, repo, &tip, &remote, checked.at.as_deref())?
+    let held: Vec<Anchor> = checkpoints(anchors, repo, &tip, &remote, Some(&checked))?
         .into_iter()
         .chain(remote.anchor)
         .collect();

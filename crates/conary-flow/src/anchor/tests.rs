@@ -20,6 +20,7 @@ mod segments;
 struct Fake {
     refs: RefCell<HashMap<String, Kept>>,
     commits: RefCell<HashMap<String, Kept>>,
+    commit_calls: RefCell<usize>,
     moves: RefCell<usize>,
     ledger: RefCell<Option<std::path::PathBuf>>,
     fail: RefCell<bool>,
@@ -46,6 +47,7 @@ impl Anchors for Fake {
     }
 
     fn commit(&self, _: &str, sha: &str) -> Result<Kept, ApiError> {
+        *self.commit_calls.borrow_mut() += 1;
         self.commits
             .borrow()
             .get(sha)
@@ -877,4 +879,26 @@ fn setting_up_again_puts_back_a_lost_or_wrong_public_key() {
     assert_eq!(std::fs::read(key_path(dir.path())).unwrap(), secret);
     assert_eq!(remote(&f).key, key);
     assert_eq!(log::read_anchored(dir.path(), &key).unwrap().len(), 1);
+}
+
+#[test]
+fn stale_tip_behind_checked_seq_stops_without_walking_parents() {
+    let f = Fake::default();
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path(), &key_path(dir.path()), &f, REPO).unwrap();
+    write(dir.path(), &f, &[1]).unwrap();
+    write(dir.path(), &f, &[2]).unwrap();
+    let parent_sha = f.refs.borrow()[REF].commit.clone();
+    write(dir.path(), &f, &[3]).unwrap();
+
+    // Simulate a stale ref read returning an ancestor behind the checked anchor.
+    let stale_tip = f.commits.borrow()[&parent_sha].clone();
+    f.refs.borrow_mut().insert(REF.into(), stale_tip);
+    *f.commit_calls.borrow_mut() = 0;
+
+    assert!(matches!(
+        write(dir.path(), &f, &[]),
+        Err(AnchorError::Lost(why)) if why.contains("went back")
+    ));
+    assert_eq!(*f.commit_calls.borrow(), 0);
 }
