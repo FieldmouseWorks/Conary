@@ -14,6 +14,8 @@ use conary_core::log;
 use conary_github::reuse::{CONTRACT, MAX_BODY, Reply};
 use serde_json::{Value, json};
 
+use crate::support::free;
+
 /// Sends `head` and then `body` raw, and reads the answer whole: its
 /// status line, headers and body.
 fn send(addr: SocketAddr, head: &str, body: &[u8]) -> (String, String, Vec<u8>) {
@@ -136,14 +138,7 @@ fn conaryd_answers_lookups_from_the_machines_configuration() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     ledger(&root.join("ledger"));
-    let listen = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let nothing = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let (listen, nothing) = (free(), free());
     let config = json!({
         "listen": listen.to_string(),
         "repos": ["example/project"],

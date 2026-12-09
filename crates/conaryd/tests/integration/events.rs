@@ -3,15 +3,14 @@
 //! waits for that recovery. The flow serves no ledger socket: that's the
 //! plain conaryd's alone.
 
-mod support;
-
 use std::io::Write;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use conary_core::log;
 use serde_json::json;
-use support::{Daemon, SECRET, conaryd, events_config, free, ledger, mailbox};
+
+use crate::support::{Daemon, SECRET, conaryd, events_config, free, ledger, mailbox};
 
 const MARKER: &str = "a-body-marker-that-stays-unlogged";
 

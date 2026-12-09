@@ -2,7 +2,7 @@
 //! (`LedgerIndex`, zero in-memory `Arc<Ledger>`).
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -18,6 +18,8 @@ use conary_core::op::{Actor, ActorKind, Authority, Body, CheckKind, Member, Outc
 use conary_core::{CandidateLookup, Store, log};
 use conary_github::reuse::CONTRACT;
 use conaryd::{Limits, Shared};
+
+use crate::support::free;
 
 fn commit(c: &str) -> CommitId {
     c.repeat(40 / c.len()).parse().unwrap()
@@ -257,14 +259,7 @@ fn conaryd_binary_runs_socket_and_gate_reuse_with_index_dir() {
     drop(daemon);
 
     // 2. Gate-reuse mode with --index-dir.
-    let listen = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let nothing = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let (listen, nothing) = (free(), free());
     let config = json!({
         "listen": listen.to_string(),
         "repos": ["example/project"],

@@ -28,5 +28,5 @@ workspace = true
 # api/tests/events.rs signs webhook deliveries as GitHub does.
 ring = "0.17.14"
 tempfile = "3.27.0"
-# tests/flow_boundary.rs reads the workspace's manifest and lock.
+# tests/integration/flow_boundary.rs reads the workspace's manifest and lock.
 toml = "1.2.1"

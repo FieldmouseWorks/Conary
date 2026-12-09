@@ -2,6 +2,7 @@
 //! fixtures for Conary executable plugins (`docs/plugins.md`).
 mod execution;
 mod fixtures;
+mod names;
 mod validate;
 
 pub use execution::{Choice, Context, Executed, Execution, Negotiated, Provenance, Sessions};
@@ -11,6 +12,7 @@ pub use validate::{
     valid_task,
 };
 
+use names::named;
 use serde::{Deserialize, Serialize};
 
 /// The first contract: the landing flow's four kinds, no declared offers.
@@ -62,45 +64,47 @@ pub struct Identity {
     pub session: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum Kind {
-    Review,
-    Fix,
-    Judge,
-    Proof,
-    /// A general task (v2 and later).
-    Job,
-    /// Readies a proof's inputs, outside the proof slots (v4 and later).
-    Prepare,
+named! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+    pub enum Kind {
+        Review = "review",
+        Fix = "fix",
+        Judge = "judge",
+        Proof = "proof",
+        /// A general task (v2 and later).
+        Job = "job",
+        /// Readies a proof's inputs, outside the proof slots (v4 and later).
+        Prepare = "prepare",
+    }
 }
 
-/// Why the flow asks for a judge: a closed vocabulary naming the conditions
-/// of `flow::decide`. A judge request carries a nonempty, unique list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Trigger {
-    /// The change is classed R2.
-    R2,
-    /// The head's history names an engine the settings send to a judge, or
-    /// can't be read in full.
-    AuthorEngine,
-    /// No CI reported on the head.
-    NoCi,
-    /// Someone asked for a judge.
-    Asked,
-    /// The review loop ended with findings open: at its round limit, after
-    /// the stuck role, or on a disputed finding the flow lets block nothing.
-    RoundLimit,
-    /// A major dependency update not from the dependency bot.
-    MajorDependency,
-    /// The PR was retargeted or its description edited after its head was
-    /// pushed: the reviewer's word binds only the commit.
-    Changed,
-    /// A judge already started on this head and base stays owed, and the
-    /// reasons it was asked for weren't recorded (it predates v4).
-    Started,
+named! {
+    /// Why the flow asks for a judge: a closed vocabulary naming the conditions
+    /// of `flow::decide`. A judge request carries a nonempty, unique list.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    pub enum Trigger {
+        /// The change is classed R2.
+        R2 = "r2",
+        /// The head's history names an engine the settings send to a judge, or
+        /// can't be read in full.
+        AuthorEngine = "author_engine",
+        /// No CI reported on the head.
+        NoCi = "no_ci",
+        /// Someone asked for a judge.
+        Asked = "asked",
+        /// The review loop ended with findings open: at its round limit, after
+        /// the stuck role, or on a disputed finding the flow lets block nothing.
+        RoundLimit = "round_limit",
+        /// A major dependency update not from the dependency bot.
+        MajorDependency = "major_dependency",
+        /// The PR was retargeted or its description edited after its head was
+        /// pushed: the reviewer's word binds only the commit.
+        Changed = "changed",
+        /// A judge already started on this head and base stays owed, and the
+        /// reasons it was asked for weren't recorded (it predates v4).
+        Started = "started",
+    }
 }
 
 /// Serialized in its own contract: older plugins never see newer fields.
@@ -205,15 +209,16 @@ impl Finding {
     }
 }
 
-/// A finding's severity, most severe first: `P0 < P3` in its order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum Severity {
-    P0,
-    P1,
-    P2,
-    P3,
+named! {
+    /// A finding's severity, most severe first: `P0 < P3` in its order.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+    pub enum Severity {
+        P0 = "p0",
+        P1 = "p1",
+        P2 = "p2",
+        P3 = "p3",
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -306,15 +311,16 @@ pub struct Model {
     pub max_output_tokens: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Sandbox {
-    /// The engine runs without one.
-    None,
-    /// The engine brings its own.
-    Brings,
-    /// The deployment must provide one.
-    Needs,
+named! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Sandbox {
+        /// The engine runs without one.
+        None = "none",
+        /// The engine brings its own.
+        Brings = "brings",
+        /// The deployment must provide one.
+        Needs = "needs",
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,33 +423,28 @@ pub struct FindingAnswer {
     pub reply: String,
 }
 
-/// The one vocabulary of a judge's verdict, on the wire and in the flow's
-/// markers. `Misdescribed` is its own word, not a `Fail` with a reason: the
-/// flow hands a wrong description to a different fix than failing code.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Judgment {
-    Pass,
-    Fail,
-    Owner,
-    Misdescribed,
+named! {
+    /// The one vocabulary of a judge's verdict, on the wire and in the flow's
+    /// markers. `Misdescribed` is its own word, not a `Fail` with a reason: the
+    /// flow hands a wrong description to a different fix than failing code.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Judgment {
+        Pass = "pass",
+        Fail = "fail",
+        Owner = "owner",
+        Misdescribed = "misdescribed",
+    }
 }
 
 impl Judgment {
+    /// Its wire word, the one [`Self::as_str`] gives.
     pub const fn word(self) -> &'static str {
-        match self {
-            Self::Pass => "pass",
-            Self::Fail => "fail",
-            Self::Owner => "owner",
-            Self::Misdescribed => "misdescribed",
-        }
+        self.as_str()
     }
 
     /// Parses a wire word; anything else is `None`, so callers fail closed.
     pub fn from_word(word: &str) -> Option<Self> {
-        [Self::Pass, Self::Fail, Self::Owner, Self::Misdescribed]
-            .into_iter()
-            .find(|j| j.word() == word)
+        Self::ALL.iter().copied().find(|j| j.as_str() == word)
     }
 }
 
@@ -455,11 +456,12 @@ pub struct CheckResult {
     pub why: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Verdict {
-    Pass,
-    Fail,
+named! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Verdict {
+        Pass = "pass",
+        Fail = "fail",
+    }
 }
 
 impl Answer {
