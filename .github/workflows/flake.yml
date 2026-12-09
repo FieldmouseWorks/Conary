@@ -17,6 +17,16 @@ on:
   pull_request:
   push:
     branches: [main, "conary/train/**"]
+# A PR's new run (a push, a reopen, or a retarget from flake-retarget.yml,
+# which has this name) cancels its last one the moment it's made, every job of
+# it, so a head or base the PR no longer has never holds a runner its new run
+# waits for. The shared workflow's own job groups cancel a job only once its
+# successor is queued. A push's run (main's, a train candidate's), and
+# flake-retarget.yml's for a title or body edit, are their own and never
+# cancel another: cargo.yml's key.
+concurrency:
+  group: ${{ format('{0} {1}', github.workflow, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:

@@ -2,12 +2,22 @@
 # with no Nix and no FieldmouseWorks/burrow dependency, using the toolchain
 # pinned in rust-toolchain.toml via the runner's stock rustup.
 #
-# The whole of it (`cargo`) runs on what lands: each merge train candidate (a
-# push to a conary/train/ branch), where it is one of the candidate's checks,
-# so the train lands nothing it failed on, and main. A PR gets the fast part
-# alone (`lint`: formatting and clippy), so its author hears of either within a
-# minute or two of a push; the tree that lands is the candidate's, and that is
-# where the tests and the release build run (FieldmouseWorks/Conary#706).
+# What lands (each merge train candidate, a push to a conary/train/ branch,
+# where it is one of the candidate's checks, so the train lands nothing it
+# failed on, and main) gets `cargo`: the tests, the release build and the
+# release archive, on the plain-Cargo path a standalone install takes. Its
+# formatting and clippy are the flake gate's (flake.yml, its `rust-fmt` and
+# `rust-clippy`), which checks the same tree with the same toolchain, so they
+# don't run here twice. A PR gets `lint` alone (formatting and clippy), since
+# the gate doesn't run on a PR into main, so its author hears of either within
+# a minute or two of a push; the tree that lands is the candidate's, and that
+# is where the tests and the release build run (FieldmouseWorks/Conary#706).
+#
+# Each job caches its build. A run reads only its own ref's caches and the
+# default branch's, so `cargo` saves from main alone (a candidate's branch
+# never runs again, and its cache would only push main's out), and `lint`
+# saves its PR's, so the PR's later pushes start warm; its first starts cold,
+# as nothing on main runs clippy.
 name: cargo
 on:
   pull_request:
@@ -37,6 +47,8 @@ jobs:
           persist-credentials: false
       - name: Verify toolchain from rust-toolchain.toml
         run: rustup show active-toolchain
+      - name: Cache this PR's build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run clippy
@@ -53,10 +65,10 @@ jobs:
           persist-credentials: false
       - name: Verify toolchain from rust-toolchain.toml
         run: rustup show active-toolchain
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Run clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Cache the build, saved from main
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run tests
         run: cargo test --workspace --locked
       - name: Build release binaries

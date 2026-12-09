@@ -7,10 +7,7 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-#[allow(dead_code)]
-#[path = "support/github.rs"]
-mod hub;
-use hub::{Pulls, ledger};
+use crate::hub::{self, Pulls, ledger};
 
 const SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
 

@@ -12,3 +12,10 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# The shipped binaries (the release archive, the flake's package): optimized
+# across crates, with no symbol table. A panic still names its file and line;
+# a backtrace names no function.
+[profile.release]
+lto = "thin"
+strip = "symbols"

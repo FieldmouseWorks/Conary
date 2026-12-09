@@ -119,8 +119,9 @@ standard Linux paths managed by systemd:
 
    The sample unit serves the read-only ledger Unix socket at
    `/run/conary/conaryd.sock`. A conaryd given `--events-config` or
-   `--gate-reuse-config` runs verified webhook ingress and flow passes, or
-   gate-reuse lookups (both in [the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)),
+   `--gate-reuse-config` runs verified webhook ingress and flow passes (in
+   [the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)),
+   or [gate-reuse lookups](gate-reuse.md),
    instead of the socket, so each runs in a unit of its own beside it:
 
    - Place your machine-owned JSON configs and webhook secret in

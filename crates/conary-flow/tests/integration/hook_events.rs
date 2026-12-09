@@ -15,7 +15,7 @@ fn hook_events_matches_the_table_and_has_no_duplicates() {
 
     let repos: BTreeSet<String> = ["o/r".into()].into_iter().collect();
     let fixtures: Value =
-        serde_json::from_str(include_str!("../src/sim/tests/fixtures/webhooks.json")).unwrap();
+        serde_json::from_str(include_str!("../../src/sim/tests/fixtures/webhooks.json")).unwrap();
     let mut kicking = BTreeSet::new();
     for row in fixtures.as_array().unwrap() {
         let event = row["event"].as_str().unwrap();

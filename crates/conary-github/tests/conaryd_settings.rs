@@ -2,7 +2,7 @@
 //! client: a live option changed between passes, and the gate-reuse
 //! lookup refusing a file without quoting it. The schema and the readers
 //! without a GitHub to reach are conary-flow's to test
-//! (`conary-flow/tests/flow_settings.rs`).
+//! (`conary-flow/tests/integration/flow_settings.rs`).
 use conary_github::events::{Live, Queue, Receiver, Rest};
 use conary_github::flow::schema;
 use conary_github::reuse;

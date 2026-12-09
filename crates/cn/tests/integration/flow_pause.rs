@@ -4,9 +4,7 @@
 //! repository's lock.
 use std::process::{Command, Output};
 
-#[allow(dead_code)]
-#[path = "support/github.rs"]
-mod hub;
+use crate::hub;
 
 fn cn(data: &std::path::Path, args: &[&str]) -> Output {
     let output = Command::new(env!("CARGO_BIN_EXE_cn"))
