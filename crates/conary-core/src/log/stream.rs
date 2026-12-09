@@ -224,6 +224,8 @@ pub(crate) fn stream_whole<S, E: From<LogError>>(
     mut on_op: impl FnMut(&mut S, usize, Op) -> Result<(), E>,
 ) -> Result<(Streamed, blake3::Hasher, S), E> {
     let checked_mark = check_mark(file, mark, key).map_err(LogError::from)?;
+    #[cfg(test)]
+    tests::after_check_mark();
     if let Some((marked_len, expected_hash)) = checked_mark {
         file.seek(SeekFrom::Start(0)).map_err(LogError::from)?;
         match stream_whole_marked(
@@ -383,5 +385,40 @@ fn stream_whole_marked<S, E: From<LogError>>(
                 state,
             )));
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static AFTER_CHECK_MARK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn after_check_mark() {
+        let hook = AFTER_CHECK_MARK.with(|cell| cell.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub(crate) struct HookGuard;
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            AFTER_CHECK_MARK.with(|cell| {
+                cell.borrow_mut().take();
+            });
+        }
+    }
+
+    /// Runs `f` once on this thread right after `check_mark` confirms a
+    /// verified prefix and before `stream_whole_marked` reads it.
+    pub(crate) fn on_after_check_mark(f: impl FnOnce() + 'static) -> HookGuard {
+        AFTER_CHECK_MARK.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(f));
+        });
+        HookGuard
     }
 }

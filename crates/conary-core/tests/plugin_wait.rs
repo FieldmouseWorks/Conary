@@ -288,3 +288,40 @@ fn a_plugin_that_never_waits_is_untouched_by_the_cap() {
     assert!(matches!(response.answer, Answer::Proof { .. }));
     assert!(events.is_empty(), "{events:?}");
 }
+
+#[test]
+fn a_running_plugin_backs_off_instead_of_busy_polling_every_2ms() {
+    use conary_core::plugin::Cancel;
+
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_path = write_plugin(dir.path(), "steady", "sleep 0.5");
+    let plugin = Plugin::describe(
+        &plugin_path,
+        Limits {
+            deadline: Duration::from_secs(5),
+            response_bytes: 65_536,
+        },
+    )
+    .unwrap();
+    let mut polls = 0usize;
+    let mut check = || {
+        polls += 1;
+        false
+    };
+    let response = plugin
+        .call_with_cancel(
+            proof_task(),
+            None,
+            Context::Fresh,
+            Some(Cancel::Check(&mut check)),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(response.answer, Answer::Proof { .. }));
+    // A 2 ms busy-poll loop wakes ~250 times over 500 ms; bounded backoff
+    // (2 -> 4 -> 8 -> 16 -> 32 -> 64 -> 128 -> 250 ms) wakes ~10 times.
+    assert!(
+        polls <= 25,
+        "expected bounded backoff (<=25 polls over 500ms), got {polls}"
+    );
+}

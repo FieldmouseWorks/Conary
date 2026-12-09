@@ -284,3 +284,39 @@ fn the_socket_and_the_lookup_share_one_reader_opened_at_the_first_call() {
     assert!(std::sync::Arc::ptr_eq(&first, &again), "a second reader");
     assert_eq!(log::lines_read() - before, 1, "read twice");
 }
+
+#[test]
+fn bind_refuses_symlink_and_hardlinked_lockfile_and_tightens_mode() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Symlink at `<socket>.lock` must be refused, leaving its target untouched.
+    let target = dir.path().join("target.txt");
+    std::fs::write(&target, "keep").unwrap();
+    let symlink_sock = dir.path().join("sym.sock");
+    let symlink_lock = dir.path().join("sym.sock.lock");
+    std::os::unix::fs::symlink(&target, &symlink_lock).unwrap();
+    assert!(
+        conaryd::bind(&symlink_sock).is_err(),
+        "bind must refuse a symlink lockfile"
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+
+    // Hard-linked `<socket>.lock` (nlink > 1) must be refused.
+    let hardlink_sock = dir.path().join("hard.sock");
+    let hardlink_lock = dir.path().join("hard.sock.lock");
+    let other_link = dir.path().join("other.link");
+    std::fs::write(&other_link, "").unwrap();
+    std::fs::hard_link(&other_link, &hardlink_lock).unwrap();
+    let err = conaryd::bind(&hardlink_sock).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+
+    // Existing world-readable lockfile owned by us is tightened to 0600.
+    let loose_sock = dir.path().join("loose.sock");
+    let loose_lock = dir.path().join("loose.sock.lock");
+    std::fs::write(&loose_lock, "").unwrap();
+    std::fs::set_permissions(&loose_lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let bound = conaryd::bind(&loose_sock).unwrap();
+    let mode = std::fs::metadata(&loose_lock).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    drop(bound);
+}

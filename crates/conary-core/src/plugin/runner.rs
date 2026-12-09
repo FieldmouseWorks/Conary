@@ -551,10 +551,14 @@ fn execute(
     } else {
         command.env_remove(WAITING_ENV);
     }
+    const INITIAL_POLL: Duration = Duration::from_millis(2);
+    const MAX_POLL: Duration = Duration::from_millis(250);
+
     let mut last = Instant::now();
     let mut active = Duration::ZERO;
     let mut waited = Duration::ZERO;
     let mut waiting = false;
+    let mut poll = INITIAL_POLL;
     // Its own process group, so that ending it ends whatever it started too.
     let mut child = crate::group::spawn(&mut command)?;
     let status = loop {
@@ -577,6 +581,7 @@ fn execute(
                 let now_waiting = w.marker.exists();
                 if now_waiting != waiting {
                     waiting = now_waiting;
+                    poll = INITIAL_POLL;
                     (w.on_change)(waiting, waited)?;
                 }
                 if waiting && waited >= w.cap {
@@ -590,7 +595,23 @@ fn execute(
         })();
         match result {
             Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+            Ok(None) => {
+                let (remaining, budget) = if waiting {
+                    let cap = wait.as_deref().map_or(MAX_POLL, |w| w.cap);
+                    (cap.saturating_sub(waited), cap)
+                } else {
+                    (limits.deadline.saturating_sub(active), limits.deadline)
+                };
+                // Keep backoff small relative to the active budget so short
+                // deadlines and wait-marker transitions aren't overshot by a
+                // single sleep, while long-running plugins settle at MAX_POLL.
+                let ceiling = MAX_POLL.min((budget / 8).max(INITIAL_POLL));
+                let sleep = poll.min(ceiling).min(remaining);
+                if !sleep.is_zero() {
+                    std::thread::sleep(sleep);
+                }
+                poll = poll.saturating_mul(2).min(ceiling);
+            }
             Err(e) => {
                 crate::group::kill(&mut child);
                 if let Some(w) = wait.as_deref_mut() {
