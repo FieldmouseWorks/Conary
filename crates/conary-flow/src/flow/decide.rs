@@ -24,10 +24,17 @@ pub(super) fn owner(f: &Facts, door: Door) -> Decision {
     }
 }
 
-/// Two jobs on one revision ended without their answer: no third is
+/// Jobs on one revision ended without their answer: two that finished, or
+/// as many broken on its head as fail its status ([`STRIKES`]). No other is
 /// started, and the wait is overdue at once, for its recovery and then the
 /// flow's status ([`super::state`]), never the owner.
-pub(super) const LOST: &str = "Two jobs ended without their answer: stalled, no third is started";
+pub(super) const LOST: &str =
+    "Two jobs ended without their answer, or three broke: stalled, no more are started";
+
+/// Strikes of one kind that fail a head's status, and the broken job that
+/// stops its jobs ([`work`]). [`super::state`] still says it as a literal
+/// `3` where it decides that failing (#774): the two must agree.
+pub(super) const STRIKES: u32 = 3;
 
 /// A held major waits for the sweep's word. The sweep names no door, so
 /// it's never the owner's to hear of.
@@ -700,6 +707,12 @@ pub(super) fn work(f: &Facts, m: &mut Memory, now: u64, kind: Kind) -> Decision 
                         m.broken_jobs.insert(j.id.clone(), due);
                         due
                     };
+                    // Each broken job is counted once, above. The one that
+                    // fails the head's status starts nothing more on it: a
+                    // push does, with its strikes cleared.
+                    if m.strikes.get(&Failure::Lost).copied().unwrap_or(0) >= STRIKES {
+                        return wait(stage, None, LOST);
+                    }
                     if now < due {
                         return at(
                             stage,

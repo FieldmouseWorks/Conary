@@ -9,6 +9,64 @@ fn job(c: &Case, id: &str, state: JobState) -> Job {
         repeated: false,
     }
 }
+/// The head as it stands wants a job of `kind` next.
+fn want(c: &mut Case, kind: Kind) {
+    match kind {
+        Kind::Judge => c.secret(),
+        Kind::Findings => c.threads(1),
+        Kind::Red => c.ci("failure"),
+        Kind::JudgeFailure => c.judge("fail"),
+        Kind::Description => c.judge("misdescribed"),
+        _ => {
+            c.settings
+                .proofs
+                .insert("proof".into(), Recipe::Run(vec!["run proof".into()]));
+            c.programs();
+        }
+    }
+}
+/// Whether `step` starts a job of `kind`.
+fn starts(kind: Kind, step: &Step) -> bool {
+    match kind {
+        Kind::Judge => matches!(step, Step::Judge(_)),
+        Kind::Proof => *step == Step::Prove,
+        _ => *step == Step::HandFix(kind),
+    }
+}
+/// A job of `kind` on the head breaks at `now`: the first look waits a
+/// minute to read its answer once more, and the pass 100s on decides.
+fn broke(c: &mut Case, kind: Kind, id: &str, now: u64) -> Next {
+    c.jobs.insert(kind, job(c, id, JobState::Broken));
+    assert_eq!(
+        c.pass(now).step,
+        Step::Wait {
+            until: Some(now + 60)
+        },
+        "{kind:?} {id}"
+    );
+    c.pass(now + 100)
+}
+/// Two jobs of `kind` break on the head, from `now`: each is one strike,
+/// tried again after one minute, then two, with another job. When the
+/// third breaks is returned.
+fn twice_broken(c: &mut Case, kind: Kind, mut now: u64) -> u64 {
+    for strike in 1..=2u32 {
+        let n = broke(c, kind, &format!("broken-{strike}"), now);
+        let due = now + 100 + (1 << (strike - 1)) * 60;
+        assert_eq!(
+            n.step,
+            Step::Retry {
+                kind: Failure::Lost,
+                at: due
+            },
+            "{kind:?} strike {strike}"
+        );
+        assert_eq!(c.memory.strikes[&Failure::Lost], strike, "{kind:?}");
+        assert!(starts(kind, &c.pass(due).step), "{kind:?} strike {strike}");
+        now = due + 100;
+    }
+    now
+}
 #[test]
 fn unanswered_jobs_are_counted_from_observations_not_a_callers_retry_flag() {
     // lost.py:69 / 104: two completed turns with no answer, after a second observation each.
@@ -21,19 +79,7 @@ fn unanswered_jobs_are_counted_from_observations_not_a_callers_retry_flag() {
         Kind::Description,
     ] {
         let mut c = Case::new();
-        match kind {
-            Kind::Judge => c.secret(),
-            Kind::Findings => c.threads(1),
-            Kind::Red => c.ci("failure"),
-            Kind::JudgeFailure => c.judge("fail"),
-            Kind::Description => c.judge("misdescribed"),
-            _ => {
-                c.settings
-                    .proofs
-                    .insert("proof".into(), Recipe::Run(vec!["run proof".into()]));
-                c.programs();
-            }
-        }
+        want(&mut c, kind);
         c.jobs.insert(kind, job(&c, "first", JobState::Done));
         assert!(matches!(c.pass(8000).step, Step::Wait { .. }));
         let n = c.pass(8060);
@@ -59,50 +105,79 @@ fn job_wakeups_follow_the_original_deadline_then_poll_quarter_hourly() {
     assert_eq!(c.view(4900).step, Step::Wait { until: Some(5800) });
 }
 #[test]
-fn broken_jobs_form_one_stall_until_a_turn_finishes() {
-    // lost.py:144-198: each crash is one strike; one stall persists through retries and running jobs.
+fn broken_jobs_strike_and_back_off_until_a_turn_finishes() {
+    // lost.py:144-198: each crash is one strike, tried again after a backoff;
+    // a turn that finishes clears them, so the next crash is the first again.
     let mut c = Case::new();
-    c.settings
-        .proofs
-        .insert("proof".into(), Recipe::Run(vec!["run proof".into()]));
-    c.programs();
-    let mut now = 700;
-    let mut since = None;
-    for i in 0..4 {
-        c.jobs.insert(
-            Kind::Proof,
-            job(&c, &format!("broken-{i}"), JobState::Broken),
-        );
-        c.pass(now);
-        let n = c.pass(now + 100);
-        let due = now + 100 + (1 << i) * 60;
+    want(&mut c, Kind::Proof);
+    let now = twice_broken(&mut c, Kind::Proof, 8000);
+    c.jobs
+        .insert(Kind::Proof, job(&c, "finished-turn", JobState::Done));
+    c.pass(now);
+    assert!(starts(Kind::Proof, &c.pass(now + 100).step));
+    assert!(!c.memory.strikes.contains_key(&Failure::Lost));
+    let n = broke(&mut c, Kind::Proof, "broken-after-turn", now + 200);
+    assert_eq!(
+        n.step,
+        Step::Retry {
+            kind: Failure::Lost,
+            at: now + 300 + 60
+        }
+    );
+    assert_eq!(c.memory.strikes[&Failure::Lost], 1);
+}
+
+#[test]
+fn a_third_broken_job_on_a_head_stalls_and_no_fourth_is_started() {
+    // Three strikes fail the flow's status (`state`): the third crash on a
+    // head stops its jobs, overdue at once, where they used to start forever.
+    for kind in [Kind::Judge, Kind::JudgeFailure, Kind::Proof] {
+        let mut c = Case::new();
+        want(&mut c, kind);
+        let now = twice_broken(&mut c, kind, 8000);
+        let n = broke(&mut c, kind, "broken-3", now);
+        assert_eq!(n.step, Step::Wait { until: None }, "{kind:?}");
+        assert!(n.description.starts_with("Two jobs ended"), "{n:?}");
+        assert_eq!(n.overdue_at, Some(now + 100), "{kind:?}");
+        assert_eq!(c.memory.strikes[&Failure::Lost], 3, "{kind:?}");
+        // Neither the third's backoff running out nor a day on starts a
+        // fourth, or counts the third again.
+        for later in [now + 101, now + 100 + 240, now + 3700, now + 86500] {
+            let n = c.pass(later);
+            assert_eq!(n.step, Step::Wait { until: None }, "{kind:?} at {later}");
+            assert!(n.description.starts_with("Two jobs ended"), "{n:?}");
+            assert_eq!(n.overdue_at, Some(now + 100), "{kind:?} at {later}");
+            assert_eq!(c.memory.strikes[&Failure::Lost], 3, "{kind:?} at {later}");
+        }
+    }
+}
+
+#[test]
+fn a_push_clears_the_broken_jobs_strikes_and_starts_work_again() {
+    // Strikes are the head's (`state`): a new head is worked afresh.
+    for kind in [Kind::Judge, Kind::JudgeFailure, Kind::Proof] {
+        let mut c = Case::new();
+        want(&mut c, kind);
+        let now = twice_broken(&mut c, kind, 8000);
+        let n = broke(&mut c, kind, "broken-3", now);
+        assert_eq!(n.step, Step::Wait { until: None }, "{kind:?}");
+        c.push("fixed");
+        c.review("reviewer", Verdict::Clean, now + 200);
+        want(&mut c, kind);
+        let n = c.pass(now + 200);
+        assert!(starts(kind, &n.step), "{kind:?} {n:?}");
+        assert!(!c.memory.strikes.contains_key(&Failure::Lost), "{kind:?}");
+        let n = broke(&mut c, kind, "broken-on-new-head", now + 300);
         assert_eq!(
             n.step,
             Step::Retry {
                 kind: Failure::Lost,
-                at: due
-            }
+                at: now + 400 + 60
+            },
+            "{kind:?}"
         );
-        assert_eq!(c.memory.strikes[&Failure::Lost], i + 1);
-        c.pass(due);
-        c.jobs.insert(
-            Kind::Proof,
-            job(&c, &format!("running-{i}"), JobState::Running),
-        );
-        let n = c.pass(due + 1);
-        if i >= 2 {
-            let old = *since.get_or_insert(n.overdue_at.unwrap());
-            assert_eq!(n.overdue_at, Some(old));
-            assert!(!n.on_usage);
-        }
-        now = due + 100;
+        assert_eq!(c.memory.strikes[&Failure::Lost], 1, "{kind:?}");
     }
-    c.jobs
-        .insert(Kind::Proof, job(&c, "finished-turn", JobState::Done));
-    c.pass(now);
-    c.pass(now + 100);
-    assert!(!c.memory.strikes.contains_key(&Failure::Lost));
-    assert_ne!(c.memory.wait.as_ref().map(|w| w.since), since);
 }
 
 #[test]
