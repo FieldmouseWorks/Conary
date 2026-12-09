@@ -20,7 +20,7 @@ conary-github = { version = "0.0.0", path = "../conary-github", default-features
 ed25519-dalek = "3.0.0"
 # poll(2), safely: an accept loop waits on its listener and the stop at once.
 rustix = { version = "1.1.6", features = ["event"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 # SIGTERM and SIGINT, without `unsafe` (src/signal.rs says why not a blocked
 # mask).
 signal-hook = { version = "0.4.6", default-features = false, features = ["iterator"] }
