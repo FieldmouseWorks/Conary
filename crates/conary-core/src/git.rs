@@ -2,7 +2,7 @@
 //! and which GitHub repository the checkout is of. Git itself is run as a
 //! command; what it prints is parsed here.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -98,7 +98,7 @@ fn parse_blame(porcelain: &str) -> Result<CommitId, GitError> {
 /// `commit` and every commit after it that the checked-out head holds: those
 /// that descend from it and are ancestors of the head, from wherever on the
 /// way they're reached.
-pub fn descendants(dir: &Path, commit: &CommitId) -> Result<HashSet<String>, GitError> {
+pub fn descendants(dir: &Path, commit: &CommitId) -> Result<BTreeSet<String>, GitError> {
     let range = format!("{commit}..HEAD");
     let out = git(dir, &["rev-list", "--ancestry-path", &range])?;
     Ok(out
@@ -140,7 +140,7 @@ pub fn fetch_notes(dir: &Path, notes_ref: &str) -> Result<bool, GitError> {
 pub fn notes(
     dir: &Path,
     notes_ref: &str,
-    commits: &HashSet<String>,
+    commits: &BTreeSet<String>,
 ) -> Result<Vec<(String, String)>, GitError> {
     let list = git(dir, &["notes", "--ref", notes_ref, "list"])?;
     let (blobs, on): (Vec<String>, Vec<String>) = parse_notes_list(&list)?

@@ -11,7 +11,7 @@ fn c(n: &str) -> CommitId {
     n.repeat(40 / n.len()).parse().unwrap()
 }
 
-fn set(commits: &[&str]) -> HashSet<String> {
+fn set(commits: &[&str]) -> Onto {
     commits.iter().map(|n| c(n).to_string()).collect()
 }
 
@@ -251,7 +251,7 @@ fn the_notes_on_a_checkouts_commits_are_read_in_one_batch() {
             want.push((on.clone(), text));
         }
     }
-    let asked: HashSet<String> = commits
+    let asked: BTreeSet<String> = commits
         .iter()
         .enumerate()
         .filter(|(i, _)| *i != 1)
@@ -266,9 +266,35 @@ fn the_notes_on_a_checkouts_commits_are_read_in_one_batch() {
     // Asked about nothing that has a note: the list alone.
     let before = git::spawned();
     assert!(
-        git::notes(&work, notes::REF, &set(&["c"]))
+        git::notes(&work, notes::REF, set(&["c"]).commits())
             .unwrap()
             .is_empty()
     );
     assert_eq!(git::spawned() - before, 1);
+}
+
+#[test]
+fn the_commits_a_line_is_in_are_asked_about_in_order_and_only_in_full() {
+    let onto = set(&["c", "a", "b"]);
+    assert_eq!(onto.chunks(2), [set(&["a", "b"]), set(&["c"])]);
+    assert_eq!(onto.chunks(0).len(), 3);
+    assert!(Onto::default().chunks(2).is_empty());
+    // A landing that made one of them from one that isn't brought them.
+    assert!(onto.brought(&c("d"), &c("a")));
+    assert!(!onto.brought(&c("a"), &c("b")));
+    assert!(!onto.brought(&c("d"), &c("e")));
+    // Read from elsewhere, they're commit ids in full, and written back in
+    // order.
+    let ids = |n: &[&str]| n.iter().map(|n| c(n).to_string()).collect::<Vec<_>>();
+    let read = |v| serde_json::from_value::<Onto>(v);
+    assert_eq!(
+        read(serde_json::json!(ids(&["b", "a"]))).unwrap(),
+        set(&["a", "b"])
+    );
+    assert!(read(serde_json::json!(["abc1234"])).is_err());
+    assert!(read(serde_json::json!([c("a").to_string().to_uppercase()])).is_err());
+    assert_eq!(
+        serde_json::to_value(&onto).unwrap(),
+        serde_json::json!(ids(&["a", "b", "c"]))
+    );
 }

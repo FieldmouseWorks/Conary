@@ -17,10 +17,8 @@ use crate::log::Anchor;
 use crate::op::{Body, Op, Repo};
 
 use super::IndexError;
-use super::query::{
-    change_id_by_pr, change_id_by_trunk, latest_red_alone_candidate, load_change_with_order,
-    load_train,
-};
+use super::changes;
+use super::query::{change_id_by_pr, change_id_by_trunk, latest_red_alone_candidate, load_train};
 use super::schema::StoredLanding;
 
 /// Flush and evict the scratch cache during rebuilds and incremental catch-up
@@ -128,7 +126,7 @@ impl ScratchLedger {
         if self.changes.contains_key(&id) {
             return Ok(());
         }
-        if let Some((seq_order, c)) = load_change_with_order(conn, id)? {
+        if let Some((seq_order, c)) = changes::load_one(conn, id)? {
             let slot = ChangeSlot {
                 seq_order,
                 persisted_revisions: c.revisions.len(),

@@ -5,17 +5,14 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::id::{CandidateId, ChangeId, CommitId, OpId, RevisionId};
-use crate::ledger::{
-    Candidate, Change, Classed, Degradation, Evidence, Held, Intent, Landing, Revision, Status,
-    Train, Undo,
-};
+use crate::id::{CandidateId, ChangeId, CommitId, RevisionId};
+use crate::ledger::{Candidate, Change, Evidence, Held, Status, Train, Undo};
 use crate::notes::{Links, Note};
-use crate::op::{Actor, Attest, CheckKind, Degraded, Outcome, Repo};
-use crate::policy::Class;
+use crate::op::{Actor, Repo};
+use crate::why::Onto;
 
 use super::IndexError;
-use super::schema::StoredLanding;
+use super::changes::{self, Which};
 
 /// Filter parameters for [`super::LedgerIndex::search`].
 #[derive(Debug, Clone, Default)]
@@ -41,136 +38,21 @@ pub struct SearchHit {
     pub rank: f64,
 }
 
-fn decode_err(what: &str, err: impl std::fmt::Display) -> IndexError {
+pub(super) fn decode_err(what: &str, err: impl std::fmt::Display) -> IndexError {
     IndexError::CorruptIndex(format!("invalid {what} in ledger index: {err}"))
 }
 
 /// One of the enums the index stores by name ([`crate::names`]).
-fn parse_enum<T>(text: &str, what: &str) -> Result<T, IndexError>
+pub(super) fn parse_enum<T>(text: &str, what: &str) -> Result<T, IndexError>
 where
     T: std::str::FromStr<Err = crate::names::UnknownName>,
 {
     text.parse().map_err(|e| decode_err(what, e))
 }
 
-/// Loads one [`Change`] by id along with its revisions, evidence, classes, and
-/// degradations, plus its `seq_order`.
-pub(crate) fn load_change_with_order(
-    conn: &Connection,
-    id: ChangeId,
-) -> Result<Option<(i64, Change)>, IndexError> {
-    let row = conn
-        .query_row(
-            "SELECT seq_order, repo, pr, author_json, seen, closed, current_rev,
-                    last_op_id, intent_summary, intent_body, intent_task,
-                    landing_json, undo_json, reverted_by, undone_by_json
-             FROM changes WHERE id = ?1",
-            [id.to_string()],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                    r.get::<_, Option<String>>(9)?,
-                    r.get::<_, Option<String>>(10)?,
-                    r.get::<_, Option<String>>(11)?,
-                    r.get::<_, Option<String>>(12)?,
-                    r.get::<_, Option<String>>(13)?,
-                    r.get::<_, String>(14)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((
-        seq_order,
-        repo_s,
-        pr,
-        author_json,
-        seen,
-        closed,
-        current_rev,
-        last_op_id,
-        intent_summary,
-        intent_body,
-        intent_task,
-        landing_json,
-        undo_json,
-        reverted_by,
-        undone_by_json,
-    )) = row
-    else {
-        return Ok(None);
-    };
-
-    let repo: Repo = repo_s.parse().map_err(|e| decode_err("repo", e))?;
-    let pr = u64::try_from(pr).map_err(|e| decode_err("pr", e))?;
-    let author: Actor = serde_json::from_str(&author_json).map_err(|e| decode_err("author", e))?;
-    let current = current_rev
-        .map(|s| s.parse::<RevisionId>())
-        .transpose()
-        .map_err(|e| decode_err("current_rev", e))?;
-    let last = last_op_id
-        .map(|s| s.parse::<OpId>())
-        .transpose()
-        .map_err(|e| decode_err("last_op_id", e))?;
-    let intent = intent_summary.map(|summary| Intent {
-        summary,
-        body: intent_body.unwrap_or_default(),
-        task: intent_task,
-    });
-    let landing: Option<Landing> = landing_json
-        .map(|j| serde_json::from_str::<StoredLanding>(&j).map(Landing::from))
-        .transpose()
-        .map_err(|e| decode_err("landing", e))?;
-    let undo: Option<Undo> = undo_json
-        .map(|j| serde_json::from_str(&j))
-        .transpose()
-        .map_err(|e| decode_err("undo", e))?;
-    let reverted_by = reverted_by
-        .map(|s| s.parse::<ChangeId>())
-        .transpose()
-        .map_err(|e| decode_err("reverted_by", e))?;
-    let undone_by: Vec<ChangeId> =
-        serde_json::from_str(&undone_by_json).map_err(|e| decode_err("undone_by", e))?;
-
-    let id_str = id.to_string();
-    let revisions = load_revisions(conn, &id_str)?;
-    let evidence = load_evidence_rows(conn, &id_str, None)?;
-    let classes = load_classes(conn, &id_str)?;
-    let degradations = load_degradations(conn, &id_str)?;
-
-    Ok(Some((
-        seq_order,
-        Change::from_index(
-            id,
-            repo,
-            pr,
-            author,
-            seen,
-            intent,
-            revisions,
-            current,
-            evidence,
-            classes,
-            degradations,
-            landing,
-            undo,
-            undone_by,
-            reverted_by,
-            closed != 0,
-            last,
-        ),
-    )))
-}
-
+/// One [`Change`], whole, by id.
 pub(crate) fn load_change(conn: &Connection, id: ChangeId) -> Result<Option<Change>, IndexError> {
-    Ok(load_change_with_order(conn, id)?.map(|(_, c)| c))
+    Ok(changes::load_one(conn, id)?.map(|(_, c)| c))
 }
 
 pub(crate) fn change_id_by_pr(
@@ -216,159 +98,30 @@ pub(crate) fn change_id_by_trunk(
         .transpose()
 }
 
-fn load_revisions(conn: &Connection, change_id: &str) -> Result<Vec<Revision>, IndexError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT id, base, head, at FROM revisions WHERE change_id = ?1 ORDER BY ord ASC",
-    )?;
-    let rows = stmt.query_map([change_id], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, i64>(3)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (id, base, head, at) = row?;
-        out.push(Revision {
-            id: id.parse().map_err(|e| decode_err("revision id", e))?,
-            base: base.parse().map_err(|e| decode_err("base commit", e))?,
-            head: head.parse().map_err(|e| decode_err("head commit", e))?,
-            at,
-        });
-    }
-    Ok(out)
-}
-
-type EvidenceRow = (String, String, String, String, String, Option<String>, i64);
-
 fn load_evidence_rows(
     conn: &Connection,
     change_id: &str,
     revision: Option<RevisionId>,
 ) -> Result<Vec<Evidence>, IndexError> {
     let mut out = Vec::new();
-    let collect = |row: rusqlite::Result<EvidenceRow>| -> Result<Evidence, IndexError> {
-        let (rev, kind, check, result, source, attest_json, at) = row?;
-        let attest: Option<Attest> = attest_json
-            .map(|j| serde_json::from_str(&j))
-            .transpose()
-            .map_err(|e| decode_err("attest", e))?;
-        Ok(Evidence {
-            revision: rev.parse().map_err(|e| decode_err("evidence rev", e))?,
-            kind: parse_enum::<CheckKind>(&kind, "check kind")?,
-            check,
-            result: parse_enum::<Outcome>(&result, "outcome")?,
-            source,
-            attest,
-            at,
-        })
-    };
+    let columns = changes::EVIDENCE_COLUMNS;
     if let Some(rev) = revision {
-        let mut stmt = conn.prepare_cached(
-            "SELECT revision, kind, check_name, result, source, attest_json, at
-             FROM evidence
-             WHERE change_id = ?1 AND revision = ?2
-             ORDER BY ord ASC",
-        )?;
-        let rows = stmt.query_map(params![change_id, rev.to_string()], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-            ))
-        })?;
-        for row in rows {
-            out.push(collect(row)?);
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {columns} FROM evidence x
+             WHERE x.change_id = ?1 AND x.revision = ?2 ORDER BY x.ord ASC"
+        ))?;
+        let mut rows = stmt.query(params![change_id, rev.to_string()])?;
+        while let Some(row) = rows.next()? {
+            out.push(changes::evidence(row, 0)?);
         }
     } else {
-        let mut stmt = conn.prepare_cached(
-            "SELECT revision, kind, check_name, result, source, attest_json, at
-             FROM evidence
-             WHERE change_id = ?1
-             ORDER BY ord ASC",
-        )?;
-        let rows = stmt.query_map([change_id], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-            ))
-        })?;
-        for row in rows {
-            out.push(collect(row)?);
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {columns} FROM evidence x WHERE x.change_id = ?1 ORDER BY x.ord ASC"
+        ))?;
+        let mut rows = stmt.query([change_id])?;
+        while let Some(row) = rows.next()? {
+            out.push(changes::evidence(row, 0)?);
         }
-    }
-    Ok(out)
-}
-
-fn load_classes(conn: &Connection, change_id: &str) -> Result<Vec<Classed>, IndexError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT revision, class, because, docs, policy, raised_json, at
-         FROM classes WHERE change_id = ?1 ORDER BY ord ASC",
-    )?;
-    let rows = stmt.query_map([change_id], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, Option<String>>(2)?,
-            r.get::<_, i64>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, String>(5)?,
-            r.get::<_, i64>(6)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (rev, class, because, docs, policy, raised_json, at) = row?;
-        out.push(Classed {
-            revision: rev.parse().map_err(|e| decode_err("class rev", e))?,
-            class: parse_enum::<Class>(&class, "class")?,
-            because,
-            docs: docs != 0,
-            policy,
-            raised: serde_json::from_str(&raised_json).map_err(|e| decode_err("raised", e))?,
-            at,
-        });
-    }
-    Ok(out)
-}
-
-fn load_degradations(conn: &Connection, change_id: &str) -> Result<Vec<Degradation>, IndexError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT revision, what_json, why, at, restored
-         FROM degradations WHERE change_id = ?1 ORDER BY ord ASC",
-    )?;
-    let rows = stmt.query_map([change_id], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, i64>(3)?,
-            r.get::<_, Option<i64>>(4)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (rev, what_json, why, at, restored) = row?;
-        let what: Degraded =
-            serde_json::from_str(&what_json).map_err(|e| decode_err("degraded what", e))?;
-        out.push(Degradation {
-            revision: rev.parse().map_err(|e| decode_err("degraded rev", e))?,
-            what,
-            why,
-            at,
-            restored,
-        });
     }
     Ok(out)
 }
@@ -474,30 +227,34 @@ pub(crate) fn query_evidence(
 }
 
 /// Returns the notes of every landed change in `repo`, oldest first, matching
-/// [`crate::notes::landed`] identically.
+/// [`crate::notes::landed`] identically, or of those whose landings brought
+/// some of `onto` onto trunk: five queries however many there are.
 pub(crate) fn query_landings(
     conn: &Connection,
     repo: &Repo,
+    onto: Option<&Onto>,
     links: Links,
 ) -> Result<Vec<Note>, IndexError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT id FROM changes
-         WHERE repo = ?1 COLLATE NOCASE AND landing_json IS NOT NULL
-         ORDER BY seq_order ASC",
-    )?;
-    let ids: Vec<String> = stmt
-        .query_map([repo.to_string()], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut out = Vec::with_capacity(ids.len());
-    for id_str in ids {
-        let id: ChangeId = id_str.parse().map_err(|e| decode_err("change id", e))?;
-        if let Some(c) = load_change(conn, id)?
-            && let Some(landing) = &c.landing
-        {
-            out.push(Note::of(&c, landing, links));
-        }
-    }
-    Ok(out)
+    let which = match onto {
+        Some(onto) => Which::Onto(repo, onto),
+        None => Which::Landed(repo),
+    };
+    Ok(changes::load(conn, &which)?
+        .iter()
+        .filter_map(|(_, c)| Some(Note::of(c, c.landing.as_ref()?, links)))
+        .collect())
+}
+
+/// Every change, or every change in `repo`, whole, oldest first: five
+/// queries however many there are.
+pub(crate) fn changes_in(
+    conn: &Connection,
+    repo: Option<&Repo>,
+) -> Result<Vec<Change>, IndexError> {
+    Ok(changes::load(conn, &Which::All(repo))?
+        .into_iter()
+        .map(|(_, c)| c)
+        .collect())
 }
 
 /// Returns candidate commits in `repo` whose tree equals `tree`, newest first,

@@ -27,13 +27,12 @@ use conary_core::ledger::{Change, Evidence, Status};
 use conary_core::notes::{Links, Note};
 use conary_core::op::Repo;
 use conary_core::reader::{self, ReadError, Reader};
+use conary_core::why::Onto;
 use conary_core::{CandidateLookup, Ledger, rpc};
 use ed25519_dalek::VerifyingKey;
 use serde_json::{Value, json};
 
-/// The longest request line conaryd reads. A longer one is refused, and the
-/// connection closed: no call needs more.
-pub const MAX_LINE: u64 = 1 << 20;
+pub use conary_core::rpc::MAX_LINE;
 
 /// What one conaryd takes on, so no client, or many, can use it up.
 #[derive(Debug, Clone, Copy)]
@@ -258,9 +257,9 @@ impl rpc::QuerySource for TrackedIndex<'_> {
             .map_err(|e| self.map_err(e))
     }
 
-    fn get_landings(&self, repo: &Repo) -> Result<Vec<Note>, rpc::Error> {
+    fn get_landings(&self, repo: &Repo, onto: Option<&Onto>) -> Result<Vec<Note>, rpc::Error> {
         self.index
-            .landings(repo, Links::Kept)
+            .landings(repo, onto, Links::Kept)
             .map_err(|e| self.map_err(e))
     }
 }
