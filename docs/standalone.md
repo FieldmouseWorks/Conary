@@ -220,8 +220,13 @@ two clear operating tiers:
 
 `cn` and `conaryd`'s flow keep GitHub's answers, each with its ETag, and the
 merge bases GitHub worked out in one SQLite database, `cache.db`, so a read
-that finds nothing new costs none of the primary rate limit. It's only a
-cache: losing it costs API calls, never a decision.
+that finds nothing new costs none of the primary rate limit; a comparison's
+diff is kept apart from its JSON, under the URL with `#diff` after it. What
+a commit, or a comparison of two, named by full SHAs says is fixed by them,
+so each pass (and the gate-reuse lookup, while its configuration stays)
+also keeps those answers in memory, up to 16 MiB, and asks GitHub for each
+only once.
+It's only a cache: losing it costs API calls, never a decision.
 
 - **Where:** `--cache-dir` / `CONARY_CACHE_DIR` on `cn` and `conaryd`, or by
   default `cache` in the reader's own directory: the ledger's for `cn`'s

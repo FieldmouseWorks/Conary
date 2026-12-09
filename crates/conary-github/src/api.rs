@@ -29,6 +29,8 @@ pub struct Api {
     base: String,
     tokens: Tokens,
     etags: Option<Etags>,
+    /// What it read that full SHAs fix, for as long as it lasts.
+    immutable: conditional::Immutable,
     event_queue: Option<std::sync::Arc<crate::events::Queue>>,
     /// For an API serving one pass, the first rate limit it met, which every
     /// call after it fails with unasked.
@@ -77,6 +79,7 @@ impl Api {
             base: base.trim_end_matches('/').to_owned(),
             tokens,
             etags: None,
+            immutable: conditional::Immutable::default(),
             event_queue: None,
             stop: None,
             call_for,
