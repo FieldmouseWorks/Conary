@@ -1108,3 +1108,66 @@ fn revoked_prior_settled_context_is_excluded_from_ci_and_allows_settling() {
         );
     }
 }
+
+#[test]
+fn a_read_only_custom_settled_pass_skips_status_write_and_writer_lock() {
+    const CUSTOM: &str = "ci/custom-settled";
+    const ANCHOR: &str = "conary-test/ledger";
+    crate::sim::unblocked(120, || {
+        let mut c = Case::new();
+        c.config.settings.settled_context = CUSTOM.into();
+        c.hub.put_statuses(&super::head(3), serde_json::json!([]));
+        let ledger = tempfile::tempdir().unwrap();
+        let ledger_dir = ledger.path().to_owned();
+        anchor::init(&ledger_dir, &log::key_path(&ledger_dir), &c.hub, ANCHOR).unwrap();
+
+        let root = c.dir.path();
+        let flow_path = root.join("flow.json");
+        let policy_path = root.join("policy.json");
+        let secret_path = root.join("secret");
+        std::fs::write(&flow_path, serde_json::to_vec(&c.config).unwrap()).unwrap();
+        std::fs::write(&policy_path, b"{}").unwrap();
+        std::fs::write(&secret_path, b"s").unwrap();
+        let runtime = crate::events::Runtime {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            secret_path,
+            repos: vec![REPO.parse().unwrap()],
+            data: root.to_path_buf(),
+            flow_config: crate::events::FlowConfig::One(flow_path),
+            policy: policy_path,
+            token_command: "true".into(),
+            anchor_repo: Some(ANCHOR.into()),
+            worker: "/nonexistent".into(),
+            api: "http://127.0.0.1:1".into(),
+        };
+        let queue = std::sync::Arc::new(crate::events::Queue::open(root).unwrap());
+        let kept = conary_core::Kept::new(&ledger_dir);
+
+        // First pass classifies PR 3 and posts `CUSTOM = pending`.
+        let first = runtime
+            .pass_with_github(
+                &c.hub,
+                &kept,
+                &crate::events::Work { repo: REPO.into() },
+                &queue,
+            )
+            .unwrap();
+        assert_eq!(first[0].error, None, "{first:?}");
+        let statuses_after_first = c.hub.count(Call::FlowStatus);
+        let refs_after_first = c.hub.count(Call::Ref);
+
+        // Second pass is read-only: skips both `FlowStatus` and the ledger writer lock.
+        let _held = log::Lock::take(&ledger_dir).unwrap();
+        let second = runtime
+            .pass_with_github(
+                &c.hub,
+                &kept,
+                &crate::events::Work { repo: REPO.into() },
+                &queue,
+            )
+            .unwrap();
+        assert_eq!(second[0].error, None, "{second:?}");
+        assert_eq!(c.hub.count(Call::FlowStatus), statuses_after_first);
+        assert_eq!(c.hub.count(Call::Ref), refs_after_first);
+    });
+}

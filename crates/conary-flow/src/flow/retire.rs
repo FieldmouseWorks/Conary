@@ -178,7 +178,6 @@ pub(crate) fn remembered(root: &Path, repo: &Repo) -> Result<Option<Remembered>>
 /// Summary of local retirement work and whether remote calls are still needed.
 pub(crate) struct Local {
     pub needs_remote: bool,
-    pub needs_ledger: bool,
     pub errors: Vec<(u64, String)>,
 }
 
@@ -207,7 +206,6 @@ pub(crate) fn local(root: &Path, repo: &Repo) -> Result<Local> {
     let data = Data::open(root, repo)?;
     let mut out = Local {
         needs_remote: false,
-        needs_ledger: false,
         errors: Vec::new(),
     };
     for pr in data.records()? {
@@ -246,7 +244,6 @@ pub(crate) fn local(root: &Path, repo: &Repo) -> Result<Local> {
             || record.landing.is_some()
             || !record.pending.is_empty()
             || !record.dispatches.is_empty();
-        out.needs_ledger |= record.landing.is_some() || !record.pending.is_empty();
         if let Err(e) = cancelled.and(withdrawn) {
             out.errors.push((pr, e.to_string()));
         }
@@ -254,14 +251,19 @@ pub(crate) fn local(root: &Path, repo: &Repo) -> Result<Local> {
     Ok(out)
 }
 
+pub(crate) type StoreHook<'a> = &'a mut dyn FnMut(&mut dyn FnMut(&mut Store)) -> Result<()>;
+
 /// Drains remaining remote state (`landing`/`pending` reconciliation, status
 /// revocation in `cleanup`, and deferred dispatches) for a retired repository.
+/// `with_store` acquires, publishes, and releases the anchored ledger on
+/// demand only around each PR's `landing`/`pending` reconciliation so status
+/// cleanup and deferred cancellation never hold the writer lock.
 pub(crate) fn remote<G: Write>(
     root: &Path,
     repo: &Repo,
     settings: &super::Settings,
     github: &G,
-    mut store: Option<&mut Store>,
+    mut with_store: Option<StoreHook<'_>>,
     now: u64,
     local_errors: &[(u64, String)],
 ) -> Result<Vec<Report>> {
@@ -286,9 +288,21 @@ pub(crate) fn remote<G: Write>(
             }
         };
         let reconciled = if record.landing.is_some() || !record.pending.is_empty() {
-            match store.as_deref_mut() {
-                Some(store) => {
-                    ledger::reconcile(settings, github, repo, &data, store, pr, &mut record)
+            match with_store.as_deref_mut() {
+                Some(with_store) => {
+                    let mut outcome = Ok(());
+                    with_store(&mut |store| {
+                        outcome = ledger::reconcile(
+                            settings,
+                            github,
+                            repo,
+                            &data,
+                            store,
+                            pr,
+                            &mut record,
+                        );
+                    })?;
+                    outcome
                 }
                 None => Err("pending landing needs an anchored ledger".into()),
             }

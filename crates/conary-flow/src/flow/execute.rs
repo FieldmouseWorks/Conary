@@ -1,11 +1,13 @@
 //! Execute one intention on the freshly read revision.
 use super::jobs::{self, Purpose};
+use super::pass::LedgerAccess;
 use super::persist::{Error, Result};
 use super::*;
-use conary_core::Store;
 use conary_core::plugin::Task;
+use conary_core::{OpId, Store};
 
 type Effect = std::result::Result<Vec<Failure>, (Failure, Error)>;
+#[cfg(test)]
 pub(crate) fn act<G: Write>(
     pass: &Pass<'_>,
     github: &G,
@@ -13,7 +15,25 @@ pub(crate) fn act<G: Write>(
     next: &mut Next,
     record: &mut Record,
     data: &Data,
-    mut store: Option<&mut Store>,
+    store: Option<&mut Store>,
+) -> Effect {
+    let mut access = LedgerAccess::Direct {
+        store,
+        read: pass.ledger,
+    };
+    act_with(pass, github, f, next, record, data, &mut access, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn act_with<G: Write>(
+    pass: &Pass<'_>,
+    github: &G,
+    f: &Facts,
+    next: &mut Next,
+    record: &mut Record,
+    data: &Data,
+    access: &mut LedgerAccess<'_>,
+    observed_last: Option<Option<OpId>>,
 ) -> Effect {
     let kind = failure(&next.step);
     // Cleanup may have replaced StopJob, or the pause may have arrived
@@ -116,32 +136,11 @@ pub(crate) fn act<G: Write>(
             // Leaving the train takes nothing forward, so a status GitHub won't
             // take doesn't keep a PR in it and stall the train behind it
             // (Conary#678). The status is still owed: the error books it again.
-            if next.step == Step::LeaveTrain
-                && let Some(store) = store.as_deref_mut()
-            {
-                let config = super::ledger::config(&f.settings);
-                let left = crate::train::leave_checked(
-                    store,
-                    github,
-                    github,
-                    &config,
-                    &f.repo,
-                    f.number,
-                    conary_core::op::Left::Unready,
-                    &mut |pr, head| is_train_capped(data, f.number, record, pr, head),
-                )
-                .map_err(|e| (Failure::Merge, Box::new(e) as Error))?;
+            if next.step == Step::LeaveTrain && access.can_write() {
+                let left = leave_train(github, f, data, record, access)
+                    .map_err(|e| (Failure::Merge, e))?;
                 if left == crate::train::Leaving::LeftCapped {
-                    let _ = super::status::record_cap(
-                        github,
-                        &repo,
-                        f.number,
-                        &f.revision.head,
-                        crate::train::CONTEXT,
-                        &f.settings.flow_authors,
-                        data,
-                        record,
-                    );
+                    let _ = record_train_cap(github, &repo, f, data, record);
                 }
             }
             return Err((Failure::Status, e));
@@ -175,12 +174,13 @@ pub(crate) fn act<G: Write>(
     let mut prepare = || -> Result<bool> {
         let settled = super::pass::grants(next, f);
         let mut scope = || {
-            let ledger = now(&mut store, pass.ledger)?;
-            if super::pause::vacates(&next.step) && !settled {
-                super::scope::cleanup(pass, github, f, record, ledger)
-            } else {
-                super::scope::current(pass, github, f, record, ledger)
-            }
+            access.with_ledger(true, |ledger| {
+                if super::pause::vacates(&next.step) && !settled {
+                    super::scope::cleanup(pass, github, f, record, ledger)
+                } else {
+                    super::scope::current(pass, github, f, record, ledger)
+                }
+            })?
         };
         scope()?;
         if !stage_matches(f, next.stage) {
@@ -194,7 +194,7 @@ pub(crate) fn act<G: Write>(
             }
             // Every grant, including a seated train's Wait, revalidates
             // after preparatory calls and immediately before publication.
-            permission(pass, github, f, &next.step, data, record, &mut store)?;
+            permission_access(pass, github, f, &next.step, data, record, access)?;
             record.cleanup.insert(current.clone());
             data.save(f.number, record)?;
             let outcome = super::status::write(
@@ -213,7 +213,7 @@ pub(crate) fn act<G: Write>(
             if outcome == super::status::Outcome::Capped {
                 return Ok(false);
             }
-            permission(pass, github, f, &next.step, data, record, &mut store)?;
+            permission_access(pass, github, f, &next.step, data, record, access)?;
         }
         Ok(true)
     };
@@ -501,58 +501,97 @@ pub(crate) fn act<G: Write>(
                     f.number,
                     crate::train::messages(&commits)?.iter().map(String::as_str),
                 );
-                let ledger = store
-                    .as_deref_mut()
-                    .ok_or("landing needs an anchored ledger")?;
+                if !access.can_write() {
+                    return Err("landing needs an anchored ledger".into());
+                }
                 // The hold comes before the last look, at GitHub and at the
                 // ledger: waiting for it, however long another writer holds
                 // it, is over before anything the merge rests on is read.
-                let merged = ledger.holding(|ledger| -> Result<_> {
-                    if !super::ledger::unchanged(f, ledger) {
-                        return Ok(None);
-                    }
-                    // Read back the permission; a refused or lost status write must never merge.
-                    let statuses = github.statuses(&repo, &f.revision.head)?;
-                    let status = statuses
-                        .iter()
-                        .find(|s| s.context == f.settings.settled_context)
-                        .filter(|s| {
-                            s.state == "success" && f.settings.flow_authors.has(s.creator.as_ref())
-                        })
-                        .ok_or_else(|| {
-                            format!("{} permission was not observed", f.settings.settled_context)
-                        })?;
-                    // The last look before the merge's intent is saved.
-                    permission(
-                        pass,
-                        github,
-                        f,
-                        &next.step,
-                        data,
-                        record,
-                        &mut Some(&mut *ledger),
-                    )?;
-                    super::ledger::begin(f, record)?;
-                    let creator = status.creator.as_ref().expect("authenticated above");
-                    record.landing.as_mut().expect("saved intent").permission =
-                        Some(crate::ingest::Permission {
-                            login: creator.login.clone(),
-                            id: Some(creator.id),
-                            at: status
-                                .created_at
-                                .clone()
-                                .ok_or("permission timestamp unknown")?,
-                            text: status.description.clone(),
-                        });
-                    data.save(f.number, record)?;
-                    Ok(Some(github.land(
-                        &repo,
-                        f.number,
-                        &f.revision.head,
-                        &message,
-                    )?))
-                })??;
-                let Some(merged) = merged else {
+                let merged = access
+                    .write(|ledger| -> Result<bool> {
+                        let merged = ledger.holding(|ledger| -> Result<_> {
+                            let same_last = observed_last.is_none_or(|want| {
+                                ledger
+                                    .ledger()
+                                    .by_pr(&f.repo, f.number)
+                                    .and_then(conary_core::ledger::Change::last)
+                                    == want
+                            });
+                            if !super::ledger::unchanged(f, ledger) || !same_last {
+                                return Ok(None);
+                            }
+                            // Read back the permission; a refused or lost status write must never merge.
+                            let statuses = github.statuses(&repo, &f.revision.head)?;
+                            let status = statuses
+                                .iter()
+                                .find(|s| s.context == f.settings.settled_context)
+                                .filter(|s| {
+                                    s.state == "success"
+                                        && f.settings.flow_authors.has(s.creator.as_ref())
+                                })
+                                .ok_or_else(|| {
+                                    format!(
+                                        "{} permission was not observed",
+                                        f.settings.settled_context
+                                    )
+                                })?;
+                            // The last look before the merge's intent is saved.
+                            permission(
+                                pass,
+                                github,
+                                f,
+                                &next.step,
+                                data,
+                                record,
+                                &mut Some(&mut *ledger),
+                            )?;
+                            super::ledger::begin(f, record)?;
+                            let creator = status.creator.as_ref().expect("authenticated above");
+                            record.landing.as_mut().expect("saved intent").permission =
+                                Some(crate::ingest::Permission {
+                                    login: creator.login.clone(),
+                                    id: Some(creator.id),
+                                    at: status
+                                        .created_at
+                                        .clone()
+                                        .ok_or("permission timestamp unknown")?,
+                                    text: status.description.clone(),
+                                });
+                            data.save(f.number, record)?;
+                            Ok(Some(github.land(
+                                &repo,
+                                f.number,
+                                &f.revision.head,
+                                &message,
+                            )?))
+                        })??;
+                        let Some(merged) = merged else {
+                            return Ok(false);
+                        };
+                        match merged {
+                            crate::train::PrMerge::Merged => {
+                                record.landing.as_mut().expect("saved intent").accepted = true;
+                                data.save(f.number, record)?;
+                            }
+                            crate::train::PrMerge::Refused(why) => {
+                                record.landing.as_mut().expect("saved intent").permission = None;
+                                data.save(f.number, record)?;
+                                return Err(why.into());
+                            }
+                        }
+                        super::ledger::reconcile(
+                            &pass.config.settings,
+                            github,
+                            &f.repo,
+                            data,
+                            ledger,
+                            f.number,
+                            record,
+                        )?;
+                        Ok(true)
+                    })?
+                    .expect("checked can_write above")?;
+                if !merged {
                     super::status::write(
                         github,
                         &repo,
@@ -567,83 +606,56 @@ pub(crate) fn act<G: Write>(
                         record,
                     )?;
                     return Err("another writer recorded about the PR before its merge".into());
-                };
-                match merged {
-                    crate::train::PrMerge::Merged => {
-                        record.landing.as_mut().expect("saved intent").accepted = true;
-                        data.save(f.number, record)?;
-                    }
-                    crate::train::PrMerge::Refused(why) => {
-                        record.landing.as_mut().expect("saved intent").permission = None;
-                        data.save(f.number, record)?;
-                        return Err(why.into());
-                    }
                 }
-                super::ledger::reconcile(
-                    &pass.config.settings,
-                    github,
-                    &f.repo,
-                    data,
-                    store
-                        .as_deref_mut()
-                        .ok_or("landing needs an anchored ledger")?,
-                    f.number,
-                    record,
-                )?;
             }
             Step::JoinTrain => {
-                let store = store
-                    .as_deref_mut()
-                    .ok_or("train needs an anchored ledger")?;
+                if !access.can_write() {
+                    return Err("train needs an anchored ledger".into());
+                }
                 let config = super::ledger::config(&f.settings);
                 // Take the repository's train lock before the ledger's lock,
                 // keeping the lock order strict with `train::step`.
-                let joined = crate::train::holding_repo(store, &f.repo, |store| {
-                    store.holding(|store| -> Result<_> {
-                        permission(
-                            pass,
-                            github,
-                            f,
-                            &next.step,
-                            data,
-                            record,
-                            &mut Some(&mut *store),
-                        )?;
-                        let negatives = pass
-                            .config
-                            .evidence
-                            .as_ref()
-                            .ok_or("producer verifier missing")?
-                            .negatives(&pass.config.settings.producers)?;
-                        match crate::train::join(
-                            store,
-                            github,
-                            github,
-                            &config,
-                            &f.repo,
-                            f.number,
-                            &f.revision.head,
-                            &record.memory.raised.iter().cloned().collect::<Vec<_>>(),
-                            pass.policy,
-                            Some(&negatives),
-                        )? {
-                            crate::train::Joined::Capped => {
-                                super::status::record_cap(
+                let joined = access
+                    .write(|store| -> Result<_> {
+                        crate::train::holding_repo(store, &f.repo, |store| {
+                            store.holding(|store| -> Result<_> {
+                                permission(
+                                    pass,
                                     github,
-                                    &repo,
-                                    f.number,
-                                    &f.revision.head,
-                                    crate::train::CONTEXT,
-                                    &f.settings.flow_authors,
+                                    f,
+                                    &next.step,
                                     data,
                                     record,
+                                    &mut Some(&mut *store),
                                 )?;
-                                Ok(None)
-                            }
-                            joined => Ok(Some(joined)),
-                        }
-                    })
-                })???;
+                                let negatives = pass
+                                    .config
+                                    .evidence
+                                    .as_ref()
+                                    .ok_or("producer verifier missing")?
+                                    .negatives(&pass.config.settings.producers)?;
+                                match crate::train::join(
+                                    store,
+                                    github,
+                                    github,
+                                    &config,
+                                    &f.repo,
+                                    f.number,
+                                    &f.revision.head,
+                                    &record.memory.raised.iter().cloned().collect::<Vec<_>>(),
+                                    pass.policy,
+                                    Some(&negatives),
+                                )? {
+                                    crate::train::Joined::Capped => {
+                                        record_train_cap(github, &repo, f, data, record)?;
+                                        Ok(None)
+                                    }
+                                    joined => Ok(Some(joined)),
+                                }
+                            })
+                        })??
+                    })?
+                    .expect("checked can_write above")?;
                 let Some(joined) = joined else {
                     super::ledger::cleanup(
                         github,
@@ -664,30 +676,13 @@ pub(crate) fn act<G: Write>(
                 }
             }
             Step::LeaveTrain => {
-                let config = super::ledger::config(&f.settings);
-                let left = crate::train::leave_checked(
-                    store
-                        .as_deref_mut()
-                        .ok_or("train needs an anchored ledger")?,
-                    github,
-                    github,
-                    &config,
-                    &f.repo,
-                    f.number,
-                    conary_core::op::Left::Unready,
-                    &mut |pr, head| is_train_capped(data, f.number, record, pr, head),
-                )?;
-                if left == crate::train::Leaving::LeftCapped {
-                    super::status::record_cap(
-                        github,
-                        &repo,
-                        f.number,
-                        &f.revision.head,
-                        crate::train::CONTEXT,
-                        &f.settings.flow_authors,
-                        data,
-                        record,
-                    )?;
+                if !access.can_write() {
+                    return Err("train needs an anchored ledger".into());
+                }
+                if leave_train(github, f, data, record, access)?
+                    == crate::train::Leaving::LeftCapped
+                {
+                    record_train_cap(github, &repo, f, data, record)?;
                 }
             }
             Step::DisableAutoMerge => github.disable_auto_merge(&repo, f.number)?,
@@ -795,6 +790,28 @@ const WITHDRAWN: &str = "Permission inputs changed; read the PR again";
 /// first and looks under it, and here the last wait for it comes before the
 /// evidence, the scope, the approval and the pause are last read.
 #[allow(clippy::too_many_arguments)]
+fn permission_access<G: Write>(
+    pass: &Pass<'_>,
+    github: &G,
+    f: &Facts,
+    step: &Step,
+    data: &Data,
+    record: &mut Record,
+    access: &mut LedgerAccess<'_>,
+) -> Result<()> {
+    if let Some(store) = access.direct_store() {
+        return permission(pass, github, f, step, data, record, store);
+    }
+    let result = (|| -> Result<()> {
+        access.with_ledger(true, |l| super::scope::current(pass, github, f, record, l))??;
+        authorize_permission(pass, github, f, step)?;
+        access.with_ledger(true, |l| super::scope::current(pass, github, f, record, l))??;
+        approve_and_pause(pass, github, f)
+    })();
+    finish_permission(github, f, data, record, result)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn permission<G: Write>(
     pass: &Pass<'_>,
     github: &G,
@@ -804,41 +821,64 @@ pub(super) fn permission<G: Write>(
     record: &mut Record,
     store: &mut Option<&mut Store>,
 ) -> Result<()> {
-    let mut look = || -> Result<()> {
+    let result = (|| -> Result<()> {
         super::scope::current(pass, github, f, record, now(store, pass.ledger)?)?;
         let ledger = now(store, pass.ledger)?;
-        // Read again only to act on: a read or lookup that degrades here
-        // withdraws permission as `Withdrawn` so callers record it.
-        super::evidence::authorize(pass, github, f, step, &mut Default::default()).map_err(
-            |e| match e.downcast_ref::<super::evidence::CantTell>() {
-                Some(cant) => Box::new(super::degraded::Withdrawn(vec![cant.0.clone()]))
-                    as super::persist::Error,
-                None => e,
-            },
-        )?;
+        authorize_permission(pass, github, f, step)?;
         super::scope::current(pass, github, f, record, ledger)?;
-        if super::approval::required(f)
-            && !super::approval::approved(pass, github, f).map_err(|e| {
-                if e.is::<crate::ApiError>() {
-                    Box::new(super::degraded::Withdrawn(vec![super::Degradation {
-                        what: super::Degraded::Read {
-                            read: super::Reading::Reviews,
-                        },
-                        why: super::degraded::why(&*e),
-                        since: None,
-                    }])) as super::persist::Error
-                } else {
-                    e
-                }
-            })?
-        {
-            return Err("An authorized person's scoped approval was withdrawn".into());
+        approve_and_pause(pass, github, f)
+    })();
+    finish_permission(github, f, data, record, result)
+}
+
+fn authorize_permission<G: Write>(
+    pass: &Pass<'_>,
+    github: &G,
+    f: &Facts,
+    step: &Step,
+) -> Result<()> {
+    // Read again only to act on: a read or lookup that degrades here
+    // withdraws permission as `Withdrawn` so callers record it.
+    super::evidence::authorize(pass, github, f, step, &mut Default::default()).map_err(|e| {
+        match e.downcast_ref::<super::evidence::CantTell>() {
+            Some(cant) => {
+                Box::new(super::degraded::Withdrawn(vec![cant.0.clone()])) as super::persist::Error
+            }
+            None => e,
         }
-        // Read last: the scope, evidence and approval reads above can all
-        // race a pause. This also validates a status just published.
-        super::pause::effect(pass.root, &f.repo, f.number)
-    };
-    let result = look();
+    })
+}
+
+fn approve_and_pause<G: Write>(pass: &Pass<'_>, github: &G, f: &Facts) -> Result<()> {
+    if super::approval::required(f)
+        && !super::approval::approved(pass, github, f).map_err(|e| {
+            if e.is::<crate::ApiError>() {
+                Box::new(super::degraded::Withdrawn(vec![super::Degradation {
+                    what: super::Degraded::Read {
+                        read: super::Reading::Reviews,
+                    },
+                    why: super::degraded::why(&*e),
+                    since: None,
+                }])) as super::persist::Error
+            } else {
+                e
+            }
+        })?
+    {
+        return Err("An authorized person's scoped approval was withdrawn".into());
+    }
+    // Read last: the scope, evidence and approval reads above can all
+    // race a pause. This also validates a status just published.
+    super::pause::effect(pass.root, &f.repo, f.number)
+}
+
+fn finish_permission<G: Write>(
+    github: &G,
+    f: &Facts,
+    data: &Data,
+    record: &mut Record,
+    result: Result<()>,
+) -> Result<()> {
     if result.is_err() {
         record.demote_live_head(&f.revision.head);
         record
@@ -901,6 +941,49 @@ fn revoke_head_grants<G: Write>(
         data.save(pr, record)?;
     }
     Ok(capped)
+}
+
+fn leave_train<G: Write>(
+    github: &G,
+    f: &Facts,
+    data: &Data,
+    record: &Record,
+    access: &mut LedgerAccess<'_>,
+) -> Result<crate::train::Leaving> {
+    let config = super::ledger::config(&f.settings);
+    Ok(access
+        .write(|store| {
+            crate::train::leave_checked(
+                store,
+                github,
+                github,
+                &config,
+                &f.repo,
+                f.number,
+                conary_core::op::Left::Unready,
+                &mut |pr, head| is_train_capped(data, f.number, record, pr, head),
+            )
+        })?
+        .expect("checked can_write above")?)
+}
+
+fn record_train_cap<G: Write>(
+    github: &G,
+    repo: &str,
+    f: &Facts,
+    data: &Data,
+    record: &mut Record,
+) -> Result<()> {
+    super::status::record_cap(
+        github,
+        repo,
+        f.number,
+        &f.revision.head,
+        crate::train::CONTEXT,
+        &f.settings.flow_authors,
+        data,
+        record,
+    )
 }
 
 fn is_train_capped(data: &Data, current_pr: u64, current: &Record, pr: u64, head: &str) -> bool {

@@ -1,8 +1,10 @@
 //! The shared pass entry for CLI passes and event kicks.
+mod access;
 mod start;
 use super::jobs::Launch;
 use super::persist::Result;
 use super::*;
+pub(super) use access::LedgerAccess;
 use conary_core::op::Repo;
 use conary_core::{Policy, Store};
 use serde::Serialize;
@@ -35,7 +37,43 @@ impl Pass<'_> {
         github: &G,
         repo: &Repo,
         only: Option<u64>,
-        mut store: Option<&mut Store>,
+        store: Option<&mut Store>,
+    ) -> Result<Vec<Report>> {
+        let mut access = LedgerAccess::Direct {
+            store,
+            read: self.ledger,
+        };
+        self.run_with(github, repo, only, &mut access)
+    }
+
+    pub(crate) fn run_anchored<'a, G: Write>(
+        &self,
+        github: &G,
+        repo: &Repo,
+        only: Option<u64>,
+        kept: &'a conary_core::Kept,
+        public: &'a ed25519_dalek::VerifyingKey,
+        write: Option<access::WriteHook<'a>>,
+    ) -> Result<Vec<Report>> {
+        let mut access = LedgerAccess::OnDemand {
+            kept,
+            public,
+            write,
+            fatal: None,
+        };
+        let result = self.run_with(github, repo, only, &mut access);
+        if let Some(err) = access.take_fatal() {
+            return Err(err);
+        }
+        result
+    }
+
+    fn run_with<G: Write>(
+        &self,
+        github: &G,
+        repo: &Repo,
+        only: Option<u64>,
+        access: &mut LedgerAccess<'_>,
     ) -> Result<Vec<Report>> {
         self.config.settings.validate_stage_labels()?;
         self.config.settings.validate_red_fix_branch()?;
@@ -87,22 +125,14 @@ impl Pass<'_> {
                                 Ok(())
                             }
                         });
-                    let reconciled = if record.landing.is_some() || !record.pending.is_empty() {
-                        match store.as_deref_mut() {
-                            Some(store) => super::ledger::reconcile(
-                                &self.config.settings,
-                                github,
-                                repo,
-                                data,
-                                store,
-                                pr,
-                                &mut record,
-                            ),
-                            None => Err("pending landing needs an anchored ledger".into()),
-                        }
-                    } else {
-                        Ok(())
-                    };
+                    let reconciled = access.reconcile(
+                        &self.config.settings,
+                        github,
+                        repo,
+                        data,
+                        pr,
+                        &mut record,
+                    )?;
                     // Selected PRs withdraw their last valid grant even if a
                     // new read fails. An unrelated live permission is kept
                     // only while its PR reads open: a read that fails
@@ -135,11 +165,11 @@ impl Pass<'_> {
                     } else if selected || closed {
                         super::ledger::withdraw_live(pr, data, &mut record)?;
                     }
-                    let recorded = match (unread, store.as_deref_mut()) {
-                        (Some(unread), Some(store)) => {
-                            super::degraded::record(store, repo, pr, &[unread], |_| false)
+                    let recorded = match unread {
+                        Some(unread) => {
+                            access.record_degraded(repo, pr, &[unread], |_| false, None)?
                         }
-                        _ => Ok(()),
+                        None => Ok(()),
                     };
                     let cleaned = super::ledger::cleanup(
                         github,
@@ -154,6 +184,9 @@ impl Pass<'_> {
                     cancelled.and(reconciled).and(recorded).and(cleaned)
                 })();
                 halt(github)?;
+                if let Some(err) = access.take_fatal() {
+                    return Err(err);
+                }
                 if let Err(error) = result {
                     if super::degraded::passes(&*error) {
                         passing.insert(pr);
@@ -200,21 +233,22 @@ impl Pass<'_> {
         // proof's deadline from them, and a real pass adds what it timed.
         let mut durations = super::durations::read(self.root, repo).map_err(|e| e.to_string());
         let mut occupancy = super::occupancy::Occupancy::read(self.root, repo, &pulls, self.now);
-        occupancy.discover(
-            self,
-            github,
-            repo,
-            store.as_deref().map(Store::ledger).or(self.ledger),
-            &durations,
-        );
+        access.with_ledger(false, |ledger| {
+            occupancy.discover(self, github, repo, ledger, &durations);
+        })?;
         halt(github)?;
         // What half-worked for a PR this pass doesn't visit is recorded
         // now; a visited PR's once its revision is.
-        if !self.dry_run
-            && let Some(store) = store.as_deref_mut()
-        {
+        if !self.dry_run && access.can_write() {
             for pull in pulls.iter().filter(|p| only.is_some_and(|n| n != p.number)) {
-                if let Err(e) = occupancy.record(store, repo, pull.number) {
+                let recorded = access
+                    .write(|store| occupancy.record(store, repo, pull.number))
+                    .ok()
+                    .flatten();
+                if let Some(err) = access.take_fatal() {
+                    return Err(err);
+                }
+                if let Some(Err(e)) = recorded {
                     recovery.push((pull.number, format!("recording what degraded: {e}")));
                 }
             }
@@ -239,19 +273,32 @@ impl Pass<'_> {
                 if !occupancy.readable(pr) {
                     // Its record didn't read: nothing in it counts, and
                     // nothing is written over it.
-                    let recorded = match store.as_deref_mut() {
-                        Some(store) if !self.dry_run => occupancy.record(store, repo, pr),
-                        _ => Ok(()),
+                    let recorded = if !self.dry_run {
+                        access.record_degraded(
+                            repo,
+                            pr,
+                            occupancy.degraded(pr),
+                            |w| occupancy.again(pr, w),
+                            None,
+                        )?
+                    } else {
+                        Ok(())
                     };
-                    let next = super::degraded::waiting(
-                        occupancy.degraded(pr),
-                        |w| occupancy.again(pr, w),
-                        super::Rank::of(&self.config.settings, &self.config.trusted_authors, &pull)
+                    let next = access.with_ledger(false, |ledger| {
+                        super::degraded::waiting(
+                            occupancy.degraded(pr),
+                            |w| occupancy.again(pr, w),
+                            super::Rank::of(
+                                &self.config.settings,
+                                &self.config.trusted_authors,
+                                &pull,
+                            )
                             .level,
-                        store.as_deref().map(Store::ledger).or(self.ledger),
-                        repo,
-                        pr,
-                    );
+                            ledger,
+                            repo,
+                            pr,
+                        )
+                    })?;
                     report.revision = Some(Revision::from(&pull));
                     // An error books the pass again, to read it again.
                     report.error = Some(match recorded {
@@ -295,7 +342,7 @@ impl Pass<'_> {
                     Ok(facts) => facts,
                     Err(e) => {
                         return self.stopped(
-                            store.as_deref_mut(),
+                            access,
                             data.as_ref(),
                             &pull,
                             &mut record,
@@ -319,16 +366,14 @@ impl Pass<'_> {
                     record.failed_why = Some(error.clone());
                     report.error = Some(error.clone());
                 }
-                super::ledger::raised(
-                    &mut facts,
-                    &mut record.memory,
-                    store.as_deref().map(Store::ledger).or(self.ledger),
-                );
-                if !self.dry_run
-                    && let Some(store) = store.as_deref_mut()
-                {
-                    super::ledger::classify(self, github, &mut facts, &mut record, store)?;
-                }
+                access.with_ledger(false, |ledger| {
+                    super::ledger::raised(&mut facts, &mut record.memory, ledger);
+                })?;
+                let mut observed_last = if !self.dry_run {
+                    access.classify(self, github, &mut facts, &mut record)?
+                } else {
+                    None
+                };
                 halt(github)?;
                 let hydrated = super::observe::hydrate(&mut facts, &record, self.now, self.dry_run);
                 facts.unreadable.extend(super::evidence::unread_keys(
@@ -340,9 +385,13 @@ impl Pass<'_> {
                 // read failed otherwise.
                 let read = occupancy.met(pr, &facts.unreadable);
                 if !self.dry_run
-                    && let Some(store) = store.as_deref_mut()
-                    && let Err(e) =
-                        super::degraded::record(store, repo, pr, &read, |w| occupancy.again(pr, w))
+                    && let Err(e) = access.record_degraded(
+                        repo,
+                        pr,
+                        &read,
+                        |w| occupancy.again(pr, w),
+                        Some(&mut observed_last),
+                    )?
                 {
                     report.error = Some(format!("recording what degraded: {e}"));
                 }
@@ -394,7 +443,7 @@ impl Pass<'_> {
                         let mut met = vec![found];
                         met.extend(facts.reads.met.iter().cloned());
                         return self.stopped(
-                            store.as_deref_mut(),
+                            access,
                             data.as_ref(),
                             &pull,
                             &mut record,
@@ -405,9 +454,11 @@ impl Pass<'_> {
                     }
                 };
                 occupancy.apply(&mut facts, self.now)?;
-                if let Some(ledger) = store.as_deref().map(Store::ledger).or(self.ledger) {
-                    super::observe::train(&mut facts, ledger);
-                }
+                access.with_ledger(false, |ledger| {
+                    if let Some(ledger) = ledger {
+                        super::observe::train(&mut facts, ledger);
+                    }
+                })?;
                 // Unless it keeps a seated PR in its train: GitHub couldn't be
                 // asked just now, which says nothing of the PR, and a retry
                 // would take it out (Conary#678). Its error books the next
@@ -467,7 +518,8 @@ impl Pass<'_> {
                 let mut lookups = facts.reads.met.clone();
                 let mut cant_tell = false;
                 if grants(&next, &facts)
-                    && let Err(why) = if store.is_none() && (!self.dry_run || self.ledger.is_none())
+                    && let Err(why) = if !access.can_write()
+                        && (!self.dry_run || !access.has_ledger())
                     {
                         Err("landing permission requires an anchored ledger".into())
                     } else {
@@ -490,20 +542,27 @@ impl Pass<'_> {
                     looked.contains(what) || facts.reads.answered.contains(what)
                 };
                 if !self.dry_run
-                    && let Some(store) = store.as_deref_mut()
-                    && let Err(e) = super::degraded::record(store, repo, pr, &lookups, again)
+                    && let Err(e) = access.record_degraded(
+                        repo,
+                        pr,
+                        &lookups,
+                        again,
+                        Some(&mut observed_last),
+                    )?
                 {
                     report.error = Some(format!("recording what degraded: {e}"));
                 }
-                super::degraded::name(
-                    &mut next,
-                    &read,
-                    lookups,
-                    |w| occupancy.again(pr, w) || again(w),
-                    store.as_deref().map(Store::ledger).or(self.ledger),
-                    repo,
-                    pr,
-                );
+                access.with_ledger(false, |ledger| {
+                    super::degraded::name(
+                        &mut next,
+                        &read,
+                        lookups,
+                        |w| occupancy.again(pr, w) || again(w),
+                        ledger,
+                        repo,
+                        pr,
+                    );
+                })?;
                 // A record, answer or mark that didn't read — or a read or
                 // lookup that couldn't be made just now, which kept a seated
                 // train PR from its grant (`train::kept`) — books the pass
@@ -609,14 +668,15 @@ impl Pass<'_> {
                             })
                             .map_err(|e| (Failure::Status, Box::new(e) as super::persist::Error))
                     } else {
-                        let acted = super::execute::act(
+                        let acted = super::execute::act_with(
                             self,
                             github,
                             &facts,
                             &mut next,
                             &mut record,
                             data,
-                            store.as_deref_mut(),
+                            access,
+                            observed_last,
                         );
                         // A revoke GitHub won't take sends a seat out.
                         if next.step == Step::LeaveTrain && !decided.out.contains(&pr) {
@@ -627,6 +687,10 @@ impl Pass<'_> {
                             _ => acted,
                         }
                     };
+                    if access.has_fatal() {
+                        data.save(pr, &record)?;
+                        return Err("ledger open or anchor publish failed".into());
+                    }
                     match effect {
                         Ok(succeeded) => {
                             record.succeeded.extend(succeeded);
@@ -669,15 +733,13 @@ impl Pass<'_> {
                             if let Some(withdrawn) =
                                 error.downcast_ref::<super::degraded::Withdrawn>()
                             {
-                                if let Some(store) = store.as_deref_mut()
-                                    && let Err(e) = super::degraded::record(
-                                        store,
-                                        repo,
-                                        pr,
-                                        &withdrawn.0,
-                                        |_| false,
-                                    )
-                                {
+                                if let Err(e) = access.record_degraded(
+                                    repo,
+                                    pr,
+                                    &withdrawn.0,
+                                    |_| false,
+                                    None,
+                                )? {
                                     report.error =
                                         Some(format!("{error}; recording it failed: {e}"));
                                 }
@@ -727,6 +789,9 @@ impl Pass<'_> {
             })();
             // What the PR's effect met stops the pass before the next PR.
             halt(github)?;
+            if let Some(err) = access.take_fatal() {
+                return Err(err);
+            }
             if let Err(error) = result {
                 report.error = Some(error.to_string());
             }
@@ -777,12 +842,8 @@ impl Pass<'_> {
         }
         // Once every open PR was seen to, the train steps, still under the
         // repository's lock.
-        if stepping
-            && let Some(data) = &data
-            && let Some(store) = store
-        {
-            super::train::step(self, github, repo, data, &decided, store, &mut reports)?;
-            halt(github)?;
+        if stepping && let Some(data) = &data {
+            access.step_train(self, github, repo, data, &decided, &mut reports)?;
         }
         reports.sort_by_key(|r| r.pr);
         Ok(reports)
@@ -794,7 +855,7 @@ impl Pass<'_> {
     #[allow(clippy::too_many_arguments)]
     fn stopped(
         &self,
-        store: Option<&mut Store>,
+        access: &mut LedgerAccess<'_>,
         data: Option<&Data>,
         pull: &crate::api::PullRequest,
         record: &mut Record,
@@ -806,25 +867,24 @@ impl Pass<'_> {
         error: &dyn std::error::Error,
     ) -> Result<()> {
         let again = |w: &super::Degraded| answered.contains(w);
-        let recorded = match store {
-            Some(store) if !self.dry_run => {
-                super::degraded::record(store, &report.repo, pull.number, &found, again)
-                    .map(|()| Some(store.ledger()))
-            }
-            Some(store) => Ok(Some(store.ledger())),
-            None => Ok(self.ledger),
+        let recorded = if !self.dry_run {
+            access.record_degraded(&report.repo, pull.number, &found, again, None)?
+        } else {
+            Ok(())
         };
-        let next = super::degraded::waiting(
-            &found,
-            again,
-            super::Rank::of(&self.config.settings, &self.config.trusted_authors, pull).level,
-            recorded.as_ref().ok().copied().flatten(),
-            &report.repo,
-            pull.number,
-        );
+        let next = access.with_ledger(false, |ledger| {
+            super::degraded::waiting(
+                &found,
+                again,
+                super::Rank::of(&self.config.settings, &self.config.trusted_authors, pull).level,
+                if recorded.is_ok() { ledger } else { None },
+                &report.repo,
+                pull.number,
+            )
+        })?;
         report.revision = Some(Revision::from(pull));
         report.error = Some(match &recorded {
-            Ok(_) => format!("{}; {error}", next.description),
+            Ok(()) => format!("{}; {error}", next.description),
             Err(r) => format!("{}; {error}; recording it failed: {r}", next.description),
         });
         record.decision = Some(next.clone());

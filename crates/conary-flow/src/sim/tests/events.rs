@@ -630,3 +630,64 @@ fn each_repository_passes_under_its_own_flow_configuration() {
         );
     }
 }
+
+#[test]
+fn a_live_work_pass_on_an_idle_anchored_repo_never_takes_the_writer_lock() {
+    use std::sync::Arc;
+    crate::sim::unblocked(120, || {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ledger = root.join("ledger");
+        let hub = crate::sim::Hub::new(crate::sim::REMI, &"1".repeat(40));
+        crate::anchor::init(
+            &ledger,
+            &conary_core::log::key_path(&ledger),
+            &hub,
+            "conary-test/ledger",
+        )
+        .unwrap();
+        std::fs::write(root.join("policy.json"), b"{}").unwrap();
+        std::fs::write(
+            root.join("flow.json"),
+            json!({"settings": {"train": true}}).to_string(),
+        )
+        .unwrap();
+        let path = root.join("events.json");
+        std::fs::write(
+            &path,
+            json!({
+                "listen": "127.0.0.1:0",
+                "secret_path": root.join("secret"),
+                "repos": [crate::sim::REMI],
+                "data": root.join("data"),
+                "flow_config": root.join("flow.json"),
+                "policy": root.join("policy.json"),
+                "token_command": "true",
+                "anchor_repo": "conary-test/ledger",
+                "worker": "/nonexistent",
+                "api": "http://127.0.0.1:1",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let live = Live::open(&path).unwrap();
+        let queue = Arc::new(Queue::open(&root.join("data")).unwrap());
+        let etags = crate::Cache::open_for(None, &root.join("data"))
+            .unwrap()
+            .etags(crate::cache::Scope::Flow);
+        // Hold the exclusive ledger writer lock across `Live::work`.
+        let _held = conary_core::log::Lock::take(&ledger).unwrap();
+        let reports = live
+            .work(
+                &crate::sim::Unasked,
+                &conary_core::Kept::new(&ledger),
+                &Work {
+                    repo: crate::sim::REMI.into(),
+                },
+                &queue,
+                Some(&etags),
+            )
+            .unwrap();
+        assert!(reports.is_empty(), "{reports:?}");
+    });
+}

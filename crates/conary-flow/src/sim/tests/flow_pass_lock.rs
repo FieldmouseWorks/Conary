@@ -668,3 +668,239 @@ fn a_pass_never_records_a_land_where_another_writer_recorded_outside() {
         assert_eq!(moves(ledger.path(), &after), ["outside"]);
     });
 }
+
+fn runtime_for_case(
+    c: &Case,
+    anchor_repo: Option<&str>,
+) -> (crate::events::Runtime, std::sync::Arc<crate::events::Queue>) {
+    let root = c.dir.path();
+    let flow_path = root.join("flow.json");
+    let policy_path = root.join("policy.json");
+    let secret_path = root.join("secret");
+    std::fs::write(&flow_path, serde_json::to_vec(&c.config).unwrap()).unwrap();
+    std::fs::write(&policy_path, b"{}").unwrap();
+    std::fs::write(&secret_path, b"s").unwrap();
+    let runtime = crate::events::Runtime {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        secret_path,
+        repos: vec![REPO.parse().unwrap()],
+        data: root.to_path_buf(),
+        flow_config: crate::events::FlowConfig::One(flow_path),
+        policy: policy_path,
+        token_command: "true".into(),
+        anchor_repo: anchor_repo.map(str::to_owned),
+        worker: "/nonexistent".into(),
+        api: "http://127.0.0.1:1".into(),
+    };
+    let queue = std::sync::Arc::new(crate::events::Queue::open(root).unwrap());
+    (runtime, queue)
+}
+
+// A read-only runtime pass (an empty repo, or an already-classified PR waiting
+// on review) reads a lock-free `Kept` snapshot and never acquires the ledger's
+// exclusive writer lock or fetches the anchor ref.
+#[test]
+fn a_read_only_runtime_pass_never_takes_the_ledger_writer_lock() {
+    // Subcase A: repository with 0 open PRs and `anchor_repo` set.
+    unblocked(120, || {
+        let mut c = Case::new();
+        c.config.settings.train = true;
+        c.hub
+            .edit_pull(REPO, 3, |p| p["state"] = serde_json::json!("closed"));
+        let ledger = tempfile::tempdir().unwrap();
+        let ledger_dir = ledger.path().to_owned();
+        anchor::init(&ledger_dir, &log::key_path(&ledger_dir), &c.hub, ANCHOR).unwrap();
+        let refs_before = c.hub.count(Call::Ref);
+        let sets_before = c.hub.count(Call::SetRef);
+
+        // Hold the exclusive ledger writer lock across the entire pass.
+        let _held = log::Lock::take(&ledger_dir).unwrap();
+        let (runtime, queue) = runtime_for_case(&c, Some(ANCHOR));
+        let kept = conary_core::Kept::new(&ledger_dir);
+        let reports = runtime
+            .pass_with_github(
+                &c.hub,
+                &kept,
+                &crate::events::Work { repo: REPO.into() },
+                &queue,
+            )
+            .unwrap();
+        assert!(reports.is_empty(), "{reports:?}");
+        assert_eq!(c.hub.count(Call::Ref), refs_before);
+        assert_eq!(c.hub.count(Call::SetRef), sets_before);
+    });
+
+    // Subcase B: open PR #3 already observed and classified, waiting on review.
+    unblocked(120, || {
+        let c = Case::new();
+        let ledger = tempfile::tempdir().unwrap();
+        let ledger_dir = ledger.path().to_owned();
+        anchor::init(&ledger_dir, &log::key_path(&ledger_dir), &c.hub, ANCHOR).unwrap();
+        let (runtime, queue) = runtime_for_case(&c, Some(ANCHOR));
+        let kept = conary_core::Kept::new(&ledger_dir);
+        let first = runtime
+            .pass_with_github(
+                &c.hub,
+                &kept,
+                &crate::events::Work { repo: REPO.into() },
+                &queue,
+            )
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].error, None, "{first:?}");
+
+        let refs_before = c.hub.count(Call::Ref);
+        let sets_before = c.hub.count(Call::SetRef);
+        // Hold the exclusive ledger writer lock across the second (read-only) pass.
+        let _held = log::Lock::take(&ledger_dir).unwrap();
+        let second = runtime
+            .pass_with_github(
+                &c.hub,
+                &kept,
+                &crate::events::Work { repo: REPO.into() },
+                &queue,
+            )
+            .unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].error, None, "{second:?}");
+        assert_eq!(c.hub.count(Call::Ref), refs_before);
+        assert_eq!(c.hub.count(Call::SetRef), sets_before);
+    });
+}
+
+// A runtime pass gathers from GitHub against a lock-free `Kept` snapshot,
+// never blocking concurrent writers during network reads, acquires
+// `open_anchored` only on demand for ledger mutations, and still rejects a
+// direct merge when another writer raises the PR (with or without a label)
+// before the merge hold.
+#[test]
+fn a_runtime_pass_does_not_block_concurrent_writers_and_catches_concurrent_raises() {
+    // Part A: concurrent writers run unblocked during `Pulls`, `FlowSnapshot`,
+    // and `FlowStage` network calls, and `open_anchored` has not run yet when
+    // `Pulls` / `FlowSnapshot` fire.
+    unblocked(120, || {
+        let c = Case::new();
+        let ledger = tempfile::tempdir().unwrap();
+        let ledger_dir = ledger.path().to_owned();
+        anchor::init(&ledger_dir, &log::key_path(&ledger_dir), &c.hub, ANCHOR).unwrap();
+        let refs_at_init = c.hub.count(Call::Ref);
+        let refs_at_pulls: Rc<Cell<Option<usize>>> = Rc::default();
+        let refs_at_snapshot: Rc<Cell<Option<usize>>> = Rc::default();
+        let wrote: Vec<Rc<Cell<Option<conary_core::OpId>>>> =
+            vec![Rc::default(), Rc::default(), Rc::default()];
+
+        {
+            let (theirs, at, seen_refs) = (
+                Rc::clone(&wrote[0]),
+                ledger_dir.clone(),
+                Rc::clone(&refs_at_pulls),
+            );
+            c.hub.race(Call::Pulls.repo(REPO), move |hub| {
+                seen_refs.set(Some(hub.count(Call::Ref)));
+                theirs.set(Some(other_writer(&at, hub, 1)));
+            });
+        }
+        {
+            let (theirs, at, seen_refs) = (
+                Rc::clone(&wrote[1]),
+                ledger_dir.clone(),
+                Rc::clone(&refs_at_snapshot),
+            );
+            c.hub.race(Call::FlowSnapshot.repo(REPO).pr(3), move |hub| {
+                seen_refs.set(Some(hub.count(Call::Ref)));
+                theirs.set(Some(other_writer(&at, hub, 2)));
+            });
+        }
+        {
+            let (theirs, at) = (Rc::clone(&wrote[2]), ledger_dir.clone());
+            c.hub.race(Call::FlowStage.repo(REPO).pr(3), move |hub| {
+                theirs.set(Some(other_writer(&at, hub, 3)));
+            });
+        }
+
+        let (runtime, queue) = runtime_for_case(&c, Some(ANCHOR));
+        let kept = conary_core::Kept::new(&ledger_dir);
+        let reports = runtime
+            .pass_with_github(
+                &c.hub,
+                &kept,
+                &crate::events::Work { repo: REPO.into() },
+                &queue,
+            )
+            .unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].error, None, "{reports:?}");
+        // Neither `Pulls` nor `FlowSnapshot` triggered `open_anchored` before
+        // `other_writer` ran (note `other_writer` at `Pulls` called `Ref` twice).
+        assert_eq!(refs_at_pulls.get(), Some(refs_at_init));
+        assert!(refs_at_snapshot.get().is_some());
+
+        let public = log::load_public_key(&log::public_path(&log::key_path(&ledger_dir))).unwrap();
+        let ops = log::read(&ledger_dir, &public, None).unwrap();
+        let positions: Vec<usize> = wrote
+            .iter()
+            .map(|w| {
+                let id = w.get().expect("concurrent writer ran during network read");
+                ops.iter().position(|o| o.id == id).unwrap()
+            })
+            .collect();
+        // Pass's classify ops landed between `FlowSnapshot` (pos[1]) and `FlowStage` (pos[2]).
+        assert!(
+            positions[0] < positions[1] && positions[1] + 1 < positions[2],
+            "{positions:?} of {}",
+            ops.len()
+        );
+        let head = log::Anchor {
+            seq: ops.len(),
+            op: ops.last().unwrap().id,
+        };
+        assert_eq!(
+            anchor::verify(&ledger_dir, &public, &c.hub, ANCHOR).unwrap(),
+            Some(head)
+        );
+    });
+
+    // Part B: another writer raises PR 3 to R2 (labelled or policy-only)
+    // between `classify` and `Step::Merge` under `Runtime::pass_with_github`:
+    // the pass catches it via lock-free `Kept` reads and `observed_last` and
+    // never merges.
+    unblocked(120, || {
+        for (call, label) in [
+            (Call::Statuses, true),
+            (Call::CompareCommits, true),
+            (Call::CompareCommits, false),
+        ] {
+            let c = Case::new();
+            c.clean_review();
+            let ledger = tempfile::tempdir().unwrap();
+            let ledger_dir = ledger.path().to_owned();
+            anchor::init(&ledger_dir, &log::key_path(&ledger_dir), &c.hub, ANCHOR).unwrap();
+            let raised = race_raise_of_3(&c, &ledger_dir, call, label);
+            let (runtime, queue) = runtime_for_case(&c, Some(ANCHOR));
+            let kept = conary_core::Kept::new(&ledger_dir);
+            let reports = runtime
+                .pass_with_github(
+                    &c.hub,
+                    &kept,
+                    &crate::events::Work { repo: REPO.into() },
+                    &queue,
+                )
+                .unwrap();
+            let error = reports
+                .into_iter()
+                .find(|r| r.pr == 3)
+                .and_then(|r| r.error);
+            assert!(raised.get(), "{call:?} label={label}");
+            assert!(error.is_some(), "{call:?} label={label}");
+            assert_eq!(c.hub.merged(REPO, 3), None, "{call:?}: {error:?}");
+            let settled = c
+                .hub
+                .statuses(REPO, &super::head(3))
+                .unwrap()
+                .into_iter()
+                .find(|s| s.context == crate::flow::SETTLED)
+                .unwrap();
+            assert_ne!(settled.state, "success", "{call:?} label={label}");
+        }
+    });
+}

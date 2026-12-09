@@ -309,6 +309,17 @@ impl Runtime {
             None => reports,
         }
     }
+    #[cfg(test)]
+    pub(crate) fn pass_with_github<G: flow::Write + anchor::Anchors>(
+        &self,
+        github: &G,
+        ledger: &Kept,
+        work: &Work,
+        queue: &std::sync::Arc<Queue>,
+    ) -> Result<Vec<flow::Report>> {
+        self.pass_with(github, ledger, work, queue)
+    }
+
     fn pass_with<G: flow::Write + anchor::Anchors>(
         &self,
         github: &G,
@@ -325,29 +336,20 @@ impl Runtime {
         let policy = Policy::load(&self.policy)?;
         let needs_ledger =
             config.settings.train || config.evidence.is_some() || self.anchor_repo.is_some();
-        let mut anchored = if needs_ledger {
+        let anchor_repo = if needs_ledger {
             let anchor_repo = self
                 .anchor_repo
                 .as_deref()
                 .ok_or("flow evidence and train operations require anchor_repo")?;
-            let anchored = open_anchored(ledger, github, anchor_repo)?;
-            if let Err(e) = flow::retire::remember_anchor(&self.data, repo, anchor_repo) {
-                ledger.keep(anchored.store);
-                return Err(e);
-            }
-            Some(anchored)
+            flow::retire::remember_anchor(&self.data, repo, anchor_repo)?;
+            Some(anchor_repo)
         } else {
             None
         };
-        let observed = if anchored.is_none() {
-            Some(
-                ledger.read(&log::load_public_key(&log::public_path(&log::key_path(
-                    ledger.dir(),
-                )))?)?,
-            )
-        } else {
-            None
-        };
+        // Read against a lock-free `Kept` snapshot; open_anchored runs on
+        // demand only around critical sections that actually mutate the ledger.
+        let public = log::load_public_key(&log::public_path(&log::key_path(ledger.dir())))?;
+        drop(ledger.read(&public)?);
         let process = self.launcher(&work.repo, queue);
         let pass = flow::Pass {
             config: &config,
@@ -356,9 +358,24 @@ impl Runtime {
             launcher: &process,
             now: flow::jobs::now(),
             dry_run: false,
-            ledger: observed.as_deref(),
+            ledger: None,
         };
-        let reports = pass.run(github, repo, None, anchored.as_mut().map(|a| &mut a.store));
+        let mut with_store = |write: &mut dyn FnMut(&mut conary_core::Store)| -> Result<()> {
+            let anchor_repo =
+                anchor_repo.ok_or("flow evidence and train operations require anchor_repo")?;
+            with_anchored(ledger, github, anchor_repo, write)
+        };
+        let reports = pass.run_anchored(
+            github,
+            repo,
+            None,
+            ledger,
+            &public,
+            anchor_repo.is_some().then_some(
+                &mut with_store
+                    as &mut dyn FnMut(&mut dyn FnMut(&mut conary_core::Store)) -> Result<()>,
+            ),
+        );
         if let Ok(reports) = &reports {
             for report in reports {
                 if let Some(next) = &report.next {
@@ -368,17 +385,6 @@ impl Runtime {
                 }
             }
         }
-        // Once limited, the anchor waits for the next pass's publish, which
-        // moves it to the log's head, this pass's ops and all.
-        let published = match &mut anchored {
-            Some(anchored) if github.limited().is_none() => anchored.publish(github),
-            _ => Ok(()),
-        };
-        // Kept for the next pass, whatever this one met.
-        if let Some(anchored) = anchored {
-            ledger.keep(anchored.store);
-        }
-        published?;
         reports
     }
     /// Drain local and remote vacating work for a repository removed from
@@ -526,31 +532,24 @@ impl Runtime {
         fallback: RetireFallback<'_>,
     ) -> Result<Vec<flow::Report>> {
         let (settings, anchor_repo) = self.retire_plan(repo, fallback)?;
-        let mut anchored = if local.needs_ledger
-            && let Some(anchor_repo) = anchor_repo.as_deref()
-        {
-            Some(open_anchored(ledger, github, anchor_repo)?)
-        } else {
-            None
+        let mut with_store = |write: &mut dyn FnMut(&mut conary_core::Store)| -> Result<()> {
+            let anchor_repo = anchor_repo
+                .as_deref()
+                .ok_or("pending landing needs an anchored ledger")?;
+            with_anchored(ledger, github, anchor_repo, write)
         };
-        let reports = flow::retire::remote(
+        flow::retire::remote(
             &self.data,
             repo,
             &settings,
             github,
-            anchored.as_mut().map(|a| &mut a.store),
+            anchor_repo.is_some().then_some(
+                &mut with_store
+                    as &mut dyn FnMut(&mut dyn FnMut(&mut conary_core::Store)) -> Result<()>,
+            ),
             now,
             &local.errors,
-        );
-        let published = match &mut anchored {
-            Some(anchored) if github.limited().is_none() => anchored.publish(github),
-            _ => Ok(()),
-        };
-        if let Some(anchored) = anchored {
-            ledger.keep(anchored.store);
-        }
-        published?;
-        reports
+        )
     }
 
     /// [`Self::retire_remote_with`], failing with the rate limit `github`
@@ -633,6 +632,40 @@ fn open_anchored(
         ledger.give_back(unused);
     }
     Ok(anchored?)
+}
+
+/// Runs `write` against an on-demand anchored ledger opened from `ledger`,
+/// publishing any newly appended (or previously unpublished) ops before
+/// returning the store to `ledger` and releasing it.
+fn with_anchored<G, T>(
+    ledger: &Kept,
+    github: &G,
+    anchor_repo: &str,
+    write: impl FnOnce(&mut conary_core::Store) -> T,
+) -> Result<T>
+where
+    G: flow::Read + anchor::Anchors,
+{
+    let mut anchored = open_anchored(ledger, github, anchor_repo)?;
+    let before = anchored.store.head();
+    let out = write(&mut anchored.store);
+    // Once limited, the anchor waits for the next pass's publish, which
+    // moves it to the log's head, this pass's ops and all. Skip a redundant
+    // publish when nothing was appended and the local anchor already matches.
+    let needs_publish = anchored.store.head() != before
+        || match log::load_anchor(ledger.dir()) {
+            Ok(saved) => saved != anchored.store.head(),
+            Err(_) => true,
+        };
+    let published = if github.limited().is_none() && needs_publish {
+        anchored.publish(github)
+    } else {
+        Ok(())
+    };
+    // Kept for the next pass, whatever this one met.
+    ledger.keep(anchored.store);
+    published?;
+    Ok(out)
 }
 
 /// Kicks `repo` once a worker of it has exited. The kick is the mailbox's,

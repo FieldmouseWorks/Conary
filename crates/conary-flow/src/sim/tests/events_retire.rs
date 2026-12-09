@@ -474,3 +474,190 @@ fn a_legacy_retire_state_without_fallback_cleans_up_statuses_and_upgrades_on_liv
         );
     }
 }
+
+#[test]
+fn a_retired_repo_without_pending_landings_never_takes_the_ledger_writer_lock() {
+    use super::flow_pass_case::{Case, REPO};
+    use crate::anchor;
+    use crate::events::{FlowConfig, Runtime, Work};
+    use crate::sim::{Call, unblocked};
+    use conary_core::log;
+    use std::collections::BTreeMap;
+
+    unblocked(120, || {
+        let case = Case::new();
+        let root = case.dir.path();
+        let repo: conary_core::op::Repo = REPO.parse().unwrap();
+        let ledger = root.join("ledger");
+        anchor::init(&ledger, &log::key_path(&ledger), &case.hub, EACH_ANCHOR).unwrap();
+        let refs_before = case.hub.count(Call::Ref);
+        let sets_before = case.hub.count(Call::SetRef);
+
+        crate::flow::Write::status(
+            &case.hub,
+            REPO,
+            &super::head(3),
+            crate::flow::SETTLED,
+            true,
+            "settled",
+        )
+        .unwrap();
+        {
+            let data = Data::open(root, &repo).unwrap();
+            let mut record = Record::default();
+            record.live.insert(crate::flow::Grant::new(
+                super::head(3),
+                crate::flow::SETTLED,
+            ));
+            data.save(3, &record).unwrap();
+            crate::flow::retire::remember(&data, &case.config.settings).unwrap();
+        }
+        let policy_path = root.join("policy.json");
+        let secret_path = root.join("secret");
+        let keep_flow = root.join("keep-flow.json");
+        std::fs::write(&policy_path, "{}").unwrap();
+        std::fs::write(&secret_path, b"s").unwrap();
+        std::fs::write(&keep_flow, "{}").unwrap();
+
+        let runtime = Runtime {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            secret_path,
+            repos: vec!["o/keep".parse().unwrap()],
+            data: root.to_path_buf(),
+            flow_config: FlowConfig::Each(BTreeMap::from([("o/keep".into(), keep_flow)])),
+            policy: policy_path,
+            token_command: "true".into(),
+            anchor_repo: Some(EACH_ANCHOR.into()),
+            worker: "/nonexistent".into(),
+            api: "http://127.0.0.1:1".into(),
+        };
+
+        // Hold the exclusive ledger writer lock while retiring a repo with
+        // status cleanup only (no pending landing).
+        let _held = log::Lock::take(&ledger).unwrap();
+        let reports = runtime
+            .retire_with_github(
+                &case.hub,
+                &conary_core::Kept::new(&ledger),
+                &Work { repo: REPO.into() },
+            )
+            .unwrap();
+        assert!(reports.is_empty(), "{reports:?}");
+        assert!(Data::read(root, &repo, 3).unwrap().cleanup.is_empty());
+        assert_eq!(case.hub.count(Call::Ref), refs_before);
+        assert_eq!(case.hub.count(Call::SetRef), sets_before);
+    });
+}
+
+#[test]
+fn a_retired_repo_with_pending_landing_publishes_and_releases_before_status_cleanup() {
+    use super::flow_pass_case::REPO;
+    use crate::anchor;
+    use crate::events::{FlowConfig, Runtime, Work};
+    use crate::sim::{Call, unblocked};
+    use conary_core::op::{Actor, ActorKind, Body};
+    use conary_core::{ChangeId, log};
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    unblocked(120, || {
+        let fixture = each_retire_fixture();
+        let root = fixture.case.dir.path();
+        let repo: conary_core::op::Repo = REPO.parse().unwrap();
+
+        // Add PR 4 with only a live settled status to revoke (no pending landing).
+        fixture.case.hub.pr(REPO, 4, &super::head(4));
+        crate::flow::Write::status(
+            &fixture.case.hub,
+            REPO,
+            &super::head(4),
+            crate::flow::SETTLED,
+            true,
+            "settled",
+        )
+        .unwrap();
+        {
+            let data = Data::open(root, &repo).unwrap();
+            let mut record = Record::default();
+            record.live.insert(crate::flow::Grant::new(
+                super::head(4),
+                crate::flow::SETTLED,
+            ));
+            data.save(4, &record).unwrap();
+        }
+
+        // During PR 4's status cleanup (`FlowStatus`), another writer must be
+        // able to open, record, and publish freely, AND PR 3's landing must
+        // already be anchored.
+        let ran = Rc::new(Cell::new(false));
+        let landed_already_anchored = Rc::new(Cell::new(false));
+        let (ran_flag, anchored_flag, at, verifying, merged_sha) = (
+            Rc::clone(&ran),
+            Rc::clone(&landed_already_anchored),
+            fixture.ledger.clone(),
+            fixture.verifying,
+            fixture.merged_sha.clone(),
+        );
+        fixture
+            .case
+            .hub
+            .race(Call::FlowStatus.repo(REPO).with(&super::head(4)), move |hub| {
+                let verified = anchor::verify(&at, &verifying, hub, EACH_ANCHOR).unwrap();
+                let ops = log::read(&at, &verifying, None).unwrap();
+                let has_land = ops.iter().any(|op| {
+                    matches!(&op.op.body, Body::Land { after, .. } if after.to_string() == merged_sha)
+                });
+                anchored_flag.set(verified.is_some() && has_land);
+                let key = log::load_signing_key(&log::key_path(&at)).unwrap();
+                let mut other = anchor::open(&at, key, hub, EACH_ANCHOR).unwrap();
+                other
+                    .store
+                    .record(Body::Observe {
+                        change: ChangeId::new().unwrap(),
+                        repo: "conary-test/other".parse().unwrap(),
+                        pr: 99,
+                        author: Actor {
+                            kind: ActorKind::Person,
+                            login: "someone".into(),
+                            id: None,
+                            session: None,
+                        },
+                    })
+                    .unwrap();
+                other.publish(hub).unwrap();
+                ran_flag.set(true);
+            });
+
+        let runtime = Runtime {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            secret_path: fixture.secret_path.clone(),
+            repos: vec!["o/keep".parse().unwrap()],
+            data: root.to_path_buf(),
+            flow_config: FlowConfig::Each(BTreeMap::from([(
+                "o/keep".into(),
+                fixture.keep_flow.clone(),
+            )])),
+            policy: fixture.policy_path.clone(),
+            token_command: "true".into(),
+            anchor_repo: Some(EACH_ANCHOR.into()),
+            worker: "/nonexistent".into(),
+            api: "http://127.0.0.1:1".into(),
+        };
+        let reports = runtime
+            .retire_with_github(
+                &fixture.case.hub,
+                &conary_core::Kept::new(&fixture.ledger),
+                &Work { repo: REPO.into() },
+            )
+            .unwrap();
+        assert!(reports.is_empty(), "{reports:?}");
+        assert!(ran.get(), "concurrent writer ran during status cleanup");
+        assert!(
+            landed_already_anchored.get(),
+            "PR 3 landing was anchored before PR 4 status cleanup"
+        );
+        assert_retired_landed(&fixture);
+        assert!(Data::read(root, &repo, 4).unwrap().cleanup.is_empty());
+    });
+}
