@@ -337,6 +337,7 @@ fn gather(
     if facts.stacked_on.is_some() {
         if rest_fallback {
             facts.complete = true;
+            reads.answered(Reading::Snapshot);
         }
         return Ok(facts);
     }

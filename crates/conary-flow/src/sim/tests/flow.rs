@@ -903,4 +903,34 @@ fn read_falls_back_to_rest_when_snapshot_incomplete_solely_due_to_reviews_or_com
     assert_eq!(c3.hub.count(Call::Reviews), r3);
     assert_eq!(c3.hub.count(Call::Comments), m3);
     assert!(f3.reads.met.is_empty(), "{:?}", f3.reads.met);
+
+    // A stacked PR under `rest_reviews_comments_fallback` skips REST
+    // reviews/comments, treats the snapshot as complete, and marks
+    // `Reading::Snapshot` answered just like the `extra.complete` path.
+    let c4 = Case::new();
+    c4.hub.pr(REMI, 2, &head(2));
+    c4.hub
+        .edit_pull(REMI, 2, |p| p["head"]["ref"] = json!("below"));
+    c4.hub.set_branch(REMI, "below", super::TRUNK);
+    c4.hub.retarget(REMI, 3, "below");
+    c4.hub.refresh_flow(REMI, 3);
+    c4.hub.edit_flow(REMI, 3, |s| {
+        s.complete = false;
+        s.rest_reviews_comments_fallback = true;
+    });
+    let r4 = c4.hub.count(Call::Reviews);
+    let m4 = c4.hub.count(Call::Comments);
+    let f4 = c4.facts();
+    assert_eq!(f4.stacked_on, Some(2));
+    assert!(f4.complete);
+    assert!(f4.reads.met.is_empty(), "{:?}", f4.reads.met);
+    assert!(
+        f4.reads
+            .answered
+            .contains(&conary_core::op::Degraded::Read {
+                read: conary_core::op::Reading::Snapshot,
+            })
+    );
+    assert_eq!(c4.hub.count(Call::Reviews), r4);
+    assert_eq!(c4.hub.count(Call::Comments), m4);
 }

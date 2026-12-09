@@ -5,8 +5,8 @@
 //! anchor in another's.
 
 use std::collections::HashMap;
-use std::io::Read as _;
-use std::process::{Command, Stdio};
+use std::io::{Read as _, Seek as _};
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -96,41 +96,61 @@ impl Tokens {
     }
 }
 
+/// Ensures every exit path (timeout, `try_wait` error, oversized stdout,
+/// wrapper exit with lingering background descendants, or panic) kills the
+/// entire spawned process group and reaps the direct child.
+struct ChildGroup(Child);
+
+impl Drop for ChildGroup {
+    fn drop(&mut self) {
+        conary_core::group::kill(&mut self.0);
+    }
+}
+
 /// What the command printed for `repo`: one token, nothing else. Errors name
 /// the program and the repository, never the program's arguments (a
 /// credential can be one) or what it printed.
 fn run(argv: &[String], repo: &str, timeout: Duration) -> Result<String, ApiError> {
     let asked = format!("the token command ({}) for {repo}", argv[0]);
-    let mut child = Command::new(&argv[0])
-        .args(&argv[1..])
-        .arg(repo)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
+    // Unnamed file-backed stdout avoids leaving a pipe reader blocked when a
+    // descendant inherits stdout, and lets us bound output while it runs.
+    let mut output = tempfile::tempfile()
         .map_err(|e| ApiError::new(format!("{asked}: {e}")).with_cause(ApiCause::TokenFailed))?;
-
-    let stdout = child.stdout.take().expect("piped stdout");
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = stdout
-            .take(MAX_STDOUT + 1)
-            .read_to_end(&mut buf)
-            .map(|_| buf);
-        let _ = tx.send(res);
-    });
+    let stdout = output
+        .try_clone()
+        .map_err(|e| ApiError::new(format!("{asked}: {e}")).with_cause(ApiCause::TokenFailed))?;
+    let mut child = {
+        let mut command = Command::new(&argv[0]);
+        command
+            .args(&argv[1..])
+            .arg(repo)
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(Stdio::inherit());
+        // Its own process group, so ending it ends whatever it started too.
+        ChildGroup(conary_core::group::spawn(&mut command).map_err(|e| {
+            ApiError::new(format!("{asked}: {e}")).with_cause(ApiCause::TokenFailed)
+        })?)
+    };
 
     let deadline = Instant::now() + timeout;
     let mut poll = Duration::from_millis(1);
     let status = loop {
-        match child.try_wait() {
+        match child.0.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
+                let len = output
+                    .metadata()
+                    .map_err(|e| {
+                        ApiError::new(format!("{asked}: {e}")).with_cause(ApiCause::TokenFailed)
+                    })?
+                    .len();
+                if len > MAX_STDOUT {
+                    return Err(ApiError::new(format!("{asked}: printed no token"))
+                        .with_cause(ApiCause::TokenFailed));
+                }
                 let now = Instant::now();
                 if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
                     return Err(ApiError::unavailable(
                         ApiCause::Timeout,
                         format!("{asked}: timed out"),
@@ -140,14 +160,14 @@ fn run(argv: &[String], repo: &str, timeout: Duration) -> Result<String, ApiErro
                 poll = (poll * 2).min(Duration::from_millis(25));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
                 return Err(
                     ApiError::new(format!("{asked}: {e}")).with_cause(ApiCause::TokenFailed)
                 );
             }
         }
     };
+    // Tear down any lingering descendants in the group before reading stdout.
+    drop(child);
 
     match status.code() {
         Some(0) => {}
@@ -164,19 +184,14 @@ fn run(argv: &[String], repo: &str, timeout: Duration) -> Result<String, ApiErro
         }
     }
 
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let stdout_bytes = match rx.recv_timeout(remaining.max(Duration::from_millis(50))) {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(e)) => {
-            return Err(ApiError::new(format!("{asked}: {e}")).with_cause(ApiCause::TokenFailed));
-        }
-        Err(_) => {
-            return Err(ApiError::unavailable(
-                ApiCause::Timeout,
-                format!("{asked}: timed out reading stdout"),
-            ));
-        }
-    };
+    output
+        .rewind()
+        .map_err(|e| ApiError::new(format!("{asked}: {e}")).with_cause(ApiCause::TokenFailed))?;
+    let mut stdout_bytes = Vec::new();
+    output
+        .take(MAX_STDOUT + 1)
+        .read_to_end(&mut stdout_bytes)
+        .map_err(|e| ApiError::new(format!("{asked}: {e}")).with_cause(ApiCause::TokenFailed))?;
     if stdout_bytes.len() as u64 > MAX_STDOUT {
         return Err(
             ApiError::new(format!("{asked}: printed no token")).with_cause(ApiCause::TokenFailed)
@@ -410,5 +425,138 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("timed out"), "{err}");
         assert!(err.to_string().contains("o/r"), "{err}");
         assert!(!err.to_string().contains(secret), "{err}");
+    }
+
+    #[test]
+    fn a_non_exec_wrapper_timeout_kills_its_descendant_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        let marker = dir.path().join("survived");
+        // Non-exec wrapper: /bin/sh spawns a child sh that inherits stdout and
+        // sleeps before touching `marker`. Killing only the direct wrapper PID
+        // leaves the child alive to create `marker` and hold stdout open.
+        let cmd = script(
+            dir.path(),
+            &format!(
+                "sh -c 'touch \"{started}\"; sleep 0.8; touch \"{marker}\"'",
+                started = started.display(),
+                marker = marker.display(),
+            ),
+        );
+        let tokens = Tokens::with_limits(&cmd, KEPT, Duration::from_millis(250)).unwrap();
+        let start = Instant::now();
+        let err = tokens.of("o/r").unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "timeout took too long: {:?}",
+            start.elapsed()
+        );
+        assert!(err.unavailable, "{err}");
+        assert_eq!(err.cause(), Some(&ApiCause::Timeout));
+        assert!(started.exists(), "descendant never started before timeout");
+        let until = Instant::now() + Duration::from_millis(1100);
+        while Instant::now() < until {
+            assert!(
+                !marker.exists(),
+                "descendant outlived the timed-out token command"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn a_wrapper_with_a_background_descendant_inheriting_stdout_neither_blocks_nor_leaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("survived");
+        // Background descendant inherits stdout and outlives the wrapper's exit.
+        // With a pipe + reader thread this blocks waiting for EOF and leaks the
+        // descendant; with a tempfile + process-group kill it returns promptly
+        // and terminates the descendant.
+        let cmd = script(
+            dir.path(),
+            &format!(
+                "(sleep 0.6; touch \"{marker}\") &\necho ghs_ok",
+                marker = marker.display(),
+            ),
+        );
+        let tokens = Tokens::with_limits(&cmd, KEPT, Duration::from_millis(400)).unwrap();
+        let start = Instant::now();
+        let token = tokens.of("o/r").unwrap();
+        assert_eq!(token, "ghs_ok");
+        assert!(
+            start.elapsed() < Duration::from_millis(300),
+            "token command blocked on descendant holding stdout: {:?}",
+            start.elapsed()
+        );
+        let until = Instant::now() + Duration::from_millis(900);
+        while Instant::now() < until {
+            assert!(
+                !marker.exists(),
+                "background descendant outlived the token command"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // Same when the wrapper exits non-zero: its descendant is still killed.
+        let marker_err = dir.path().join("survived_err");
+        let cmd_err = script(
+            dir.path(),
+            &format!(
+                "(sleep 0.6; touch \"{marker}\") &\nexit 1",
+                marker = marker_err.display(),
+            ),
+        );
+        let tokens_err = Tokens::with_limits(&cmd_err, KEPT, Duration::from_secs(2)).unwrap();
+        let err = tokens_err.of("o/r").unwrap_err();
+        assert_eq!(err.cause(), Some(&ApiCause::TokenFailed));
+        let until = Instant::now() + Duration::from_millis(900);
+        while Instant::now() < until {
+            assert!(
+                !marker_err.exists(),
+                "background descendant outlived failed token command"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn oversized_stdout_from_running_command_kills_process_group_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("survived");
+        let cmd = script(
+            dir.path(),
+            &format!(
+                "sh -c 'head -c 70000 /dev/zero; sleep 0.6; touch \"{marker}\"'",
+                marker = marker.display(),
+            ),
+        );
+        let tokens = Tokens::with_limits(&cmd, KEPT, Duration::from_secs(5)).unwrap();
+        let start = Instant::now();
+        let err = tokens.of("o/r").unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "oversized stdout did not terminate promptly: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(err.cause(), Some(&ApiCause::TokenFailed));
+        assert!(err.to_string().contains("printed no token"), "{err}");
+        let until = Instant::now() + Duration::from_millis(900);
+        while Instant::now() < until {
+            assert!(
+                !marker.exists(),
+                "descendant outlived oversized-stdout termination"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // Oversized stdout followed by an immediate exit 0 is also refused.
+        let dir2 = tempfile::tempdir().unwrap();
+        let fast = script(dir2.path(), "head -c 70000 /dev/zero");
+        let err = Tokens::with_limits(&fast, KEPT, Duration::from_secs(5))
+            .unwrap()
+            .of("o/r")
+            .unwrap_err();
+        assert_eq!(err.cause(), Some(&ApiCause::TokenFailed));
+        assert!(err.to_string().contains("printed no token"), "{err}");
     }
 }

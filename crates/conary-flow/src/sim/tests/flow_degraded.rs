@@ -322,3 +322,40 @@ fn an_answer_that_stops_reading_during_the_pass_is_granted_nothing() {
         }
     }
 }
+
+/// A stacked PR that previously recorded `Reading::Snapshot` degraded on its
+/// current revision clears that degradation (emitting `Body::Restored`) when a
+/// subsequent pass treats the snapshot as complete via `rest_reviews_comments_fallback`.
+#[test]
+fn a_stacked_pr_clears_snapshot_degradation_under_rest_fallback() {
+    let c = Case::new();
+    let now = jobs::now() + 10_000;
+    c.hub.pr(REPO, 2, &super::head(2));
+    c.hub
+        .edit_pull(REPO, 2, |p| p["head"]["ref"] = json!("below"));
+    c.hub.set_branch(REPO, "below", super::TRUNK);
+    c.hub.retarget(REPO, 3, "below");
+    c.hub.refresh_flow(REPO, 3);
+    c.hub.edit_flow(REPO, 3, |s| {
+        s.complete = false;
+        s.rest_reviews_comments_fallback = false;
+    });
+    let reports = c.pass(now, false);
+    let three = decided(&reports, 3);
+    assert_eq!(three["degraded"][0]["path"], "read", "{three}");
+    assert_eq!(three["degraded"][0]["read"], "snapshot", "{three}");
+    assert_eq!(ops(&c, "degraded").len(), 1);
+    assert!(ops(&c, "restored").is_empty());
+
+    // Now only reviews/comments exceed the GraphQL cap, so `rest_fallback` applies
+    // on the stacked PR's same revision.
+    c.hub.edit_flow(REPO, 3, |s| {
+        s.complete = false;
+        s.rest_reviews_comments_fallback = true;
+    });
+    let reports = c.pass(now + 1, false);
+    let three = decided(&reports, 3);
+    assert_eq!(three["stage"], "base", "{three}");
+    assert_eq!(three.get("degraded"), None, "{three}");
+    assert_eq!(ops(&c, "restored").len(), 1);
+}
