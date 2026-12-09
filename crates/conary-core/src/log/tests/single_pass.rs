@@ -13,7 +13,9 @@ use crate::log::*;
 use crate::op::{Actor, ActorKind, Body};
 use crate::{Store, reader};
 
-/// Bytes this thread has read so far, as the kernel counts them.
+/// Bytes this thread has read so far, as the kernel counts them: Linux
+/// keeps the count in `/proc`, so the tests that count are Linux's alone.
+#[cfg(target_os = "linux")]
 fn bytes_read() -> u64 {
     let io = fs::read_to_string("/proc/thread-self/io").unwrap();
     io.lines()
@@ -24,6 +26,7 @@ fn bytes_read() -> u64 {
 }
 
 /// The bytes `f` reads, and what it gives.
+#[cfg(target_os = "linux")]
 fn reading<T>(f: impl FnOnce() -> T) -> (u64, T) {
     let before = bytes_read();
     let out = f();
@@ -87,6 +90,7 @@ fn manifest(dir: &Path) -> Manifest {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn a_marked_active_log_is_read_once() {
     let dir = tempfile::tempdir().unwrap();
     ledger(dir.path(), 150, usize::MAX);
@@ -108,6 +112,7 @@ fn a_marked_active_log_is_read_once() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn a_sealed_segment_is_decompressed_once() {
     let dir = tempfile::tempdir().unwrap();
     ledger(dir.path(), 121, 60);
