@@ -1,10 +1,8 @@
 //! conary-plugin v4: what the runner sends each contract, and what it refuses.
+use crate::scripted::{Scripted, scripted};
 use conary_core::plugin::CONTRACT_V4 as CONTRACT;
 use conary_core::plugin::*;
 use serde_json::{Value, json};
-#[path = "support/scripted.rs"]
-mod scripted;
-use scripted::{Scripted, scripted};
 
 fn describe(versions: &[&str], kinds: &[&str], v4_kinds: &[&str], models: Value) -> Value {
     json!({

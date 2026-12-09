@@ -8,7 +8,7 @@ use conary_core::lessons::{Register, RegisterError};
 /// honest record, and recording one mustn't stop the gate.
 #[test]
 fn the_register_is_valid() {
-    let register = Register::parse(include_str!("../../../docs/lessons.toml"))
+    let register = Register::parse(include_str!("../../../../docs/lessons.toml"))
         .unwrap_or_else(|e| panic!("{e}"));
     assert!(!register.lessons().is_empty());
     for m in ["M6", "M7"] {

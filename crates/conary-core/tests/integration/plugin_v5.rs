@@ -1,9 +1,7 @@
 //! Negotiated offers survive the fresh process used for work.
+use crate::scripted::scripted;
 use conary_core::plugin::*;
 use serde_json::{Value, json};
-#[path = "support/scripted.rs"]
-mod scripted;
-use scripted::scripted;
 
 fn describe() -> Value {
     json!({
