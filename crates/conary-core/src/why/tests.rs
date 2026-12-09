@@ -213,3 +213,62 @@ fn a_note_that_isnt_one_is_refused() {
     let e = why_from_notes(&work, Path::new("f"), 2).unwrap_err();
     assert!(matches!(e, GitError::NotANote { .. }), "{e}");
 }
+
+/// Every note on the commits asked about, read by two git processes however
+/// many there are, each note's text whole: more than a pipe holds at once.
+#[test]
+fn the_notes_on_a_checkouts_commits_are_read_in_one_batch() {
+    let root = tempfile::tempdir().unwrap();
+    let (work, a, b) = checkout(root.path());
+    let mut commits = vec![a, b];
+    for n in 0..4 {
+        std::fs::write(work.join("g"), format!("{n}\n")).unwrap();
+        git(&work, &["add", "g"]);
+        git(&work, &["commit", "--quiet", "-m", &format!("g {n}")]);
+        commits.push(git(&work, &["rev-parse", "HEAD"]));
+    }
+    let mut want = Vec::new();
+    for (i, on) in commits.iter().enumerate() {
+        // Big enough that the batch's answers fill a pipe several times.
+        let text = format!("{i}:{}\n", "x".repeat(40_000 + i));
+        std::fs::write(work.join("note"), &text).unwrap();
+        let file = work.join("note");
+        git(
+            &work,
+            &[
+                "notes",
+                "--ref",
+                notes::REF,
+                "add",
+                "-f",
+                "-F",
+                file.to_str().unwrap(),
+                on,
+            ],
+        );
+        // The second commit's note is left out of what's asked.
+        if i != 1 {
+            want.push((on.clone(), text));
+        }
+    }
+    let asked: HashSet<String> = commits
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != 1)
+        .map(|(_, c)| c.clone())
+        .collect();
+    let before = git::spawned();
+    let mut got = git::notes(&work, notes::REF, &asked).unwrap();
+    assert_eq!(git::spawned() - before, 2, "the list, then one batch");
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+    // Asked about nothing that has a note: the list alone.
+    let before = git::spawned();
+    assert!(
+        git::notes(&work, notes::REF, &set(&["c"]))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(git::spawned() - before, 1);
+}
