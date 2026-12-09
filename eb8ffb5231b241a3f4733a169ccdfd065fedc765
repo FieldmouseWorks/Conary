@@ -1,0 +1,134 @@
+{
+  "conary": "note v1",
+  "change": "72aa5ec4t28tmednaw9x6djxsz",
+  "repo": {
+    "owner": "fieldmouseworks",
+    "name": "conary"
+  },
+  "pr": 753,
+  "url": "https://github.com/fieldmouseworks/conary/pull/753",
+  "summary": "deps: update rust toolchain to 1.100.1",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "class": "R0",
+  "landing": {
+    "revision": "0022a8469e90a5ea23bc12292bb1076226c17ef4439a5b176aef320d9ca1e309",
+    "before": "6ee4b4f4f9c6399088b9c36b0a0ebf9f7ae7d0eb",
+    "after": "eb8ffb5231b241a3f4733a169ccdfd065fedc765",
+    "by": {
+      "kind": "status",
+      "login": "fieldmouseworks-steward[bot]",
+      "id": 349526397
+    },
+    "at": 1796841295000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "check / lane into main",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48360193854/job/148504332995"
+    },
+    {
+      "kind": "ci",
+      "check": "check / commits",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48360193854/job/148504332720"
+    },
+    {
+      "kind": "ci",
+      "check": "check / negative",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48360193854/job/148504332097"
+    },
+    {
+      "kind": "ci",
+      "check": "codeql / pick",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48360193707/job/148504331482"
+    },
+    {
+      "kind": "ci",
+      "check": "lint",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48360192887/job/148504328597"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48360193001/job/148504327957"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#753)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48360193001"
+    },
+    {
+      "kind": "ci",
+      "check": "house/rust-first (#753)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48360193001"
+    },
+    {
+      "kind": "ci",
+      "check": "house/timers (#753)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48360193001"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#753)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48360193001"
+    },
+    {
+      "kind": "ci",
+      "check": "house/guide-size (#753)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48360193001"
+    },
+    {
+      "kind": "ci",
+      "check": "house/model-names (#753)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48360193001"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#753)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48360193001"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#753)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48360193001"
+    },
+    {
+      "kind": "ci",
+      "check": "codeql / analyze (rust)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48360193707/job/148504692477"
+    },
+    {
+      "kind": "review",
+      "check": "conary",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/pull/753#issuecomment-7561322557 at 2026-12-09T18:18:41Z"
+    },
+    {
+      "kind": "negative",
+      "check": "check / negative",
+      "result": "none",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48360193854/job/148504332097"
+    }
+  ]
+}
