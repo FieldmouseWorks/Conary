@@ -151,19 +151,19 @@ impl Ledger {
             .iter()
             .map(|((repo, pr), id)| (repo.clone(), *pr, *id))
             .collect();
-        by_pr.sort_by_key(|(repo, pr, _)| (repo.canonical(), *pr));
+        by_pr.sort_by(|a, b| a.0.cmp_canonical(&b.0).then(a.1.cmp(&b.1)));
         let mut by_trunk: Vec<_> = self
             .by_trunk
             .iter()
             .map(|((repo, commit), id)| (repo.clone(), commit.clone(), *id))
             .collect();
-        by_trunk.sort_by(|a, b| (a.0.canonical(), &a.1).cmp(&(b.0.canonical(), &b.1)));
+        by_trunk.sort_by(|a, b| a.0.cmp_canonical(&b.0).then_with(|| a.1.cmp(&b.1)));
         let mut trains: Vec<_> = self
             .trains
             .iter()
             .map(|(repo, train)| (repo.clone(), train.clone()))
             .collect();
-        trains.sort_by_key(|(repo, _)| repo.canonical());
+        trains.sort_by(|a, b| a.0.cmp_canonical(&b.0));
         Snapshot {
             head: self.head,
             seen: self.seen.clone(),

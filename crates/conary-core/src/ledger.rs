@@ -13,6 +13,7 @@ use crate::policy::Class;
 
 mod degraded;
 mod intent;
+mod keys;
 pub(crate) mod snapshot;
 mod train;
 mod undo;
@@ -20,6 +21,8 @@ mod undo;
 pub use degraded::Degradation;
 pub use train::{Candidate, CandidateEvidence, Held, Plan, State, Train};
 pub use undo::Undo;
+
+use keys::{PrKey, TrunkKey};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Intent {
@@ -399,14 +402,14 @@ impl Ledger {
 
     pub fn by_pr(&self, repo: &Repo, pr: u64) -> Option<&Change> {
         self.by_pr
-            .get(&(repo.clone(), pr))
+            .get::<dyn PrKey>(&(repo, pr))
             .and_then(|id| self.changes.get(id))
     }
 
     /// The change whose landing made `commit` on `repo`'s trunk.
     pub fn landed_as(&self, repo: &Repo, commit: &CommitId) -> Option<&Change> {
         self.by_trunk
-            .get(&(repo.clone(), commit.clone()))
+            .get::<dyn TrunkKey>(&(repo, commit))
             .and_then(|id| self.changes.get(id))
     }
 
@@ -523,7 +526,7 @@ impl Ledger {
                 change, repo, pr, ..
             } => {
                 if self.changes.contains_key(change)
-                    || self.by_pr.contains_key(&(repo.clone(), *pr))
+                    || self.by_pr.contains_key::<dyn PrKey>(&(repo, *pr))
                 {
                     return Err(Invalid::AlreadyObserved);
                 }
@@ -614,7 +617,10 @@ impl Ledger {
                 if c.revision(*revision).is_none() {
                     return Err(Invalid::UnknownRevision(*revision));
                 }
-                if self.by_trunk.contains_key(&(c.repo.clone(), after.clone())) {
+                if self
+                    .by_trunk
+                    .contains_key::<dyn TrunkKey>(&(&c.repo, after))
+                {
                     return Err(Invalid::TrunkCommitTaken(after.clone()));
                 }
             }
