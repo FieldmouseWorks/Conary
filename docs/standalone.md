@@ -298,8 +298,8 @@ adds no op, so `refs/conary/anchor` doesn't move.
   `key.pub`, so vouching for them all; an older one's signature is checked
   again when its state is read. They start from the newest checkpoint, its
   state hash checked, and read the active log after it; `cn at` starts
-  from the newest checkpoint before its time. A read that a rotation overtakes reads again. The ledger
-  directory can be read-only to them.
+  from the newest checkpoint before its time. A read that a rotation
+  overtakes reads again. The ledger directory can be read-only to them.
 - **Verifying:** `cn verify` checks the anchor's tip on GitHub against the
   log: every checkpoint's signature, the newest one's state, and every op
   after it, each signature checked. `cn verify --full` checks every move on
