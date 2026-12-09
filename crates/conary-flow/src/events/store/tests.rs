@@ -42,9 +42,12 @@ fn a_current_schema_missing_a_table_is_still_refused() {
     conn.execute_batch("DROP TABLE failures").unwrap();
     drop(conn);
     match connect(data, Open::Existing) {
-        Err(FlowDbError::Refused(why)) => {
-            assert!(why.contains("its table failures is missing"), "{why}")
-        }
+        // A refusal can name a file's owner by uid, so its words stay out of
+        // the test's output.
+        Err(FlowDbError::Refused(why)) => assert!(
+            why.contains("its table failures is missing"),
+            "refused, but not for the missing table"
+        ),
         other => panic!("opened a damaged database: {:?}", other.map(|_| ())),
     }
 }
