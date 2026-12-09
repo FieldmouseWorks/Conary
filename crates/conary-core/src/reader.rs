@@ -774,10 +774,10 @@ mod tests {
         assert_eq!(log::lines_read() - before, 1);
     }
 
-    /// A TOCTOU mismatch on the marked prefix causes `active.stream` to retry
-    /// from byte 0 without the mark. `read_at` must start that retry with
-    /// fresh state instead of re-applying ops onto the half-mutated ledger,
-    /// `invalid`, `past`, or `saw` from the aborted marked pass.
+    /// A marked prefix cut under the read, after it decided to take what
+    /// the mark covers on its word, doesn't hash as the mark signed: the
+    /// lines it took are read again, every signature checked, and the read
+    /// stands on them, its state built once, never replayed.
     #[test]
     fn a_read_at_recovers_cleanly_when_the_marked_prefix_changes_mid_read() {
         let dir = tempfile::tempdir().unwrap();
@@ -803,13 +803,12 @@ mod tests {
         assert_eq!(lines.len(), 3);
         let two_ops = format!("{}\n{}\n", lines[0], lines[1]);
 
-        // Case 1: Truncate the active log in-place to 2 ops right after
-        // `check_mark` confirms the 3-op mark. Pass 1 applies op 1 and op 2
-        // then hits EOF short of `marked_len` and returns `Ok(None)`; pass 2
-        // must replay from fresh state instead of failing with duplicate op 1.
+        // Case 1: Truncate the active log in place to 2 ops right after the
+        // read decides to trust the 3-op mark. It takes op 1 and op 2, ends
+        // short of what the mark covers, and checks those two again.
         let path = log_file.clone();
         let replacement = two_ops.clone();
-        let _guard = log::stream::tests::on_after_check_mark(move || {
+        let _guard = log::stream::tests::on(log::stream::tests::Stage::Trusting, move || {
             let mut f = fs::File::options()
                 .write(true)
                 .truncate(true)
@@ -824,12 +823,11 @@ mod tests {
         // Restore full 3-op log so mark matches again.
         fs::write(&log_file, &original).unwrap();
 
-        // Case 2: Same TOCTOU with `at = 150` so pass 1 applies op 1 and sees
-        // op 2 past `at` (setting `past = true`) before aborting. Pass 2 must
-        // start with `past = false` and fresh ledger, returning `[1]`.
+        // Case 2: The same with `at = 150`, so the read applies op 1 and
+        // sees op 2 past `at`.
         let path = log_file.clone();
         let replacement = two_ops;
-        let _guard = log::stream::tests::on_after_check_mark(move || {
+        let _guard = log::stream::tests::on(log::stream::tests::Stage::Trusting, move || {
             let mut f = fs::File::options()
                 .write(true)
                 .truncate(true)

@@ -7,8 +7,9 @@
 //! line's id, chain and schema checked. Its signatures are checked too,
 //! unless the checkpoint sealing it vouches for its bytes: the ledger key
 //! signed their BLAKE3, as a mark vouches for the active log's first bytes
-//! ([`super::Mark`]), so a read that trusts it hashes the segment whole
-//! before it takes any op from it.
+//! ([`super::Mark`]). It's read once either way, hashed as it's read and
+//! to its end whatever stopped the read, so a segment that doesn't hash as
+//! signed fails the read, and what its ops gave count for nothing.
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -22,7 +23,7 @@ use crate::op::Op;
 
 use super::checkpoint::LEVEL;
 use super::manifest::{self, Manifest, SEGMENTS_DIR, Segment, segment_name};
-use super::stream::{self, BUF_SIZE};
+use super::stream::{self, BUF_SIZE, Hashing};
 use super::{Anchor, LogError, Tail};
 
 /// How a read of a segment checks its ops' signatures.
@@ -31,7 +32,7 @@ pub(crate) enum Signatures {
     /// Every one, as an audit does.
     Each,
     /// None the segment's signed hash vouches for: the bytes are hashed
-    /// whole first, and only then read.
+    /// as they're read, and fail the read when they don't hash as signed.
     Sealed,
 }
 
@@ -138,7 +139,8 @@ pub(super) fn hash(dir: &Path, segment: &Segment) -> Result<blake3::Hash, LogErr
 /// to `sink` those after `after` (whose op must be the one at its seq, when
 /// a segment holds it), each segment checked against the manifest and the
 /// checkpoint that sealed it: its bytes' hash, its first op's parent, its
-/// count, ids and times.
+/// count, ids and times. A segment's ops reach `sink` as it's read, before
+/// its hash is known: a read that fails took nothing `sink` may keep.
 pub(crate) fn stream<E: From<LogError>>(
     dir: &Path,
     key: &VerifyingKey,
@@ -165,7 +167,10 @@ pub(crate) fn stream<E: From<LogError>>(
 }
 
 /// Streams every op of the `i`th sealed segment to `sink`, the segment
-/// checked as [`stream`] checks it.
+/// checked as [`stream`] checks it, in one pass. Whatever stops the read
+/// (a line that doesn't verify, `sink` failing or done), the rest of the
+/// segment is hashed too, and a segment that doesn't hash as signed fails
+/// it first: an error reading it, then its hash, then whatever stopped it.
 fn stream_one<E: From<LogError>>(
     dir: &Path,
     key: &VerifyingKey,
@@ -179,30 +184,38 @@ fn stream_one<E: From<LogError>>(
         what: segment.file.clone(),
         reason: reason.to_owned(),
     };
-    let marked = signatures == Signatures::Sealed;
-    if marked && hash(dir, segment)?.to_hex().as_str() != segment.blake3 {
-        return Err(bad("its bytes don't hash as its checkpoint signed").into());
-    }
-    let mut hasher = blake3::Hasher::new();
+    let unchecked = match signatures {
+        Signatures::Each => 0,
+        Signatures::Sealed => u64::MAX,
+    };
+    let mut bytes = Hashing::new(open(dir, segment)?);
     let (mut min_at, mut max_at) = (i64::MAX, i64::MIN);
     let mut ids: Option<(OpId, OpId)> = None;
-    let streamed = stream::stream_from(
-        open(dir, segment)?,
+    let streamed = stream::stream_lines(
+        &mut bytes,
         key,
         segment.first_seq - 1,
         manifest.before(i),
-        &mut hasher,
+        None,
         false,
-        marked,
+        unchecked,
         |seq, op| {
             min_at = min_at.min(op.op.at);
             max_at = max_at.max(op.op.at);
             ids = Some((ids.map_or(op.id, |(f, _)| f), op.id));
             sink(seq, op)
         },
-    )?;
-    let whole = streamed.tail == Tail::Whole && streamed.whole_len == segment.bytes;
-    if !whole || hasher.finalize().to_hex().as_str() != segment.blake3 {
+    );
+    let drained = io::copy(&mut bytes, &mut io::sink());
+    if let Some(e) = bytes.failed.take() {
+        return Err(LogError::Io(e).into());
+    }
+    drained.map_err(LogError::from)?;
+    if bytes.len != segment.bytes || bytes.hasher.finalize().to_hex().as_str() != segment.blake3 {
+        return Err(bad("its bytes don't hash as its checkpoint signed").into());
+    }
+    let streamed = streamed?;
+    if streamed.tail != Tail::Whole || streamed.whole_len != segment.bytes {
         return Err(bad("its bytes don't hash as its checkpoint signed").into());
     }
     if ids != Some((segment.first_op_id, segment.last_op_id))

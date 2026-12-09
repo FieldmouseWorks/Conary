@@ -293,11 +293,12 @@ adds no op, so `refs/conary/anchor` doesn't move.
   `manifest.json` is missing or older than it, and the ledger is refused,
   for reads and writes alike, until it's restored.
 - **Readers** (`cn`, `conaryd`, the ledger index) trust nothing in
-  `manifest.json`, which isn't signed, until every checkpoint it names
-  verifies against `key.pub`, each naming the one before it by its BLAKE3.
-  They start from the newest checkpoint, its state hash checked, and read
-  the active log after it; `cn at` starts from the newest checkpoint before
-  its time. A read that a rotation overtakes reads again. The ledger
+  `manifest.json`, which isn't signed, until each checkpoint it names
+  names the one before it by its BLAKE3 and the newest verifies against
+  `key.pub`, so vouching for them all; an older one's signature is checked
+  again when its state is read. They start from the newest checkpoint, its
+  state hash checked, and read the active log after it; `cn at` starts
+  from the newest checkpoint before its time. A read that a rotation overtakes reads again. The ledger
   directory can be read-only to them.
 - **Verifying:** `cn verify` checks the anchor's tip on GitHub against the
   log: every checkpoint's signature, the newest one's state, and every op

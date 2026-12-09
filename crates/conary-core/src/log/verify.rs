@@ -2,9 +2,10 @@
 //! public key alone, trusting no mark, and against an anchor its caller
 //! holds.
 //!
-//! A fast verification checks every checkpoint's signature, the newest
-//! one's state against the hash it signed, and every op of the active log
-//! after it, each signature checked. A full one reads every sealed segment
+//! A fast verification checks every checkpoint's signature (loading the
+//! manifest checks the newest's alone), the newest one's state against the
+//! hash it signed, and every op of the active log after it, each signature
+//! checked. A full one reads every sealed segment
 //! as well, each op's id, chain and signature, each segment's bytes against
 //! the hash its checkpoint signed, and every checkpoint's state against its
 //! own. Either streams: what it holds doesn't grow with the log.
@@ -87,13 +88,18 @@ pub fn verify(
         };
         if let Some(manifest) = &active.manifest {
             segments = manifest.segments.len();
-            // Every checkpoint's signature, and the chain they make, were
-            // checked as the manifest loaded; here, their states.
+            // The chain the checkpoints make, and the newest's signature,
+            // were checked as the manifest loaded; here, every one's
+            // signature, and their states (checking a state checks its
+            // signature).
             if full {
                 for sealed in &manifest.checkpoints {
                     checkpoint::check(dir, sealed, key)?;
                 }
-            } else if let Some(newest) = manifest.checkpoints.last() {
+            } else if let Some((newest, older)) = manifest.checkpoints.split_last() {
+                for sealed in older {
+                    sealed.header.verify(key, &sealed.file)?;
+                }
                 checkpoint::check(dir, newest, key)?;
             }
             if full {
