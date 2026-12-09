@@ -192,9 +192,10 @@ fn checkpoints(
     checked: Option<&Checked>,
 ) -> Result<Vec<Anchor>, AnchorError> {
     let checked_at = checked.and_then(|c| c.at.as_deref());
-    let checked_seq = checked
+    let mut checked_seq = checked
         .filter(|c| c.at.is_some())
-        .and_then(|c| c.anchor.map(|a| a.seq));
+        .map(|c| c.anchor.map_or(0, |a| a.seq));
+    let mut checked_seq_verified = checked_seq == Some(0);
     let lost = |what: String| {
         let since = checked_at.map_or_else(|| "never".to_owned(), |c| format!("at commit {c}"));
         AnchorError::Lost(format!(
@@ -226,10 +227,28 @@ fn checkpoints(
             return Ok(held);
         }
         // `seq` strictly increases along the ref, so any commit at or below
-        // `checked`'s sequence without matching `checked`'s commit can never
-        // have `checked`'s commit as an ancestor.
-        if checked_seq.is_some_and(|min| seq <= min) {
-            return Err(lost(format!("went back at commit {}", at.commit)));
+        // `checked`'s commit sequence without matching `checked`'s commit can
+        // never have `checked`'s commit as an ancestor. `keep` can pair a
+        // newer `checked.anchor` with an older `checked.at` when upgrading a
+        // commit-less anchor copy, so confirm `checked.at`'s own sequence
+        // once before stopping.
+        if let (Some(checked_at), Some(min)) = (checked_at, checked_seq)
+            && seq <= min
+        {
+            let min = if checked_seq_verified {
+                min
+            } else {
+                let checked_commit = anchors.commit(repo, checked_at)?;
+                let checked_remote = parse(&checked_commit)?;
+                same_ledger(repo, &checked_remote, &remote.key)?;
+                let actual = checked_remote.anchor.map_or(0, |a| a.seq);
+                checked_seq = Some(actual);
+                checked_seq_verified = true;
+                actual
+            };
+            if seq <= min {
+                return Err(lost(format!("went back at commit {}", at.commit)));
+            }
         }
         newer = Some(seq);
         let Some(parent) = at.parents.first().cloned() else {
