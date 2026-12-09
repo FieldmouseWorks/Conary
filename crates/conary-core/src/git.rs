@@ -2,9 +2,10 @@
 //! and which GitHub repository the checkout is of. Git itself is run as a
 //! command; what it prints is parsed here.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::id::CommitId;
 use crate::op::Repo;
@@ -34,13 +35,29 @@ impl std::fmt::Display for GitError {
 
 impl std::error::Error for GitError {}
 
+fn command(dir: &Path, args: &[&str]) -> Command {
+    #[cfg(test)]
+    SPAWNED.set(SPAWNED.get() + 1);
+    let mut git = Command::new("git");
+    git.arg("-C").arg(dir).args(args);
+    git
+}
+
 fn run(dir: &Path, args: &[&str]) -> Result<std::process::Output, GitError> {
-    Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
+    command(dir, args)
         .output()
         .map_err(|e| GitError::Git(e.to_string()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static SPAWNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many git processes this thread has started.
+#[cfg(test)]
+pub(crate) fn spawned() -> usize {
+    SPAWNED.get()
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, GitError> {
@@ -81,7 +98,7 @@ fn parse_blame(porcelain: &str) -> Result<CommitId, GitError> {
 /// `commit` and every commit after it that the checked-out head holds: those
 /// that descend from it and are ancestors of the head, from wherever on the
 /// way they're reached.
-pub fn descendants(dir: &Path, commit: &CommitId) -> Result<HashSet<String>, GitError> {
+pub fn descendants(dir: &Path, commit: &CommitId) -> Result<BTreeSet<String>, GitError> {
     let range = format!("{commit}..HEAD");
     let out = git(dir, &["rev-list", "--ancestry-path", &range])?;
     Ok(out
@@ -118,18 +135,84 @@ pub fn fetch_notes(dir: &Path, notes_ref: &str) -> Result<bool, GitError> {
 }
 
 /// The notes on `notes_ref` for the commits in `commits`: each one's text,
-/// by the commit it's on.
+/// by the commit it's on. Two git processes however many there are: the
+/// list, then one `cat-file --batch` for every note's blob.
 pub fn notes(
     dir: &Path,
     notes_ref: &str,
-    commits: &HashSet<String>,
+    commits: &BTreeSet<String>,
 ) -> Result<Vec<(String, String)>, GitError> {
     let list = git(dir, &["notes", "--ref", notes_ref, "list"])?;
-    parse_notes_list(&list)?
+    let (blobs, on): (Vec<String>, Vec<String>) = parse_notes_list(&list)?
         .into_iter()
         .filter(|(_, commit)| commits.contains(commit))
-        .map(|(blob, commit)| Ok((commit, git(dir, &["cat-file", "blob", &blob])?)))
-        .collect()
+        .unzip();
+    Ok(on.into_iter().zip(blobs_of(dir, &blobs)?).collect())
+}
+
+/// The text of each of `blobs`, in order, from one `git cat-file --batch`.
+/// What it's asked is written from a thread of its own while its answers
+/// are read here, so neither side's pipe filling up stalls the other.
+fn blobs_of(dir: &Path, blobs: &[String]) -> Result<Vec<String>, GitError> {
+    if blobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let failed = |e: std::io::Error| GitError::Git(e.to_string());
+    let mut child = command(dir, &["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(failed)?;
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        unreachable!("both were piped");
+    };
+    let asked: String = blobs.iter().flat_map(|b| [b.as_str(), "\n"]).collect();
+    let writer = std::thread::spawn(move || stdin.write_all(asked.as_bytes()));
+    let read = read_batch(&mut BufReader::new(stdout), blobs);
+    // Whatever was read, the process is waited on and the writer joined,
+    // so neither is left behind; a failure to ask counts only when the
+    // answers didn't already say what went wrong.
+    let output = child.wait_with_output().map_err(failed)?;
+    let wrote = writer
+        .join()
+        .unwrap_or_else(|_| Err(std::io::Error::other("the writer panicked")));
+    let texts = read?;
+    if !output.status.success() {
+        return Err(GitError::Git(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    wrote.map_err(failed)?;
+    Ok(texts)
+}
+
+/// Reads `cat-file --batch`'s answer for each of `blobs`, in order: a
+/// header `<oid> blob <size>`, then that many bytes and a newline.
+fn read_batch(out: &mut impl BufRead, blobs: &[String]) -> Result<Vec<String>, GitError> {
+    let bad = |what: String| GitError::Git(format!("cat-file --batch: {what}"));
+    let mut texts = Vec::with_capacity(blobs.len());
+    let mut header = String::new();
+    for blob in blobs {
+        header.clear();
+        out.read_line(&mut header)
+            .map_err(|e| GitError::Git(e.to_string()))?;
+        let size = match header.trim_end().split(' ').collect::<Vec<_>>()[..] {
+            [oid, "blob", size] if oid == blob => size
+                .parse::<usize>()
+                .map_err(|_| bad(format!("printed {header:?}")))?,
+            [oid, "missing"] if oid == blob => return Err(bad(format!("no object {blob}"))),
+            _ => return Err(bad(format!("printed {header:?} for {blob}"))),
+        };
+        let mut text = vec![0; size + 1];
+        out.read_exact(&mut text)
+            .map_err(|e| bad(format!("{blob} ended early: {e}")))?;
+        if text.pop() != Some(b'\n') {
+            return Err(bad(format!("{blob} doesn't end where its size says")));
+        }
+        texts.push(String::from_utf8(text).map_err(|e| GitError::Git(e.to_string()))?);
+    }
+    Ok(texts)
 }
 
 /// `git notes list`'s lines, `<note blob> <commit>`, as pairs.
@@ -210,6 +293,27 @@ mod tests {
         assert_eq!(pairs, [(blob, commit)]);
         assert!(parse_notes_list("").unwrap().is_empty());
         assert!(parse_notes_list("garbage\n").is_err());
+    }
+
+    #[test]
+    fn a_batch_answer_is_read_blob_by_blob_and_anything_else_refused() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let read = |out: &str, blobs: &[&String]| {
+            let blobs: Vec<String> = blobs.iter().map(|b| (*b).clone()).collect();
+            read_batch(&mut out.as_bytes(), &blobs)
+        };
+        let both = format!("{a} blob 3\none\n{b} blob 0\n\n");
+        assert_eq!(read(&both, &[&a, &b]).unwrap(), ["one", ""]);
+        for (out, case) in [
+            (format!("{a} missing\n"), "missing"),
+            (format!("{a} tree 3\none\n"), "not a blob"),
+            (format!("{b} blob 3\none\n"), "another object"),
+            (format!("{a} blob 9\none\n"), "cut short"),
+            (format!("{a} blob 2\none\n"), "longer than its size"),
+            (format!("{a} blob x\none\n"), "no size"),
+        ] {
+            assert!(read(&out, &[&a]).is_err(), "{case}");
+        }
     }
 
     #[test]

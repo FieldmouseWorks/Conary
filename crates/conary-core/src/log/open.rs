@@ -340,7 +340,6 @@ impl OpLog {
                 parent,
                 &mut p.hasher,
                 true,
-                false,
                 |_, op| {
                     p.ids.push(op.id);
                     on_op(&mut state, op)

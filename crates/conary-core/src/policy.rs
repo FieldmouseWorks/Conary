@@ -8,24 +8,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::op::Repo;
 
-/// How much landing a change risks (burrow's `docs/CANON.md`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum Class {
-    /// Landing changes nothing outside the repo. A revert undoes it fully.
-    R0,
-    /// Landing goes live, but a revert undoes it.
-    R1,
-    /// Landing can't be fully undone, or is the owner's to decide.
-    R2,
+crate::names::named! {
+    /// How much landing a change risks (burrow's `docs/CANON.md`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    pub enum Class {
+        /// Landing changes nothing outside the repo. A revert undoes it fully.
+        R0 = "R0",
+        /// Landing goes live, but a revert undoes it.
+        R1 = "R1",
+        /// Landing can't be fully undone, or is the owner's to decide.
+        R2 = "R2",
+    }
 }
 
 impl std::fmt::Display for Class {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::R0 => "R0",
-            Self::R1 => "R1",
-            Self::R2 => "R2",
-        })
+        f.write_str(self.as_str())
     }
 }
 

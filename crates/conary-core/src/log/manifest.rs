@@ -7,11 +7,13 @@
 //! The manifest is renamed into place whole, so it's what commits a
 //! rotation ([`super::rotate`]): a segment or checkpoint it doesn't name was
 //! never sealed. It isn't signed, so it's trusted for nothing on its own:
-//! [`Manifest::load`] checks every checkpoint it names against the ledger's
-//! key, each signing the BLAKE3 of the one before it, and every segment
-//! entry against the checkpoint that seals it, and a segment's bytes are
-//! held to the hash that checkpoint signed when it's read. So a manifest
-//! rewritten can only make the log fail to verify.
+//! [`Manifest::load`] checks that each checkpoint it names signs the BLAKE3
+//! of the one before it, and the newest's signature against the ledger's
+//! key, which so vouches for every one before it; and every segment entry
+//! against the checkpoint that seals it, and a segment's bytes are held to
+//! the hash that checkpoint signed when it's read. An older checkpoint's own
+//! signature is checked when its state is read, and by a verification. So
+//! a manifest rewritten can only make the log fail to verify.
 
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -102,8 +104,8 @@ fn corrupt(reason: impl Into<String>) -> LogError {
 
 impl Manifest {
     /// The manifest beside the log at `dir`, if anything was ever sealed,
-    /// once every checkpoint it names verifies against `key` and the chain
-    /// they make holds.
+    /// once the chain its checkpoints make holds and the newest's signature
+    /// verifies against `key`: one signature, however many there are.
     pub fn load(dir: &Path, key: &VerifyingKey) -> Result<Option<Self>, LogError> {
         let text = match fs::read(dir.join(MANIFEST_FILE)) {
             Ok(text) => text,
@@ -113,15 +115,16 @@ impl Manifest {
         let manifest: Self =
             serde_json::from_slice(&text).map_err(|e| corrupt(format!("doesn't read: {e}")))?;
         manifest.check_shape()?;
-        for sealed in &manifest.checkpoints {
-            sealed.header.verify(key, &sealed.file)?;
+        if let Some(newest) = manifest.checkpoints.last() {
+            newest.header.verify(key, &newest.file)?;
         }
         Ok(Some(manifest))
     }
 
     /// Refuses a manifest whose format isn't this one's, or whose segments
     /// don't run on from each other, each sealed by its checkpoint, each
-    /// checkpoint naming the one before it by its seq and its digest.
+    /// checkpoint one this build reads, naming the one before it by its seq
+    /// and its digest.
     fn check_shape(&self) -> Result<(), LogError> {
         if self.format_version != FORMAT {
             return Err(corrupt(format!(
@@ -136,6 +139,7 @@ impl Manifest {
         let mut prev: Option<&Header> = None;
         for (s, c) in self.segments.iter().zip(&self.checkpoints) {
             let h = &c.header;
+            h.readable(&c.file)?;
             if s.first_seq != next || s.last_seq < s.first_seq {
                 return Err(corrupt(format!(
                     "segment {} doesn't start at op {next}",
@@ -201,8 +205,8 @@ impl Manifest {
     /// latest a read of the ledger as it stood at `at` can start from. A
     /// clock that stepped back can put an op before an earlier one's time,
     /// so it goes by the latest time of every op up to it. The times are
-    /// the ones each checkpoint signed, checked when the manifest was
-    /// loaded.
+    /// the ones each checkpoint signed, which the newest vouched for when
+    /// the manifest was loaded.
     pub(crate) fn checkpoint_by(&self, at: i64) -> Option<&Sealed> {
         let mut latest = i64::MIN;
         let mut found = None;

@@ -18,9 +18,13 @@ use crate::{Store, rpc};
 
 use super::*;
 
+mod changes;
+mod equivalent;
 mod eviction;
 mod hardening;
 mod segments;
+
+use equivalent::assert_equivalent;
 
 fn key() -> SigningKey {
     SigningKey::from_bytes(&[7; 32])
@@ -55,128 +59,6 @@ fn setup_store(dir: &Path) -> Store {
     let lock = Lock::take(dir).unwrap();
     log::save_anchor(&lock, None, "c0").unwrap();
     Store::open(lock, key(), None).unwrap()
-}
-
-/// Asserts that every RPC query, candidate lookup, and train query on `index`
-/// produces the exact same result as on the in-memory `ledger`.
-fn assert_equivalent(ledger: &Ledger, index: &LedgerIndex, repos: &[&str], trees: &[&str]) {
-    // 1. change.list across all filter combinations.
-    let list_queries = [
-        json!({}),
-        json!({"repo": repos[0]}),
-        json!({"repo": repos[0].to_uppercase()}),
-        json!({"session": "sess-1"}),
-        json!({"since": 0}),
-        json!({"since": i64::MAX}),
-        json!({"status": "open"}),
-        json!({"status": "closed"}),
-        json!({"status": "landed"}),
-        json!({"status": "reverted"}),
-    ];
-    for params in &list_queries {
-        let expected = rpc::call(ledger, "change.list", params).unwrap();
-        let actual = rpc::call_source(index, "change.list", params).unwrap();
-        assert_eq!(actual, expected, "change.list mismatch for {params}");
-    }
-
-    // 2. change.get by id and by repo+pr, plus evidence.query for every change.
-    for c in ledger.changes() {
-        let by_id_params = json!({"change": c.id.to_string()});
-        assert_eq!(
-            rpc::call_source(index, "change.get", &by_id_params).unwrap(),
-            rpc::call(ledger, "change.get", &by_id_params).unwrap(),
-            "change.get by id mismatch for {}",
-            c.id
-        );
-        let by_pr_params = json!({"repo": c.repo.to_string().to_uppercase(), "pr": c.pr});
-        assert_eq!(
-            rpc::call_source(index, "change.get", &by_pr_params).unwrap(),
-            rpc::call(ledger, "change.get", &by_pr_params).unwrap(),
-            "change.get by pr mismatch for {}#{}",
-            c.repo,
-            c.pr
-        );
-        let ev_all = json!({"change": c.id.to_string()});
-        assert_eq!(
-            rpc::call_source(index, "evidence.query", &ev_all).unwrap(),
-            rpc::call(ledger, "evidence.query", &ev_all).unwrap(),
-            "evidence.query all mismatch for {}",
-            c.id
-        );
-        for rev in &c.revisions {
-            let ev_rev = json!({"change": c.id.to_string(), "revision": rev.id.to_string()});
-            assert_eq!(
-                rpc::call_source(index, "evidence.query", &ev_rev).unwrap(),
-                rpc::call(ledger, "evidence.query", &ev_rev).unwrap(),
-                "evidence.query rev mismatch for {}",
-                c.id
-            );
-        }
-    }
-
-    // Missing change returns null for change.get and evidence.query.
-    let missing_id = ChangeId::new().unwrap();
-    assert_eq!(
-        rpc::call_source(
-            index,
-            "change.get",
-            &json!({"change": missing_id.to_string()})
-        )
-        .unwrap(),
-        rpc::call(
-            ledger,
-            "change.get",
-            &json!({"change": missing_id.to_string()})
-        )
-        .unwrap(),
-    );
-    assert_eq!(
-        rpc::call_source(
-            index,
-            "evidence.query",
-            &json!({"change": missing_id.to_string()})
-        )
-        .unwrap(),
-        rpc::call(
-            ledger,
-            "evidence.query",
-            &json!({"change": missing_id.to_string()})
-        )
-        .unwrap(),
-    );
-
-    // 3. landings, candidate_commits_for_tree, train, red_alone.
-    for r in repos {
-        let parsed = repo(r);
-        let params = json!({"repo": r.to_uppercase()});
-        assert_eq!(
-            rpc::call_source(index, "landings", &params).unwrap(),
-            rpc::call(ledger, "landings", &params).unwrap(),
-            "landings mismatch for {r}"
-        );
-        assert_eq!(
-            index.landings(&parsed, Links::Left).unwrap(),
-            notes::landed(ledger, &parsed, Links::Left).collect::<Vec<_>>(),
-            "landings Links::Left mismatch for {r}"
-        );
-        for t in trees {
-            assert_eq!(
-                CandidateLookup::candidate_commits_for_tree(index, &parsed, t).unwrap(),
-                CandidateLookup::candidate_commits_for_tree(ledger, &parsed, t).unwrap(),
-                "candidate_commits_for_tree mismatch for {r} {t}"
-            );
-        }
-        assert_eq!(
-            index.train(&parsed).unwrap(),
-            ledger.train(&parsed).cloned(),
-            "train mismatch for {r}"
-        );
-        assert_eq!(
-            index.red_alone(&parsed).unwrap(),
-            ledger.red_alone(&parsed),
-            "red_alone mismatch for {r}"
-        );
-    }
 }
 
 #[test]

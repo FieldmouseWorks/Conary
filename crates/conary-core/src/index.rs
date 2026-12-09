@@ -29,10 +29,12 @@ use crate::notes::{Links, Note};
 use crate::op::Repo;
 use crate::private;
 use crate::rpc::{self, QuerySource};
+use crate::why::Onto;
 
 mod admin;
 mod apply;
 mod catch_up;
+mod changes;
 mod query;
 mod readonly;
 mod schema;
@@ -332,30 +334,7 @@ impl LedgerIndex {
 
     /// Lists full [`Change`] records for optional `repo`, oldest first.
     pub fn changes_in(&self, repo: Option<&Repo>) -> Result<Vec<Change>, IndexError> {
-        self.read(|conn| {
-            let mut out = Vec::new();
-            let ids: Vec<String> = if let Some(r) = repo {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT id FROM changes WHERE repo = ?1 COLLATE NOCASE ORDER BY seq_order ASC",
-                )?;
-                stmt.query_map([r.to_string()], |row| row.get(0))?
-                    .collect::<rusqlite::Result<_>>()?
-            } else {
-                let mut stmt =
-                    conn.prepare_cached("SELECT id FROM changes ORDER BY seq_order ASC")?;
-                stmt.query_map([], |row| row.get(0))?
-                    .collect::<rusqlite::Result<_>>()?
-            };
-            for id_s in ids {
-                let id: ChangeId = id_s
-                    .parse()
-                    .map_err(|e| IndexError::CorruptIndex(format!("invalid change id: {e}")))?;
-                if let Some(c) = query::load_change(conn, id)? {
-                    out.push(c);
-                }
-            }
-            Ok(out)
-        })
+        self.read(|conn| query::changes_in(conn, repo))
     }
 
     /// Queries evidence for `change`, optionally narrowed to `revision`.
@@ -367,9 +346,16 @@ impl LedgerIndex {
         self.read(|conn| query::query_evidence(conn, change, revision))
     }
 
-    /// Notes of every landed change in `repo`, oldest first.
-    pub fn landings(&self, repo: &Repo, links: Links) -> Result<Vec<Note>, IndexError> {
-        self.read(|conn| query::query_landings(conn, repo, links))
+    /// Notes of every landed change in `repo`, oldest first; with `onto`,
+    /// of those whose landings brought some of it onto trunk
+    /// ([`Onto::brought`]).
+    pub fn landings(
+        &self,
+        repo: &Repo,
+        onto: Option<&Onto>,
+        links: Links,
+    ) -> Result<Vec<Note>, IndexError> {
+        self.read(|conn| query::query_landings(conn, repo, onto, links))
     }
 
     /// Candidate commits in `repo` whose tree matches `tree`, newest first.
@@ -503,8 +489,8 @@ impl QuerySource for LedgerIndex {
             .map_err(|e| rpc::Error::new(rpc::Error::FAILED, e.to_string()))
     }
 
-    fn get_landings(&self, repo: &Repo) -> Result<Vec<Note>, rpc::Error> {
-        self.landings(repo, Links::Kept)
+    fn get_landings(&self, repo: &Repo, onto: Option<&Onto>) -> Result<Vec<Note>, rpc::Error> {
+        self.landings(repo, onto, Links::Kept)
             .map_err(|e| rpc::Error::new(rpc::Error::FAILED, e.to_string()))
     }
 }

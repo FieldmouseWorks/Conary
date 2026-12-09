@@ -14,16 +14,17 @@
 //! state comes after the header, so its hash is checked as it streams.
 
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 
-use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::id::OpId;
 
 use super::manifest::{self, CHECKPOINTS_DIR, Sealed, Segment, checkpoint_name};
+use super::stream::Hashing;
 use super::{LogError, hex, parse_sig};
 
 /// What a checkpoint's file holds, as this build writes and reads it.
@@ -84,9 +85,9 @@ impl Header {
         blake3::hash(self.message().as_bytes()).to_hex().to_string()
     }
 
-    /// Whether its signature verifies against `key`; `file` names it in the
-    /// error.
-    pub(crate) fn verify(&self, key: &VerifyingKey, file: &str) -> Result<(), LogError> {
+    /// Its signature, once its format is one this build reads and the
+    /// signature is one at all; `file` names it in the error.
+    pub(crate) fn readable(&self, file: &str) -> Result<Signature, LogError> {
         let bad = |reason: &str| LogError::Sealed {
             what: file.to_owned(),
             reason: reason.to_owned(),
@@ -94,9 +95,18 @@ impl Header {
         if self.format_version != FORMAT {
             return Err(bad("its format isn't one this build reads"));
         }
-        let sig = parse_sig(&self.sig).ok_or_else(|| bad("its signature isn't 64 hex bytes"))?;
+        parse_sig(&self.sig).ok_or_else(|| bad("its signature isn't 64 hex bytes"))
+    }
+
+    /// Whether its signature verifies against `key`; `file` names it in the
+    /// error.
+    pub(crate) fn verify(&self, key: &VerifyingKey, file: &str) -> Result<(), LogError> {
+        let sig = self.readable(file)?;
         key.verify_strict(self.message().as_bytes(), &sig)
-            .map_err(|_| bad("its signature doesn't verify against the ledger's key"))
+            .map_err(|_| LogError::Sealed {
+                what: file.to_owned(),
+                reason: "its signature doesn't verify against the ledger's key".into(),
+            })
     }
 }
 
@@ -185,29 +195,11 @@ fn open(
     Ok(reader)
 }
 
-/// Hashes every byte read through it.
-struct Hashing<R> {
-    inner: R,
-    hasher: blake3::Hasher,
-}
-
-impl<R: Read> Read for Hashing<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.hasher.update(&buf[..n]);
-        Ok(n)
-    }
-}
-
 /// Checks the checkpoint `sealed` names, with memory that doesn't grow with
 /// it: its signature, that its file holds that header, and that the state
 /// after it hashes as signed.
 pub(crate) fn check(dir: &Path, sealed: &Sealed, key: &VerifyingKey) -> Result<(), LogError> {
-    let reader = open(dir, sealed, key)?;
-    let mut hashing = Hashing {
-        inner: reader,
-        hasher: blake3::Hasher::new(),
-    };
+    let mut hashing = Hashing::new(open(dir, sealed, key)?);
     io::copy(&mut hashing, &mut io::sink())?;
     matches(sealed, &hashing.hasher.finalize())
 }
@@ -230,11 +222,7 @@ pub(crate) fn load<T: DeserializeOwned>(
     sealed: &Sealed,
     key: &VerifyingKey,
 ) -> Result<T, LogError> {
-    let reader = open(dir, sealed, key)?;
-    let mut hashing = BufReader::new(Hashing {
-        inner: reader,
-        hasher: blake3::Hasher::new(),
-    });
+    let mut hashing = BufReader::new(Hashing::new(open(dir, sealed, key)?));
     let state: T = serde_json::from_reader(&mut hashing).map_err(|e| LogError::Sealed {
         what: sealed.file.clone(),
         reason: format!("its state doesn't read: {e}"),
