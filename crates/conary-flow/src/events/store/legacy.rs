@@ -12,7 +12,8 @@
 //! at the next open, never renamed away unread. Its digest is kept in
 //! `schema_meta`, so a `.importing` an open stopped after its commit left
 //! is known for imported. Once committed it's renamed `<name>.migrated`
-//! (`.migrated.1` and on, when that's taken): nothing is removed. A file
+//! (`.migrated.1` and on, when that's taken), under the write lock again,
+//! so no importer finds a file another is moving: nothing is removed. A file
 //! that doesn't read fails the open, put back as it was.
 //!
 //! **Export.** `cn flow export-legacy` writes both files back from the
@@ -207,6 +208,10 @@ pub(crate) fn import(data: &Path, conn: &mut Connection) -> Result<()> {
         }
         return Err(e);
     }
+    // After the commit, so a file put aside is always one imported; under
+    // the write lock again, as every importer looks at the files under it,
+    // so none finds one gone between seeing it and reading it.
+    let lock = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for dir in &touched_dirs {
         sync_dir(dir)?;
     }
@@ -216,6 +221,7 @@ pub(crate) fn import(data: &Path, conn: &mut Connection) -> Result<()> {
     for dir in &touched_dirs {
         sync_dir(dir)?;
     }
+    lock.commit()?;
     Ok(())
 }
 
@@ -347,7 +353,12 @@ fn replace_deliveries(conn: &Connection, deliveries: &LegacyDeliveries) -> Resul
 }
 
 /// Moves `from` to `to`, or to `to` with `.1`, `.2` and on after it when
-/// that's taken: never over a file.
+/// that's taken: never over a file. Openers that find one `.importing`
+/// at once each put it aside, the one that imported it and one that takes
+/// it for left by an open stopped after its commit: a name taken by
+/// `from` itself, linked there by the other between its link and its
+/// unlink, is the file put aside already, so only `from`'s name goes, and
+/// it's kept once.
 pub(super) fn aside(from: &Path, to: &Path) -> Result<()> {
     for n in 0u32.. {
         let target = match n {
@@ -356,12 +367,33 @@ pub(super) fn aside(from: &Path, to: &Path) -> Result<()> {
         };
         match keep(from, &target) {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if same_file(from, &target)? {
+                    return match fs::remove_file(from) {
+                        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+                        _ => Ok(()),
+                    };
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.into()),
         }
     }
     unreachable!("a free name comes before u32 runs out")
+}
+
+/// Whether `a` and `b` are one file, two names of one inode; not when
+/// either is gone.
+fn same_file(a: &Path, b: &Path) -> io::Result<bool> {
+    let meta = |p: &Path| match fs::symlink_metadata(p) {
+        Ok(m) => Ok(Some((m.dev(), m.ino()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    Ok(match (meta(a)?, meta(b)?) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    })
 }
 
 /// Moves `from` to `to` unless there's a file at `to`: linked, then

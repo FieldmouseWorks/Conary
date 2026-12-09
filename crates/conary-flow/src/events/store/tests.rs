@@ -1,5 +1,6 @@
 //! Opening `flow.db`: one at this build's schema is only checked, by reads,
-//! so an open never waits on another connection's write.
+//! so an open never waits on another connection's write; and openers at
+//! once put a legacy file aside once.
 
 use std::time::Instant;
 
@@ -50,4 +51,56 @@ fn a_current_schema_missing_a_table_is_still_refused() {
         ),
         other => panic!("opened a damaged database: {:?}", other.map(|_| ())),
     }
+}
+
+fn names_in(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Two openers put one `.importing` aside at once: the one that imported
+/// it has linked it to `.migrated` and not yet unlinked it when the other,
+/// taking it for left by a stopped open, puts it aside too. It's kept
+/// once, as `.migrated`, not again as `.migrated.1`.
+#[test]
+fn a_file_two_openers_put_aside_at_once_is_kept_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let importing = dir.path().join("events.json.importing");
+    let migrated = dir.path().join("events.json.migrated");
+    std::fs::write(&importing, "{}").unwrap();
+    // The first opener, between its link and its unlink.
+    std::fs::hard_link(&importing, &migrated).unwrap();
+    super::legacy::aside(&importing, &migrated).unwrap();
+    // The first opener's unlink finds its name gone: put aside already.
+    assert_eq!(
+        std::fs::remove_file(&importing).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert_eq!(names_in(dir.path()), ["events.json.migrated"]);
+    assert_eq!(std::fs::read(&migrated).unwrap(), b"{}");
+}
+
+/// An earlier file put aside under the name is another file: kept, and the
+/// new one goes beside it.
+#[test]
+fn a_file_put_aside_beside_an_earlier_one_takes_the_next_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let importing = dir.path().join("events.json.importing");
+    let migrated = dir.path().join("events.json.migrated");
+    std::fs::write(&migrated, "earlier").unwrap();
+    std::fs::write(&importing, "later").unwrap();
+    super::legacy::aside(&importing, &migrated).unwrap();
+    assert_eq!(
+        names_in(dir.path()),
+        ["events.json.migrated", "events.json.migrated.1"]
+    );
+    assert_eq!(std::fs::read(&migrated).unwrap(), b"earlier");
+    assert_eq!(
+        std::fs::read(dir.path().join("events.json.migrated.1")).unwrap(),
+        b"later"
+    );
 }
