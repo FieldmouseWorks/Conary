@@ -100,6 +100,28 @@ impl From<LogError> for Stop {
     }
 }
 
+struct AtState {
+    ledger: Ledger,
+    invalid: Option<(OpId, Invalid)>,
+    past: bool,
+    saw: Option<OpId>,
+}
+
+impl AtState {
+    fn apply(&mut self, op: &crate::op::Op, at: i64) -> bool {
+        if op.op.at > at {
+            return false;
+        }
+        if self.invalid.is_none() {
+            match self.ledger.check(&op.op.body) {
+                Ok(()) => self.ledger.apply(op),
+                Err(e) => self.invalid = Some((op.id, e)),
+            }
+        }
+        true
+    }
+}
+
 fn read_at_once(
     dir: &Path,
     key: &VerifyingKey,
@@ -111,60 +133,50 @@ fn read_at_once(
     let manifest = active.manifest.take();
     let base = active.start.base;
     let origin = log::Origin::at(dir, key, manifest.as_ref(), at);
-    let mut ledger = origin.ledger()?;
-    let mut invalid = None;
-    let mut past = false;
-    let mut apply = |ledger: &mut Ledger, op: &crate::op::Op| {
-        if op.op.at > at {
-            return false;
+    let make_state = || -> Result<AtState, ReadError> {
+        let mut state = AtState {
+            ledger: origin.ledger()?,
+            invalid: None,
+            past: false,
+            saw: None,
+        };
+        let sealed =
+            log::active::sealed_after(dir, key, manifest.as_ref(), origin.head(), |_, op| {
+                if state.apply(&op, at) {
+                    Ok(())
+                } else {
+                    Err(Stop::Past)
+                }
+            });
+        match sealed {
+            Ok(()) => {}
+            Err(Stop::Past) => state.past = true,
+            Err(Stop::Failed(e)) => return Err(e),
         }
-        if invalid.is_none() {
-            match ledger.check(&op.op.body) {
-                Ok(()) => ledger.apply(op),
-                Err(e) => invalid = Some((op.id, e)),
-            }
-        }
-        true
+        Ok(state)
     };
-    let sealed = log::active::sealed_after(dir, key, manifest.as_ref(), origin.head(), |_, op| {
-        if apply(&mut ledger, &op) {
-            Ok(())
-        } else {
-            Err(Stop::Past)
+    let (_, _, state) = active.stream(key, mark.as_ref(), true, make_state, |state, seq, op| {
+        if anchor.is_some_and(|a| a.seq == seq) {
+            state.saw = Some(op.id);
         }
-    });
-    match sealed {
-        Ok(()) => {}
-        Err(Stop::Past) => past = true,
-        Err(Stop::Failed(e)) => return Err(e),
-    }
-    let mut saw = None;
-    active.stream(
-        key,
-        mark.as_ref(),
-        true,
-        || Ok(()),
-        |_, seq, op| {
-            if anchor.is_some_and(|a| a.seq == seq) {
-                saw = Some(op.id);
-            }
-            past = past || !apply(&mut ledger, &op);
-            Ok::<(), ReadError>(())
-        },
-    )?;
+        if !state.past && !state.apply(&op, at) {
+            state.past = true;
+        }
+        Ok::<(), ReadError>(())
+    })?;
     if let Some(a) = anchor {
         if base.is_some_and(|b| a.seq <= b.seq) {
             log::active::check_anchors(dir, key, base, &[], &[a])?;
         } else {
-            a.found(saw)?;
+            a.found(state.saw)?;
         }
     }
-    if let Some((id, e)) = invalid {
+    if let Some((id, e)) = state.invalid {
         return Err(ReadError::Invalid(format!(
             "op {id} in the log doesn't apply: {e}"
         )));
     }
-    Ok(ledger)
+    Ok(state.ledger)
 }
 
 /// The ledger at `dir` read whole, as [`read`] reads it, and what was read
@@ -760,5 +772,73 @@ mod tests {
         let before = log::lines_read();
         assert_eq!(reader.refresh().unwrap().changes().count(), 7);
         assert_eq!(log::lines_read() - before, 1);
+    }
+
+    /// A TOCTOU mismatch on the marked prefix causes `active.stream` to retry
+    /// from byte 0 without the mark. `read_at` must start that retry with
+    /// fresh state instead of re-applying ops onto the half-mutated ledger,
+    /// `invalid`, `past`, or `saw` from the aborted marked pass.
+    #[test]
+    fn a_read_at_recovers_cleanly_when_the_marked_prefix_changes_mid_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
+        let public = key.verifying_key();
+        let lock = log::Lock::take(dir.path()).unwrap();
+        log::save_anchor(&lock, None, "c0").unwrap();
+        let mut store = Store::open(lock, key.clone(), None).unwrap();
+        for (pr, at) in [(1, 100), (2, 200), (3, 300)] {
+            observe_at(&mut store, pr, at);
+        }
+        drop(store);
+
+        // Reopen as writer to write the verified mark covering all 3 ops.
+        let lock = log::Lock::take(dir.path()).unwrap();
+        let store = Store::open(lock, key, None).unwrap();
+        drop(store);
+        assert!(log::Mark::load(dir.path()).is_some(), "expected mark file");
+
+        let log_file = log::log_path(dir.path());
+        let original = fs::read_to_string(&log_file).unwrap();
+        let lines: Vec<&str> = original.lines().collect();
+        assert_eq!(lines.len(), 3);
+        let two_ops = format!("{}\n{}\n", lines[0], lines[1]);
+
+        // Case 1: Truncate the active log in-place to 2 ops right after
+        // `check_mark` confirms the 3-op mark. Pass 1 applies op 1 and op 2
+        // then hits EOF short of `marked_len` and returns `Ok(None)`; pass 2
+        // must replay from fresh state instead of failing with duplicate op 1.
+        let path = log_file.clone();
+        let replacement = two_ops.clone();
+        let _guard = log::stream::tests::on_after_check_mark(move || {
+            let mut f = fs::File::options()
+                .write(true)
+                .truncate(true)
+                .open(&path)
+                .unwrap();
+            std::io::Write::write_all(&mut f, replacement.as_bytes()).unwrap();
+        });
+        let ledger = read_at(dir.path(), &public, 200).unwrap();
+        let prs: Vec<u64> = ledger.changes().map(|c| c.pr).collect();
+        assert_eq!(prs, [1, 2]);
+
+        // Restore full 3-op log so mark matches again.
+        fs::write(&log_file, &original).unwrap();
+
+        // Case 2: Same TOCTOU with `at = 150` so pass 1 applies op 1 and sees
+        // op 2 past `at` (setting `past = true`) before aborting. Pass 2 must
+        // start with `past = false` and fresh ledger, returning `[1]`.
+        let path = log_file.clone();
+        let replacement = two_ops;
+        let _guard = log::stream::tests::on_after_check_mark(move || {
+            let mut f = fs::File::options()
+                .write(true)
+                .truncate(true)
+                .open(&path)
+                .unwrap();
+            std::io::Write::write_all(&mut f, replacement.as_bytes()).unwrap();
+        });
+        let ledger = read_at(dir.path(), &public, 150).unwrap();
+        let prs: Vec<u64> = ledger.changes().map(|c| c.pr).collect();
+        assert_eq!(prs, [1]);
     }
 }

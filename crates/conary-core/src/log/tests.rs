@@ -831,3 +831,13 @@ fn repeated_lock_timeouts_share_one_waiter_and_release_descriptor() {
         }
     }
 }
+
+#[test]
+fn hex_encodes_all_bytes_lowercase_and_round_trips_signatures() {
+    assert_eq!(hex(&[]), "");
+    assert_eq!(hex(&[0x00, 0x09, 0x0a, 0x10, 0xab, 0xff]), "00090a10abff");
+    let sig_bytes: [u8; 64] = std::array::from_fn(|i| (i as u8).wrapping_mul(4));
+    let encoded = hex(&sig_bytes);
+    assert_eq!(encoded.len(), 128);
+    assert_eq!(parse_sig(&encoded).unwrap().to_bytes(), sig_bytes);
+}

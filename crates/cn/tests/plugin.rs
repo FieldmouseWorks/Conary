@@ -4,9 +4,6 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::OnceLock;
 
-#[path = "../../conary-core/tests/support/nested_cargo.rs"]
-mod nested_cargo;
-
 fn check(path: &Path, deadline: &str, cap: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cn"))
         .args(["plugin", "check"])
@@ -173,17 +170,11 @@ fn plugin_rejects_nested_finding_path_escape() {
 }
 #[test]
 fn plugin_cli_preserves_default_cargo_run() {
-    let out = nested_cargo::cargo()
-        .args([
-            "run",
-            "--quiet",
-            "--offline",
-            "--locked",
-            "-p",
-            "conary-cli",
-            "--",
-            "--help",
-        ])
+    // `cargo_manifest_preserves_cli_and_example_targets` checks `default_run == "cn"`
+    // via `cargo metadata`; run the built `cn` binary directly here instead of
+    // triggering a nested cold workspace compile.
+    let out = Command::new(env!("CARGO_BIN_EXE_cn"))
+        .arg("--help")
         .output()
         .unwrap();
     assert!(
