@@ -10,7 +10,7 @@ use crate::flow::{
     Next, Report,
     persist::{self, Result},
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -109,9 +109,9 @@ pub enum Ran {
     Failed { repo: String, recovery: Recovery },
 }
 /// The retry after `attempts` failures in a row: 60 seconds, doubling up to
-/// 64 minutes.
+/// 64 minutes ([`mailbox::backoff_secs`]).
 fn backoff(now: u64, attempts: u32) -> u64 {
-    now.saturating_add(60 * (1u64 << attempts.min(6)))
+    now.saturating_add(mailbox::backoff_secs(attempts))
 }
 
 enum MachinePause {
@@ -222,18 +222,32 @@ impl Queue {
         let state = mailbox::read(&mut inner.conn).unwrap();
         super::store::LegacyMailbox::of(state, mailbox::owned_all(&inner.conn).unwrap())
     }
-    fn change<T>(&self, f: impl FnOnce(&mut State) -> T) -> Result<T> {
-        self.try_change(|s, _| Ok(f(s)))
-    }
-    /// [`Self::change`], unless `f` refuses: then nothing is saved or
-    /// changed. `f` is given the transaction, for what isn't in [`State`].
+    /// Changes the mailbox by `f`, which decides from it whole, read and
+    /// written back in one `IMMEDIATE` transaction ([`mailbox::change`]),
+    /// unless `f` refuses: then nothing is saved or changed. `f` is given
+    /// the transaction, for what isn't in [`State`].
     fn try_change<T>(&self, f: impl FnOnce(&mut State, &Connection) -> Result<T>) -> Result<T> {
+        self.write(|conn| mailbox::change(conn, f))
+    }
+    /// Writes to the mailbox by `f`, on the worker's connection under the
+    /// state's lock, and wakes a sleeping worker after: the one way every
+    /// change is made, whole ([`Self::try_change`]) or one repository's rows
+    /// by a statement of their own.
+    fn write<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut inner = self.shared.lock();
+        self.write_locked(&mut inner, f)
+    }
+    /// [`Self::write`], its lock already held.
+    fn write_locked<T>(
+        &self,
+        inner: &mut Inner,
+        f: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
         if inner.closed {
             return Err("the flow's mailbox is closed: conaryd is stopping".into());
         }
-        let result = mailbox::change(&mut inner.conn, f)?;
-        self.changed_locked(&mut inner);
+        let result = f(&mut inner.conn)?;
+        self.changed_locked(inner);
         Ok(result)
     }
     fn changed_locked(&self, inner: &mut Inner) {
@@ -268,13 +282,23 @@ impl Queue {
             let _ = store::record_checkpoint(&inner.conn, now);
         }
     }
-    /// What the machine's pause lets start now, of `repos`: read afresh,
-    /// under the state's lock, so a kick that comes with a resume can't
-    /// slip between this read and the sleep it would wake.
-    fn inspect_gate(&self, repos: BTreeSet<String>) -> (MachinePause, Gate) {
-        match crate::flow::pause::read_machine(&self.data) {
+    /// What the machine's pause lets start now, of the repos `repos` lists,
+    /// asked only when it's paused: read afresh, under the state's lock, so
+    /// a kick that comes with a resume can't slip between this read and the
+    /// sleep it would wake. Never inside a mailbox write's transaction:
+    /// telling which repos have work to take off reads each one's records,
+    /// and no other writer (the webhook listener, `cn flow db`, a pass's
+    /// job) waits on that.
+    fn inspect_gate(
+        &self,
+        repos: impl FnOnce() -> Result<BTreeSet<String>>,
+    ) -> Result<(MachinePause, Gate)> {
+        Ok(match crate::flow::pause::read_machine(&self.data) {
             Ok(None) => (MachinePause::None, Gate::Open),
             Ok(Some(pause)) => {
+                let repos = repos()?;
+                #[cfg(test)]
+                tests::GATING.with_borrow_mut(|probe| probe.as_mut().map(|p| p()));
                 let now = crate::flow::jobs::now();
                 let data = &self.data;
                 let vacating = repos
@@ -303,29 +327,32 @@ impl Queue {
                 );
                 (MachinePause::Unreadable, Gate::Vacating(BTreeSet::new()))
             }
-        }
+        })
     }
+    /// Sets the repo's dirty bit, one statement on its row
+    /// ([`mailbox::kick`]).
     pub fn kick(&self, kick: Kick) -> Result<()> {
         // A pass reads repo-wide occupancy and train state even for one PR.
         // Coalescing to repo scope also handles checks with no PR association.
-        self.change(|s| {
-            s.pending.insert(kick.repo.to_lowercase());
-        })
+        self.write(|conn| Ok(mailbox::kick(conn, &kick.repo)?))
     }
     /// A signed status event remains distinct until its repo's running pass
-    /// has recorded its response ID. This also handles delivery before HTTP reply.
+    /// has recorded its response ID. This also handles delivery before HTTP
+    /// reply. One statement on its row ([`mailbox::status`]).
     pub fn status(&self, repo: &str, id: u64) -> Result<()> {
-        self.change(|s| {
-            s.status_events
-                .entry(repo.to_lowercase())
-                .or_default()
-                .insert(id);
-        })
+        self.write(|conn| Ok(mailbox::status(conn, repo, id)?))
     }
     /// Records that the flow posted `repo`'s status `id` at `now`: its
-    /// event is its own echo for a day ([`mailbox::own`]).
+    /// event is its own echo for a day ([`mailbox::own`]). Its rows alone,
+    /// in a transaction of their own: every status the flow posts records
+    /// one, and none needs the mailbox read.
     pub fn own_status(&self, repo: &str, id: u64, now: u64) -> Result<()> {
-        self.try_change(|_, conn| Ok(mailbox::own(conn, repo, id, now)?))
+        self.write(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            mailbox::own(&tx, repo, id, now)?;
+            tx.commit()?;
+            Ok(())
+        })
     }
     /// Nonblocking form, also used by deterministic clock tests. It takes
     /// a pending repo with no pass running, while other repos' passes run.
@@ -337,72 +364,28 @@ impl Queue {
     /// start ([`crate::flow::pause::vacating`]); the rest keep their kicks,
     /// status events, bookings and recovery, as a held repo does. Once
     /// [`Self::stop`]ped, it takes none.
+    ///
+    /// The pause is read, and which repos have work to take off told,
+    /// before the mailbox's write transaction begins, under the state's lock
+    /// all the same ([`Self::inspect_gate`]). A repo another connection
+    /// wrote in between wasn't looked at: it's held for this take, and a
+    /// new pause isn't recorded as acted on until a take has seen every
+    /// repo, so the next take, which that write wakes, starts it if it may.
     pub fn take(&self, now: u64) -> Result<Option<Work>> {
-        self.try_change(|s, conn| {
-            // Under the state's lock, as `stop` sets it: a pass taken
-            // before it is one the stop lets end.
-            if self.shared.stopping.load(Ordering::SeqCst) {
-                return Ok(None);
-            }
-            let (pause, gate) = self.inspect_gate(s.all_repos());
-            match pause {
-                MachinePause::None => s.machine_pause = None,
-                MachinePause::Active(p) => {
-                    if s.machine_pause.as_ref() != Some(&p) {
-                        s.machine_pause = Some(p);
-                        for repo in s.all_repos() {
-                            if !gate.holds(&repo) || s.running.contains(&repo) {
-                                if !gate.holds(&repo)
-                                    && !s.running.contains(&repo)
-                                    && let Some(recovery) = s.recovery.get_mut(&repo)
-                                {
-                                    // Let the first vacating pass for this pause bypass
-                                    // an earlier failure's backoff; keep `attempts` so a
-                                    // new failure during the pause still backs off.
-                                    recovery.at = recovery.at.min(now);
-                                }
-                                s.pending.insert(repo);
-                            }
-                        }
-                    }
-                }
-                MachinePause::Unreadable => {}
-            }
-            let held = s.held(now, &gate);
-            for (repo, ids) in std::mem::take(&mut s.status_events) {
-                if s.running.contains(&repo) {
-                    s.status_events.insert(repo, ids); // Its response IDs are still coming.
-                    continue;
-                }
-                let mut echoes = true;
-                for id in &ids {
-                    echoes &= mailbox::owned(conn, &repo, *id)?;
-                }
-                if !echoes {
-                    s.pending.insert(repo);
-                }
-            }
-            for (repo, waits) in &mut s.waits {
-                if held.contains(repo) || s.running.contains(repo) {
-                    continue; // Its bookings stay booked until it may run.
-                }
-                let before = waits.len();
-                waits.retain(|_, at| *at > now);
-                if waits.len() != before {
-                    s.pending.insert(repo.clone());
-                }
-            }
-            for (repo, recovery) in &s.recovery {
-                if recovery.at <= now && !s.running.contains(repo) {
-                    s.pending.insert(repo.clone());
-                }
-            }
-            let Some(repo) = s.pending.iter().find(|r| s.may_start(r, &held)).cloned() else {
-                return Ok(None);
-            };
-            s.pending.remove(&repo);
-            s.running.insert(repo.clone());
-            Ok(Some(Work { repo }))
+        let mut inner = self.shared.lock();
+        // Under the state's lock, as `stop` sets it: a pass taken before it
+        // is one the stop lets end.
+        if self.shared.stopping.load(Ordering::SeqCst) {
+            return self.write_locked(&mut inner, |_| Ok(None));
+        }
+        let mut seen = None;
+        let (pause, gate) = self.inspect_gate(|| {
+            let repos = mailbox::read(&mut inner.conn)?.all_repos();
+            seen = Some(repos.clone());
+            Ok(repos)
+        })?;
+        self.write_locked(&mut inner, |conn| {
+            mailbox::change(conn, |s, conn| take(s, conn, now, pause, &gate, seen))
         })
     }
     pub fn finish(&self, work: &Work, reports: &[Report], now: u64) -> Result<()> {
@@ -442,36 +425,23 @@ impl Queue {
     /// carries a wait, a minute when GitHub names none. A failure with no
     /// `limit` holds its own repository by its backoff alone.
     pub fn fail(&self, work: &Work, now: u64, limit: Option<u64>) -> Result<Recovery> {
-        self.try_change(|s, _| {
-            ran(s, work)?;
-            let until = limit.map(|seconds| now.saturating_add(seconds));
-            if let Some(until) = until {
-                s.limited = Some(s.limited.map_or(until, |held| held.max(until)));
-            }
-            let recovery = s.recovery.entry(work.repo.clone()).or_insert(Recovery {
-                at: now,
-                attempts: 0,
-            });
-            recovery.at = backoff(now, recovery.attempts).max(until.unwrap_or(0));
-            recovery.attempts = recovery.attempts.saturating_add(1);
-            Ok(*recovery)
+        let until = limit.map(|seconds| now.saturating_add(seconds));
+        self.write(|conn| {
+            mailbox::fail(conn, &work.repo, now, until)?
+                .ok_or_else(|| format!("{} wasn't running", work.repo).into())
         })
     }
     /// Until when GitHub's rate limit holds every repository, if it does
-    /// at `now`.
+    /// at `now`: its one row read ([`mailbox::limited`]).
     pub fn limited(&self, now: u64) -> Result<Option<u64>> {
-        let mut inner = self.shared.lock();
-        Ok(mailbox::read(&mut inner.conn)?
-            .limited
-            .filter(|until| *until > now))
+        let inner = self.shared.lock();
+        Ok(mailbox::limited(&inner.conn)?.filter(|until| *until > now))
     }
-    /// A repo's booked recovery, if its last pass failed.
+    /// A repo's booked recovery, if its last pass failed: its one row read
+    /// ([`mailbox::recovery`]).
     pub fn recovery(&self, repo: &str) -> Result<Option<Recovery>> {
-        let mut inner = self.shared.lock();
-        Ok(mailbox::read(&mut inner.conn)?
-            .recovery
-            .get(&repo.to_lowercase())
-            .copied())
+        let inner = self.shared.lock();
+        Ok(mailbox::recovery(&inner.conn, &repo.to_lowercase())?)
     }
     /// Dispatch one mailbox entry through the supplied shared pass entry.
     /// A failed pass books its repo's recovery; only the mailbox's own
@@ -625,7 +595,9 @@ impl Queue {
                 return;
             };
             let all = state.all_repos();
-            let (pause, gate) = self.inspect_gate(all.clone());
+            let Ok((pause, gate)) = self.inspect_gate(|| Ok(all.clone())) else {
+                return;
+            };
             let new_pause_needs_pass = matches!(
                 pause,
                 MachinePause::Active(ref p) if state.machine_pause.as_ref() != Some(p)
@@ -696,6 +668,81 @@ impl Drop for Queue {
         _ = store::checkpoint(&inner.conn);
     }
 }
+/// A take's change of the mailbox `s`, by the machine's `pause` and the
+/// `gate` it makes, told of the repos `seen` (when it's paused) before the
+/// transaction `conn` began.
+fn take(
+    s: &mut State,
+    conn: &Connection,
+    now: u64,
+    pause: MachinePause,
+    gate: &Gate,
+    seen: Option<BTreeSet<String>>,
+) -> Result<Option<Work>> {
+    match pause {
+        MachinePause::None => s.machine_pause = None,
+        MachinePause::Active(p) => {
+            if s.machine_pause.as_ref() != Some(&p) {
+                let all = s.all_repos();
+                // A repo written since the gate looked is held by it, and
+                // gets its promotion at the next take, which sees it.
+                if seen.is_some_and(|seen| all.is_subset(&seen)) {
+                    s.machine_pause = Some(p);
+                }
+                for repo in all {
+                    if !gate.holds(&repo) || s.running.contains(&repo) {
+                        if !gate.holds(&repo)
+                            && !s.running.contains(&repo)
+                            && let Some(recovery) = s.recovery.get_mut(&repo)
+                        {
+                            // Let the first vacating pass for this pause bypass
+                            // an earlier failure's backoff; keep `attempts` so a
+                            // new failure during the pause still backs off.
+                            recovery.at = recovery.at.min(now);
+                        }
+                        s.pending.insert(repo);
+                    }
+                }
+            }
+        }
+        MachinePause::Unreadable => {}
+    }
+    let held = s.held(now, gate);
+    for (repo, ids) in std::mem::take(&mut s.status_events) {
+        if s.running.contains(&repo) {
+            s.status_events.insert(repo, ids); // Its response IDs are still coming.
+            continue;
+        }
+        let mut echoes = true;
+        for id in &ids {
+            echoes &= mailbox::owned(conn, &repo, *id)?;
+        }
+        if !echoes {
+            s.pending.insert(repo);
+        }
+    }
+    for (repo, waits) in &mut s.waits {
+        if held.contains(repo) || s.running.contains(repo) {
+            continue; // Its bookings stay booked until it may run.
+        }
+        let before = waits.len();
+        waits.retain(|_, at| *at > now);
+        if waits.len() != before {
+            s.pending.insert(repo.clone());
+        }
+    }
+    for (repo, recovery) in &s.recovery {
+        if recovery.at <= now && !s.running.contains(repo) {
+            s.pending.insert(repo.clone());
+        }
+    }
+    let Some(repo) = s.pending.iter().find(|r| s.may_start(r, &held)).cloned() else {
+        return Ok(None);
+    };
+    s.pending.remove(&repo);
+    s.running.insert(repo.clone());
+    Ok(Some(Work { repo }))
+}
 /// Marks `work`'s pass as ended: an error, saving nothing, if it wasn't
 /// running, which only a bug in the mailbox's own bookkeeping could make.
 fn ran(s: &mut State, work: &Work) -> Result<()> {
@@ -724,3 +771,6 @@ fn booking(next: &Next, now: u64) -> Option<u64> {
         .filter(|at| *at > now)
         .min()
 }
+
+#[cfg(test)]
+mod tests;
