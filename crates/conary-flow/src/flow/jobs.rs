@@ -686,20 +686,14 @@ fn collect_db(loc: &job_store::JobLoc, work: &Work, now: u64, mutate: bool) -> R
         }
         return Ok(answer);
     }
-    if mutate && !alive && row.summary.waiting_since.is_some() {
-        let mut rw = store::connect_existing_rw(&loc.data)?;
-        let tx = rw.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        job_store::clear_waiting_if_unfinished(&tx, &loc.repo, loc.pr, loc.seq, now)?;
-        tx.commit()?;
-    }
     let wait = Wait {
         waited: row.summary.waited,
         waiting_since: alive.then_some(row.summary.waiting_since).flatten(),
     };
     let (deadline, waited) = work.runs_out(&wait);
-    if now >= deadline {
+    if !alive || now >= deadline {
         let timed_out = Completion {
-            at: deadline,
+            at: now.min(deadline),
             waited,
             result: Some(Err("plugin exceeded deadline or worker was lost".into())),
         };
@@ -777,9 +771,9 @@ fn collect_file(work: &Work, now: u64, mutate: bool) -> Result<Completion> {
         return Ok(answer);
     }
     let (deadline, waited) = work.runs_out(&read_wait(&work.path, alive)?);
-    if now >= deadline {
+    if !alive || now >= deadline {
         let timed_out = Completion {
-            at: deadline,
+            at: now.min(deadline),
             waited,
             result: Some(Err("plugin exceeded deadline or worker was lost".into())),
         };
