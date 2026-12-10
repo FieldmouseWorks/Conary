@@ -155,6 +155,13 @@ pub struct Args {
     #[arg(long, env = "CONARY_ANCHOR_REPO")]
     anchor_repo: Option<String>,
 }
+fn load_runtime(path: &std::path::Path) -> super::Result<Runtime> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (runtime, _) =
+        schema::load::<Runtime>(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(runtime)
+}
+
 pub(crate) fn resolve_data(
     data: Option<&std::path::Path>,
     events_config: Option<&std::path::Path>,
@@ -163,10 +170,7 @@ pub(crate) fn resolve_data(
         return Ok(data.to_path_buf());
     }
     if let Some(path) = events_config {
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let (runtime, _) =
-            schema::load::<Runtime>(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-        return Ok(runtime.data);
+        return Ok(load_runtime(path)?.data);
     }
     Err("pass --data (CONARY_DATA) or --events-config (CONARY_EVENTS_CONFIG) so this command targets conaryd's data directory".into())
 }
@@ -216,11 +220,19 @@ pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
     let ledger = cli.ledger();
     let data = resolve_data(args.data.as_deref(), args.events_config.as_deref())?;
     let dry_run = args.dry_run;
-    if is_kick
-        && !dry_run
-        && conary_github::events::store::kick_running(&data, &args.repo.canonical())?
-    {
-        return Ok(());
+    if is_kick && !dry_run {
+        let runtime = args
+            .events_config
+            .as_deref()
+            .map(load_runtime)
+            .transpose()?;
+        if conary_github::events::store::kick_running(
+            &data,
+            &args.repo,
+            runtime.as_ref().map(|r| r.repos.as_slice()),
+        )? {
+            return Ok(());
+        }
     }
     let config = Config::load(&args.config).map_err(own)?;
     let policy = Policy::load(&args.policy)?;

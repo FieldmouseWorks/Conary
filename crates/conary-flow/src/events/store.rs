@@ -527,11 +527,46 @@ pub(crate) fn nudge(data: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// If a `conaryd` worker holds `data`'s mailbox (`events.lock`), marks `repo`
-/// pending in `flow.db` and nudges the worker so it runs a pass without
+const RUNTIME_REPOS_KEY: &str = "runtime_repos";
+
+/// Records the running `conaryd`'s configured repositories in `schema_meta`
+/// when changed, so `cn flow kick --data` can verify target repositories.
+pub(crate) fn set_runtime_repos(
+    conn: &mut Connection,
+    repos: &[conary_core::op::Repo],
+) -> Result<()> {
+    let mut names: Vec<String> = repos.iter().map(conary_core::op::Repo::canonical).collect();
+    names.sort();
+    names.dedup();
+    let encoded = serde_json::to_string(&names).map_err(|e| FlowDbError::Refused(e.to_string()))?;
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = ?1",
+            [RUNTIME_REPOS_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if existing.as_deref() == Some(encoded.as_str()) {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO schema_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        rusqlite::params![RUNTIME_REPOS_KEY, encoded],
+    )?;
+    Ok(())
+}
+
+/// If a `conaryd` worker holds `data`'s mailbox (`events.lock`), verifies
+/// `repo` is in the running `conaryd`'s configured repositories, marks `repo`
+/// pending in `flow.db`, and nudges the worker so it runs a pass without
 /// competing for the ledger lock; returns `Ok(true)` if handled by a running
 /// worker, or `Ok(false)` when no worker holds `data`.
-pub fn kick_running(data: &Path, repo: &str) -> Result<bool> {
+pub fn kick_running(
+    data: &Path,
+    repo: &conary_core::op::Repo,
+    configured_repos: Option<&[conary_core::op::Repo]>,
+) -> Result<bool> {
     let lock_path = data.join(LOCK);
     match fs::symlink_metadata(&lock_path) {
         Ok(_) => match WorkerLock::take(data) {
@@ -545,9 +580,37 @@ pub fn kick_running(data: &Path, repo: &str) -> Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
     }
+    let repo_canon = repo.canonical();
     let mut conn = connect(data, Open::Existing)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    mailbox::kick(&tx, repo)?;
+    admin::current(data, legacy::EVENTS)?;
+    let allowed = match configured_repos {
+        Some(repos) => repos.iter().any(|r| r.canonical() == repo_canon),
+        None => {
+            let stored: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key = ?1",
+                    [RUNTIME_REPOS_KEY],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw) = stored else {
+                return Err(FlowDbError::Refused(format!(
+                    "running conaryd has not recorded its configured repos in {}; pass --events-config or restart conaryd",
+                    data.join(DB).display()
+                )));
+            };
+            let list: Vec<String> =
+                serde_json::from_str(&raw).map_err(|e| FlowDbError::Refused(e.to_string()))?;
+            list.iter().any(|r| r == &repo_canon)
+        }
+    };
+    if !allowed {
+        return Err(FlowDbError::Refused(format!(
+            "{repo_canon} is not in the running conaryd's configured repos"
+        )));
+    }
+    mailbox::kick(&tx, &repo_canon)?;
     tx.commit()?;
     if let Err(e) = nudge(data) {
         eprintln!("the kick is queued; a sleeping conaryd sees it at its next wake ({e})");

@@ -460,6 +460,7 @@ fn flow_kick_enqueues_and_nudges_when_conaryd_holds_mailbox_and_ledger() {
     std::fs::create_dir_all(&ledger).unwrap();
     let _ledger_lock = conary_core::log::Lock::take(&ledger).unwrap();
     let queue = conary_github::events::Queue::open(&data).unwrap();
+    queue.set_runtime_repos(&["o/r".parse().unwrap()]).unwrap();
 
     let flow_cfg = tmp.path().join("flow.json");
     let policy_cfg = tmp.path().join("policy.json");
@@ -501,4 +502,93 @@ fn flow_kick_enqueues_and_nudges_when_conaryd_holds_mailbox_and_ledger() {
         .unwrap()
         .expect("kick should enqueue repo in flow.db");
     assert_eq!(work.repo, "o/r");
+}
+
+#[test]
+fn flow_kick_refuses_unlisted_repo_when_conaryd_is_running() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let events_cfg = tmp.path().join("events.json");
+    write_events_config(&events_cfg, &data);
+    let queue = conary_github::events::Queue::open(&data).unwrap();
+    queue.set_runtime_repos(&["o/r".parse().unwrap()]).unwrap();
+
+    let flow_cfg = tmp.path().join("flow.json");
+    let policy_cfg = tmp.path().join("policy.json");
+    std::fs::write(&flow_cfg, "{}").unwrap();
+    std::fs::write(&policy_cfg, "{}").unwrap();
+
+    for extra in [
+        vec!["--data", data.to_str().unwrap()],
+        vec!["--events-config", events_cfg.to_str().unwrap()],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_cn"))
+            .args([
+                "flow",
+                "kick",
+                "o/typo",
+                "--config",
+                flow_cfg.to_str().unwrap(),
+                "--policy",
+                policy_cfg.to_str().unwrap(),
+            ])
+            .args(&extra)
+            .env_clear()
+            .env("GITHUB_API_URL", "http://127.0.0.1:1")
+            .env("GH_TOKEN", "token")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{extra:?} must refuse unlisted repo");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("not in the running conaryd's configured repos"),
+            "{extra:?}: {stderr}"
+        );
+    }
+    assert!(
+        queue.take(100).unwrap().is_none(),
+        "unlisted repo must not be enqueued into mailbox_repos"
+    );
+}
+
+#[test]
+fn flow_kick_refuses_while_legacy_export_is_waiting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let queue = conary_github::events::Queue::open(&data).unwrap();
+    queue.set_runtime_repos(&["o/r".parse().unwrap()]).unwrap();
+    std::fs::write(data.join("events.json"), "{}").unwrap();
+
+    let flow_cfg = tmp.path().join("flow.json");
+    let policy_cfg = tmp.path().join("policy.json");
+    std::fs::write(&flow_cfg, "{}").unwrap();
+    std::fs::write(&policy_cfg, "{}").unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_cn"))
+        .args([
+            "flow",
+            "kick",
+            "o/r",
+            "--data",
+            data.to_str().unwrap(),
+            "--config",
+            flow_cfg.to_str().unwrap(),
+            "--policy",
+            policy_cfg.to_str().unwrap(),
+        ])
+        .env_clear()
+        .env("GITHUB_API_URL", "http://127.0.0.1:1")
+        .env("GH_TOKEN", "token")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "must refuse while events.json waits");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("waits to be imported"),
+        "expected current() refusal, got: {stderr}"
+    );
+    assert!(
+        queue.take(100).unwrap().is_none(),
+        "refused kick must not mutate mailbox_repos"
+    );
 }

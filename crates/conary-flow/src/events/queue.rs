@@ -336,6 +336,17 @@ impl Queue {
         // Coalescing to repo scope also handles checks with no PR association.
         self.write(|conn| Ok(mailbox::kick(conn, &kick.repo)?))
     }
+    /// Records the running `conaryd`'s configured repositories in `flow.db`'s
+    /// `schema_meta` so external `cn flow kick` callers targeting `--data`
+    /// refuse unlisted or typoed repositories.
+    pub fn set_runtime_repos(&self, repos: &[conary_core::op::Repo]) -> Result<()> {
+        let mut inner = self.shared.lock();
+        if inner.closed {
+            return Err("the flow's mailbox is closed: conaryd is stopping".into());
+        }
+        store::set_runtime_repos(&mut inner.conn, repos)?;
+        Ok(())
+    }
     /// A signed status event remains distinct until its repo's running pass
     /// has recorded its response ID. This also handles delivery before HTTP
     /// reply. One statement on its row ([`mailbox::status`]).
