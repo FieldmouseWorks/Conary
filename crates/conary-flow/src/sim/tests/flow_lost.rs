@@ -302,15 +302,37 @@ fn a_stopped_head_starts_no_job_of_another_kind() {
 #[test]
 fn a_stopped_head_prepares_proves_and_queues_for_no_proof() {
     // The proof is decided before the judge: a head three broken judges
-    // stopped neither prepares its proof, nor proves, nor takes a place in
-    // the slots' queue.
-    for what in ["prepare", "prove", "slot"] {
+    // stopped neither prepares its proof, nor waits to prepare it again
+    // after a failed or unready preparation, nor takes a place in the
+    // slots' queue, nor waits to read the proofs' durations, nor proves.
+    // Every one of them is the stop's own wait, overdue at once.
+    let unready = Readiness {
+        ready: false,
+        slot: true,
+        why: "the cache is cold".into(),
+    };
+    for what in [
+        "prepare",
+        "prepare again after a failure",
+        "prepare again when unready",
+        "slot",
+        "durations",
+        "prove",
+    ] {
         let mut c = Case::new();
         want(&mut c, Kind::Judge);
         let at = stopped(&mut c, Kind::Judge);
         want(&mut c, Kind::Proof);
         match what {
             "prepare" => c.readiness = None,
+            "prepare again after a failure" => {
+                c.readiness = None;
+                c.prepared(None, Some(at));
+            }
+            "prepare again when unready" => {
+                c.readiness = None;
+                c.prepared(Some(unready.clone()), Some(at));
+            }
             "slot" => {
                 c.settings.proof_slots = Some(1);
                 c.hub.pr(crate::sim::REMI, 4, &super::head(4));
@@ -320,13 +342,26 @@ fn a_stopped_head_prepares_proves_and_queues_for_no_proof() {
                     job: other,
                 });
             }
+            "durations" => c.proof_data.unread = Some("timings.json is unreadable".into()),
             _ => {}
         }
+        // What each would do with no strikes: what the stop holds back.
         let n = unstopped(&c, at + 10);
-        assert!(
-            matches!(n.step, Step::Prepare | Step::Prove) || n.stage == Stage::ProofSlot,
-            "{what}: {n:?}"
-        );
+        let held = match what {
+            "prepare" => n.step == Step::Prepare,
+            "slot" => n.stage == Stage::ProofSlot,
+            "durations" => n
+                .description
+                .starts_with("Can't read the proofs' durations"),
+            "prove" => n.step == Step::Prove,
+            _ => {
+                n.step
+                    == Step::Wait {
+                        until: Some(at + 900),
+                    }
+            }
+        };
+        assert!(held, "{what}: {n:?}");
         holds(&mut c, Stage::Proof, &[at + 10, at + 3700], what);
     }
 }
@@ -357,6 +392,227 @@ fn a_stopped_head_still_waits_on_its_live_preparation() {
     c.ready(true);
     assert_eq!(unstopped(&c, at + 20).step, Step::Prove);
     holds(&mut c, Stage::Proof, &[at + 20, at + 3700], "prepared");
+}
+
+#[test]
+fn a_stopped_head_still_waits_on_its_live_proof() {
+    // A proof that started before the stop runs to its deadline, waited on
+    // as it always is.
+    let mut c = Case::new();
+    want(&mut c, Kind::Judge);
+    let at = stopped(&mut c, Kind::Judge);
+    want(&mut c, Kind::Proof);
+    let mut record = ProofRecord {
+        job: job(&c, "live-proof", JobState::Running),
+        recipes: crate::flow::selected(&c.facts()),
+        verdicts: None,
+        note_needed: false,
+        sized: crate::flow::durations::Sized::configured(10_800),
+        wait: Default::default(),
+        runs_out: 700 + 10_800,
+    };
+    record.job.started = 700;
+    c.proof_data.records.push(record);
+    let n = c.pass(at + 10);
+    assert_eq!(n.stage, Stage::Proof, "{n:?}");
+    assert_eq!(
+        n.step,
+        Step::Wait {
+            until: Some(700 + 10_800 + 300)
+        },
+        "{n:?}"
+    );
+    assert!(
+        n.description.starts_with("Machine proof is still running"),
+        "{n:?}"
+    );
+    assert_eq!(c.memory.strikes[&Failure::Lost], 3);
+}
+
+/// A preparation of `recipes` on the head, started at `at` and running.
+fn preparing(c: &mut Case, id: &str, recipes: std::collections::BTreeMap<String, Recipe>, at: u64) {
+    let mut job = job(c, id, JobState::Running);
+    job.started = at;
+    c.proof_data.prepared.push(Preparation {
+        job,
+        recipes,
+        ended: None,
+        answer: None,
+        wait: Default::default(),
+        runs_out: at + c.settings.proof_timeout,
+    });
+}
+
+#[test]
+fn a_stopped_head_waits_on_a_live_preparation_past_a_broader_broken_proof() {
+    // A proof of checks a and b posts a and breaks: one strike, and b's
+    // preparation starts once its backoff runs out. Two fixes break while it
+    // runs, stopping the head. The broken proof, of a superset of what's
+    // left to prove, still matches b, but sets no live preparation aside:
+    // it's waited on to its deadline, and the stop with it.
+    let mut c = Case::new();
+    c.settings.proofs = std::collections::BTreeMap::from([
+        ("a".into(), Recipe::Run(vec!["run a".into()])),
+        ("b".into(), Recipe::Run(vec!["run b".into()])),
+    ]);
+    c.programs();
+    let n = proof_broke(&mut c, "proof-ab", 8000);
+    assert_eq!(
+        n.step,
+        Step::Retry {
+            kind: Failure::Lost,
+            at: 8160
+        }
+    );
+    c.produce("a", Some("success"));
+    c.readiness = None;
+    let b = crate::flow::selected(&c.facts());
+    assert_eq!(b.keys().collect::<Vec<_>>(), ["b"]);
+    assert_eq!(c.pass(8160).step, Step::Prepare);
+    preparing(&mut c, "prepare-b", b, 8160);
+    let until = Some(8160 + c.settings.proof_timeout + 300);
+    assert_eq!(c.pass(8200).step, Step::Wait { until });
+    // Strikes two and three: two findings fixes break.
+    want(&mut c, Kind::Findings);
+    let n = broke(&mut c, Kind::Findings, "findings-1", 8300);
+    assert_eq!(
+        n.step,
+        Step::Retry {
+            kind: Failure::Lost,
+            at: 8520
+        }
+    );
+    assert!(starts(Kind::Findings, &c.pass(8520).step));
+    let n = broke(&mut c, Kind::Findings, "findings-2", 8620);
+    assert!(lost(&n), "{n:?}");
+    assert_eq!(c.memory.strikes[&Failure::Lost], 3);
+    c.threads(0);
+    for later in [8800, 9800] {
+        let n = c.pass(later);
+        assert_eq!(n.stage, Stage::Proof, "at {later}: {n:?}");
+        assert_eq!(n.step, Step::Wait { until }, "at {later}: {n:?}");
+        assert!(
+            n.description.starts_with("Preparing the proof's inputs"),
+            "at {later}: {n:?}"
+        );
+        assert_eq!(c.memory.strikes[&Failure::Lost], 3, "at {later}");
+    }
+    // Once b's preparation answers ready, nothing proves: the stop holds.
+    let prepared = c.proof_data.prepared.last_mut().unwrap();
+    prepared.job.state = JobState::Done;
+    prepared.ended = Some(9850);
+    prepared.answer = Some(Readiness {
+        ready: true,
+        slot: true,
+        why: "inputs built".into(),
+    });
+    assert_eq!(unstopped(&c, 9900).step, Step::Prove);
+    holds(&mut c, Stage::Proof, &[9900], "prepared");
+}
+
+#[test]
+fn a_stopped_head_waits_on_a_live_preparation_past_a_broken_proof_job() {
+    // A broken proof job, with no record of its own, sets no live
+    // preparation aside either.
+    let mut c = Case::new();
+    want(&mut c, Kind::Judge);
+    let at = stopped(&mut c, Kind::Judge);
+    want(&mut c, Kind::Proof);
+    c.readiness = None;
+    c.jobs
+        .insert(Kind::Proof, job(&c, "broken-proof", JobState::Broken));
+    let recipes = crate::flow::selected(&c.facts());
+    preparing(&mut c, "prepare", recipes, at);
+    let until = Some(at + c.settings.proof_timeout + 300);
+    for later in [at + 10, at + 110] {
+        let n = c.pass(later);
+        assert_eq!(n.stage, Stage::Proof, "at {later}: {n:?}");
+        assert_eq!(n.step, Step::Wait { until }, "at {later}: {n:?}");
+        assert!(
+            n.description.starts_with("Preparing the proof's inputs"),
+            "at {later}: {n:?}"
+        );
+    }
+}
+
+#[test]
+fn a_stopped_head_lets_no_finished_job_of_another_kind_clear_its_strikes() {
+    // A fix that finished without its answer (unable, unchanged, or its
+    // claim never pushed), or a judge that did, stays the job of its kind
+    // on the revision. Three broken jobs of another kind stop the head; its
+    // kind wanted again on the same revision, the finished job clears none
+    // of their strikes, whether it was counted before the stop or is first
+    // read after it, and nothing is started.
+    for (stopper, other) in [
+        (Kind::Judge, Kind::Red),
+        (Kind::Judge, Kind::Findings),
+        (Kind::Red, Kind::Judge),
+    ] {
+        for counted in [true, false] {
+            let what = format!("{other:?} finished, counted: {counted}, {stopper:?} broke");
+            let mut c = Case::new();
+            // A judge, once wanted, stays wanted: red CI is decided first.
+            if other == Kind::Judge {
+                want(&mut c, other);
+            }
+            c.jobs.insert(other, job(&c, "finished", JobState::Done));
+            if counted {
+                want(&mut c, other);
+                let n = looked(&mut c, 7000, &what);
+                assert!(starts(other, &n.step), "{what}: {n:?}");
+                match other {
+                    Kind::Red => c.ci("success"),
+                    Kind::Findings => c.threads(0),
+                    _ => {}
+                }
+            }
+            want(&mut c, stopper);
+            let at = stopped(&mut c, stopper);
+            match other {
+                Kind::Judge => c.ci("success"),
+                _ => want(&mut c, other),
+            }
+            if !counted {
+                let n = looked(&mut c, at, &what);
+                assert!(lost(&n), "{what}: {n:?}");
+                assert_eq!(c.memory.strikes[&Failure::Lost], 3, "{what}");
+            }
+            let n = unstopped(&c, at + 3700);
+            assert!(starts(other, &n.step), "{what}: {n:?}");
+            let stage = if other == Kind::Judge {
+                Stage::Review
+            } else {
+                Stage::Fix
+            };
+            holds(&mut c, stage, &[at + 3700, at + 86_500], &what);
+        }
+    }
+}
+
+#[test]
+fn a_finished_job_counted_once_clears_no_strikes_earned_after_it() {
+    // A turn that finished clears the broken jobs' strikes once, when it's
+    // first counted. Read again, a fix counted before two judges broke
+    // clears neither of their strikes; a judge's turn that finishes after
+    // them still clears both.
+    let mut c = Case::new();
+    want(&mut c, Kind::Red);
+    c.jobs.insert(Kind::Red, job(&c, "fix", JobState::Done));
+    let n = looked(&mut c, 7000, "fix");
+    assert!(starts(Kind::Red, &n.step), "{n:?}");
+    c.ci("success");
+    want(&mut c, Kind::Judge);
+    let now = twice_broken(&mut c, Kind::Judge, 8000);
+    c.ci("failure");
+    let n = c.pass(now);
+    assert!(starts(Kind::Red, &n.step), "{n:?}");
+    assert_eq!(c.memory.strikes.get(&Failure::Lost), Some(&2));
+    c.ci("success");
+    c.jobs
+        .insert(Kind::Judge, job(&c, "finished-turn", JobState::Done));
+    let n = looked(&mut c, now + 100, "finished-turn");
+    assert!(starts(Kind::Judge, &n.step), "{n:?}");
+    assert!(!c.memory.strikes.contains_key(&Failure::Lost));
 }
 
 #[test]

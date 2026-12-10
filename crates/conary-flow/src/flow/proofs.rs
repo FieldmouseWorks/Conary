@@ -341,8 +341,15 @@ pub(super) fn ahead(f: &Facts) -> u32 {
     if count < slots { 0 } else { count }
 }
 
+/// The broken or lost proof the selected recipes are retried for, counted
+/// once, as [`super::decide::work`] counts any job. Live work for them,
+/// a proof or their preparation ([`running`]), is waited on, never retried:
+/// no record or proof job, however broken, sets it aside.
 pub(super) fn retry(f: &Facts, m: &mut Memory, now: u64) -> Option<super::decide::Decision> {
     let recipes = selected(f);
+    if running(f, &recipes, now).is_some() {
+        return None;
+    }
     let record = f.proof_data.records.iter().rev().find(|r| {
         current(f, r)
             && recipes
@@ -354,9 +361,6 @@ pub(super) fn retry(f: &Facts, m: &mut Memory, now: u64) -> Option<super::decide
         observed.jobs.remove(&Kind::Proof);
     }
     if let Some(record) = record {
-        if record.job.state.live() {
-            return None;
-        }
         let mut job = record.job.clone();
         if record.verdicts.is_none() {
             job.state = JobState::Broken;
@@ -450,27 +454,23 @@ pub(super) fn deadline(runs_out: u64, now: u64) -> u64 {
     }
 }
 
-pub(super) fn next(f: &Facts, now: u64) -> Option<(Stage, Step, String, Option<ProofPlan>)> {
-    let recipes = selected(f);
-    if recipes.is_empty() {
-        let jobs = model_run(f);
-        return (!jobs.is_empty()).then(|| {
-            (
-                Stage::Proof,
-                Step::Wait { until: None },
-                format!(
-                    "Waiting: {} is a model-run check, not a proof, so no proof plugin runs it",
-                    jobs.into_iter().cloned().collect::<Vec<_>>().join(", ")
-                ),
-                None,
-            )
-        });
-    }
+/// The head's live proof-plugin work for `recipes`, the selected ones, and
+/// what's done with it: a running proof that covers them, or else their
+/// preparation, is waited on to its deadline; a running proof that no
+/// longer covers them is stopped. None when nothing runs for them, so only
+/// then does [`next`] plan anything new.
+pub(super) fn running(
+    f: &Facts,
+    recipes: &BTreeMap<String, Recipe>,
+    now: u64,
+) -> Option<(Stage, Step, String, Option<ProofPlan>)> {
     let selected_names: BTreeSet<_> = recipes.keys().collect();
-    for r in &f.proof_data.records {
-        if !current(f, r) || !r.job.state.live() {
-            continue;
-        }
+    if let Some(r) = f
+        .proof_data
+        .records
+        .iter()
+        .find(|r| current(f, r) && r.job.state.live())
+    {
         let names: BTreeSet<_> = r.recipes.keys().collect();
         let fits = selected_names.is_subset(&names)
             && recipes.iter().all(|(k, v)| r.recipes.get(k) == Some(v));
@@ -496,6 +496,43 @@ pub(super) fn next(f: &Facts, now: u64) -> Option<(Stage, Step, String, Option<P
             )
         });
     }
+    preparation(f, recipes)
+        .filter(|p| p.job.state.live())
+        .map(|p| {
+            (
+                Stage::Proof,
+                Step::Wait {
+                    until: Some(deadline(p.runs_out, now)),
+                },
+                if p.wait.waiting_since.is_some() {
+                    "Proof preparation is waiting for a machine slot".into()
+                } else {
+                    "Preparing the proof's inputs, outside the proof slots".into()
+                },
+                None,
+            )
+        })
+}
+
+pub(super) fn next(f: &Facts, now: u64) -> Option<(Stage, Step, String, Option<ProofPlan>)> {
+    let recipes = selected(f);
+    if recipes.is_empty() {
+        let jobs = model_run(f);
+        return (!jobs.is_empty()).then(|| {
+            (
+                Stage::Proof,
+                Step::Wait { until: None },
+                format!(
+                    "Waiting: {} is a model-run check, not a proof, so no proof plugin runs it",
+                    jobs.into_iter().cloned().collect::<Vec<_>>().join(", ")
+                ),
+                None,
+            )
+        });
+    }
+    if let Some(live) = running(f, &recipes, now) {
+        return Some(live);
+    }
     let preparation = preparation(f, &recipes);
     let prepare = || {
         Some((
@@ -508,20 +545,6 @@ pub(super) fn next(f: &Facts, now: u64) -> Option<(Stage, Step, String, Option<P
     let Some(preparation) = preparation else {
         return prepare();
     };
-    if preparation.job.state.live() {
-        return Some((
-            Stage::Proof,
-            Step::Wait {
-                until: Some(deadline(preparation.runs_out, now)),
-            },
-            if preparation.wait.waiting_since.is_some() {
-                "Proof preparation is waiting for a machine slot".into()
-            } else {
-                "Preparing the proof's inputs, outside the proof slots".into()
-            },
-            None,
-        ));
-    }
     let slot = match &preparation.answer {
         Some(Readiness {
             ready: true, slot, ..

@@ -37,8 +37,9 @@ pub(super) const LOST: &str =
 pub(super) const STRIKES: u32 = 3;
 
 /// Whether the head's broken jobs reached [`STRIKES`]: no job of any kind,
-/// on any revision of the head, is started, nor a proof prepared or queued
-/// for a slot. Only a push clears them, or a turn that finished ([`work`]).
+/// on any revision of the head, is started, nor a proof prepared, queued
+/// for a slot or waited on to start. Only a push lifts it: a turn that
+/// finished clears the strikes ([`work`]) only while they're short of it.
 fn stopped(m: &Memory) -> bool {
     m.strikes.get(&Failure::Lost).copied().unwrap_or(0) >= STRIKES
 }
@@ -646,9 +647,10 @@ fn proof(f: &Facts, m: &mut Memory, now: u64) -> Decision {
         return wait(Stage::Proof, None, &stall.to_string());
     }
     let plan = super::proofs::next(f, now);
+    let recipes = super::proofs::selected(f);
     // With no program to run, only model-run checks are left: they wait,
     // with their reason, and no earlier proof is retried for them.
-    let retry = if super::proofs::selected(f).is_empty() {
+    let retry = if recipes.is_empty() {
         None
     } else {
         super::proofs::retry(f, m, now)
@@ -668,12 +670,16 @@ fn proof(f: &Facts, m: &mut Memory, now: u64) -> Decision {
         return decision;
     }
     match plan {
-        // Whatever recipes it selects, and whichever jobs broke, a stopped
-        // head prepares, proves and queues for a slot for no proof. What
-        // already runs is still waited on.
-        Some((stage, step, ..))
+        // Past any broken proof just counted: whatever recipes it selects,
+        // and whichever jobs broke, a stopped head plans no proof. It
+        // neither prepares, nor waits to prepare again, nor queues for a
+        // slot, nor waits to read the proofs' durations, nor proves. Only
+        // what already runs ([`super::proofs::running`]) is still waited on,
+        // or stopped.
+        Some(_)
             if stopped(m)
-                && (matches!(step, Step::Prepare | Step::Prove) || stage == Stage::ProofSlot) =>
+                && !recipes.is_empty()
+                && super::proofs::running(f, &recipes, now).is_none() =>
         {
             wait(Stage::Proof, None, LOST)
         }
@@ -703,10 +709,17 @@ pub(super) fn work(f: &Facts, m: &mut Memory, now: u64, kind: Kind) -> Decision 
         if j.state != JobState::Answered {
             if !m.lost_jobs.insert(j.id.clone()) {
                 let second = if j.state == JobState::Done {
-                    m.strikes.remove(&Failure::Lost);
+                    let stopped = stopped(m);
                     let ended = m.unanswered.entry((kind, j.revision.clone())).or_default();
-                    ended.insert(j.id.clone());
-                    ended.len() >= 2 || j.repeated
+                    let first = ended.insert(j.id.clone());
+                    let second = ended.len() >= 2 || j.repeated;
+                    // A turn that finished clears the broken jobs' strikes
+                    // once, when it's first counted: never those struck
+                    // after, nor a stopped head's, whatever kind it was.
+                    if first && !stopped {
+                        m.strikes.remove(&Failure::Lost);
+                    }
+                    second
                 } else {
                     false
                 };
