@@ -321,7 +321,6 @@ pub enum Proof {
     #[default]
     NotNeeded,
     Needed,
-    InLine(u32),
     Running,
     Passed,
     Failed,

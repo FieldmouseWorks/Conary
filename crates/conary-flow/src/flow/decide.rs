@@ -406,13 +406,6 @@ fn after_review(
         )
     });
     match f.proof {
-        Proof::InLine(_) => {
-            return wait(
-                Stage::ProofSlot,
-                None,
-                "Settled; waiting its turn for machine proofs",
-            );
-        }
         Proof::Running => return wait(Stage::Proof, None, "Settled; machine proofs are running"),
         Proof::Unposted => {
             return at(

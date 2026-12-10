@@ -445,7 +445,7 @@ fn ci_not_required_does_not_need_a_judge() {
 }
 
 #[test]
-fn proof_slot_running_and_unposted_are_distinct() {
+fn proof_running_unposted_and_needed_are_distinct() {
     // proving.py / waiting.py: these are local machine observations, not GitHub.
     let mut c = Case::new();
     c.settings
@@ -453,11 +453,6 @@ fn proof_slot_running_and_unposted_are_distinct() {
         .insert("proof".into(), Recipe::Run(vec!["run proof".into()]));
     c.programs();
     for (proof, stage, step) in [
-        (
-            Proof::InLine(2),
-            Stage::ProofSlot,
-            Step::Wait { until: None },
-        ),
         (Proof::Running, Stage::Proof, Step::Wait { until: None }),
         (Proof::Unposted, Stage::Proof, Step::PostProof),
         (Proof::Needed, Stage::Proof, Step::Prove),
