@@ -662,19 +662,16 @@ fn a_retired_repo_with_pending_landing_publishes_and_releases_before_status_clea
     });
 }
 
-#[test]
-fn a_retirement_retry_flushes_unpublished_ops_after_reconcile_cleared_landing() {
-    use super::flow_pass_case::REPO;
-    use crate::events::{FlowConfig, Runtime, Work};
+/// conaryd with only `o/keep` listed: `fixture`'s repository retires.
+fn keep_runtime(fixture: &PendingLandingFixture) -> crate::events::Runtime {
+    use crate::events::{FlowConfig, Runtime};
     use std::collections::BTreeMap;
 
-    let fixture = each_retire_fixture();
-    let root = fixture.case.dir.path();
-    let runtime = Runtime {
+    Runtime {
         listen: "127.0.0.1:0".parse().unwrap(),
         secret_path: fixture.secret_path.clone(),
         repos: vec!["o/keep".parse().unwrap()],
-        data: root.to_path_buf(),
+        data: fixture.case.dir.path().to_path_buf(),
         flow_config: FlowConfig::Each(BTreeMap::from([(
             "o/keep".into(),
             fixture.keep_flow.clone(),
@@ -684,7 +681,16 @@ fn a_retirement_retry_flushes_unpublished_ops_after_reconcile_cleared_landing() 
         anchor_repo: Some(EACH_ANCHOR.into()),
         worker: "/nonexistent".into(),
         api: "http://127.0.0.1:1".into(),
-    };
+    }
+}
+
+#[test]
+fn a_retirement_retry_flushes_unpublished_ops_after_reconcile_cleared_landing() {
+    use super::flow_pass_case::REPO;
+    use crate::events::Work;
+
+    let fixture = each_retire_fixture();
+    let runtime = keep_runtime(&fixture);
     let kept = conary_core::Kept::new(&fixture.ledger);
 
     // First retirement pass: `reconcile` appends `Land` and clears
@@ -729,4 +735,79 @@ fn a_retirement_retry_flushes_unpublished_ops_after_reconcile_cleared_landing() 
         })
     );
     assert_retired_landed(&fixture);
+}
+
+// A retirement whose publish meets GitHub's limit leaves its landing ahead
+// of the anchor, and the next past the limit publishes it as it drains.
+// With nothing left to drain, a retirement still publishes ops a limited or
+// failed publish left ahead of the anchor (another repository's, here), and
+// one in step with the anchor takes no lock.
+#[test]
+fn a_limited_retirement_leaves_its_ops_for_the_next_to_publish() {
+    use super::flow_pass_case::REPO;
+    use super::flow_pass_lock::{ahead, published};
+    use crate::events::Work;
+    use crate::sim::Call;
+    use conary_core::log;
+
+    crate::sim::unblocked(120, || {
+        let fixture = each_retire_fixture();
+        let hub = &fixture.case.hub;
+        let runtime = keep_runtime(&fixture);
+        let kept = conary_core::Kept::new(&fixture.ledger);
+        let work = Work { repo: REPO.into() };
+        let repo: conary_core::op::Repo = REPO.parse().unwrap();
+
+        hub.limit(Call::SetRef.repo(EACH_ANCHOR), Some(60));
+        runtime.retire_with_github(hub, &kept, &work).unwrap_err();
+        assert!(crate::flow::Read::limited(hub).is_some());
+        let head = ahead(&fixture.ledger, &kept);
+
+        hub.heal(Call::SetRef);
+        hub.new_pass();
+        let reports = runtime.retire_with_github(hub, &kept, &work).unwrap();
+        assert!(reports.is_empty(), "{reports:?}");
+        published(&fixture.ledger, hub, EACH_ANCHOR, head);
+        assert_retired_landed(&fixture);
+
+        // Another writer's op, its publish lost: nothing of the retired
+        // repository's is left to drain.
+        let key = log::load_signing_key(&log::key_path(&fixture.ledger)).unwrap();
+        let mut other = crate::anchor::open(&fixture.ledger, key, hub, EACH_ANCHOR).unwrap();
+        other
+            .store
+            .record(conary_core::op::Body::Observe {
+                change: conary_core::ChangeId::new().unwrap(),
+                repo: "conary-test/other".parse().unwrap(),
+                pr: 1,
+                author: conary_core::op::Actor {
+                    kind: conary_core::op::ActorKind::Person,
+                    login: "someone".into(),
+                    id: None,
+                    session: None,
+                },
+            })
+            .unwrap();
+        drop(other);
+        assert!(!crate::flow::pause::vacating(
+            fixture.case.dir.path(),
+            &repo,
+            crate::flow::jobs::now()
+        ));
+        let head = ahead(&fixture.ledger, &kept);
+        let reports = runtime.retire_with_github(hub, &kept, &work).unwrap();
+        assert!(reports.is_empty(), "{reports:?}");
+        published(&fixture.ledger, hub, EACH_ANCHOR, head);
+
+        let _held = log::Lock::take(&fixture.ledger).unwrap();
+        let reports = runtime.retire_with_github(hub, &kept, &work).unwrap();
+        assert!(reports.is_empty(), "{reports:?}");
+
+        // In step, it reads nothing more of the repository's either: not
+        // even retirement settings it could no longer parse.
+        let saved = crate::flow::persist::dir(fixture.case.dir.path(), &repo).join("retire.json");
+        std::fs::write(saved, "not json").unwrap();
+        let reports = runtime.retire_with_github(hub, &kept, &work).unwrap();
+        assert!(reports.is_empty(), "{reports:?}");
+    });
 }

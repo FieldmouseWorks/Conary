@@ -905,16 +905,16 @@ fn a_runtime_pass_does_not_block_concurrent_writers_and_catches_concurrent_raise
     });
 }
 
-// Post-`classify` degradation writes in `OnDemand` mode (`pass.rs:545` and
-// post-`classify` `stopped` at `pass.rs:445`/`871`) refuse as overtaken when
-// another writer appends an op for `(repo, pr)` after `classify`, without
+// Post-`classify` degradation writes in `OnDemand` mode refuse as overtaken
+// when another writer appends an op for `(repo, pr)` after `classify`, without
 // mutating the ledger or advancing `observed_last` (so a policy-only R2 raise
-// still cannot bypass `Step::Merge`).
+// still cannot bypass `Step::Merge`). Here the write clears an earlier
+// `Reading::Pause` degradation after `evidence::authorize`, and the other
+// writer classes the PR R2 by policy alone between `classify` and that write.
+// `flow/pass/access/tests.rs` covers the write itself: a new head, a
+// degraded read, and a writer between the store's open and the write.
 #[test]
 fn a_runtime_pass_refuses_post_classify_degraded_writes_when_overtaken() {
-    // Subcase A: clearing an earlier `Reading::Pause` degradation at
-    // `pass.rs:545` after another writer records a policy-only R2 raise
-    // between `classify` and `record_degraded`.
     unblocked(120, || {
         let c = Case::new();
         let ledger = tempfile::tempdir().unwrap();
@@ -1023,7 +1023,15 @@ fn a_runtime_pass_refuses_post_classify_degraded_writes_when_overtaken() {
             .into_iter()
             .find(|r| r.pr == 3)
             .and_then(|r| r.error);
-        assert!(error.is_some(), "expected overtaken error, got {error:?}");
+        // The refused write left the op the pass decided on observed, so
+        // the merge's own look under its hold refuses too: that refusal is
+        // the PR's error, after the write's.
+        assert!(
+            error.as_deref().is_some_and(
+                |e| e.contains("another writer recorded about the PR before its merge")
+            ),
+            "expected the merge refused, got {error:?}"
+        );
         assert_eq!(c.hub.merged(REPO, 3), None, "R2 PR must not merge");
 
         let ops = log::read(&ledger_dir, &public, None).unwrap();
@@ -1102,5 +1110,91 @@ fn a_runtime_pass_flushes_unpublished_ops_on_recovery() {
             .unwrap();
         assert_eq!(third.len(), 1);
         assert_eq!(third[0].error, None, "{third:?}");
+    });
+}
+
+/// The ledger's head, ahead of the anchor saved beside it: ops appended and
+/// not yet published.
+pub(super) fn ahead(dir: &Path, kept: &conary_core::Kept) -> conary_core::OpId {
+    let public = log::load_public_key(&log::public_path(&log::key_path(dir))).unwrap();
+    let head = kept.read(&public).unwrap().head().expect("ops appended");
+    let saved = log::load_anchor(dir).unwrap();
+    assert_ne!(saved.map(|a| a.op), Some(head));
+    head
+}
+
+/// The anchor on GitHub names `head`, the log's last op.
+pub(super) fn published(
+    dir: &Path,
+    hub: &crate::sim::Hub,
+    anchor_repo: &str,
+    head: conary_core::OpId,
+) {
+    let public = log::load_public_key(&log::public_path(&log::key_path(dir))).unwrap();
+    let ops = log::read(dir, &public, None).unwrap();
+    assert_eq!(ops.last().map(|o| o.id), Some(head));
+    assert_eq!(
+        anchor::verify(dir, &public, hub, anchor_repo).unwrap(),
+        Some(log::Anchor {
+            seq: ops.len(),
+            op: head,
+        })
+    );
+}
+
+// A pass whose publish meets GitHub's limit leaves its ops ahead of the
+// anchor. A pass still limited stops at its first read and opens no ledger;
+// the next one past the limit publishes them, though it writes nothing and
+// fails otherwise; and one in step with the anchor takes no lock.
+#[test]
+fn a_limited_pass_leaves_its_ops_for_the_next_unlimited_pass_to_publish() {
+    unblocked(120, || {
+        let c = Case::new();
+        let ledger = tempfile::tempdir().unwrap();
+        let dir = ledger.path().to_owned();
+        anchor::init(&dir, &log::key_path(&dir), &c.hub, ANCHOR).unwrap();
+        let (runtime, queue) = runtime_for_case(&c, Some(ANCHOR));
+        let kept = conary_core::Kept::new(&dir);
+        let work = crate::events::Work { repo: REPO.into() };
+
+        c.hub.limit(Call::SetRef.repo(ANCHOR), Some(60));
+        runtime
+            .pass_with_github(&c.hub, &kept, &work, &queue)
+            .unwrap_err();
+        assert!(crate::flow::Read::limited(&c.hub).is_some());
+        let head = ahead(&dir, &kept);
+
+        // Still limited: the lock held here would hold up any open.
+        c.hub.heal(Call::SetRef);
+        c.hub.limit(Call::Pulls, Some(60));
+        c.hub.new_pass();
+        {
+            let _held = log::Lock::take(&dir).unwrap();
+            runtime
+                .pass_with_github(&c.hub, &kept, &work, &queue)
+                .unwrap_err();
+            assert!(crate::flow::Read::limited(&c.hub).is_some());
+        }
+        assert_eq!(ahead(&dir, &kept), head);
+
+        // Past the limit, a pass that fails on its own still publishes.
+        c.hub.heal(Call::Pulls);
+        c.hub.new_pass();
+        c.hub.fail(Call::Pulls);
+        runtime
+            .pass_with_github(&c.hub, &kept, &work, &queue)
+            .unwrap_err();
+        assert!(crate::flow::Read::limited(&c.hub).is_none());
+        published(&dir, &c.hub, ANCHOR, head);
+
+        // In step with the anchor: no lock, and nothing more to publish.
+        c.hub.heal(Call::Pulls);
+        let _held = log::Lock::take(&dir).unwrap();
+        let reports = runtime
+            .pass_with_github(&c.hub, &kept, &work, &queue)
+            .unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].error, None, "{reports:?}");
+        published(&dir, &c.hub, ANCHOR, head);
     });
 }

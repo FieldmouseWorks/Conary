@@ -12,6 +12,10 @@ use std::collections::BTreeSet;
 
 pub(crate) type WriteHook<'a> = &'a mut dyn FnMut(&mut dyn FnMut(&mut Store)) -> Result<()>;
 
+/// What a degraded-path write says when another writer appended an op for
+/// its change after the pass read it.
+const OVERTAKEN: &str = "change was overtaken by another writer";
+
 pub(in crate::flow) enum LedgerAccess<'a> {
     /// Caller-managed store (`Pass::run`): `store` is already open (or absent
     /// for dry runs / read-only passes using `read`).
@@ -121,9 +125,14 @@ impl<'a> LedgerAccess<'a> {
     }
 
     /// Appends or clears degraded paths for `(repo, pr)` only when the ledger
-    /// actually needs a write, refusing as overtaken in `OnDemand` mode when
-    /// `observed_last` no longer matches `Change::last()`, and updating
-    /// `observed_last` on success.
+    /// actually needs a write, and updates `observed_last` on success.
+    ///
+    /// In `OnDemand` mode the check and the append run under one writer-lock
+    /// hold: when another writer has appended any op for `(repo, pr)` since
+    /// `observed_last` (a policy-only R2 classification, a new revision), the
+    /// write is refused as overtaken, nothing is appended, and
+    /// `observed_last` keeps the op the pass decided on, so `Step::Merge`
+    /// still refuses.
     pub(super) fn record_degraded(
         &mut self,
         repo: &Repo,
@@ -141,25 +150,30 @@ impl<'a> LedgerAccess<'a> {
         if !needs {
             return Ok(Ok(()));
         }
+        let last = |store: &Store| {
+            store
+                .ledger()
+                .by_pr(repo, pr)
+                .and_then(conary_core::ledger::Change::last)
+        };
         let expected = self
             .is_on_demand()
             .then(|| observed_last.as_deref().copied().flatten())
             .flatten();
         let Some(outcome) = self.write(|store| -> Result<_> {
-            if let Some(want) = expected {
-                let actual = store
-                    .ledger()
-                    .by_pr(repo, pr)
-                    .and_then(conary_core::ledger::Change::last);
-                if actual != want {
-                    return Err("change was overtaken by another writer".into());
+            let Some(want) = expected else {
+                super::super::degraded::record(store, repo, pr, seen, &ran)?;
+                return Ok(last(store));
+            };
+            // Held from the look to the append: no other writer's op lands
+            // between them, and the ledger read here is the log's head.
+            store.holding(|store| -> Result<_> {
+                if last(store) != want {
+                    return Err(OVERTAKEN.into());
                 }
-            }
-            super::super::degraded::record(store, repo, pr, seen, &ran)?;
-            Ok(store
-                .ledger()
-                .by_pr(repo, pr)
-                .and_then(conary_core::ledger::Change::last))
+                super::super::degraded::record(store, repo, pr, seen, &ran)?;
+                Ok(last(store))
+            })?
         })?
         else {
             return Ok(Ok(()));
@@ -318,3 +332,6 @@ pub(super) fn already_classified<G: Write>(
     }
     Ok(Some((said, last)))
 }
+
+#[cfg(test)]
+mod tests;
