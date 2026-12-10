@@ -37,9 +37,9 @@ impl Leader {
             .0
             .as_ref()
             .expect("a leader is only taken by end or drop");
-        use rustix::process::{Pid, WaitIdOptions, waitid};
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
         let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-        Ok(waitid(Pid::from_child(child), options)?.is_some())
+        Ok(waitid(WaitId::Pid(Pid::from_child(child)), options)?.is_some())
     }
 
     /// Kills whatever is left of the group, then reaps the leader for its
