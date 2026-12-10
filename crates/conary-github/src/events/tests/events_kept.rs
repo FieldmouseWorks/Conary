@@ -259,13 +259,16 @@ fn another_writer_at_any_call_of_a_pass_leaves_what_is_kept_whole() {
             assert_eq!(changes, whole(), "at call {at}: kept an older ledger");
         };
         assert_eq!(pass(), 5);
+        // An unpublished op so the armed pass opens and publishes to the
+        // anchor repository on every iteration, reaching `at >= 3`.
+        observe(other.lock().unwrap().as_mut().unwrap(), 99);
         calls.store(0, Ordering::SeqCst);
-        assert!(pass() <= 1, "at call {at}: the armed pass read whole");
+        assert!(pass() < 5, "at call {at}: the armed pass read whole");
         let made = calls.swap(DISARMED, Ordering::SeqCst);
         kept_is_whole();
         assert!(pass() <= 1, "at call {at}: the pass after read whole");
         kept_is_whole();
-        assert_eq!(whole(), 6, "at call {at}: the other writer's op is missing");
+        assert_eq!(whole(), 7, "at call {at}: the other writer's op is missing");
         if at + 1 >= made {
             break;
         }

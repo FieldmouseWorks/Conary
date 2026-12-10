@@ -694,7 +694,11 @@ fn open_anchored(
 /// Whether `ledger` has locally appended ops ahead of the saved anchor,
 /// checked lock-free against the [`Kept`] snapshot.
 fn unpublished_anchor(ledger: &Kept, public: &ed25519_dalek::VerifyingKey) -> Result<bool> {
-    let head = ledger.read(public)?.head();
+    let head = match ledger.read(public) {
+        Ok(read) => read.head(),
+        Err(conary_core::reader::ReadError::Log(log::LogError::NoAnchor(_))) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
     Ok(match log::load_anchor(ledger.dir()) {
         Ok(saved) => saved.map(|a| a.op) != head,
         Err(_) => true,
