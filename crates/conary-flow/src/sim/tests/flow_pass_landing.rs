@@ -395,6 +395,96 @@ fn a_train_pr_still_needs_its_head_s_attested_negative_to_join() {
     assert!(n.description.starts_with("negative"), "{}", n.description);
 }
 
+/// A trusted red fix (`autoland/red-*`) of a trunk whose CI is red, landing
+/// through the train or directly.
+fn red_fix_on_red_trunk(train: bool) -> Case {
+    let c = if train {
+        gate_on_candidates_only(true)
+    } else {
+        let mut c = Case::new();
+        c.clean_review();
+        c.config.settings.train = false;
+        c
+    };
+    c.hub.edit_pull(REPO, 3, |p| {
+        p["head"]["ref"] = serde_json::json!("autoland/red-cccccccccccc");
+        p["head"]["repo"]["full_name"] = serde_json::json!(REPO);
+    });
+    c.hub.refresh_flow(REPO, 3);
+    c.hub.ci(TRUNK, &[("main-ci", "failure")]);
+    c
+}
+
+/// Rule 2 holds for a red fix too: a red trunk waives no PR's `negative`,
+/// whether it is missing, still running, unattested or attested `pass`.
+#[test]
+fn a_red_fix_on_a_red_trunk_still_needs_a_failing_attested_negative() {
+    for train in [true, false] {
+        let missing = red_fix_on_red_trunk(train);
+        missing.hub.remove_check(&head(3), "negative");
+        let n = next(&missing.pass(jobs::now(), true));
+        assert_eq!(
+            (n.stage, n.step),
+            (Stage::Proof, Step::Wait { until: None }),
+            "train {train}: {}",
+            n.description
+        );
+        assert!(n.description.starts_with("negative"), "{}", n.description);
+
+        let running = red_fix_on_red_trunk(train);
+        running.hub.remove_check(&head(3), "negative");
+        let id = running.hub.run_id();
+        running.hub.add_check(
+            &head(3),
+            serde_json::json!({"id": id, "name": "negative", "status": "in_progress"}),
+        );
+        let n = next(&running.pass(jobs::now(), true));
+        assert!(
+            !matches!(n.step, Step::JoinTrain | Step::Merge),
+            "train {train}: {:?} {}",
+            n.step,
+            n.description
+        );
+
+        // The base fails too, so the negative run attested nothing.
+        let unattested = red_fix_on_red_trunk(train);
+        unattested.hub.remove_check(&head(3), "negative");
+        unattested.hub.ci(&head(3), &[("negative", "failure")]);
+        let n = next(&unattested.pass(jobs::now(), true));
+        assert!(
+            !matches!(n.step, Step::JoinTrain | Step::Merge),
+            "train {train}: {:?} {}",
+            n.step,
+            n.description
+        );
+
+        // New tests that pass on the old code are the PR's defect to fix.
+        let passing = red_fix_on_red_trunk(train);
+        passing.hub.remove_check(&head(3), "negative");
+        passing.negative(&head(3), "pass");
+        let n = next(&passing.pass(jobs::now(), true));
+        assert_eq!(n.stage, Stage::Fix, "train {train}: {}", n.description);
+        for _ in 0..2 {
+            passing.pass(jobs::now(), false);
+        }
+        assert_eq!(passing.hub.count(Call::Land), 0, "train {train}");
+        assert!(passing.hub.merged(REPO, 3).is_none(), "train {train}");
+    }
+}
+
+/// A red fix whose head's `negative` is green and attested is authorized
+/// like any PR: its observations on the head aren't filtered differently
+/// from the facts the pass read.
+#[test]
+fn a_red_fix_on_a_red_trunk_with_its_negative_lands_directly() {
+    let c = red_fix_on_red_trunk(false);
+    let n = next(&c.pass(jobs::now(), true));
+    assert_eq!(n.step, Step::Merge, "{}", n.description);
+    let reports = c.pass(jobs::now(), false);
+    assert_eq!(reports[0].error, None);
+    assert!(c.hub.merged(REPO, 3).is_some());
+}
+
 #[test]
 fn a_pr_that_lands_itself_needs_the_gate_attested_on_its_head() {
     // Landing directly: the gate is asked of the head that lands. With no
