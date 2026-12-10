@@ -325,3 +325,61 @@ fn a_running_plugin_backs_off_instead_of_busy_polling_every_2ms() {
         "expected bounded backoff (<=25 polls over 500ms), got {polls}"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_short_wait_after_backoff_is_still_observed() {
+    let dir = tempfile::tempdir().unwrap();
+    // Run long enough for the poll interval to back off to 250ms before each
+    // short 40ms wait: polling alone sleeps right through the marker, while an
+    // event-driven watch wakes on marker creation and removal.
+    let plugin_path = write_plugin(
+        dir.path(),
+        "short-waits",
+        &format!(
+            r#"sleep 0.4
+touch "${WAITING_ENV}"
+sleep 0.04
+rm -f "${WAITING_ENV}"
+sleep 0.3
+touch "${WAITING_ENV}"
+sleep 0.04
+rm -f "${WAITING_ENV}"
+sleep 0.3
+touch "${WAITING_ENV}"
+sleep 0.04
+rm -f "${WAITING_ENV}""#
+        ),
+    );
+    let plugin = Plugin::describe(
+        &plugin_path,
+        Limits {
+            deadline: Duration::from_secs(5),
+            response_bytes: 65_536,
+        },
+    )
+    .unwrap()
+    .with_deadline(Duration::from_secs(5));
+    let marker = dir.path().join("job.waiting");
+    let mut events = Vec::new();
+    let mut on_change = |waiting: bool, waited: Duration| {
+        events.push((waiting, waited));
+        Ok(())
+    };
+    let mut watch = WaitWatch {
+        marker: &marker,
+        cap: Duration::from_secs(60),
+        on_change: &mut on_change,
+    };
+    let response = plugin
+        .call_watched(proof_task(), None, Context::Fresh, None, Some(&mut watch))
+        .unwrap();
+    assert!(matches!(response.answer, Answer::Proof { .. }));
+    let starts = events.iter().filter(|(w, _)| *w).count();
+    let (_, final_waited) = events.last().copied().unwrap_or((false, Duration::ZERO));
+    assert_eq!(starts, 3, "expected all 3 short waits observed: {events:?}");
+    assert!(
+        final_waited >= Duration::from_millis(60),
+        "expected >=60ms waited across three 40ms waits, got {final_waited:?} ({events:?})"
+    );
+}

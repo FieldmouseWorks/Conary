@@ -103,13 +103,13 @@ fn run(
 #[test]
 fn worker_excludes_machine_slot_wait_from_deadline_and_records_waited() {
     let dir = tempfile::tempdir().unwrap();
-    // Waits 3.2s for a slot while the active deadline is 2s, then passes.
+    // Waits 4.2s for a slot while the active deadline is 3s, then passes.
     let executable = plugin(
         dir.path(),
         "proof-wait-plugin",
-        &format!("touch \"${WAITING_ENV}\"\nsleep 3.2\nrm -f \"${WAITING_ENV}\""),
+        &format!("touch \"${WAITING_ENV}\"\nsleep 4.2\nrm -f \"${WAITING_ENV}\""),
     );
-    let (work, completion) = run(dir.path(), executable, "3-1", 2, Some(60));
+    let (work, completion) = run(dir.path(), executable, "3-1", 3, Some(60));
     assert!(
         matches!(
             &completion.result,
@@ -119,38 +119,45 @@ fn worker_excludes_machine_slot_wait_from_deadline_and_records_waited() {
     );
     let wait: jobs::Wait =
         serde_json::from_slice(&std::fs::read(work.path.with_extension("wait")).unwrap()).unwrap();
-    assert!(wait.waited >= 4, "fractional 3.2s wait rounds up: {wait:?}");
+    assert!(wait.waited >= 5, "fractional 4.2s wait rounds up: {wait:?}");
     assert_eq!(wait.waiting_since, None);
-    assert!(completion.waited >= 3, "{completion:?}");
+    assert!(completion.waited >= 4, "{completion:?}");
     assert!(
-        completion
-            .at
-            .saturating_sub(work.job.started)
-            .saturating_sub(completion.waited)
-            <= 1,
-        "{completion:?}"
+        completion.at > work.deadline,
+        "wait outlived raw active deadline: {completion:?}"
     );
+    assert!(
+        completion.at <= work.effective_deadline(&completion),
+        "active time stayed within deadline once wait is excluded: {completion:?}"
+    );
+    assert!(!work.reached_deadline(&completion), "{completion:?}");
     assert!(!work.path.with_extension("waiting").exists());
 }
 
 #[test]
 fn non_timeout_error_after_fractional_wait_is_not_a_deadline_hit() {
     let dir = tempfile::tempdir().unwrap();
-    // Waits 1.6s (fractional) then exits nonzero after 0.8s active (always
-    // inside the 2s deadline even across a Unix-second boundary).
+    // Waits 2.6s (fractional) then exits nonzero after 0.8s active: total wall
+    // time (3.4s) always reaches or passes the raw 3s deadline so wait
+    // exclusion is genuinely exercised, while active work stays well inside
+    // the 3s deadline even across a Unix-second boundary.
     let executable = plugin(
         dir.path(),
         "proof-fail-after-wait",
         &format!(
-            "touch \"${WAITING_ENV}\"\nsleep 1.6\nrm -f \"${WAITING_ENV}\"\nsleep 0.8\nexit 1"
+            "touch \"${WAITING_ENV}\"\nsleep 2.6\nrm -f \"${WAITING_ENV}\"\nsleep 0.8\nexit 1"
         ),
     );
-    let (work, completion) = run(dir.path(), executable, "3-2", 2, Some(60));
+    let (work, completion) = run(dir.path(), executable, "3-2", 3, Some(60));
     assert!(
         matches!(&completion.result, Some(Err(why)) if why.contains("exited unsuccessfully")),
         "{completion:?}"
     );
-    assert!(completion.waited >= 2, "{completion:?}");
+    assert!(completion.waited >= 3, "{completion:?}");
+    assert!(
+        completion.at >= work.deadline,
+        "total elapsed time must reach the raw deadline to exercise wait exclusion: {completion:?}"
+    );
     assert!(
         !work.reached_deadline(&completion),
         "early non-timeout error must not count as a deadline hit: {completion:?}"
