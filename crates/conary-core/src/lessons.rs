@@ -9,7 +9,7 @@
 //! while an `open` entry applies to a component that milestone ships.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -17,6 +17,25 @@ use serde::{Deserialize, Serialize};
 
 /// Where the register lives, from the repository's root.
 pub const PATH: &str = "docs/lessons.toml";
+
+/// Infers the repository root for a register path: when `register` ends with
+/// [`PATH`] (`docs/lessons.toml`), the directory above `docs/`; otherwise `.`.
+pub fn root_for(register: &Path) -> PathBuf {
+    if register.ends_with(PATH) {
+        let depth = Path::new(PATH).components().count();
+        let mut root = register;
+        for _ in 0..depth {
+            root = match root.parent() {
+                Some(p) => p,
+                None => return PathBuf::from("."),
+            };
+        }
+        if !root.as_os_str().is_empty() {
+            return root.to_path_buf();
+        }
+    }
+    PathBuf::from(".")
+}
 
 /// How far a lesson has got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

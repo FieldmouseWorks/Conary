@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use conary_core::lessons::{Register, RegisterError};
+use conary_core::lessons::{self, Register, RegisterError};
 
 /// The repository's own register, as the gate reads it. Only its rules are
 /// checked here, never whether a milestone may exit: an open lesson is an
@@ -242,6 +242,26 @@ fn where_paths_must_exist_under_root() {
             .to_string();
         assert!(e.contains("isn't a relative repository path"), "{bad}: {e}");
     }
+}
+
+#[test]
+fn root_for_infers_repo_root_from_standard_register_path() {
+    assert_eq!(
+        lessons::root_for(Path::new("docs/lessons.toml")),
+        Path::new(".")
+    );
+    assert_eq!(
+        lessons::root_for(Path::new("./docs/lessons.toml")),
+        Path::new(".")
+    );
+    assert_eq!(
+        lessons::root_for(Path::new("/tmp/repo/docs/lessons.toml")),
+        Path::new("/tmp/repo")
+    );
+    assert_eq!(
+        lessons::root_for(Path::new("/tmp/custom/lessons.toml")),
+        Path::new(".")
+    );
 }
 
 #[test]
