@@ -702,41 +702,51 @@ fn a_prs_merge_is_at_its_head_the_way_the_repo_merges_or_refused() {
     let (base, heads) = github(answers);
     let api = Api::new(&base, Tokens::given("t"));
     let message = Message::new("area: a change", 7, ["area: x\n\nCo-authored-by: A <a@b>"]);
-    let sent = |heads: &std::sync::mpsc::Receiver<String>| {
+    let sent = |heads: &std::sync::mpsc::Receiver<String>, repo: &str| {
         let merge = heads.recv().unwrap();
         assert!(
-            merge.starts_with("put /repos/o/r/pulls/7/merge "),
+            merge.starts_with(&format!("put /repos/{repo}/pulls/7/merge ")),
             "{merge}"
         );
         serde_json::from_str::<serde_json::Value>(merge.split("\r\n\r\n").last().unwrap()).unwrap()
     };
-    assert_eq!(api.land("o/r", 7, "h", &message).unwrap(), PrMerge::Merged);
-    assert!(heads.recv().unwrap().starts_with("get /repos/o/r "));
     assert_eq!(
-        sent(&heads),
+        api.land("o/squash", 7, "h", &message).unwrap(),
+        PrMerge::Merged
+    );
+    assert!(heads.recv().unwrap().starts_with("get /repos/o/squash "));
+    assert_eq!(
+        sent(&heads, "o/squash"),
         serde_json::json!({"sha": "h", "merge_method": "squash",
             "commit_title": "area: a change (#7)", "commit_message": "Co-authored-by: A <a@b>"})
     );
     // A repo whose methods GitHub didn't say gets GitHub's default, a
     // merge commit, which says the message too.
     assert_eq!(
-        api.land("o/r", 7, "h", &message).unwrap(),
+        api.land("o/default", 7, "h", &message).unwrap(),
         PrMerge::Refused("Required status check \"conary/train\" is expected.".into())
     );
-    heads.recv().unwrap();
+    assert!(heads.recv().unwrap().starts_with("get /repos/o/default "));
     assert_eq!(
-        sent(&heads),
+        sent(&heads, "o/default"),
         serde_json::json!({"sha": "h",
             "commit_title": "area: a change (#7)", "commit_message": "Co-authored-by: A <a@b>"})
     );
     // A rebase makes no commit of its own to say it.
-    assert_eq!(api.land("o/r", 7, "h", &message).unwrap(), PrMerge::Merged);
-    heads.recv().unwrap();
     assert_eq!(
-        sent(&heads),
+        api.land("o/rebase", 7, "h", &message).unwrap(),
+        PrMerge::Merged
+    );
+    assert!(heads.recv().unwrap().starts_with("get /repos/o/rebase "));
+    assert_eq!(
+        sent(&heads, "o/rebase"),
         serde_json::json!({"sha": "h", "merge_method": "rebase"})
     );
-    assert!(api.land("o/r", 7, "h", &message).unwrap_err().unavailable);
+    assert!(
+        api.land("o/fail", 7, "h", &message)
+            .unwrap_err()
+            .unavailable
+    );
 }
 
 #[test]

@@ -1,6 +1,9 @@
 //! What the REST API writes: the ledger's anchor, the train's branches
 //! and merges, undo's reverts, and each repository's notes.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
+
 use super::*;
 
 #[derive(Debug, Deserialize)]
@@ -111,7 +114,7 @@ struct Defaults {
 }
 
 /// How a repo lets PRs be merged.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 struct MergeMethods {
     allow_squash_merge: Option<bool>,
     allow_merge_commit: Option<bool>,
@@ -132,9 +135,135 @@ impl MergeMethods {
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// Merge methods kept in memory by repository for the life of one [`Api`].
+/// Unlike [`conditional::Immutable`], repository settings can change, so a
+/// landing refused for its method drops the entry and asks GitHub again.
+#[derive(Default)]
+pub(super) struct KeptMergeMethods(Mutex<HashMap<String, MergeMethods>>);
+
+impl KeptMergeMethods {
+    /// The most repositories kept at once.
+    const MOST: usize = 1024;
+
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, MergeMethods>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn get(&self, repo: &str) -> Option<MergeMethods> {
+        self.map().get(&repo.to_ascii_lowercase()).copied()
+    }
+
+    fn keep(&self, repo: &str, methods: MergeMethods) {
+        let key = repo.to_ascii_lowercase();
+        let mut map = self.map();
+        if map.len() >= Self::MOST && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.insert(key, methods);
+    }
+
+    fn drop(&self, repo: &str) {
+        self.map().remove(&repo.to_ascii_lowercase());
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct Refusal {
     message: Option<String>,
+    errors: Option<serde_json::Value>,
+}
+
+impl Refusal {
+    /// Whether a 405/422 refusal names the merge method we asked for (or
+    /// `merge_method` itself), so a kept method may be stale.
+    fn names_method(&self, method: Option<&str>) -> bool {
+        let text = match (&self.message, &self.errors) {
+            (Some(m), Some(e)) => format!("{m} {e}"),
+            (Some(m), None) => m.clone(),
+            (None, Some(e)) => e.to_string(),
+            (None, None) => return false,
+        };
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("merge_method") || lower.contains("merge method") {
+            return true;
+        }
+        match method {
+            Some("squash") => lower.contains("squash"),
+            Some("rebase") => lower.contains("rebase"),
+            Some("merge") | None => lower.contains("merge commit"),
+            Some(other) => lower.contains(other),
+        }
+    }
+}
+
+enum LandAnswer {
+    Merged,
+    Refused { reason: String, names_method: bool },
+}
+
+impl Api {
+    /// Merge methods for `repo`, kept for the pass and served unasked only
+    /// while this API hasn't met a rate limit. Returns `(methods, kept)`.
+    fn merge_methods(&self, repo: &str) -> Result<(MergeMethods, bool), ApiError> {
+        if let Some(methods) = self.merge_methods.get(repo) {
+            // Kept in memory, but asked no sooner than GitHub would be.
+            if let Some(limit) = self.limited() {
+                return Err(limit);
+            }
+            return Ok((methods, true));
+        }
+        let methods: MergeMethods = self.get(&format!("/repos/{repo}"))?;
+        self.merge_methods.keep(repo, methods);
+        Ok((methods, false))
+    }
+
+    fn put_merge(
+        &self,
+        repo: &str,
+        pr: u64,
+        head: &str,
+        message: &crate::train::Message,
+        method: Option<&'static str>,
+    ) -> Result<LandAnswer, ApiError> {
+        // The head that was checked, or nothing: a push since makes the sha
+        // stale, and GitHub refuses it.
+        let mut body = serde_json::json!({"sha": head});
+        if let Some(method) = method {
+            body["merge_method"] = serde_json::json!(method);
+        }
+        // A squash or a merge commit (GitHub's default) says the message;
+        // a rebase has no commit of its own to say it.
+        if method != Some("rebase") {
+            body["commit_title"] = serde_json::json!(message.title);
+            body["commit_message"] = serde_json::json!(message.body);
+        }
+        let path = format!("/repos/{repo}/pulls/{pr}/merge");
+        let url = format!("{}{path}", self.base);
+        let mut response = self
+            .agent
+            .put(&url)
+            .header("Authorization", &self.authorization(&path)?)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send_json(body)
+            .map_err(|e| unreachable(&url, e))?;
+        match response.status().as_u16() {
+            200 => Ok(LandAnswer::Merged),
+            // Not mergeable, a rule it doesn't meet, or the head moved.
+            status @ (405 | 409 | 422) => {
+                let said: Refusal = parse(&url, &read(&url, &mut response)?).unwrap_or_default();
+                let names_method = matches!(status, 405 | 422) && said.names_method(method);
+                let reason = said
+                    .message
+                    .unwrap_or_else(|| format!("http status {status}"));
+                Ok(LandAnswer::Refused {
+                    reason,
+                    names_method,
+                })
+            }
+            _ => Err(self.failed(&url, &mut response)),
+        }
+    }
 }
 
 /// What the merges API answers a merge with: the commit, and in it its tree.
@@ -292,42 +421,40 @@ impl crate::train::Forge for Api {
         message: &crate::train::Message,
     ) -> Result<crate::train::PrMerge, ApiError> {
         use crate::train::PrMerge;
-        let methods: MergeMethods = self.get(&format!("/repos/{repo}"))?;
-        // The head that was checked, or nothing: a push since makes the sha
-        // stale, and GitHub refuses it.
-        let mut body = serde_json::json!({"sha": head});
+        let (methods, kept) = self.merge_methods(repo)?;
         let method = methods.first();
-        if let Some(method) = method {
-            body["merge_method"] = serde_json::json!(method);
-        }
-        // A squash or a merge commit (GitHub's default) says the message;
-        // a rebase has no commit of its own to say it.
-        if method != Some("rebase") {
-            body["commit_title"] = serde_json::json!(message.title);
-            body["commit_message"] = serde_json::json!(message.body);
-        }
-        let path = format!("/repos/{repo}/pulls/{pr}/merge");
-        let url = format!("{}{path}", self.base);
-        let mut response = self
-            .agent
-            .put(&url)
-            .header("Authorization", &self.authorization(&path)?)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .send_json(body)
-            .map_err(|e| unreachable(&url, e))?;
-        match response.status().as_u16() {
-            200 => Ok(PrMerge::Merged),
-            // Not mergeable, a rule it doesn't meet, or the head moved.
-            status @ (405 | 409 | 422) => {
-                let said: Refusal =
-                    parse(&url, &read(&url, &mut response)?).unwrap_or(Refusal { message: None });
-                Ok(PrMerge::Refused(
-                    said.message
-                        .unwrap_or_else(|| format!("http status {status}")),
-                ))
+        match self.put_merge(repo, pr, head, message, method)? {
+            LandAnswer::Merged => Ok(PrMerge::Merged),
+            LandAnswer::Refused {
+                reason,
+                names_method,
+            } => {
+                if !names_method {
+                    return Ok(PrMerge::Refused(reason));
+                }
+                self.merge_methods.drop(repo);
+                if !kept {
+                    return Ok(PrMerge::Refused(reason));
+                }
+                let fresh: MergeMethods = self.get(&format!("/repos/{repo}"))?;
+                self.merge_methods.keep(repo, fresh);
+                let next = fresh.first();
+                if next == method {
+                    return Ok(PrMerge::Refused(reason));
+                }
+                match self.put_merge(repo, pr, head, message, next)? {
+                    LandAnswer::Merged => Ok(PrMerge::Merged),
+                    LandAnswer::Refused {
+                        reason,
+                        names_method,
+                    } => {
+                        if names_method {
+                            self.merge_methods.drop(repo);
+                        }
+                        Ok(PrMerge::Refused(reason))
+                    }
+                }
             }
-            _ => Err(self.failed(&url, &mut response)),
         }
     }
 }
