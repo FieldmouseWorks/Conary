@@ -17,7 +17,14 @@ pub struct Settings {
     /// Whether PRs into the default branch land through the merge train.
     #[schemars(extend("x-spender" = true))]
     pub train: bool,
-    /// The most changes one of the train's candidates holds.
+    /// The most changes one of the train's candidates holds; 8 by default.
+    /// A red candidate of N changes with one culprit is bisected: it splits
+    /// in two and each half runs the gate in turn, so finding the culprit
+    /// takes about log2(N) rounds of two more full gate runs each, one at a
+    /// time, while the train waits. A bigger train saves gate runs while
+    /// trunk stays green but costs more when it goes red, and the cost
+    /// scales with the gate's length: a repo whose gate takes hours should
+    /// consider a `train_size` of 2 or 3.
     #[schemars(extend("x-spender" = false))]
     pub train_size: std::num::NonZeroUsize,
     /// The account a fix job pushes as, a `{login, id}` matched by its id.
