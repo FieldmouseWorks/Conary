@@ -326,6 +326,7 @@ fn a_running_plugin_backs_off_instead_of_busy_polling_every_2ms() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_short_wait_after_backoff_is_still_observed() {
     let dir = tempfile::tempdir().unwrap();

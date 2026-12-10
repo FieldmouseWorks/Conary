@@ -137,13 +137,15 @@ fn worker_excludes_machine_slot_wait_from_deadline_and_records_waited() {
 #[test]
 fn non_timeout_error_after_fractional_wait_is_not_a_deadline_hit() {
     let dir = tempfile::tempdir().unwrap();
-    // Waits 1.6s (fractional) then exits nonzero after 0.8s active, leaving
-    // ample headroom inside the 3s deadline even across a Unix-second boundary.
+    // Waits 2.6s (fractional) then exits nonzero after 0.8s active: total wall
+    // time (3.4s) always reaches or passes the raw 3s deadline so wait
+    // exclusion is genuinely exercised, while active work stays well inside
+    // the 3s deadline even across a Unix-second boundary.
     let executable = plugin(
         dir.path(),
         "proof-fail-after-wait",
         &format!(
-            "touch \"${WAITING_ENV}\"\nsleep 1.6\nrm -f \"${WAITING_ENV}\"\nsleep 0.8\nexit 1"
+            "touch \"${WAITING_ENV}\"\nsleep 2.6\nrm -f \"${WAITING_ENV}\"\nsleep 0.8\nexit 1"
         ),
     );
     let (work, completion) = run(dir.path(), executable, "3-2", 3, Some(60));
@@ -151,7 +153,11 @@ fn non_timeout_error_after_fractional_wait_is_not_a_deadline_hit() {
         matches!(&completion.result, Some(Err(why)) if why.contains("exited unsuccessfully")),
         "{completion:?}"
     );
-    assert!(completion.waited >= 2, "{completion:?}");
+    assert!(completion.waited >= 3, "{completion:?}");
+    assert!(
+        completion.at >= work.deadline,
+        "total elapsed time must reach the raw deadline to exercise wait exclusion: {completion:?}"
+    );
     assert!(
         !work.reached_deadline(&completion),
         "early non-timeout error must not count as a deadline hit: {completion:?}"
