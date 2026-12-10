@@ -714,10 +714,12 @@ pub(super) fn work(f: &Facts, m: &mut Memory, now: u64, kind: Kind) -> Decision 
                     let first = ended.insert(j.id.clone());
                     let second = ended.len() >= 2 || j.repeated;
                     // A turn that finished clears the broken jobs' strikes
-                    // once, when it's first counted: never those struck
+                    // once, when it's first counted, and only if it started
+                    // after the latest strike was counted: never those struck
                     // after, nor a stopped head's, whatever kind it was.
-                    if first && !stopped {
+                    if first && !stopped && m.lost_at.is_none_or(|at| j.started > at) {
                         m.strikes.remove(&Failure::Lost);
+                        m.lost_at = None;
                     }
                     second
                 } else {
@@ -732,6 +734,7 @@ pub(super) fn work(f: &Facts, m: &mut Memory, now: u64, kind: Kind) -> Decision 
                     } else {
                         let n = m.strikes.entry(Failure::Lost).or_default();
                         *n = n.saturating_add(1);
+                        m.lost_at = Some(m.lost_at.map_or(now, |at| at.max(now)));
                         let due = now.saturating_add((1u64 << (*n - 1).min(6)).min(60) * 60);
                         m.broken_jobs.insert(j.id.clone(), due);
                         due

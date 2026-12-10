@@ -618,6 +618,12 @@ pub struct Memory {
     pub unanswered: BTreeMap<(Kind, Revision), BTreeSet<String>>,
     #[serde(with = "super::persist::pairs")]
     pub broken_jobs: BTreeMap<String, u64>,
+    /// When the head's latest `Failure::Lost` strike was counted: a finished
+    /// job clears the head's broken-job strikes only if it started after this,
+    /// so a stale finished job first counted later never clears strikes it
+    /// predates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_at: Option<u64>,
     pub answered_jobs: BTreeSet<String>,
     /// Judge jobs an authenticated issuance answered. Once answered, a job
     /// stays answered whatever is read later: a removed comment, a newer

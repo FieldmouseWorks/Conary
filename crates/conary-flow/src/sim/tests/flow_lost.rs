@@ -171,11 +171,13 @@ fn broken_jobs_strike_and_back_off_until_a_turn_finishes() {
     let mut c = Case::new();
     want(&mut c, Kind::Proof);
     let now = twice_broken(&mut c, Kind::Proof, 8000);
-    c.jobs
-        .insert(Kind::Proof, job(&c, "finished-turn", JobState::Done));
+    let mut finished = job(&c, "finished-turn", JobState::Done);
+    finished.started = now;
+    c.jobs.insert(Kind::Proof, finished);
     c.pass(now);
     assert!(starts(Kind::Proof, &c.pass(now + 100).step));
     assert!(!c.memory.strikes.contains_key(&Failure::Lost));
+    assert_eq!(c.memory.lost_at, None);
     let n = broke(&mut c, Kind::Proof, "broken-after-turn", now + 200);
     assert_eq!(
         n.step,
@@ -608,11 +610,57 @@ fn a_finished_job_counted_once_clears_no_strikes_earned_after_it() {
     assert!(starts(Kind::Red, &n.step), "{n:?}");
     assert_eq!(c.memory.strikes.get(&Failure::Lost), Some(&2));
     c.ci("success");
-    c.jobs
-        .insert(Kind::Judge, job(&c, "finished-turn", JobState::Done));
+    let mut finished = job(&c, "finished-turn", JobState::Done);
+    finished.started = now;
+    c.jobs.insert(Kind::Judge, finished);
     let n = looked(&mut c, now + 100, "finished-turn");
     assert!(starts(Kind::Judge, &n.step), "{n:?}");
     assert!(!c.memory.strikes.contains_key(&Failure::Lost));
+    assert_eq!(c.memory.lost_at, None);
+}
+
+#[test]
+fn a_stale_finished_job_first_counted_after_broken_jobs_clears_no_strikes() {
+    // A fix that ended before two judges broke, and was never counted while
+    // CI was green, must not clear their strikes when CI goes red again and
+    // counts it for the first time. A job started at the exact timestamp of
+    // the last strike does not clear them either; a third broken job still
+    // stops the head, and a push clears `lost_at` with the strikes.
+    let mut c = Case::new();
+    let mut old_fix = job(&c, "old-fix", JobState::Done);
+    old_fix.started = 7000;
+    c.jobs.insert(Kind::Red, old_fix);
+    want(&mut c, Kind::Judge);
+    let now = twice_broken(&mut c, Kind::Judge, 8000);
+    let struck_at = c.memory.lost_at.expect("lost_at recorded on broken jobs");
+    // Survives JSON round-trip.
+    let round_trip: Memory =
+        serde_json::from_str(&serde_json::to_string(&c.memory).unwrap()).unwrap();
+    assert_eq!(round_trip.lost_at, Some(struck_at));
+    c.ci("failure");
+    let n = looked(&mut c, now, "old-fix");
+    assert!(starts(Kind::Red, &n.step), "{n:?}");
+    assert_eq!(c.memory.strikes.get(&Failure::Lost), Some(&2));
+    assert_eq!(c.memory.lost_at, Some(struck_at));
+    // Boundary: started == lost_at still does not clear strikes.
+    let mut same_second = job(&c, "same-second", JobState::Done);
+    same_second.started = struck_at;
+    c.jobs.insert(Kind::Findings, same_second);
+    c.ci("success");
+    c.threads(1);
+    let n = looked(&mut c, now + 200, "same-second");
+    assert!(starts(Kind::Findings, &n.step), "{n:?}");
+    assert_eq!(c.memory.strikes.get(&Failure::Lost), Some(&2));
+    assert_eq!(c.memory.lost_at, Some(struck_at));
+    // A third broken job still stops the head.
+    let n = broke(&mut c, Kind::Findings, "broken-3", now + 400);
+    assert!(lost(&n), "{n:?}");
+    assert_eq!(c.memory.strikes.get(&Failure::Lost), Some(&3));
+    // A push clears both strikes and lost_at.
+    c.push("fresh-head");
+    c.pass(now + 600);
+    assert!(!c.memory.strikes.contains_key(&Failure::Lost));
+    assert_eq!(c.memory.lost_at, None);
 }
 
 #[test]
