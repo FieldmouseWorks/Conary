@@ -42,15 +42,15 @@ impl Leader {
         Ok(waitid(WaitId::Pid(Pid::from_child(child)), options)?.is_some())
     }
 
-    /// Kills whatever is left of the group, then reaps the leader for its
-    /// status.
+    /// Ends it as [`kill`] does, the group and the leader, and returns the
+    /// status the leader was reaped with.
     pub fn end(mut self) -> std::io::Result<ExitStatus> {
         let mut child = self
             .0
             .take()
             .expect("a leader is only taken by end or drop");
-        let group = rustix::process::Pid::from_child(&child);
-        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        kill(&mut child);
+        // `kill` reaped it; std keeps the status that wait read.
         child.wait()
     }
 }
