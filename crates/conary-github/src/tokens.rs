@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read as _, Seek as _};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -96,17 +96,6 @@ impl Tokens {
     }
 }
 
-/// Ensures every exit path (timeout, `try_wait` error, oversized stdout,
-/// wrapper exit with lingering background descendants, or panic) kills the
-/// entire spawned process group and reaps the direct child.
-struct ChildGroup(Child);
-
-impl Drop for ChildGroup {
-    fn drop(&mut self) {
-        conary_core::group::kill(&mut self.0);
-    }
-}
-
 /// What the command printed for `repo`: one token, nothing else. Errors name
 /// the program and the repository, never the program's arguments (a
 /// credential can be one) or what it printed.
@@ -119,7 +108,10 @@ fn run(argv: &[String], repo: &str, timeout: Duration) -> Result<String, ApiErro
     let stdout = output
         .try_clone()
         .map_err(|e| ApiError::new(format!("{asked}: {e}")).with_cause(ApiCause::TokenFailed))?;
-    let mut child = {
+    // Every exit path (timeout, a failed poll, oversized stdout, a wrapper
+    // that exits leaving background descendants, or a panic) kills the whole
+    // group: `end` below, or dropping the leader.
+    let child = {
         let mut command = Command::new(&argv[0]);
         command
             .args(&argv[1..])
@@ -128,17 +120,16 @@ fn run(argv: &[String], repo: &str, timeout: Duration) -> Result<String, ApiErro
             .stdout(stdout)
             .stderr(Stdio::inherit());
         // Its own process group, so ending it ends whatever it started too.
-        ChildGroup(conary_core::group::spawn(&mut command).map_err(|e| {
-            ApiError::new(format!("{asked}: {e}")).with_cause(ApiCause::TokenFailed)
-        })?)
+        conary_core::group::Leader::spawn(&mut command)
+            .map_err(|e| ApiError::new(format!("{asked}: {e}")).with_cause(ApiCause::TokenFailed))?
     };
 
     let deadline = Instant::now() + timeout;
     let mut poll = Duration::from_millis(1);
-    let status = loop {
-        match child.0.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
+    loop {
+        match child.exited() {
+            Ok(true) => break,
+            Ok(false) => {
                 let len = output
                     .metadata()
                     .map_err(|e| {
@@ -165,9 +156,11 @@ fn run(argv: &[String], repo: &str, timeout: Duration) -> Result<String, ApiErro
                 );
             }
         }
-    };
+    }
     // Tear down any lingering descendants in the group before reading stdout.
-    drop(child);
+    let status = child
+        .end()
+        .map_err(|e| ApiError::new(format!("{asked}: {e}")).with_cause(ApiCause::TokenFailed))?;
 
     match status.code() {
         Some(0) => {}
