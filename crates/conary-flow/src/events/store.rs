@@ -527,6 +527,105 @@ pub(crate) fn nudge(data: &Path) -> io::Result<()> {
     Ok(())
 }
 
+const RUNTIME_EVENTS_CONFIG_KEY: &str = "runtime_events_config";
+
+/// Records the running `conaryd`'s live events configuration path in
+/// `schema_meta` so `cn flow kick --data` reads `conaryd`'s current `repos`.
+pub(crate) fn set_events_config(conn: &mut Connection, path: &Path) -> Result<()> {
+    let encoded = path.to_str().ok_or_else(|| {
+        FlowDbError::Refused(format!(
+            "events config path is not valid UTF-8: {}",
+            path.display()
+        ))
+    })?;
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = ?1",
+            [RUNTIME_EVENTS_CONFIG_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if existing.as_deref() == Some(encoded) {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO schema_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        rusqlite::params![RUNTIME_EVENTS_CONFIG_KEY, encoded],
+    )?;
+    Ok(())
+}
+
+/// If a `conaryd` worker holds `data`'s mailbox (`events.lock`), verifies
+/// `repo` is in the running `conaryd`'s configured repositories, marks `repo`
+/// pending in `flow.db`, and nudges the worker so it runs a pass without
+/// competing for the ledger lock; returns `Ok(true)` if handled by a running
+/// worker, or `Ok(false)` when no worker holds `data`.
+pub fn kick_running(
+    data: &Path,
+    repo: &conary_core::op::Repo,
+    configured_repos: Option<&[conary_core::op::Repo]>,
+) -> Result<bool> {
+    let lock_path = data.join(LOCK);
+    match fs::symlink_metadata(&lock_path) {
+        Ok(_) => match WorkerLock::take(data) {
+            Ok(lock) => {
+                drop(lock);
+                return Ok(false);
+            }
+            Err(FlowDbError::Refused(_)) => {}
+            Err(e) => return Err(e),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    }
+    let repo_canon = repo.canonical();
+    let mut conn = connect(data, Open::Existing)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    admin::current(data, legacy::EVENTS)?;
+    let allowed = match configured_repos {
+        Some(repos) => repos.iter().any(|r| r.canonical() == repo_canon),
+        None => {
+            let stored: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key = ?1",
+                    [RUNTIME_EVENTS_CONFIG_KEY],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(events_path) = stored else {
+                return Err(FlowDbError::Refused(format!(
+                    "running conaryd has not recorded its events config in {}; pass --events-config or restart conaryd",
+                    data.join(DB).display()
+                )));
+            };
+            let bytes = fs::read(&events_path).map_err(|e| {
+                FlowDbError::Refused(format!(
+                    "cannot read running conaryd's events config {events_path}: {e}"
+                ))
+            })?;
+            let (runtime, _) =
+                crate::flow::schema::load::<super::Runtime>(&bytes).map_err(|e| {
+                    FlowDbError::Refused(format!(
+                        "cannot parse running conaryd's events config {events_path}: {e}"
+                    ))
+                })?;
+            runtime.repos.iter().any(|r| r.canonical() == repo_canon)
+        }
+    };
+    if !allowed {
+        return Err(FlowDbError::Refused(format!(
+            "{repo_canon} is not in the running conaryd's configured repos"
+        )));
+    }
+    mailbox::kick(&tx, &repo_canon)?;
+    tx.commit()?;
+    if let Err(e) = nudge(data) {
+        eprintln!("the kick is queued; a sleeping conaryd sees it at its next wake ({e})");
+    }
+    Ok(true)
+}
+
 /// The path of the database in `data`.
 pub fn path(data: &Path) -> PathBuf {
     data.join(DB)
