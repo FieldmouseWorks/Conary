@@ -1,6 +1,16 @@
 //! A dependency bot's workflow repin is not permission to edit the gate.
 use conary_core::policy::Paths;
+use regex::Regex;
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
+static PIN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(\s*(-\s+)?uses:\s*[^\s#@]+@)[0-9A-Za-z._/-]+(\s+#.*)?$").expect("constant regex")
+});
+static BLOCKS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?ms)^```\n(.*?)^```").expect("constant regex"));
+static TIME_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$").expect("constant regex"));
 
 fn workflow(path: &str) -> bool {
     let Some(file) = path.strip_prefix(".github/workflows/") else {
@@ -29,8 +39,6 @@ fn pins(diff: &str) -> bool {
     if diff.is_empty() {
         return false;
     }
-    let pin = regex::Regex::new(r"^(\s*(-\s+)?uses:\s*[^\s#@]+@)[0-9A-Za-z._/-]+(\s+#.*)?$")
-        .expect("constant regex");
     let mut path = None;
     let mut hunk = false;
     let mut gated = BTreeSet::new();
@@ -93,7 +101,7 @@ fn pins(diff: &str) -> bool {
             && line.starts_with(['+', '-'])
             && !line[1..].trim().is_empty()
         {
-            let Some(m) = pin.captures(&line[1..]) else {
+            let Some(m) = PIN_RE.captures(&line[1..]) else {
                 return false;
             };
             if line.starts_with('-') {
@@ -150,11 +158,9 @@ pub(super) fn release(
     else {
         return Ok(None);
     };
-    let blocks = regex::Regex::new(r"(?ms)^```\n(.*?)^```").expect("constant regex");
-    let time = regex::Regex::new(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$").expect("constant regex");
     let mut latest = None;
     let mut failed = false;
-    for block in blocks.captures_iter(body) {
+    for block in BLOCKS_RE.captures_iter(body) {
         let Some(last) = block[1].lines().rfind(|l| !l.trim().is_empty()) else {
             failed = true;
             continue;
@@ -163,7 +169,7 @@ pub(super) fn release(
             failed = true;
             continue;
         };
-        let at = time
+        let at = TIME_RE
             .is_match(until)
             .then(|| super::reviews::timestamp(until).ok())
             .flatten()

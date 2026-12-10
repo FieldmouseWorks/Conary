@@ -870,6 +870,7 @@ fn train_enabled_release_branch_lands_outside_the_train() {
             revision,
             draft: false,
             complete: true,
+            rest_reviews_comments_fallback: false,
             merge_state: "CLEAN".into(),
             diff: None,
             open_threads: 0,
