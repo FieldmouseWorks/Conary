@@ -1,7 +1,9 @@
 //! The lessons register (`docs/lessons.toml`): the gate reads the real one,
 //! and each rule refuses the register that breaks it.
 
-use conary_core::lessons::{Register, RegisterError};
+use std::path::Path;
+
+use conary_core::lessons::{self, Register, RegisterError};
 
 /// The repository's own register, as the gate reads it. Only its rules are
 /// checked here, never whether a milestone may exit: an open lesson is an
@@ -9,6 +11,10 @@ use conary_core::lessons::{Register, RegisterError};
 #[test]
 fn the_register_is_valid() {
     let register = Register::parse(include_str!("../../../../docs/lessons.toml"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    register
+        .check_paths(&root)
         .unwrap_or_else(|e| panic!("{e}"));
     assert!(!register.lessons().is_empty());
     for m in ["M6", "M7"] {
@@ -186,6 +192,76 @@ fn where_names_what_carries_it() {
     let text = register(&[lesson("a", r#""flow""#, "open")
         .replace(r#"where = ["docs/DESIGN.md#properties"]"#, "where = []")]);
     assert!(refused(&text).contains("where names nothing that carries it"));
+}
+
+#[test]
+fn where_paths_must_exist_under_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let docs = dir.path().join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("plugins.md"), "# Versions\n").unwrap();
+
+    let with_where = |entries: &str| {
+        let text = register(&[lesson("a", r#""flow""#, "built").replace(
+            r#"where = ["docs/DESIGN.md#properties"]"#,
+            &format!("where = [{entries}]"),
+        )]);
+        Register::parse(&text).unwrap()
+    };
+
+    // URLs, existing paths, and existing paths with a #section suffix pass.
+    with_where(
+        r#""https://github.com/FieldmouseWorks/Conary/issues/1", "docs/plugins.md", "docs/plugins.md#versions""#,
+    )
+    .check_paths(dir.path())
+    .unwrap();
+
+    // A missing path or a missing path with a #section suffix is refused.
+    for missing in ["docs/missing.md", "docs/missing.md#versions"] {
+        let e = with_where(&format!("{missing:?}"))
+            .check_paths(dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(&format!(r#"lesson "a": where {missing:?} doesn't exist"#)),
+            "{missing}: {e}"
+        );
+    }
+
+    // Paths that aren't relative repository paths (or have an empty fragment) are refused.
+    for bad in [
+        "#section",
+        "docs/plugins.md#",
+        "../outside",
+        "/etc/hosts",
+        ".",
+    ] {
+        let e = with_where(&format!("{bad:?}"))
+            .check_paths(dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("isn't a relative repository path"), "{bad}: {e}");
+    }
+}
+
+#[test]
+fn root_for_infers_repo_root_from_standard_register_path() {
+    assert_eq!(
+        lessons::root_for(Path::new("docs/lessons.toml")),
+        Path::new(".")
+    );
+    assert_eq!(
+        lessons::root_for(Path::new("./docs/lessons.toml")),
+        Path::new(".")
+    );
+    assert_eq!(
+        lessons::root_for(Path::new("/tmp/repo/docs/lessons.toml")),
+        Path::new("/tmp/repo")
+    );
+    assert_eq!(
+        lessons::root_for(Path::new("/tmp/custom/lessons.toml")),
+        Path::new(".")
+    );
 }
 
 #[test]
