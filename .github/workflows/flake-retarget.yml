@@ -9,6 +9,12 @@ name: flake
 on:
   pull_request:
     types: [edited]
+# flake.yml's key, under its name: a retarget cancels the PR's last run, whose
+# base it no longer has; a title or body edit's run is its own and cancels
+# nothing, so it never stops the PR's gate.
+concurrency:
+  group: ${{ format('{0} {1}', github.workflow, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:

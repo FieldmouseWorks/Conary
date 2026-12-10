@@ -21,6 +21,7 @@ pub(super) fn setup() -> (Hub, Facts, Memory) {
             revision: Revision::from(&crate::api::Source::pull(&hub, REMI, 3).unwrap()),
             draft: false,
             complete: true,
+            rest_reviews_comments_fallback: false,
             merge_state: "CLEAN".into(),
             diff: None,
             open_threads: 0,
@@ -845,4 +846,91 @@ fn label_without_an_owed_decision_is_not_approval() {
     c.judge("pass");
     c.pass(4001);
     assert!(!c.facts().owner_approved);
+}
+
+#[test]
+fn read_falls_back_to_rest_when_snapshot_incomplete_solely_due_to_reviews_or_comments() {
+    use crate::sim::Call;
+
+    // When Snapshot::complete is false solely due to >100 reviews/comments,
+    // `read` falls back to paginated REST `reviews()`/`comments()` and treats
+    // the resulting facts as complete with no Snapshot degradation.
+    let c = Case::new();
+    c.hub.edit_flow(REMI, 3, |s| {
+        s.complete = false;
+        s.rest_reviews_comments_fallback = true;
+    });
+    let before_reviews = c.hub.count(Call::Reviews);
+    let before_comments = c.hub.count(Call::Comments);
+    let f = c.facts();
+    assert!(f.complete);
+    assert!(f.reads.met.is_empty(), "{:?}", f.reads.met);
+    assert!(f.reads.answered.contains(&conary_core::op::Degraded::Read {
+        read: conary_core::op::Reading::Snapshot,
+    }));
+    assert!(c.hub.count(Call::Reviews) > before_reviews);
+    assert!(c.hub.count(Call::Comments) > before_comments);
+    assert_eq!(c.view(4000).step, Step::Merge);
+
+    // When Snapshot::complete is false for another reason (labels/threads),
+    // `rest_reviews_comments_fallback` is false and `read` stops early without
+    // spending REST reviews/comments calls.
+    let c2 = Case::new();
+    c2.hub.edit_flow(REMI, 3, |s| {
+        s.complete = false;
+        s.rest_reviews_comments_fallback = false;
+    });
+    let r2 = c2.hub.count(Call::Reviews);
+    let m2 = c2.hub.count(Call::Comments);
+    let f2 = c2.facts();
+    assert!(!f2.complete);
+    assert_eq!(c2.hub.count(Call::Reviews), r2);
+    assert_eq!(c2.hub.count(Call::Comments), m2);
+    assert_eq!(c2.view(4000).step, Step::Wait { until: None });
+
+    // Even with rest_reviews_comments_fallback=true, a draft PR is still
+    // excluded early without calling REST reviews/comments.
+    let c3 = Case::new();
+    c3.hub.edit_flow(REMI, 3, |s| {
+        s.draft = true;
+        s.complete = false;
+        s.rest_reviews_comments_fallback = true;
+    });
+    let r3 = c3.hub.count(Call::Reviews);
+    let m3 = c3.hub.count(Call::Comments);
+    let f3 = c3.facts();
+    assert!(f3.draft);
+    assert_eq!(c3.hub.count(Call::Reviews), r3);
+    assert_eq!(c3.hub.count(Call::Comments), m3);
+    assert!(f3.reads.met.is_empty(), "{:?}", f3.reads.met);
+
+    // A stacked PR under `rest_reviews_comments_fallback` skips REST
+    // reviews/comments, treats the snapshot as complete, and marks
+    // `Reading::Snapshot` answered just like the `extra.complete` path.
+    let c4 = Case::new();
+    c4.hub.pr(REMI, 2, &head(2));
+    c4.hub
+        .edit_pull(REMI, 2, |p| p["head"]["ref"] = json!("below"));
+    c4.hub.set_branch(REMI, "below", super::TRUNK);
+    c4.hub.retarget(REMI, 3, "below");
+    c4.hub.refresh_flow(REMI, 3);
+    c4.hub.edit_flow(REMI, 3, |s| {
+        s.complete = false;
+        s.rest_reviews_comments_fallback = true;
+    });
+    let r4 = c4.hub.count(Call::Reviews);
+    let m4 = c4.hub.count(Call::Comments);
+    let f4 = c4.facts();
+    assert_eq!(f4.stacked_on, Some(2));
+    assert!(f4.complete);
+    assert!(f4.reads.met.is_empty(), "{:?}", f4.reads.met);
+    assert!(
+        f4.reads
+            .answered
+            .contains(&conary_core::op::Degraded::Read {
+                read: conary_core::op::Reading::Snapshot,
+            })
+    );
+    assert_eq!(c4.hub.count(Call::Reviews), r4);
+    assert_eq!(c4.hub.count(Call::Comments), m4);
 }

@@ -14,6 +14,8 @@ a repository's pipeline. Where the rest lives:
   attest evidence, and the negative runs. Its path is the attestations'
   predicate type (`#v1`, `#negative-v1`): never move it.
 - [docs/plugins.md](docs/plugins.md): the executable plugin contract.
+- [docs/gate-reuse.md](docs/gate-reuse.md): the gate-reuse lookup's side of
+  `burrow-gate-reuse/v1`, `cn gate-reuse covers`, and running it.
 - [docs/lessons.toml](docs/lessons.toml): the lessons register, compiled into
   `conary-core`'s tests: never move it.
 

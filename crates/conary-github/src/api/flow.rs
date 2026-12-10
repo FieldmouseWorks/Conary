@@ -445,6 +445,15 @@ impl Read for Api {
                 rebase_removed.push(at);
             }
         }
+        let graphql_complete = !p.labels.page_info.has_next_page
+            && !p.review_threads.page_info.has_next_page
+            && !p
+                .review_threads
+                .nodes
+                .iter()
+                .any(|t| t.comments.page_info.has_next_page);
+        let reviews_or_comments_over_cap =
+            p.reviews.total_count > 100 || p.comments.total_count > 100;
         Ok(Snapshot {
             default_branch,
             rebase_removed,
@@ -460,15 +469,8 @@ impl Read for Api {
                 p.body.as_deref().unwrap_or(""),
             ),
             draft: p.is_draft,
-            complete: !p.labels.page_info.has_next_page
-                && !p.review_threads.page_info.has_next_page
-                && !p
-                    .review_threads
-                    .nodes
-                    .iter()
-                    .any(|t| t.comments.page_info.has_next_page)
-                && p.reviews.total_count <= 100
-                && p.comments.total_count <= 100,
+            complete: graphql_complete && !reviews_or_comments_over_cap,
+            rest_reviews_comments_fallback: graphql_complete && reviews_or_comments_over_cap,
             merge_state: p.merge_state_status,
             diff: p
                 .additions

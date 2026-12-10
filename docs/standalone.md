@@ -119,8 +119,9 @@ standard Linux paths managed by systemd:
 
    The sample unit serves the read-only ledger Unix socket at
    `/run/conary/conaryd.sock`. A conaryd given `--events-config` or
-   `--gate-reuse-config` runs verified webhook ingress and flow passes, or
-   gate-reuse lookups (both in [the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)),
+   `--gate-reuse-config` runs verified webhook ingress and flow passes (in
+   [the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)),
+   or [gate-reuse lookups](gate-reuse.md),
    instead of the socket, so each runs in a unit of its own beside it:
 
    - Place your machine-owned JSON configs and webhook secret in
@@ -220,8 +221,13 @@ two clear operating tiers:
 
 `cn` and `conaryd`'s flow keep GitHub's answers, each with its ETag, and the
 merge bases GitHub worked out in one SQLite database, `cache.db`, so a read
-that finds nothing new costs none of the primary rate limit. It's only a
-cache: losing it costs API calls, never a decision.
+that finds nothing new costs none of the primary rate limit; a comparison's
+diff is kept apart from its JSON, under the URL with `#diff` after it. What
+a commit, or a comparison of two, named by full SHAs says is fixed by them,
+so each pass (and the gate-reuse lookup, while its configuration stays)
+also keeps those answers in memory, up to 16 MiB, and asks GitHub for each
+only once.
+It's only a cache: losing it costs API calls, never a decision.
 
 - **Where:** `--cache-dir` / `CONARY_CACHE_DIR` on `cn` and `conaryd`, or by
   default `cache` in the reader's own directory: the ledger's for `cn`'s
@@ -293,12 +299,13 @@ adds no op, so `refs/conary/anchor` doesn't move.
   `manifest.json` is missing or older than it, and the ledger is refused,
   for reads and writes alike, until it's restored.
 - **Readers** (`cn`, `conaryd`, the ledger index) trust nothing in
-  `manifest.json`, which isn't signed, until every checkpoint it names
-  verifies against `key.pub`, each naming the one before it by its BLAKE3.
-  They start from the newest checkpoint, its state hash checked, and read
-  the active log after it; `cn at` starts from the newest checkpoint before
-  its time. A read that a rotation overtakes reads again. The ledger
-  directory can be read-only to them.
+  `manifest.json`, which isn't signed, until each checkpoint it names
+  names the one before it by its BLAKE3 and the newest verifies against
+  `key.pub`, so vouching for them all; an older one's signature is checked
+  again when its state is read. They start from the newest checkpoint, its
+  state hash checked, and read the active log after it; `cn at` starts
+  from the newest checkpoint before its time. A read that a rotation
+  overtakes reads again. The ledger directory can be read-only to them.
 - **Verifying:** `cn verify` checks the anchor's tip on GitHub against the
   log: every checkpoint's signature, the newest one's state, and every op
   after it, each signature checked. `cn verify --full` checks every move on

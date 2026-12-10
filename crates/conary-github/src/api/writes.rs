@@ -187,8 +187,21 @@ impl crate::branches::Branches for Api {
             .call()
             .map_err(|e| unreachable(&url, e))?;
         match response.status().as_u16() {
-            // 422 is GitHub's answer for a ref that isn't there.
-            200..=299 | 404 | 422 => Ok(()),
+            200..=299 | 404 => Ok(()),
+            // 422 is GitHub's answer for a ref that isn't there, as well as
+            // protected-branch or validation refusals: only treat a missing
+            // reference as already deleted.
+            422 => {
+                let err = self.failed(&url, &mut response);
+                if err
+                    .said()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("reference does not exist"))
+                {
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            }
             _ => Err(self.failed(&url, &mut response)),
         }
     }

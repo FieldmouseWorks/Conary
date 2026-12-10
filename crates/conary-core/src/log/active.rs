@@ -186,7 +186,7 @@ impl Active {
         key: &VerifyingKey,
         mark: Option<&Mark>,
         include_tail: bool,
-        mut make_state: impl FnMut() -> Result<S, E>,
+        make_state: impl FnOnce() -> Result<S, E>,
         mut on_op: impl FnMut(&mut S, usize, Op) -> Result<(), E>,
     ) -> Result<(Option<Streamed>, blake3::Hasher, S), E> {
         #[cfg(test)]

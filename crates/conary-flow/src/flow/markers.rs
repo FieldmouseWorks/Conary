@@ -2,9 +2,16 @@
 //! by the shared author account, is not the job's attested answer.
 use super::{Basis, Judged, Judgment, Major, Revision, Settings};
 use crate::api::{Comment, PullRequest};
+use regex::Regex;
 use ring::hmac;
 use std::fmt;
+use std::sync::LazyLock;
 use subtle::ConstantTimeEq;
+
+static MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^<!-- (autoland-judgment|major-verdict):(v2|v3) ([^\n]*) -->$")
+        .expect("constant regex")
+});
 
 /// Deserialized only through [`SealKey::from_hex`], so a malformed key in the
 /// flow config is refused when the config loads.
@@ -263,9 +270,6 @@ pub(super) fn read(
         others: Default::default(),
     };
     let current = Revision::from(pull);
-    let pat =
-        regex::Regex::new(r"(?m)^<!-- (autoland-judgment|major-verdict):(v2|v3) ([^\n]*) -->$")
-            .expect("constant regex");
     // A judgment's words are its issued JSON, or None for an authenticated
     // issuance that breaks its version's format: a tombstone. By the
     // revision it judged: the PR's now, or any other, which the flow
@@ -277,7 +281,7 @@ pub(super) fn read(
         .filter(|c| settings.verdict_authors.has(c.user.as_ref()))
     {
         let body = c.body.as_deref().unwrap_or("");
-        for m in pat.captures_iter(body) {
+        for m in MARKER_RE.captures_iter(body) {
             let name = &m[1];
             let version = if &m[2] == "v3" {
                 Version::V3

@@ -56,6 +56,10 @@ pub struct Etags {
     scope: Scope,
 }
 
+/// Minimum age before a cache hit refreshes `last_used_at` (1 hour), keeping
+/// hot reads read-only and free of WAL write contention.
+pub(crate) const TOUCH_INTERVAL_MS: i64 = 3_600_000;
+
 impl Etags {
     pub(super) fn new(cache: Cache, scope: Scope) -> Self {
         Self { cache, scope }
@@ -70,10 +74,11 @@ impl Etags {
         self.scope
     }
 
-    /// The ETag and body kept for `url`, if any. Reading it counts as using
-    /// it, so it stays as long as it's read. An entry past the TTL, or
-    /// whose ETag couldn't be sent back, is none; so is one the database
-    /// can't give.
+    /// The ETag and body kept for `url`, if any. Reading it refreshes
+    /// `last_used_at` once it is at least an hour old, so it stays as long as
+    /// it's read without turning every cache hit into a SQLite write. An entry
+    /// past the TTL, or whose ETag couldn't be sent back, is none; so is one
+    /// the database can't give.
     pub fn get(&self, url: &str) -> Option<(String, Vec<u8>)> {
         self.get_at(url, now_ms())
     }
@@ -83,19 +88,42 @@ impl Etags {
         let scope = self.scope.as_str();
         self.cache
             .run(|conn| {
-                conn.prepare_cached(
-                    "UPDATE etags SET last_used_at = ?3
-                     WHERE scope = ?1 AND url = ?2 AND last_used_at >= ?4
-                     RETURNING etag, body",
-                )?
-                .query_row(rusqlite::params![scope, url, now, since], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-                })
-                .optional()
+                let row = conn
+                    .prepare_cached(
+                        "SELECT etag, body, last_used_at FROM etags
+                         WHERE scope = ?1 AND url = ?2 AND last_used_at >= ?3",
+                    )?
+                    .query_row(rusqlite::params![scope, url, since], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Vec<u8>>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    })
+                    .optional()?;
+                let Some((etag, body, last_used_at)) = row else {
+                    return Ok(None);
+                };
+                if !sendable(&etag) {
+                    return Ok(None);
+                }
+                if now.saturating_sub(last_used_at) >= TOUCH_INTERVAL_MS {
+                    match conn
+                        .prepare_cached(
+                            "UPDATE etags SET last_used_at = ?3
+                             WHERE scope = ?1 AND url = ?2 AND last_used_at < ?3",
+                        )?
+                        .execute(rusqlite::params![scope, url, now])
+                    {
+                        Ok(_) => {}
+                        Err(e) if super::healable(&e) => return Err(e),
+                        Err(_) => {}
+                    }
+                }
+                Ok(Some((etag, body)))
             })
             .ok()
             .flatten()
-            .filter(|(etag, _)| sendable(etag))
     }
 
     /// Keeps `body`, as `url` answered with `etag`, in place of what was;

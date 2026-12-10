@@ -13,6 +13,7 @@ pub mod leftover;
 pub mod lessons;
 pub mod log;
 pub mod mcp;
+pub mod names;
 pub mod notes;
 pub mod op;
 pub mod plugin;

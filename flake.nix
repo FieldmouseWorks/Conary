@@ -191,7 +191,16 @@
             cargoExtraArgs = "--locked --workspace";
             CARGO_PROFILE = "dev";
           };
-          cargoArtifacts = craneLib.buildDepsOnly common;
+          # The dependencies from the Cargo source alone, as packageFor's:
+          # crane builds them from a dummy of the Cargo files either way, so
+          # this only keeps the rest of the tree out of what it crawls for
+          # that dummy.
+          cargoArtifacts = craneLib.buildDepsOnly (
+            common
+            // {
+              src = craneLib.cleanCargoSource self;
+            }
+          );
         in
         {
           rust-fmt = craneLib.cargoFmt {

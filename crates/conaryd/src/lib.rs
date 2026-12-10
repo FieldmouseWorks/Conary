@@ -13,7 +13,7 @@ pub mod webhook;
 use std::cell::Cell;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,13 +27,12 @@ use conary_core::ledger::{Change, Evidence, Status};
 use conary_core::notes::{Links, Note};
 use conary_core::op::Repo;
 use conary_core::reader::{self, ReadError, Reader};
+use conary_core::why::Onto;
 use conary_core::{CandidateLookup, Ledger, rpc};
 use ed25519_dalek::VerifyingKey;
 use serde_json::{Value, json};
 
-/// The longest request line conaryd reads. A longer one is refused, and the
-/// connection closed: no call needs more.
-pub const MAX_LINE: u64 = 1 << 20;
+pub use conary_core::rpc::MAX_LINE;
 
 /// What one conaryd takes on, so no client, or many, can use it up.
 #[derive(Debug, Clone, Copy)]
@@ -258,9 +257,9 @@ impl rpc::QuerySource for TrackedIndex<'_> {
             .map_err(|e| self.map_err(e))
     }
 
-    fn get_landings(&self, repo: &Repo) -> Result<Vec<Note>, rpc::Error> {
+    fn get_landings(&self, repo: &Repo, onto: Option<&Onto>) -> Result<Vec<Note>, rpc::Error> {
         self.index
-            .landings(repo, Links::Kept)
+            .landings(repo, onto, Links::Kept)
             .map_err(|e| self.map_err(e))
     }
 }
@@ -510,12 +509,7 @@ pub fn bind(path: &Path) -> io::Result<Bound> {
     name.push(".lock");
     // Only conaryd's own user opens it: the socket's mode is left to the
     // umask, so others may connect, but none may hold the lock.
-    let lock = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .open(PathBuf::from(name))?;
+    let lock = conary_core::private::lock_file(&PathBuf::from(name))?;
     match lock.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
@@ -660,12 +654,17 @@ fn connection(stream: &UnixStream, reader: &Shared, limits: Limits) -> io::Resul
     }
 }
 
+/// How long a [`Client`] waits to send a request or read a reply before
+/// giving up on the connection.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// A connection to conaryd, made when it's first needed and made again when
 /// it drops: conaryd restarting costs a client nothing.
 pub struct Client {
     socket: PathBuf,
     conn: Option<(BufReader<UnixStream>, UnixStream)>,
     next: u64,
+    timeout: Duration,
 }
 
 /// What went wrong with a call: conaryd couldn't be reached, or it answered
@@ -693,7 +692,14 @@ impl Client {
             socket: socket.to_owned(),
             conn: None,
             next: 0,
+            timeout: CLIENT_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// `method`'s result, from conaryd. Every call only reads, so one that
@@ -726,6 +732,8 @@ impl Client {
     fn exchange(&mut self, method: &str, params: &Value) -> io::Result<Value> {
         if self.conn.is_none() {
             let out = UnixStream::connect(&self.socket)?;
+            out.set_read_timeout(Some(self.timeout))?;
+            out.set_write_timeout(Some(self.timeout))?;
             self.conn = Some((BufReader::new(out.try_clone()?), out));
         }
         let (lines, out) = self.conn.as_mut().expect("connected above");
@@ -745,5 +753,64 @@ impl Client {
             )));
         }
         Ok(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_sets_bounded_timeouts_on_unix_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("test.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            writeln!(stream, r#"{{"jsonrpc":"2.0","id":1,"result":null}}"#).unwrap();
+        });
+        let mut client = Client::new(&socket);
+        let res = client.call("change.list", &json!({})).unwrap();
+        assert_eq!(res, Value::Null);
+        let (_, out) = client.conn.as_ref().expect("connected");
+        assert_eq!(
+            out.read_timeout().unwrap(),
+            Some(CLIENT_TIMEOUT),
+            "Client UnixStream must set a bounded read timeout"
+        );
+        assert_eq!(
+            out.write_timeout().unwrap(),
+            Some(CLIENT_TIMEOUT),
+            "Client UnixStream must set a bounded write timeout"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn client_times_out_when_server_stalls() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stall.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = done_rx.recv();
+        });
+        let mut client = Client::new(&socket).with_timeout(Duration::from_millis(80));
+        let err = client.call("change.list", &json!({})).unwrap_err();
+        let _ = done_tx.send(());
+        server.join().unwrap();
+        match err {
+            CallError::Io(e) => assert!(
+                matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ),
+                "expected timeout error, got {e:?}"
+            ),
+            other => panic!("expected IO timeout, got {other:?}"),
+        }
     }
 }

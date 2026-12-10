@@ -13,6 +13,49 @@ use super::{
 };
 use crate::events::store::{self, jobs as job_store};
 
+/// Minimum interval between cancellation polls on a DB-backed job worker.
+const CANCEL_POLL_INITIAL: Duration = Duration::from_millis(250);
+/// Maximum interval between cancellation polls after exponential backoff.
+const CANCEL_POLL_MAX: Duration = Duration::from_secs(2);
+
+/// Rate-limited, exponentially backed-off cancellation poller.
+struct CancelPoll {
+    last_check: Option<Instant>,
+    interval: Duration,
+    cancelled: bool,
+}
+
+impl CancelPoll {
+    fn new() -> Self {
+        Self {
+            last_check: None,
+            interval: CANCEL_POLL_INITIAL,
+            cancelled: false,
+        }
+    }
+
+    fn check_at(&mut self, now: Instant, query: impl FnOnce() -> bool) -> bool {
+        if self.cancelled {
+            return true;
+        }
+        if let Some(last) = self.last_check
+            && now.saturating_duration_since(last) < self.interval
+        {
+            return false;
+        }
+        let had_prior = self.last_check.is_some();
+        self.last_check = Some(now);
+        if query() {
+            self.cancelled = true;
+            return true;
+        }
+        if had_prior {
+            self.interval = self.interval.saturating_mul(2).min(CANCEL_POLL_MAX);
+        }
+        false
+    }
+}
+
 /// How this worker holds the ephemeral `.running` lock file.
 enum RunningLock {
     /// Inherited on stdin from `Process::launch` (flock held on stdin fd).
@@ -171,22 +214,13 @@ fn run_db_inner(
     let marker = path.with_extension("waiting");
     let _marker_guard = MarkerGuard(marker.clone());
     let mut total_waited = Duration::ZERO;
-    let cancel_conn = store::connect_existing_rw(&loc.data)?;
-    let mut last_cancel_check = Instant::now()
-        .checked_sub(Duration::from_secs(1))
-        .unwrap_or_else(Instant::now);
-    let mut cached_cancelled = false;
+    let (cancel_conn, _) = store::connect_readonly(&loc.data)?
+        .ok_or_else(|| format!("flow.db missing while running job {}", loc.job_id()))?;
+    let mut cancel_poll = CancelPoll::new();
     let mut check_cancelled = || -> bool {
-        if cached_cancelled {
-            return true;
-        }
-        if last_cancel_check.elapsed() < Duration::from_millis(50) {
-            return false;
-        }
-        last_cancel_check = Instant::now();
-        cached_cancelled =
-            job_store::is_cancelled(&cancel_conn, &loc.repo, loc.pr, loc.seq).unwrap_or(false);
-        cached_cancelled
+        cancel_poll.check_at(Instant::now(), || {
+            job_store::is_cancelled(&cancel_conn, &loc.repo, loc.pr, loc.seq).unwrap_or(false)
+        })
     };
 
     let result = (|| {
@@ -430,4 +464,118 @@ pub(super) fn run_file(path: &Path) -> Result<()> {
     )?;
     running_guard.mark_finished();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_poll_backs_off_exponentially_and_caches_true() {
+        let mut poll = CancelPoll::new();
+        let t0 = Instant::now();
+        let mut queries = 0usize;
+
+        // First call queries immediately.
+        assert!(!poll.check_at(t0, || {
+            queries += 1;
+            false
+        }));
+        assert_eq!(queries, 1);
+
+        // Within initial 250ms interval, no query runs.
+        assert!(!poll.check_at(t0 + Duration::from_millis(249), || {
+            queries += 1;
+            false
+        }));
+        assert_eq!(queries, 1);
+
+        // At 250ms, second query runs and interval doubles to 500ms.
+        let t1 = t0 + Duration::from_millis(250);
+        assert!(!poll.check_at(t1, || {
+            queries += 1;
+            false
+        }));
+        assert_eq!(queries, 2);
+
+        // Within 500ms, skipped; at 500ms, third query runs and interval doubles to 1s.
+        assert!(!poll.check_at(t1 + Duration::from_millis(499), || {
+            queries += 1;
+            false
+        }));
+        assert_eq!(queries, 2);
+        let t2 = t1 + Duration::from_millis(500);
+        assert!(!poll.check_at(t2, || {
+            queries += 1;
+            false
+        }));
+        assert_eq!(queries, 3);
+
+        // Interval doubles to 2s and caps at CANCEL_POLL_MAX (2s).
+        let t3 = t2 + Duration::from_secs(1);
+        assert!(!poll.check_at(t3, || {
+            queries += 1;
+            false
+        }));
+        assert_eq!(queries, 4);
+        assert!(!poll.check_at(t3 + Duration::from_millis(1999), || {
+            queries += 1;
+            false
+        }));
+        assert_eq!(queries, 4);
+
+        // Next check at 2s observes cancellation and caches `true`.
+        let t4 = t3 + Duration::from_secs(2);
+        assert!(poll.check_at(t4, || {
+            queries += 1;
+            true
+        }));
+        assert_eq!(queries, 5);
+        assert!(poll.check_at(t4 + Duration::from_secs(60), || {
+            queries += 1;
+            false
+        }));
+        assert_eq!(queries, 5);
+    }
+
+    #[test]
+    fn readonly_cancel_connection_observes_cancel_without_write_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let rw = store::connect(dir.path(), store::Open::Create).unwrap();
+        let req = r#"{"executable":"/bin/true","task":{"kind":"describe"},"choice":null,"deadline":0,"response_bytes":65536}"#;
+        job_store::upsert(
+            &rw,
+            &job_store::NewJob {
+                repo: "o/r",
+                pr: 7,
+                seq: 1,
+                purpose: "proof",
+                state: "running",
+                started_at: 1,
+                ended_at: None,
+                deadline: 100,
+                wait_cap: None,
+                waited: 0,
+                waiting_since: None,
+                posted: false,
+                request_json: req,
+                answer_json: None,
+                cancel_reason: None,
+                log_tail: None,
+                updated_at: 1,
+            },
+        )
+        .unwrap();
+
+        let (ro, _) = store::connect_readonly(dir.path()).unwrap().unwrap();
+        assert!(!job_store::is_cancelled(&ro, "o/r", 7, 1).unwrap());
+        // The readonly connection refuses writes.
+        assert!(
+            ro.execute("UPDATE jobs SET cancel_reason = 'bad'", [])
+                .is_err()
+        );
+
+        assert!(job_store::cancel_once(&rw, "o/r", 7, 1, "paused", 2).unwrap());
+        assert!(job_store::is_cancelled(&ro, "o/r", 7, 1).unwrap());
+    }
 }

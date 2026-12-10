@@ -20,6 +20,8 @@ mod segments;
 struct Fake {
     refs: RefCell<HashMap<String, Kept>>,
     commits: RefCell<HashMap<String, Kept>>,
+    commit_calls: RefCell<Vec<String>>,
+    commit_err: RefCell<Option<ApiError>>,
     moves: RefCell<usize>,
     ledger: RefCell<Option<std::path::PathBuf>>,
     fail: RefCell<bool>,
@@ -46,11 +48,14 @@ impl Anchors for Fake {
     }
 
     fn commit(&self, _: &str, sha: &str) -> Result<Kept, ApiError> {
-        self.commits
-            .borrow()
-            .get(sha)
-            .cloned()
-            .ok_or_else(|| ApiError::new(format!("no commit {sha}")))
+        self.commit_calls.borrow_mut().push(sha.to_owned());
+        if let Some(err) = self.commit_err.borrow_mut().take() {
+            return Err(err);
+        }
+        self.commits.borrow().get(sha).cloned().ok_or_else(|| {
+            ApiError::new(format!("no commit {sha}"))
+                .with_cause(crate::api::ApiCause::HttpStatus(404))
+        })
     }
 
     fn set(
@@ -877,4 +882,178 @@ fn setting_up_again_puts_back_a_lost_or_wrong_public_key() {
     assert_eq!(std::fs::read(key_path(dir.path())).unwrap(), secret);
     assert_eq!(remote(&f).key, key);
     assert_eq!(log::read_anchored(dir.path(), &key).unwrap().len(), 1);
+}
+
+#[test]
+fn stale_tip_behind_checked_seq_stops_without_walking_parents() {
+    let f = Fake::default();
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path(), &key_path(dir.path()), &f, REPO).unwrap();
+    write(dir.path(), &f, &[1]).unwrap();
+    write(dir.path(), &f, &[2]).unwrap();
+    let parent_sha = f.refs.borrow()[REF].commit.clone();
+    write(dir.path(), &f, &[3]).unwrap();
+    let checked_sha = f.refs.borrow()[REF].commit.clone();
+
+    // Simulate a stale ref read returning an ancestor behind the checked anchor.
+    let stale_tip = f.commits.borrow()[&parent_sha].clone();
+    f.refs.borrow_mut().insert(REF.into(), stale_tip);
+    f.commit_calls.borrow_mut().clear();
+
+    assert!(matches!(
+        write(dir.path(), &f, &[]),
+        Err(AnchorError::Lost(why)) if why.contains("went back")
+    ));
+    // Only `checked.at` is consulted once to confirm its sequence; none of
+    // `stale_tip`'s parents are walked.
+    assert_eq!(*f.commit_calls.borrow(), vec![checked_sha]);
+}
+
+// `keep` can pair a newer `checked.anchor` with an older `checked.at` when
+// upgrading a commit-less anchor copy; valid unkept descendants of `checked.at`
+// whose sequences lie in `(seq(checked.at), checked.anchor.seq]` must still
+// recover instead of being rejected as going back.
+#[test]
+fn keep_upgraded_anchor_recovers_unkept_descendants_below_anchor_seq() {
+    let f = Fake::default();
+    let dir = tempfile::tempdir().unwrap();
+    let key = init(dir.path(), &key_path(dir.path()), &f, REPO)
+        .unwrap()
+        .key;
+    let init_kept = f.refs.borrow()[REF].clone();
+    write(dir.path(), &f, &[1]).unwrap();
+    let at_one = f.refs.borrow()[REF].clone();
+    write(dir.path(), &f, &[2]).unwrap();
+    let op_two = remote(&f).anchor.unwrap();
+    write(dir.path(), &f, &[3]).unwrap();
+    let op_three = remote(&f).anchor.unwrap();
+    write(dir.path(), &f, &[4]).unwrap();
+    let op_four = remote(&f).anchor.unwrap();
+
+    // Commit-less copy at op 4 opened against the ref back at op 1: `keep`
+    // records `Checked { anchor: Some(op 4), at: Some(at_one.commit) }`.
+    std::fs::write(log::anchor_path(dir.path()), format!("{op_four}\n")).unwrap();
+    f.refs.borrow_mut().insert(REF.into(), at_one.clone());
+    let signing = log::load_signing_key(&key_path(dir.path())).unwrap();
+    drop(open(dir.path(), signing, &f, REPO).unwrap());
+    assert_eq!(
+        log::load_checked(dir.path()).unwrap(),
+        log::Checked {
+            anchor: Some(op_four),
+            at: Some(at_one.commit.clone()),
+        }
+    );
+    let upgraded_copy = std::fs::read_to_string(log::anchor_path(dir.path())).unwrap();
+
+    // Unkept move advancing the ref from op 1 to op 2 (inside `(1, 4]`):
+    // opening must walk to `at_one` and succeed without lowering `load_anchor`.
+    let c2 = f
+        .set(
+            REPO,
+            REF,
+            Some(&at_one.commit),
+            &message(&key, Some(op_two)),
+        )
+        .unwrap();
+    let signing = log::load_signing_key(&key_path(dir.path())).unwrap();
+    drop(open(dir.path(), signing, &f, REPO).unwrap());
+    assert_eq!(log::load_anchor(dir.path()).unwrap(), Some(op_four));
+    assert_eq!(
+        log::load_checked(dir.path()).unwrap().at.as_deref(),
+        Some(c2.as_str())
+    );
+
+    // Multi-step unkept advance from `at_one`: op 1 -> op 2 -> op 3 -> op 5
+    // (walking through both op 3 and op 2 in `(1, 4]`).
+    let c3 = f
+        .set(REPO, REF, Some(&c2), &message(&key, Some(op_three)))
+        .unwrap();
+    let signing = log::load_signing_key(&key_path(dir.path())).unwrap();
+    let mut a = open(dir.path(), signing, &f, REPO).unwrap();
+    observe(&mut a.store, 5);
+    let op_five = a.store.head().unwrap();
+    drop(a);
+    let c5 = f
+        .set(REPO, REF, Some(&c3), &message(&key, Some(op_five)))
+        .unwrap();
+    stale_copy(dir.path(), &upgraded_copy);
+    let signing = log::load_signing_key(&key_path(dir.path())).unwrap();
+    drop(open(dir.path(), signing, &f, REPO).unwrap());
+    assert_eq!(
+        log::load_checked(dir.path()).unwrap(),
+        log::Checked {
+            anchor: Some(op_five),
+            at: Some(c5),
+        }
+    );
+
+    // Putting the ref behind `at_one` (to seq 0) is still refused as going back.
+    stale_copy(dir.path(), &upgraded_copy);
+    f.refs.borrow_mut().insert(REF.into(), init_kept);
+    assert!(matches!(
+        write(dir.path(), &f, &[]),
+        Err(AnchorError::Lost(why)) if why.contains("went back")
+    ));
+}
+
+#[test]
+fn missing_checked_commit_is_lost_while_other_api_errors_propagate() {
+    use crate::api::ApiCause;
+
+    let f = Fake::default();
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path(), &key_path(dir.path()), &f, REPO).unwrap();
+    write(dir.path(), &f, &[1]).unwrap();
+    write(dir.path(), &f, &[2]).unwrap();
+    let parent_sha = f.refs.borrow()[REF].commit.clone();
+    write(dir.path(), &f, &[3]).unwrap();
+    let checked_sha = f.refs.borrow()[REF].commit.clone();
+
+    // Ref put back to an ancestor while the checked commit is missing (404,
+    // e.g. force-push + GC or lagging replica).
+    let stale_tip = f.commits.borrow()[&parent_sha].clone();
+    f.refs.borrow_mut().insert(REF.into(), stale_tip);
+    f.commits.borrow_mut().remove(&checked_sha);
+    f.commit_calls.borrow_mut().clear();
+
+    assert!(matches!(
+        write(dir.path(), &f, &[]),
+        Err(AnchorError::Lost(why)) if why.contains("never passed that commit")
+    ));
+    assert_eq!(*f.commit_calls.borrow(), vec![checked_sha.clone()]);
+
+    // Malformed commit token in the local anchor file (GitHub HTTP 422).
+    *f.commit_err.borrow_mut() =
+        Some(ApiError::new("422 invalid sha").with_cause(ApiCause::HttpStatus(422)));
+    assert!(matches!(
+        write(dir.path(), &f, &[]),
+        Err(AnchorError::Lost(why)) if why.contains("never passed that commit")
+    ));
+
+    // Transient/unavailable, rate-limit, and auth failures still propagate as
+    // `AnchorError::Api`.
+    *f.commit_err.borrow_mut() = Some(ApiError::unavailable(
+        ApiCause::HttpStatus(503),
+        "503 unavailable",
+    ));
+    assert!(matches!(
+        write(dir.path(), &f, &[]),
+        Err(AnchorError::Api(e)) if e.unavailable
+    ));
+
+    *f.commit_err.borrow_mut() = Some(ApiError::unavailable(
+        ApiCause::PrimaryRateLimit(403),
+        "rate limited",
+    ));
+    assert!(matches!(
+        write(dir.path(), &f, &[]),
+        Err(AnchorError::Api(e)) if e.limited()
+    ));
+
+    *f.commit_err.borrow_mut() =
+        Some(ApiError::new("401 unauthorized").with_cause(ApiCause::HttpStatus(401)));
+    assert!(matches!(
+        write(dir.path(), &f, &[]),
+        Err(AnchorError::Api(e)) if e.cause() == Some(&ApiCause::HttpStatus(401))
+    ));
 }

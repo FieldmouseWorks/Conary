@@ -233,7 +233,7 @@ pub fn next(f: &Facts, memory: &Memory, now: u64) -> (Next, Memory) {
         let failure = m
             .strikes
             .iter()
-            .find(|(_, n)| **n >= 3)
+            .find(|(_, n)| **n >= super::decide::STRIKES)
             .map(|(kind, _)| *kind)
             .or_else(|| m.retry.map(|(kind, _)| kind));
         let since = m
@@ -256,7 +256,10 @@ pub fn next(f: &Facts, memory: &Memory, now: u64) -> (Next, Memory) {
         });
         let lost = description == super::decide::LOST;
         let uncertain_escalated = super::uncertain::escalated(f, &m, stage, &step);
-        let failing = m.strikes.values().any(|n| *n >= 3) || stalled || lost || uncertain_escalated;
+        let failing = m.strikes.values().any(|n| *n >= super::decide::STRIKES)
+            || stalled
+            || lost
+            || uncertain_escalated;
         // A wait on CI counts from its runs' start, never their queue; a live
         // proof or preparation waiting for a machine slot does the same.
         let clock = if !failing {
@@ -420,7 +423,7 @@ pub fn next(f: &Facts, memory: &Memory, now: u64) -> (Next, Memory) {
                 }
             }),
             on_usage: watched
-                && !m.strikes.values().any(|n| *n >= 3)
+                && !m.strikes.values().any(|n| *n >= super::decide::STRIKES)
                 && f.jobs.iter().any(|(kind, j)| {
                     matches!(j.state, JobState::Running | JobState::Queued) && *kind != Kind::Proof
                 }),

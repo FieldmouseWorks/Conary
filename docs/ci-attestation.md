@@ -72,7 +72,7 @@ Its type is `https://github.com/FieldmouseWorks/Conary/blob/main/docs/ci-attesta
   `cn attest revision` take it as `--error`.
 - `gate`: which gate ran, as burrow's workflow names it with `gate-reuse`
   on, after the fields above; left out otherwise. Only the
-  [gate-reuse lookup](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md) reads it.
+  [gate-reuse lookup](gate-reuse.md) reads it.
 
 ### Public repos: a Sigstore bundle
 
@@ -251,14 +251,17 @@ asked to. The flow's landing gate checks each run of a check
 reader asks the same of each such run before it reads that check green,
 once for each run, keeping its verdict by the run's id: a job of that name
 from a workflow the PR edited reads pending, not yet proved, and only the
-gate's verdict ever counts. The [gate-reuse lookup](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md) checks a push's or a PR
+gate's verdict ever counts. The [gate-reuse lookup](gate-reuse.md) checks a push's or a PR
 revision's gate the same way, to count it for another commit of the tree it
 ran on. Nothing checks a bundle yet.
 
 1. GitHub signed it: the bundle verifies against Sigstore's public trust
    root, or the token against GitHub's published keys
    (`https://token.actions.githubusercontent.com/.well-known/jwks`, RS256),
-   from the issuer `https://token.actions.githubusercontent.com`.
+   from the issuer `https://token.actions.githubusercontent.com`. A
+   verifier keeps the keys no longer than the answer's `Cache-Control:
+   max-age` (an hour at most), never past it, and asks afresh, at most once
+   a minute, when a token names a key the kept ones don't have.
 2. The signer workflow (the token's `job_workflow_ref` and
    `job_workflow_sha`, which the certificate carries too) is the one the
    machine running the train names, at a commit on its repo's default

@@ -167,9 +167,10 @@ fn over_the_cap_the_least_recently_used_are_evicted() {
         put(i, t + i64::try_from(i).unwrap());
     }
     assert_eq!(sql::<i64>(&cache, "SELECT bytes FROM etags_total"), 1000);
-    // Entry 0 is read, so 1 is now the least recently used.
-    assert!(etags.get_at(&url(0), t + 100).is_some());
-    put(10, t + 200);
+    // Entry 0 is read past the touch interval, so 1 is now the least recently used.
+    let later = t + etags::TOUCH_INTERVAL_MS;
+    assert!(etags.get_at(&url(0), later).is_some());
+    put(10, later + 100);
     let left: Vec<String> = cache
         .etag_entries(None, 100)
         .unwrap()
@@ -920,4 +921,125 @@ fn a_cache_already_its_readers_alone_is_left_as_it_is() {
     open(&at);
     let mode = fs::metadata(&at).unwrap().permissions().mode();
     assert_eq!(mode & 0o7777, 0o1700, "chmod-ed: {mode:o}");
+}
+
+/// Hot cache hits within an hour stay read-only (no `UPDATE` or WAL write
+/// lock); once an entry is at least an hour old, a hit refreshes `last_used_at`.
+#[test]
+fn etag_get_only_updates_last_used_at_after_one_hour() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    let etags = cache.etags(Scope::Flow);
+    let t0 = now_ms();
+    etags.put_at("https://x/hot", "\"1\"", b"[1]", t0).unwrap();
+
+    // Hold an exclusive write lock on a sibling connection: a hot read under
+    // 1h must succeed without attempting any SQLite write.
+    let writer = Connection::open(dir.path().join(DB)).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(
+        etags.get_at("https://x/hot", t0 + etags::TOUCH_INTERVAL_MS - 1),
+        Some(("\"1\"".into(), b"[1]".to_vec()))
+    );
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(
+        cache
+            .etag_entry(Scope::Flow, "https://x/hot")
+            .unwrap()
+            .unwrap()
+            .0
+            .last_used_at,
+        t0
+    );
+
+    // At exactly 1h elapsed, reading refreshes `last_used_at`.
+    let t1 = t0 + etags::TOUCH_INTERVAL_MS;
+    assert_eq!(
+        etags.get_at("https://x/hot", t1),
+        Some(("\"1\"".into(), b"[1]".to_vec()))
+    );
+    assert_eq!(
+        cache
+            .etag_entry(Scope::Flow, "https://x/hot")
+            .unwrap()
+            .unwrap()
+            .0
+            .last_used_at,
+        t1
+    );
+
+    // Subsequent reads within the next hour leave `last_used_at` at `t1`.
+    assert!(etags.get_at("https://x/hot", t1 + 60_000).is_some());
+    assert_eq!(
+        cache
+            .etag_entry(Scope::Flow, "https://x/hot")
+            .unwrap()
+            .unwrap()
+            .0
+            .last_used_at,
+        t1
+    );
+}
+
+/// `cache.db` and its SQLite sidecars are created mode `0600`, widened files
+/// are tightened, and symlinked or hard-linked files/directories are refused.
+#[test]
+fn cache_db_and_sidecars_are_private_and_refuse_symlinks_and_hardlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("cache");
+    let cache = open(&at);
+    cache
+        .etags(Scope::Flow)
+        .put("https://x/a", "\"1\"", b"1")
+        .unwrap();
+    for suffix in private::DB_SUFFIXES {
+        let path = private::db_file(&at.join(DB), suffix);
+        if path.exists() {
+            let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}: {mode:o}", path.display());
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+    drop(cache);
+
+    // Reopening tightens widened db and sidecar files back to 0600.
+    let _reopened = open(&at);
+    for suffix in private::DB_SUFFIXES {
+        let path = private::db_file(&at.join(DB), suffix);
+        if path.exists() {
+            let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "after reopen {}: {mode:o}", path.display());
+        }
+    }
+
+    // A symlinked cache directory is refused.
+    let target_dir = dir.path().join("real-dir");
+    fs::create_dir(&target_dir).unwrap();
+    let link_dir = dir.path().join("link-dir");
+    std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
+    let err = Cache::open(&link_dir).err().expect("symlink dir refused");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    assert!(!target_dir.join(DB).exists());
+
+    // A symlinked cache.db or sidecar is refused without touching target.
+    for suffix in ["", "-wal", "-shm"] {
+        let d = tempfile::tempdir().unwrap();
+        let outside = d.path().join("outside");
+        let planted = private::db_file(&d.path().join(DB), suffix);
+        std::os::unix::fs::symlink(&outside, &planted).unwrap();
+        let err = Cache::open(d.path()).err().expect("symlink db refused");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::PermissionDenied,
+            "suffix={suffix}: {err}"
+        );
+        assert!(!outside.exists(), "followed symlink for suffix={suffix}");
+    }
+
+    // A hard-linked cache.db is refused.
+    let hd = tempfile::tempdir().unwrap();
+    let _c = open(hd.path());
+    fs::hard_link(hd.path().join(DB), hd.path().join("other")).unwrap();
+    let err = Cache::open(hd.path()).err().expect("hardlink refused");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
 }

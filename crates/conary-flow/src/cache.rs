@@ -41,7 +41,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, ErrorCode, TransactionBehavior};
+use conary_core::private;
+use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 
 mod admin;
 mod bases;
@@ -198,16 +199,10 @@ impl Cache {
     /// and kept to `limits`. An error when it can't be: then it's not to be
     /// used.
     pub fn open_with(dir: &Path, limits: Limits) -> io::Result<Self> {
-        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        // Made by something else, or before, with a wider mode: it's this
-        // reader's alone now. One that's already so is left as it is,
-        // whoever owns it.
-        if fs::metadata(dir)?.permissions().mode() & 0o777 != 0o700 {
-            fs::set_permissions(dir, Permissions::from_mode(0o700))?;
-        }
+        ensure_dir(dir)?;
         let guard = CacheLock::acquire(dir)?;
         tag(dir)?;
-        let db = connect_locked(&dir.join(DB)).map_err(io::Error::other)?;
+        let db = connect_locked(&dir.join(DB)).map_err(ConnectError::into_io)?;
         drop(guard);
         let cache = Self {
             inner: Arc::new(Inner {
@@ -260,7 +255,7 @@ impl Cache {
     fn reopen_if_moved(&self) {
         let path = self.path();
         let mut db = self.lock();
-        if db.file != identity(&path)
+        if db.file != private::identity(&path)
             && let Ok(_guard) = CacheLock::acquire(&self.inner.dir)
             && let Ok(fresh) = connect_locked(&path)
         {
@@ -289,10 +284,10 @@ impl Cache {
                         Some(io.to_string()),
                     )
                 })?;
-                if damaged(&e) && identity(&path) == db.file {
+                if damaged(&e) && private::identity(&path) == db.file {
                     remove(&path);
                 }
-                *db = connect_locked(&path)?;
+                *db = connect_locked(&path).map_err(ConnectError::into_sqlite)?;
                 drop(guard);
                 f(&mut db.conn)
             }
@@ -327,9 +322,52 @@ fn tag(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Which file is at `path`, if any: its device and inode.
-fn identity(path: &Path) -> Option<(u64, u64)> {
-    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+/// Ensures `dir` exists as a real directory owned by the current effective uid
+/// with mode `0700`, refusing symlinks and non-directories without modifying
+/// directories already restricted to their owner (preserving bits such as the
+/// sticky bit).
+fn ensure_dir(dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "cache directory {} must be a directory, not a symlink",
+                        dir.display()
+                    ),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        Err(e) => return Err(e),
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("cache directory {} must be a directory", dir.display()),
+        ));
+    }
+    let euid = private::euid();
+    if meta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "cache directory {} is owned by uid {}, not this one ({euid})",
+                dir.display(),
+                meta.uid()
+            ),
+        ));
+    }
+    // Made by something else, or before, with a wider mode: it's this
+    // reader's alone now. One that's already so is left as it is.
+    if meta.permissions().mode() & 0o777 != 0o700 {
+        fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// Cross-process advisory exclusive lock on `<dir>/cache.lock`.
@@ -344,7 +382,7 @@ struct CacheLock {
 
 impl CacheLock {
     fn acquire(dir: &Path) -> io::Result<Self> {
-        let file = conary_core::private::lock_file(&dir.join(LOCK))?;
+        let file = private::lock_file(&dir.join(LOCK))?;
         file.lock()?;
         Ok(Self { file })
     }
@@ -356,11 +394,47 @@ impl Drop for CacheLock {
     }
 }
 
+enum ConnectError {
+    Io(io::Error),
+    Sqlite(rusqlite::Error),
+}
+
+impl ConnectError {
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::Io(e) => e,
+            Self::Sqlite(e) => io::Error::other(e),
+        }
+    }
+
+    fn into_sqlite(self) -> rusqlite::Error {
+        match self {
+            Self::Io(e) => rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+                Some(e.to_string()),
+            ),
+            Self::Sqlite(e) => e,
+        }
+    }
+}
+
+impl From<io::Error> for ConnectError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<rusqlite::Error> for ConnectError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e)
+    }
+}
+
 /// The database at `path`, ready: made again when it isn't one or is
 /// damaged. Callers hold [`CacheLock`].
-fn connect_locked(path: &Path) -> rusqlite::Result<Db> {
+fn connect_locked(path: &Path) -> Result<Db, ConnectError> {
     let conn = match prepare(path) {
-        Err(e) if damaged(&e) => {
+        Err(ConnectError::Sqlite(e)) if damaged(&e) => {
             remove(path);
             prepare(path)?
         }
@@ -368,16 +442,14 @@ fn connect_locked(path: &Path) -> rusqlite::Result<Db> {
     };
     Ok(Db {
         conn,
-        file: identity(path),
+        file: private::identity(path),
     })
 }
 
 /// Removes a database that can't be used, its journal and WAL with it.
 fn remove(path: &Path) {
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        _ = fs::remove_file(PathBuf::from(name));
+    for suffix in private::DB_SUFFIXES {
+        _ = fs::remove_file(private::db_file(path, suffix));
     }
 }
 
@@ -403,8 +475,20 @@ fn healable(e: &rusqlite::Error) -> bool {
 
 /// Opens the database at `path` with the cache's settings, made again in
 /// place when its schema isn't [`SCHEMA`]. Callers hold [`CacheLock`].
-fn prepare(path: &Path) -> rusqlite::Result<Connection> {
-    let mut conn = Connection::open(path)?;
+fn prepare(path: &Path) -> Result<Connection, ConnectError> {
+    if !private::own_db_files(path)? {
+        match private::create_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
+        }
+        // Another opener may have made it first: whichever did, it's checked
+        // as any other.
+        private::own_db_files(path)?;
+    }
+    let mut conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
     // First, so everything after waits for another writer.
     conn.busy_timeout(BUSY)?;
     // Only transition to WAL when needed: switching from a rollback journal
@@ -422,6 +506,7 @@ fn prepare(path: &Path) -> rusqlite::Result<Connection> {
     if !current(&conn)? {
         rebuild(&mut conn)?;
     }
+    private::tighten(path)?;
     Ok(conn)
 }
 
