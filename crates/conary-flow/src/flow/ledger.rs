@@ -1,5 +1,8 @@
 //! Append-only classification and landing reconciliation use the existing
 //! ingestion path. Local pending intents survive a lost merge response.
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
 use super::persist::{Landing, Result};
 use super::*;
 use conary_core::{Ledger, Store};
@@ -93,10 +96,9 @@ pub(crate) fn reconcile<G: Write>(
                     | conary_core::ledger::Status::Closed
             )
         });
-        for intent in record.landing.iter_mut().chain(&mut record.pending) {
-            if !intent.accepted && pull.state == "open" && !pull.is_merged() {
-                intent.retry = retryable(github, repo, pr, &pull, intent)?;
-            }
+        if pull.state == "open" && !pull.is_merged() {
+            let intents = record.landing.iter_mut().chain(&mut record.pending);
+            retry(github, repo, pr, &pull, intents)?;
         }
         data.save(pr, record)?;
         if finished || pull.state != "open" && !pull.is_merged() {
@@ -163,6 +165,32 @@ pub(crate) fn cleanup<G: Write>(
     Ok(())
 }
 
+/// Whether each intent not yet accepted may be submitted again, each told
+/// as [`retryable`] tells it, from one reading of GitHub: intents that share
+/// a target, a comparison or its commits ask GitHub for each once.
+fn retry<'a, G: Write>(
+    github: &G,
+    repo: &conary_core::op::Repo,
+    pr: u64,
+    pull: &crate::api::PullRequest,
+    intents: impl Iterator<Item = &'a mut Landing>,
+) -> Result<()> {
+    let mut reads = Reads::default();
+    for intent in intents.filter(|i| !i.accepted) {
+        intent.retry = retryable(github, repo, pr, pull, intent, &mut reads)?;
+    }
+    Ok(())
+}
+
+/// What one reconcile has read of GitHub: each target's tip, each
+/// comparison, and the PRs each commit is linked to.
+#[derive(Default)]
+struct Reads {
+    tips: HashMap<String, Option<String>>,
+    histories: HashMap<(String, String), crate::api::History>,
+    linked: HashMap<String, Vec<u64>>,
+}
+
 /// Reconcile the original target using the complete comparison, including
 /// merges through non-first parents. A changed head fences an old request;
 /// retain its observation even if history is incomplete while permitting
@@ -173,6 +201,7 @@ fn retryable<G: Write>(
     pr: u64,
     pull: &crate::api::PullRequest,
     intent: &Landing,
+    reads: &mut Reads,
 ) -> Result<bool> {
     let full = repo.to_string();
     let target = if intent.target.is_empty() {
@@ -181,12 +210,30 @@ fn retryable<G: Write>(
         &intent.target
     };
     let superseded = pull.head.sha != intent.head;
-    let Some(tip) = github.branch(&full, target)? else {
+    let Reads {
+        tips,
+        histories,
+        linked,
+    } = reads;
+    let tip = match tips.entry(target.clone()) {
+        Entry::Occupied(tip) => tip.into_mut(),
+        Entry::Vacant(tip) => tip.insert(github.branch(&full, target)?),
+    };
+    let Some(tip) = tip else {
         return Ok(superseded);
     };
-    let history = github.compare_commits(&full, &intent.base, &tip)?;
+    let history = match histories.entry((intent.base.clone(), tip.clone())) {
+        Entry::Occupied(history) => history.into_mut(),
+        Entry::Vacant(history) => {
+            history.insert(github.compare_commits(&full, &intent.base, tip)?)
+        }
+    };
     for commit in &history.commits {
-        if github.commit_pulls(&full, &commit.sha)?.contains(&pr) {
+        let prs = match linked.entry(commit.sha.clone()) {
+            Entry::Occupied(prs) => prs.into_mut(),
+            Entry::Vacant(prs) => prs.insert(github.commit_pulls(&full, &commit.sha)?),
+        };
+        if prs.contains(&pr) {
             return Ok(false);
         }
     }
@@ -219,3 +266,6 @@ pub(crate) fn withdraw_live(pr: u64, data: &Data, record: &mut Record) -> Result
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

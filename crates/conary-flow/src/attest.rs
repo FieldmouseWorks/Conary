@@ -12,9 +12,6 @@
 
 use std::io::{Cursor, Read};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -155,8 +152,17 @@ pub trait Actions {
     fn artifacts(&self, repo: &str, run: u64) -> Result<Vec<Artifact>, ApiError>;
     /// An artifact, as GitHub's zip of it.
     fn artifact(&self, repo: &str, id: u64) -> Result<Vec<u8>, ApiError>;
-    /// The keys GitHub signs its OIDC tokens with, as it publishes them now.
+    /// The keys GitHub signs its OIDC tokens with, as it publishes them: kept
+    /// a while where GitHub says they may be, never past that, so not
+    /// asked again for every token checked.
     fn keys(&self) -> Result<Vec<Key>, ApiError>;
+    /// [`Self::keys`] as GitHub publishes them this moment, asked afresh
+    /// even where they're kept: asked when a token names a key the kept ones
+    /// don't have, as a token signed with a key GitHub has just rotated to
+    /// does. Where nothing keeps them, they're [`Self::keys`].
+    fn fresh_keys(&self) -> Result<Vec<Key>, ApiError> {
+        self.keys()
+    }
 }
 
 /// What an attestation is asked to be about: what its statement has to say,
@@ -275,11 +281,13 @@ pub fn attested(
     if kept.is_empty() {
         return Ok(Err(format!("its run {run_id} kept no attestation")));
     }
-    let keys = forge.keys()?;
+    let mut keys = Keyring::new(forge);
     let mut why = Vec::new();
     for a in kept {
-        let checked = unzip(&forge.artifact(&full, a.id)?)
-            .and_then(|file| check(&file, &keys, repo, subject, run, signer));
+        let checked = match unzip(&forge.artifact(&full, a.id)?) {
+            Ok(file) => check(&file, keys.for_file(&file)?, repo, subject, run, signer),
+            Err(e) => Err(e),
+        };
         match checked {
             Ok(claimed) => {
                 match placed(
@@ -524,6 +532,17 @@ fn issued<'c>(
     Ok(workflow_sha)
 }
 
+/// An attestation's file as its statement, its last line kept, and then
+/// its token: the file's last line.
+pub(crate) fn parts(file: &[u8]) -> Result<(String, &str), String> {
+    let file = std::str::from_utf8(file).map_err(|_| "it isn't UTF-8")?;
+    let (statement, token) = file
+        .strip_suffix('\n')
+        .and_then(|f| f.rsplit_once('\n'))
+        .ok_or("it isn't a statement and then a token")?;
+    Ok((format!("{statement}\n"), token))
+}
+
 /// Checks an attestation's file, the statement then its token, as one of
 /// `run` on `subject`, by `signer`: every rule of `docs/ci-attestation.md` but the
 /// signer's commit being on its default branch and a self-hosted runner's
@@ -536,12 +555,7 @@ fn check(
     run: &CheckRun,
     signer: &Signer,
 ) -> Result<Claimed, String> {
-    let file = std::str::from_utf8(file).map_err(|_| "it isn't UTF-8")?;
-    let (statement, token) = file
-        .strip_suffix('\n')
-        .and_then(|f| f.rsplit_once('\n'))
-        .ok_or("it isn't a statement and then a token")?;
-    let statement = format!("{statement}\n");
+    let (statement, token) = parts(file)?;
     let claims = verified(token, keys)?;
     let said = |name: &str| claims.get(name).and_then(Value::as_str).unwrap_or_default();
 
@@ -887,57 +901,6 @@ fn skipped_none(skipped: &[String]) -> Result<(), String> {
     ))
 }
 
-#[derive(Deserialize)]
-struct Header {
-    alg: String,
-    #[serde(default)]
-    kid: String,
-}
-
-/// A token's claims, once its signature verifies against one of `keys`.
-pub(crate) fn verified(token: &str, keys: &[Key]) -> Result<Map<String, Value>, String> {
-    let mut parts = token.split('.');
-    let (Some(header), Some(claims), Some(signature), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err("its token isn't a JWT".into());
-    };
-    let h: Header = serde_json::from_slice(&unbase(header)?)
-        .map_err(|e| format!("its token's header doesn't read: {e}"))?;
-    if h.alg != "RS256" {
-        return Err(format!("its token is signed with {}", h.alg));
-    }
-    let key = keys
-        .iter()
-        .find(|k| k.kid == h.kid && k.kty == "RSA")
-        .ok_or_else(|| format!("its token's key {:?} isn't one GitHub publishes", h.kid))?;
-    let (n, e) = (unbase(&key.n)?, unbase(&key.e)?);
-    RsaPublicKeyComponents {
-        n: unpadded(&n),
-        e: unpadded(&e),
-    }
-    .verify(
-        &RSA_PKCS1_2048_8192_SHA256,
-        format!("{header}.{claims}").as_bytes(),
-        &unbase(signature)?,
-    )
-    .map_err(|_| "its token's signature doesn't verify")?;
-    serde_json::from_slice(&unbase(claims)?)
-        .map_err(|e| format!("its token's claims don't read: {e}"))
-}
-
-fn unbase(part: &str) -> Result<Vec<u8>, String> {
-    URL_SAFE_NO_PAD
-        .decode(part)
-        .map_err(|_| "its token isn't base64url".into())
-}
-
-/// A big-endian number without its leading zeros, as ring takes a key's.
-fn unpadded(n: &[u8]) -> &[u8] {
-    let zeros = n.iter().take_while(|b| **b == 0).count();
-    &n[zeros..]
-}
-
 pub(crate) fn is_commit(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -950,6 +913,9 @@ pub mod ci;
 mod gate_error;
 pub use gate_error::gate_error;
 pub mod job;
+mod keys;
+use keys::unbase;
+pub(crate) use keys::{Keyring, verified};
 pub mod make;
 pub mod service;
 
