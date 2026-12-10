@@ -90,6 +90,7 @@ pub fn next(f: &Facts, memory: &Memory, now: u64) -> (Next, Memory) {
         m.seen = now;
         m.no_checks_since = None;
         m.strikes.clear();
+        m.lost_at = None;
         m.retry = None;
         m.handed.clear();
         m.recovered.clear();
@@ -120,6 +121,9 @@ pub fn next(f: &Facts, memory: &Memory, now: u64) -> (Next, Memory) {
     for kind in &f.succeeded {
         if f.failed != Some(*kind) {
             m.strikes.remove(kind);
+            if *kind == Failure::Lost {
+                m.lost_at = None;
+            }
             if m.retry.is_some_and(|(k, _)| k == *kind) {
                 m.retry = None;
             }
