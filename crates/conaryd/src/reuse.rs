@@ -1,4 +1,4 @@
-//! The gate-reuse lookup's HTTP listener (burrow's `docs/CANON.md`): a thin
+//! The gate-reuse lookup's HTTP listener (`docs/gate-reuse.md`): a thin
 //! layer over [`conary_github::reuse`], which answers every request.
 
 use std::io;

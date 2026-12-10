@@ -26,7 +26,7 @@ struct Cli {
     #[arg(long, env = "CONARY_EVENTS_CONFIG")]
     events_config: Option<PathBuf>,
     /// Answer gate-reuse lookups over HTTP, using this machine-owned JSON
-    /// configuration (burrow's docs/CANON.md), instead of serving the
+    /// configuration (docs/gate-reuse.md), instead of serving the
     /// socket.
     #[arg(long, env = "CONARY_GATE_REUSE_CONFIG")]
     gate_reuse_config: Option<PathBuf>,
