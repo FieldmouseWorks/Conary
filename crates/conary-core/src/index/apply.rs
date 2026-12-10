@@ -17,11 +17,9 @@ use crate::log::Anchor;
 use crate::op::{Body, Op, Repo};
 
 use super::IndexError;
-use super::query::{
-    change_id_by_pr, change_id_by_trunk, latest_red_alone_candidate, load_change_with_order,
-    load_train,
-};
-use super::schema::{StoredLanding, status_str};
+use super::changes;
+use super::query::{change_id_by_pr, change_id_by_trunk, latest_red_alone_candidate, load_train};
+use super::schema::StoredLanding;
 
 /// Flush and evict the scratch cache during rebuilds and incremental catch-up
 /// once cached changes, candidates, or outside records reach this cap so peak
@@ -128,7 +126,7 @@ impl ScratchLedger {
         if self.changes.contains_key(&id) {
             return Ok(());
         }
-        if let Some((seq_order, c)) = load_change_with_order(conn, id)? {
+        if let Some((seq_order, c)) = changes::load_one(conn, id)? {
             let slot = ChangeSlot {
                 seq_order,
                 persisted_revisions: c.revisions.len(),
@@ -523,7 +521,7 @@ impl ScratchLedger {
                 author_json,
                 c.author.session.as_deref(),
                 c.seen,
-                status_str(c.status()),
+                c.status().as_str(),
                 i64::from(c.is_closed()),
                 c.current.map(|r| r.to_string()),
                 c.last().map(|o| o.to_string()),
@@ -555,16 +553,6 @@ impl ScratchLedger {
             slot.persisted_revisions = c.revisions.len();
 
             for (ord, e) in c.evidence.iter().enumerate().skip(slot.persisted_evidence) {
-                let kind = serde_json::to_value(e.kind)
-                    .expect("kind serializes")
-                    .as_str()
-                    .expect("kind string")
-                    .to_owned();
-                let result = serde_json::to_value(e.result)
-                    .expect("outcome serializes")
-                    .as_str()
-                    .expect("outcome string")
-                    .to_owned();
                 let attest_json = e
                     .attest
                     .as_ref()
@@ -573,9 +561,9 @@ impl ScratchLedger {
                     id_str,
                     ord as i64,
                     e.revision.to_string(),
-                    kind,
+                    e.kind.as_str(),
                     e.check,
-                    result,
+                    e.result.as_str(),
                     e.source,
                     attest_json,
                     e.at,
@@ -584,17 +572,12 @@ impl ScratchLedger {
             slot.persisted_evidence = c.evidence.len();
 
             for (ord, k) in c.classes.iter().enumerate().skip(slot.persisted_classes) {
-                let class = serde_json::to_value(k.class)
-                    .expect("class serializes")
-                    .as_str()
-                    .expect("class string")
-                    .to_owned();
                 let raised_json = serde_json::to_string(&k.raised).expect("raised serializes");
                 insert_class.execute(params![
                     id_str,
                     ord as i64,
                     k.revision.to_string(),
-                    class,
+                    k.class.as_str(),
                     k.because.as_deref(),
                     i64::from(k.docs),
                     k.policy,

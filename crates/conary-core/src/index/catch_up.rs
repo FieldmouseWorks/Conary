@@ -59,31 +59,16 @@ impl<'t> Indexer<'t> {
     }
 
     /// Streams the active log's ops past its base into the index. A read
-    /// the mark can't vouch for midway, which would start again, fails
-    /// instead: what's indexed can't be taken back but by the whole
-    /// transaction.
+    /// never starts again ([`stream::stream_whole`]), so nothing indexed
+    /// has to be taken back but by the whole transaction.
     fn take_active(
         &mut self,
         active: &mut Active,
         key: &VerifyingKey,
         mark: Option<&Mark>,
     ) -> Result<(Option<stream::Streamed>, blake3::Hasher), IndexError> {
-        let mut started = false;
-        let (streamed, hasher, ()) = active.stream(
-            key,
-            mark,
-            true,
-            || {
-                if std::mem::replace(&mut started, true) {
-                    return Err(IndexError::Log(LogError::Corrupt {
-                        line: 0,
-                        reason: "the active log changed while it was read".into(),
-                    }));
-                }
-                Ok(())
-            },
-            |_, seq, op| self.take(seq, op),
-        )?;
+        let (streamed, hasher, ()) =
+            active.stream(key, mark, true, || Ok(()), |_, seq, op| self.take(seq, op))?;
         Ok((streamed, hasher))
     }
 
@@ -273,7 +258,6 @@ pub(crate) fn try_incremental(
         meta.head_op_id,
         &mut hasher,
         true,
-        false,
         |seq, op| {
             insert_op(&tx, seq, &op)?;
             if invalid.is_none() {

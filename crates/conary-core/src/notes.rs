@@ -12,6 +12,7 @@ use crate::id::{ChangeId, CommitId, RevisionId};
 use crate::ledger::{Change, Landing, Ledger};
 use crate::op::{Actor, Authority, CheckKind, Outcome, Repo};
 use crate::policy::Class;
+use crate::why::Onto;
 
 /// The ref the notes are kept on, in each change's own repository.
 pub const REF: &str = "refs/notes/conary";
@@ -140,10 +141,25 @@ pub fn landed<'a>(
     repo: &'a Repo,
     links: Links,
 ) -> impl Iterator<Item = Note> + 'a {
+    landed_onto(ledger, repo, None, links)
+}
+
+/// [`landed`], of only the changes whose landings brought some of `onto`
+/// onto trunk ([`Onto::brought`]) when it's given.
+pub fn landed_onto<'a>(
+    ledger: &'a Ledger,
+    repo: &'a Repo,
+    onto: Option<&'a Onto>,
+    links: Links,
+) -> impl Iterator<Item = Note> + 'a {
     ledger
         .changes()
         .filter(move |c| &c.repo == repo)
-        .filter_map(move |c| Some(Note::of(c, c.landing.as_ref()?, links)))
+        .filter_map(move |c| {
+            let landing = c.landing.as_ref()?;
+            onto.is_none_or(|o| o.brought(&landing.before, &landing.after))
+                .then(|| Note::of(c, landing, links))
+        })
 }
 
 /// What a field that links somewhere other than GitHub reads as in a note

@@ -37,6 +37,19 @@ const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 /// 26 characters of 5 bits carry 130 bits, enough for 128.
 const CHANGE_ID_LEN: usize = 26;
 
+/// Each byte's value in [`ALPHABET`], or `NOT_BASE32`: a lookup per
+/// character rather than a search of the alphabet.
+const NOT_BASE32: u8 = 0xff;
+const BASE32_DIGITS: [u8; 256] = {
+    let mut digits = [NOT_BASE32; 256];
+    let mut i = 0;
+    while i < ALPHABET.len() {
+        digits[ALPHABET[i] as usize] = i as u8;
+        i += 1;
+    }
+    digits
+};
+
 /// A change's id: 128 random bits, assigned by Conary when it first sees the
 /// change and never changed after. Only [`ChangeId::new`] makes a fresh one,
 /// so no author can choose theirs; parsing reads back one Conary already
@@ -86,15 +99,15 @@ macro_rules! base32 {
                     });
                 }
                 let mut value: u128 = 0;
-                for c in s.chars() {
-                    let digit = ALPHABET
-                        .iter()
-                        .position(|&a| char::from(a) == c)
-                        .ok_or(ParseIdError::Character(c))?;
+                for (i, b) in s.bytes().enumerate() {
+                    let digit = BASE32_DIGITS[b as usize];
+                    if digit == NOT_BASE32 {
+                        return Err(ParseIdError::Character(bad_char(s, i)));
+                    }
                     if value >> 123 != 0 {
                         return Err(ParseIdError::Overflow);
                     }
-                    value = (value << 5) | digit as u128;
+                    value = (value << 5) | u128::from(digit);
                 }
                 Ok(Self(value))
             }
@@ -191,12 +204,29 @@ impl OpId {
     }
 }
 
+/// The character of `s` that starts at or holds byte `at`: what a parse
+/// refused, named whole even when it's more than one byte.
+fn bad_char(s: &str, at: usize) -> char {
+    let start = (0..=at).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+    s[start..]
+        .chars()
+        .next()
+        .unwrap_or(char::REPLACEMENT_CHARACTER)
+}
+
 /// The 32-byte ids print as 64 lowercase hex characters.
 macro_rules! hex32 {
     ($($id:ident),*) => {$(
         impl fmt::Display for $id {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+                const DIGITS: &[u8; 16] = b"0123456789abcdef";
+                let mut out = [0u8; 64];
+                for (pair, b) in out.chunks_exact_mut(2).zip(self.0) {
+                    pair[0] = DIGITS[usize::from(b >> 4)];
+                    pair[1] = DIGITS[usize::from(b & 0x0f)];
+                }
+                // Every byte comes from DIGITS, which is ASCII.
+                f.write_str(std::str::from_utf8(&out).map_err(|_| fmt::Error)?)
             }
         }
 
@@ -208,11 +238,11 @@ macro_rules! hex32 {
                     return Err(ParseIdError::Length { expected: "64", got: s.len() });
                 }
                 let mut out = [0u8; 32];
-                for (i, c) in s.chars().enumerate() {
-                    let nibble = match c {
-                        '0'..='9' => c as u8 - b'0',
-                        'a'..='f' => c as u8 - b'a' + 10,
-                        _ => return Err(ParseIdError::Character(c)),
+                for (i, b) in s.bytes().enumerate() {
+                    let nibble = match b {
+                        b'0'..=b'9' => b - b'0',
+                        b'a'..=b'f' => b - b'a' + 10,
+                        _ => return Err(ParseIdError::Character(bad_char(s, i))),
                     };
                     out[i / 2] |= nibble << if i % 2 == 0 { 4 } else { 0 };
                 }
@@ -224,7 +254,8 @@ macro_rules! hex32 {
 hex32!(RevisionId, OpId);
 
 /// Every id is stored as its text, so the op log reads the same in a terminal
-/// as it does to Conary.
+/// as it does to Conary. It's parsed from whatever text the deserializer
+/// lends, a reader's scratch buffer included, never copied first.
 macro_rules! as_text {
     ($($id:ident),*) => {$(
         impl serde::Serialize for $id {
@@ -235,8 +266,21 @@ macro_rules! as_text {
 
         impl<'de> serde::Deserialize<'de> for $id {
             fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                let text = <std::borrow::Cow<'de, str>>::deserialize(d)?;
-                text.parse().map_err(serde::de::Error::custom)
+                struct Text;
+
+                impl serde::de::Visitor<'_> for Text {
+                    type Value = $id;
+
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str(concat!("a ", stringify!($id), "'s text"))
+                    }
+
+                    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<$id, E> {
+                        text.parse().map_err(E::custom)
+                    }
+                }
+
+                d.deserialize_str(Text)
             }
         }
     )*};
@@ -316,6 +360,45 @@ mod tests {
         );
         let json = serde_json::to_string(&id).unwrap();
         assert_eq!(serde_json::from_str::<RevisionId>(&json).unwrap(), id);
+    }
+
+    /// An id reads from text a reader lends for the moment, from text with
+    /// escapes in it, and from text borrowed whole, and prints back as the
+    /// text it read; anything else is refused with the character at fault.
+    #[test]
+    fn ids_read_from_any_text_serde_lends_and_print_back() {
+        let op = OpId::of(b"an op");
+        let text = op.to_string();
+        let json = format!("\"{text}\"");
+        assert_eq!(
+            serde_json::from_reader::<_, OpId>(json.as_bytes()).unwrap(),
+            op
+        );
+        assert_eq!(serde_json::from_str::<OpId>(&json).unwrap(), op);
+        let escaped = format!("\"\\u00{:x}{}\"", text.as_bytes()[0], &text[1..]);
+        assert_eq!(serde_json::from_str::<OpId>(&escaped).unwrap(), op);
+        assert_eq!(serde_json::to_string(&op).unwrap(), json);
+        let expected: String = op.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(text, expected);
+
+        let change = ChangeId::new().unwrap();
+        let json = serde_json::to_string(&change).unwrap();
+        assert_eq!(
+            serde_json::from_reader::<_, ChangeId>(json.as_bytes()).unwrap(),
+            change
+        );
+        let commit = commit(A);
+        let json = serde_json::to_string(&commit).unwrap();
+        assert_eq!(
+            serde_json::from_reader::<_, CommitId>(json.as_bytes()).unwrap(),
+            commit
+        );
+        assert!(serde_json::from_str::<OpId>("7").is_err());
+        assert!(serde_json::from_str::<ChangeId>("null").is_err());
+        let wide = format!("{}é", "0".repeat(24));
+        assert_eq!(wide.parse::<ChangeId>(), Err(ParseIdError::Character('é')));
+        let wide = format!("{}é", "0".repeat(62));
+        assert_eq!(wide.parse::<OpId>(), Err(ParseIdError::Character('é')));
     }
 
     /// Ids in the ledger outlive any one build, so the format is frozen: if

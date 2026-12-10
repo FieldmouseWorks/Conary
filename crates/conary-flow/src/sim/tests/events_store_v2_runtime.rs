@@ -681,6 +681,58 @@ fn watched_worker_exiting_without_answer_preserves_exit_signal_and_clears_wait()
     assert_eq!(after.summary.waiting_since, None);
 }
 
+/// If a DB-backed worker exits without writing an answer (leaving an unlocked
+/// `.running` file), `jobs::completion` (`collect_db`) immediately detects the
+/// lost worker even before `work.deadline`, records the timeout in `flow.db`,
+/// and reaps `.running`.
+#[test]
+fn lost_worker_is_detected_and_reaped_before_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let repo: conary_core::op::Repo = "owner/repo".parse().unwrap();
+    let started = 10_000u64;
+    let deadline = started + 10_800;
+
+    {
+        let _q = Queue::open(data).unwrap();
+    }
+    let ds = Data::open(data, &repo).unwrap();
+    let job_path = ds.job_path(3, 1);
+    let mut rec = sample_record(3, 1, job_path.clone(), started);
+    rec.jobs[0].purpose = jobs::Purpose::Prepare;
+    rec.jobs[0].deadline = deadline;
+    rec.jobs[0].wait_cap = Some(10_800);
+    let work = rec.jobs[0].clone();
+    save_work(
+        &ds,
+        "owner/repo",
+        3,
+        &rec,
+        &work,
+        &sample_invocation(deadline),
+    );
+    drop(ds);
+
+    let running_path = job_path.with_extension("running");
+    std::fs::write(&running_path, b"").unwrap();
+
+    let now = started + 100;
+    let cut = jobs::completion(&work, now).unwrap();
+    assert!(
+        matches!(cut.result, Some(Err(_))),
+        "lost worker must be detected immediately before deadline: {cut:?}"
+    );
+    assert_eq!(cut.at, now);
+    assert!(
+        !running_path.exists(),
+        ".running must be removed once collect_db reaps the lost worker"
+    );
+    let db = FlowDb::open(data).unwrap();
+    let after = db.show_job("owner/repo#3-1").unwrap();
+    assert_eq!(after.summary.state, "timed_out");
+    assert_eq!(after.summary.ended_at, Some(now));
+}
+
 /// Corrupt or uncleaned closed PR records fail closed across `delete_record`,
 /// `reopen_record`, `delete_job`, `prune_records`, `prune_jobs`, and automatic
 /// retention pruning (`Queue::upkeep_at`), so neither manual nor automatic

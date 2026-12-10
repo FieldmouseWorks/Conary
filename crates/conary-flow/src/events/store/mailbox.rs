@@ -1,8 +1,12 @@
-//! The mailbox as `flow.db` keeps it. Each of the queue's changes reads it
-//! whole in an `IMMEDIATE` transaction, changes it as the queue decides,
-//! and writes back only the rows that changed, so a change `cn flow db`
-//! made from another process is never written over. Owned statuses, which
-//! can be many, are asked of one at a time instead ([`owned`], [`own`]).
+//! The mailbox as `flow.db` keeps it. A change the queue decides from the
+//! mailbox whole ([`change`]) reads it in an `IMMEDIATE` transaction,
+//! changes it, and writes back only the rows that changed, so a change `cn
+//! flow db` made from another process is never written over. A change of
+//! one repository's rows that needs nothing else of it (a kick, a status
+//! event, a failed pass) is one statement on those rows ([`kick`],
+//! [`status`], [`fail`]), and a read of one value reads its row
+//! ([`limited`], [`recovery`]). Owned statuses, which can be many, are
+//! asked of one at a time ([`owned`], [`own`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -130,9 +134,7 @@ pub(crate) fn load(conn: &Connection) -> Result<State> {
             state.running.insert(repo.clone());
         }
         if let Some(at) = row.get::<_, Option<i64>>(3)? {
-            let attempts = u32::try_from(row.get::<_, i64>(4)?).map_err(|_| {
-                FlowDbError::Refused(format!("flow.db holds {repo}'s recovery attempts past u32"))
-            })?;
+            let attempts = attempts_of(&repo, row.get(4)?)?;
             state.recovery.insert(
                 repo.clone(),
                 Recovery {
@@ -312,6 +314,100 @@ pub(crate) fn save(conn: &Connection, old: &State, new: &State) -> Result<()> {
     }
     Ok(())
 }
+
+/// Until when GitHub's rate limit, met by a pass, holds every repository,
+/// as the database holds it: one row read, not the mailbox whole.
+pub(crate) fn limited(conn: &Connection) -> Result<Option<u64>> {
+    global(conn, "limited")
+}
+
+/// `repo`'s booked recovery, if its last pass failed: one row read.
+pub(crate) fn recovery(conn: &Connection, repo: &str) -> Result<Option<Recovery>> {
+    let row: Option<(Option<i64>, i64)> = conn
+        .query_row(
+            "SELECT recovery_at, recovery_attempts FROM mailbox_repos WHERE repo = ?1",
+            [repo],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((Some(at), attempts)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(Recovery {
+        at: uint(at, "recovery time")?,
+        attempts: attempts_of(repo, attempts)?,
+    }))
+}
+
+/// A recovery's attempts as the database keeps them: refused past `u32`.
+fn attempts_of(repo: &str, attempts: i64) -> Result<u32> {
+    u32::try_from(attempts).map_err(|_| {
+        FlowDbError::Refused(format!("flow.db holds {repo}'s recovery attempts past u32"))
+    })
+}
+
+/// Ends `repo`'s running pass as failed at `now`, in one `IMMEDIATE`
+/// transaction: its recovery booked by one `UPDATE ... RETURNING`, after
+/// `backoff_secs(attempts)` from `now` and no sooner than `until`, GitHub's
+/// rate limit, which then holds every repository until it too, a later hold
+/// already booked kept. `None`, and nothing written, when no pass of it was
+/// running.
+pub(crate) fn fail(
+    conn: &mut Connection,
+    repo: &str,
+    now: u64,
+    until: Option<u64>,
+) -> Result<Option<Recovery>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Every SET reads the row as it was: a repo with no recovery booked
+    // has had no failed pass in a row, whatever its attempts column says.
+    let booked: Option<(i64, i64)> = tx
+        .query_row(
+            "UPDATE mailbox_repos SET
+                 running = 0,
+                 recovery_at = max(
+                     ?2 + ?4 * (1 << min(
+                         CASE WHEN recovery_at IS NULL THEN 0 ELSE recovery_attempts END, ?5)),
+                     ?3),
+                 recovery_attempts = min(
+                     CASE WHEN recovery_at IS NULL THEN 0 ELSE recovery_attempts END + 1, ?6)
+             WHERE repo = ?1 AND running = 1
+             RETURNING recovery_at, recovery_attempts",
+            params![
+                repo,
+                int(now, "time")?,
+                int(until.unwrap_or(0), "time")?,
+                int(BACKOFF.0, "backoff")?,
+                BACKOFF.1,
+                i64::from(u32::MAX)
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((at, attempts)) = booked else {
+        return Ok(None);
+    };
+    if let Some(until) = until {
+        let held: Option<u64> = global(&tx, "limited")?;
+        set_global(&tx, "limited", Some(&held.map_or(until, |h| h.max(until))))?;
+    }
+    let recovery = Recovery {
+        at: uint(at, "recovery time")?,
+        attempts: attempts_of(repo, attempts)?,
+    };
+    tx.commit()?;
+    Ok(Some(recovery))
+}
+
+/// A failed pass's retry: [`BACKOFF`]`.0` seconds, doubling with each
+/// failure in a row up to `2^`[`BACKOFF`]`.1` times that.
+pub(crate) fn backoff_secs(attempts: u32) -> u64 {
+    BACKOFF.0 * (1u64 << attempts.min(BACKOFF.1))
+}
+
+/// The first retry's wait in seconds, and the most times it doubles: 60
+/// seconds, up to 64 minutes.
+const BACKOFF: (u64, u32) = (60, 6);
 
 /// Sets `repo`'s dirty bit: a pass of it runs.
 pub(crate) fn kick(conn: &Connection, repo: &str) -> Result<()> {

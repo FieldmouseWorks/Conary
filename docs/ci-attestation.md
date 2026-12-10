@@ -258,7 +258,10 @@ ran on. Nothing checks a bundle yet.
 1. GitHub signed it: the bundle verifies against Sigstore's public trust
    root, or the token against GitHub's published keys
    (`https://token.actions.githubusercontent.com/.well-known/jwks`, RS256),
-   from the issuer `https://token.actions.githubusercontent.com`.
+   from the issuer `https://token.actions.githubusercontent.com`. A
+   verifier keeps the keys no longer than the answer's `Cache-Control:
+   max-age` (an hour at most), never past it, and asks afresh, at most once
+   a minute, when a token names a key the kept ones don't have.
 2. The signer workflow (the token's `job_workflow_ref` and
    `job_workflow_sha`, which the certificate carries too) is the one the
    machine running the train names, at a commit on its repo's default

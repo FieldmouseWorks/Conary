@@ -3,8 +3,6 @@
 //! 0, the flow's `flow.db` holding what its write-ahead log held. A second
 //! signal ends it at once.
 
-mod support;
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
@@ -17,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
-use support::{Daemon, conaryd, events_config, free, ledger, mailbox};
+
+use crate::support::{Daemon, conaryd, events_config, free, ledger, mailbox};
 
 /// How long a stop may take here: far less than a connection's idle time
 /// (60 seconds), so an idle client that held conaryd up fails it.

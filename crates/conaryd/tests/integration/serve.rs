@@ -16,6 +16,24 @@ use conary_core::log;
 use conary_core::op::{Actor, ActorKind, Body};
 use conaryd::Limits;
 
+/// A socket at `path` as a conaryd that's gone leaves one: bound, never
+/// listening, so a connection to it is refused. A listener bound and dropped
+/// here wouldn't do: a process another test starts meanwhile holds a copy of
+/// it until it execs, and it takes connections till then.
+fn left_behind(path: &Path) {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    let socket = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    rustix::net::bind(&socket, &SocketAddrUnix::new(path).unwrap()).unwrap();
+    let refused = UnixStream::connect(path).unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+}
+
 fn observe(store: &mut Store, pr: u64) {
     store
         .record(Body::Observe {
@@ -167,7 +185,7 @@ fn of_conaryds_starting_at_once_one_listens() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("conaryd.sock");
     // Left behind by one that's gone, for all of them to find at once.
-    drop(UnixListener::bind(&socket).unwrap());
+    left_behind(&socket);
     let starts: Vec<_> = (0..8)
         .map(|_| {
             let socket = socket.clone();
@@ -189,7 +207,7 @@ fn of_conaryds_starting_at_once_one_listens() {
     // (what a second start probing before the first binds would see): the
     // second is still refused, by the lock.
     std::fs::remove_file(&socket).unwrap();
-    drop(UnixListener::bind(&socket).unwrap());
+    left_behind(&socket);
     let e = conaryd::bind(&socket).unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}");
     drop(listening);
@@ -200,7 +218,7 @@ fn a_socket_is_taken_over_only_from_a_daemon_thats_gone() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("conaryd.sock");
     // Left behind by one that's gone: taken over.
-    drop(UnixListener::bind(&socket).unwrap());
+    left_behind(&socket);
     let live = conaryd::bind(&socket).unwrap();
     // Held by a conaryd that runs: refused, and left alone.
     let e = conaryd::bind(&socket).unwrap_err();
@@ -283,4 +301,40 @@ fn the_socket_and_the_lookup_share_one_reader_opened_at_the_first_call() {
     let again = lookup.refresh().unwrap();
     assert!(std::sync::Arc::ptr_eq(&first, &again), "a second reader");
     assert_eq!(log::lines_read() - before, 1, "read twice");
+}
+
+#[test]
+fn bind_refuses_symlink_and_hardlinked_lockfile_and_tightens_mode() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Symlink at `<socket>.lock` must be refused, leaving its target untouched.
+    let target = dir.path().join("target.txt");
+    std::fs::write(&target, "keep").unwrap();
+    let symlink_sock = dir.path().join("sym.sock");
+    let symlink_lock = dir.path().join("sym.sock.lock");
+    std::os::unix::fs::symlink(&target, &symlink_lock).unwrap();
+    assert!(
+        conaryd::bind(&symlink_sock).is_err(),
+        "bind must refuse a symlink lockfile"
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+
+    // Hard-linked `<socket>.lock` (nlink > 1) must be refused.
+    let hardlink_sock = dir.path().join("hard.sock");
+    let hardlink_lock = dir.path().join("hard.sock.lock");
+    let other_link = dir.path().join("other.link");
+    std::fs::write(&other_link, "").unwrap();
+    std::fs::hard_link(&other_link, &hardlink_lock).unwrap();
+    let err = conaryd::bind(&hardlink_sock).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+
+    // Existing world-readable lockfile owned by us is tightened to 0600.
+    let loose_sock = dir.path().join("loose.sock");
+    let loose_lock = dir.path().join("loose.sock.lock");
+    std::fs::write(&loose_lock, "").unwrap();
+    std::fs::set_permissions(&loose_lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let bound = conaryd::bind(&loose_sock).unwrap();
+    let mode = std::fs::metadata(&loose_lock).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    drop(bound);
 }

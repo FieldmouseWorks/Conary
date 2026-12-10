@@ -197,7 +197,6 @@ impl OpLog {
             head.map(|h| h.op),
             &mut hasher,
             true,
-            false,
             |_, op| {
                 ops.push(op);
                 Ok::<(), LogError>(())

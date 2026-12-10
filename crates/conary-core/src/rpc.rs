@@ -7,7 +7,8 @@
 //! Every call reads the ledger and nothing else. None runs git: a caller
 //! names checkouts conaryd's user has no reason to trust, and git runs what
 //! a checkout's config tells it to. `why` blames the line in the caller's
-//! own process, and asks for the repository's `landings` here.
+//! own process, and asks here for the `landings` that may have brought the
+//! commits it's in onto trunk.
 
 use std::ops::Deref;
 
@@ -19,6 +20,12 @@ use crate::id::{ChangeId, RevisionId};
 use crate::ledger::{Change, Evidence, Ledger, Status};
 use crate::notes::{self, Links, Note};
 use crate::op::Repo;
+use crate::why::Onto;
+
+/// The longest request line conaryd reads. A longer one is refused, and the
+/// connection closed: no call needs more, and a client with more to ask
+/// asks in parts.
+pub const MAX_LINE: u64 = 1 << 20;
 
 /// A call, as `tools/list` and the docs describe it.
 pub struct Method {
@@ -93,12 +100,13 @@ pub const METHODS: &[Method] = &[
     },
     Method {
         name: "landings",
-        description: "The note of every change landed in a repository, oldest first: its change, intent summary, author and session, landing and the landed revision's evidence. What why answers from.",
+        description: "The note of every change landed in a repository, oldest first: its change, intent summary, author and session, landing and the landed revision's evidence. With commits, only those whose landing made one of them from a trunk commit that isn't. What why answers from.",
         params: || {
             json!({
                 "type": "object",
                 "properties": {
                     "repo": {"type": "string", "description": "owner/name"},
+                    "commits": {"type": "array", "items": {"type": "string"}, "description": "Commit hashes, in full."},
                 },
                 "required": ["repo"],
                 "additionalProperties": false,
@@ -165,7 +173,10 @@ pub trait QuerySource {
         change: ChangeId,
         revision: Option<RevisionId>,
     ) -> Result<Option<Vec<Evidence>>, Error>;
-    fn get_landings(&self, repo: &Repo) -> Result<Vec<Note>, Error>;
+    /// The notes of the landed changes in `repo`, oldest first: with
+    /// `onto`, of only those whose landings brought some of it onto trunk
+    /// ([`Onto::brought`]).
+    fn get_landings(&self, repo: &Repo, onto: Option<&Onto>) -> Result<Vec<Note>, Error>;
 }
 
 impl QuerySource for Ledger {
@@ -208,8 +219,8 @@ impl QuerySource for Ledger {
         }))
     }
 
-    fn get_landings(&self, repo: &Repo) -> Result<Vec<Note>, Error> {
-        Ok(notes::landed(self, repo, Links::Kept).collect())
+    fn get_landings(&self, repo: &Repo, onto: Option<&Onto>) -> Result<Vec<Note>, Error> {
+        Ok(notes::landed_onto(self, repo, onto, Links::Kept).collect())
     }
 }
 
@@ -295,6 +306,8 @@ fn asked(request: &Request) -> Result<(Option<i64>, String, Value), Error> {
 #[serde(deny_unknown_fields)]
 struct LandingsParams {
     repo: String,
+    #[serde(default)]
+    commits: Option<Onto>,
 }
 
 /// The result of calling `method` with `params` on `ledger`. A change that
@@ -339,7 +352,7 @@ pub fn call_source<S: QuerySource + ?Sized>(
             let p: LandingsParams = params(raw)?;
             // The socket is on the ledger's own box, so nothing is left out.
             let on = repo(&p.repo)?;
-            let landed = source.get_landings(&on)?;
+            let landed = source.get_landings(&on, p.commits.as_ref())?;
             Ok(json!(landed))
         }
         _ => Err(Error::new(
