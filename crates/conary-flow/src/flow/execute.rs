@@ -628,17 +628,12 @@ pub(super) fn act_with<G: Write>(
                                     record,
                                     &mut Some(&mut *store),
                                 )?;
-                                let negatives = if f.red_fix && !f.base_held {
-                                    None
-                                } else {
-                                    Some(
-                                        pass.config
-                                            .evidence
-                                            .as_ref()
-                                            .ok_or("producer verifier missing")?
-                                            .negatives(&pass.config.settings.producers)?,
-                                    )
-                                };
+                                let negatives = pass
+                                    .config
+                                    .evidence
+                                    .as_ref()
+                                    .ok_or("producer verifier missing")?
+                                    .negatives(&pass.config.settings.producers)?;
                                 match crate::train::join(
                                     store,
                                     github,
@@ -649,7 +644,7 @@ pub(super) fn act_with<G: Write>(
                                     &f.revision.head,
                                     &record.memory.raised.iter().cloned().collect::<Vec<_>>(),
                                     pass.policy,
-                                    negatives.as_ref(),
+                                    Some(&negatives),
                                 )? {
                                     crate::train::Joined::Capped => {
                                         record_train_cap(github, &repo, f, data, record)?;

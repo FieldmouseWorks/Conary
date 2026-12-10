@@ -65,9 +65,6 @@ pub(crate) fn hydrate<G: Write>(github: &G, facts: &mut Facts, evidence: Option<
     let repo = facts.repo.to_string();
     let head = facts.revision.head.clone();
     let negative_name = evidence.negative.trim();
-    // A trusted red-fix PR targeting an observed-red default branch cannot get
-    // a clean negative run when the base itself is failing.
-    let skip_negative = facts.red_fix && !facts.base_held && !negative_name.is_empty();
     let mut pr_failed = BTreeSet::new();
     let mut degraded_names = BTreeSet::new();
     let mut uncertain_runs: Vec<(&CheckRun, String)> = Vec::new();
@@ -86,7 +83,7 @@ pub(crate) fn hydrate<G: Write>(github: &G, facts: &mut Facts, evidence: Option<
         {
             continue;
         }
-        let is_negative = !skip_negative && !negative_name.is_empty() && run.name == negative_name;
+        let is_negative = !negative_name.is_empty() && run.name == negative_name;
         let is_required = evidence.require.iter().any(|r| r == &run.name);
         if !is_negative && !is_required {
             continue;
@@ -142,9 +139,6 @@ pub(crate) fn hydrate<G: Write>(github: &G, facts: &mut Facts, evidence: Option<
                 check.state = Ci::Uncertain;
             }
         }
-    }
-    if skip_negative {
-        facts.checks.retain(|c| c.name != negative_name);
     }
     facts.uncertain.extend(uncertain);
 }
