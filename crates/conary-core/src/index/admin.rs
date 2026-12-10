@@ -425,22 +425,25 @@ fn verify_head(conn: &Connection, meta: &Meta, details: &mut Vec<String>) -> boo
         ));
         return false;
     };
-    let row: rusqlite::Result<(i64, Option<i64>)> =
-        conn.query_row("SELECT count(*), max(seq) FROM ops", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+    // `seq` is the primary key, so a count of `after_base` with the least
+    // at `base_seq + 1` and the greatest at `head_seq` is exactly that window.
+    let row: rusqlite::Result<(i64, Option<i64>, Option<i64>)> =
+        conn.query_row("SELECT count(*), min(seq), max(seq) FROM ops", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         });
-    let (count, max_seq) = match row {
+    let (count, min_seq, max_seq) = match row {
         Ok(v) => v,
         Err(e) => {
             details.push(format!("querying ops table failed: {e}"));
             return false;
         }
     };
+    let min_seq = min_seq.and_then(|s| u64::try_from(s).ok());
     let max_seq = max_seq.and_then(|s| u64::try_from(s).ok());
-    let expected_max = (after_base > 0).then_some(head_seq);
-    if u64::try_from(count).ok() != Some(after_base) || max_seq != expected_max {
+    let expected = (after_base > 0).then_some((base_seq + 1, head_seq));
+    if u64::try_from(count).ok() != Some(after_base) || min_seq.zip(max_seq) != expected {
         details.push(format!(
-            "ops count ({count}) / max seq ({max_seq:?}) disagrees with meta.head_seq ({head_seq}) after meta.base_seq ({base_seq})"
+            "ops count ({count}) / seqs ({min_seq:?}..={max_seq:?}) disagree with meta.base_seq ({base_seq}) + 1 ..= meta.head_seq ({head_seq})"
         ));
         return false;
     }

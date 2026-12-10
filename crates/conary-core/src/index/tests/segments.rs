@@ -115,6 +115,39 @@ fn ops_lists_only_what_follows_the_base_and_an_empty_active_log_verifies() {
         .unwrap();
     let verified = admin::verify(cold.index_dir(), &ledger_dir, &public);
     assert!(!verified.head_ok, "{verified:?}");
+    conn.execute("DELETE FROM ops WHERE seq = 5", []).unwrap();
+    assert!(admin::verify(cold.index_dir(), &ledger_dir, &public).head_ok);
+    // A row at or below the base in place of one after it keeps the count and
+    // the head, yet `ops` no longer lists exactly what follows the base: one
+    // at the base, and one left from before the rotation.
+    for (stale, replaced) in [(5, 6), (2, 7)] {
+        let (op_id, at): (String, i64) = conn
+            .query_row(
+                "SELECT op_id, at FROM ops WHERE seq = ?1",
+                [replaced],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        conn.execute("UPDATE ops SET seq = ?1 WHERE seq = ?2", [stale, replaced])
+            .unwrap();
+        assert_eq!(ops_window(&cold).0, 3);
+        let verified = admin::verify(cold.index_dir(), &ledger_dir, &public);
+        assert!(
+            !verified.head_ok,
+            "row {stale} for {replaced}: {verified:?}"
+        );
+        conn.execute("UPDATE ops SET seq = ?1 WHERE seq = ?2", [replaced, stale])
+            .unwrap();
+        let restored: (String, i64) = conn
+            .query_row(
+                "SELECT op_id, at FROM ops WHERE seq = ?1",
+                [replaced],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(restored, (op_id, at));
+        assert!(admin::verify(cold.index_dir(), &ledger_dir, &public).head_ok);
+    }
     // With nothing after the base, the head must be the base.
     let conn = Connection::open(index.index_dir().join(DB)).unwrap();
     let other = sealed_ops(&ledger_dir)[2].op.to_string();
