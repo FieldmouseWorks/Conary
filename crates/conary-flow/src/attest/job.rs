@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 use conary_core::op::Repo;
 
-use super::{AUDIENCE, Signer, check_run_id, hosted, issued, placed, verified};
+use super::{AUDIENCE, Keyring, Signer, check_run_id, hosted, issued, placed, verified};
 use crate::api::{ApiError, Source};
 use crate::train::Forge;
 
@@ -75,7 +75,7 @@ pub fn admitted(
             "{audience} is an attestation's audience, whose token counts only with its statement"
         )));
     }
-    let claims = match verified(token, &forge.keys()?) {
+    let claims = match verified(token, Keyring::new(forge).for_token(token)?) {
         Ok(claims) => claims,
         Err(e) => return Ok(Err(e)),
     };

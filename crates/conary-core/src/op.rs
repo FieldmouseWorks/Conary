@@ -27,16 +27,48 @@ impl Repo {
     /// or compared: a task reference, a cache's key, a path. Two spellings
     /// of one repository written as they were given would read as two.
     pub fn canonical(&self) -> String {
-        let (owner, name) = self.key();
-        format!("{owner}/{name}")
+        let mut out = String::with_capacity(self.owner.len() + 1 + self.name.len());
+        out.push_str(&self.owner);
+        out.push('/');
+        out.push_str(&self.name);
+        out.make_ascii_lowercase();
+        out
     }
 
-    fn key(&self) -> (String, String) {
-        (
-            self.owner.to_ascii_lowercase(),
-            self.name.to_ascii_lowercase(),
-        )
+    /// The bytes of its one spelling, [`Repo::canonical`], without making it.
+    fn canonical_bytes(&self) -> impl Iterator<Item = u8> + '_ {
+        lowered(&self.owner)
+            .chain(std::iter::once(b'/'))
+            .chain(lowered(&self.name))
     }
+
+    /// How its one spelling sorts against `other`'s, as the two
+    /// [`Repo::canonical`] strings would, with neither made.
+    pub fn cmp_canonical(&self, other: &Self) -> std::cmp::Ordering {
+        self.canonical_bytes().cmp(other.canonical_bytes())
+    }
+}
+
+/// `text`'s bytes, ASCII letters lowercased: how a repository's owner and
+/// name compare, read without a copy.
+fn lowered(text: &str) -> impl Iterator<Item = u8> + '_ {
+    text.bytes().map(|b| b.to_ascii_lowercase())
+}
+
+/// Hashes `text` as its lowercase copy would hash as a `str`, a stack
+/// buffer at a time rather than a copy: so a repository's spellings hash as
+/// one, as they compare.
+fn hash_lowered<H: std::hash::Hasher>(text: &str, state: &mut H) {
+    let mut buf = [0u8; 64];
+    for chunk in text.as_bytes().chunks(buf.len()) {
+        let lower = &mut buf[..chunk.len()];
+        lower.copy_from_slice(chunk);
+        lower.make_ascii_lowercase();
+        state.write(lower);
+    }
+    // What `str`'s own hash ends with, so `owner` and `name` can't run into
+    // each other.
+    state.write_u8(0xff);
 }
 
 impl PartialEq for Repo {
@@ -49,7 +81,8 @@ impl Eq for Repo {}
 
 impl std::hash::Hash for Repo {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.key().hash(state);
+        hash_lowered(&self.owner, state);
+        hash_lowered(&self.name, state);
     }
 }
 
@@ -60,8 +93,11 @@ impl PartialOrd for Repo {
 }
 
 impl Ord for Repo {
+    /// By owner, then name, each as its lowercase spelling.
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.key().cmp(&other.key())
+        lowered(&self.owner)
+            .cmp(lowered(&other.owner))
+            .then_with(|| lowered(&self.name).cmp(lowered(&other.name)))
     }
 }
 
@@ -112,26 +148,28 @@ pub struct Actor {
     pub session: Option<String>,
 }
 
-/// What a check is, as the design's evidence record names its kinds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CheckKind {
-    Ci,
-    Review,
-    Proof,
-    Judge,
-    Negative,
+crate::names::named! {
+    /// What a check is, as the design's evidence record names its kinds.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum CheckKind {
+        Ci = "ci",
+        Review = "review",
+        Proof = "proof",
+        Judge = "judge",
+        Negative = "negative",
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Outcome {
-    Pass,
-    Fail,
-    Error,
-    /// Nothing to run: a `negative` check's change adds no test to code
-    /// (`docs/ci-attestation.md`, "Negative runs"), so it needs none.
-    None,
+crate::names::named! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Outcome {
+        Pass = "pass",
+        Fail = "fail",
+        Error = "error",
+        /// Nothing to run: a `negative` check's change adds no test to code
+        /// (`docs/ci-attestation.md`, "Negative runs"), so it needs none.
+        None = "none",
+    }
 }
 
 /// What a landing's authorization rests on, as strong as it is and no more.

@@ -699,7 +699,7 @@ fn query(cli: &Cli, q: &Query, at: Option<i64>) -> Result<()> {
                     && let Some(idx) = open_index(cli)?
                 {
                     let blamed = why::blame(dir, file, n)?;
-                    let notes = idx.landings(&blamed.repo, Links::Kept)?;
+                    let notes = idx.landings(&blamed.repo, Some(&blamed.onto), Links::Kept)?;
                     blamed.why(why::Source::Ledger, notes)
                 } else {
                     why::why(&read(cli, at)?, dir, file, n)?

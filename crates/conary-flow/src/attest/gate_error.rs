@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 use conary_core::op::Repo;
 
 use super::{
-    ARTIFACT, AUDIENCE, Artifact, Key, Predicate, Signer, Trust, check_run_id, commit_statement,
-    hex, hosted, is_commit, issued, placed, service, unzip, verified,
+    ARTIFACT, AUDIENCE, Artifact, Key, Keyring, Predicate, Signer, Trust, check_run_id,
+    commit_statement, hex, hosted, is_commit, issued, parts, placed, service, unzip, verified,
 };
 use crate::api::{ApiError, CheckRun, Source};
 use crate::train::Forge;
@@ -47,13 +47,13 @@ pub fn gate_error(
     if kept.is_empty() {
         return Ok(None);
     }
-    let keys = forge.keys()?;
+    let mut keys = Keyring::new(forge);
     for a in kept {
         let Ok(file) = unzip(&forge.artifact(&full, a.id)?) else {
             continue;
         };
         let Ok((why, workflow_sha, is_hosted)) =
-            check_gate_error(&file, &keys, repo, head, run, signer)
+            check_gate_error(&file, keys.for_file(&file)?, repo, head, run, signer)
         else {
             continue;
         };
@@ -82,12 +82,7 @@ fn check_gate_error(
     run: &CheckRun,
     signer: &Signer,
 ) -> Result<(String, String, bool), String> {
-    let file = std::str::from_utf8(file).map_err(|_| "it isn't UTF-8")?;
-    let (statement, token) = file
-        .strip_suffix('\n')
-        .and_then(|f| f.rsplit_once('\n'))
-        .ok_or("it isn't a statement and then a token")?;
-    let statement = format!("{statement}\n");
+    let (statement, token) = parts(file)?;
     let claims = verified(token, keys)?;
     let said = |name: &str| claims.get(name).and_then(Value::as_str).unwrap_or_default();
     let audience = format!("{AUDIENCE}{}", hex(&Sha256::digest(&statement)));

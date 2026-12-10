@@ -1,8 +1,8 @@
 //! The MCP server's side of MCP (burrow's `docs/CANON.md`): the ledger's calls
 //! ([`rpc::METHODS`]) as tools, each forwarded to conaryd, which answers
 //! it, and `why`, which blames the line here, in the agent's own process,
-//! and asks conaryd for the repository's landings. Over stdio, a line a
-//! message, as JSON-RPC 2.0 like conaryd itself.
+//! and asks conaryd for the landings that may have brought it onto trunk.
+//! Over stdio, a line a message, as JSON-RPC 2.0 like conaryd itself.
 
 use std::path::Path;
 
@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::notes::Note;
 use crate::rpc::{self, Error, METHODS};
-use crate::why::{self, Source};
+use crate::why::{self, Blamed, Onto, Source};
 
 /// The MCP versions this server speaks, newest first. A client asking for
 /// another gets the newest, and decides for itself. None older than
@@ -78,7 +78,7 @@ struct WhyParams {
 /// `why`: the blame here, and the landings from conaryd.
 fn why(
     arguments: Map<String, Value>,
-    forward: impl FnOnce(&str, &Value) -> Result<Value, String>,
+    forward: &mut impl FnMut(&str, &Value) -> Result<Value, String>,
 ) -> Result<Value, String> {
     let p: WhyParams =
         serde_json::from_value(Value::Object(arguments)).map_err(|e| e.to_string())?;
@@ -87,10 +87,47 @@ fn why(
         return Err("dir must be an absolute path".into());
     }
     let blamed = why::blame(dir, Path::new(&p.path), p.line).map_err(|e| e.to_string())?;
-    let landings = forward("landings", &json!({"repo": blamed.repo.to_string()}))?;
-    let notes: Vec<Note> =
-        serde_json::from_value(landings).map_err(|e| format!("conaryd's landings: {e}"))?;
+    let notes = landings(&blamed, forward)?;
     Ok(json!(blamed.why(Source::Ledger, notes)))
+}
+
+/// The most commits one `landings` request names: a commit is at most 67
+/// bytes of its JSON (a SHA-256 id in quotes, and a comma), and the rest of
+/// the request fits in the 64 KiB this leaves of a line ([`rpc::MAX_LINE`]).
+const CHUNK: usize = (rpc::MAX_LINE as usize - (64 << 10)) / 67;
+
+/// The notes of the landings that brought some of `blamed.onto` onto
+/// trunk, oldest first, from conaryd: asked about [`CHUNK`] commits at a
+/// time, and once more for the order when the answers hold more than one.
+fn landings(
+    blamed: &Blamed,
+    forward: &mut impl FnMut(&str, &Value) -> Result<Value, String>,
+) -> Result<Vec<Note>, String> {
+    let mut ask = |onto: &Onto| -> Result<Vec<Note>, String> {
+        let params = json!({"repo": blamed.repo.to_string(), "commits": onto});
+        serde_json::from_value(forward("landings", &params)?)
+            .map_err(|e| format!("conaryd's landings: {e}"))
+    };
+    let brought = |n: &Note| blamed.onto.brought(&n.landing.before, &n.landing.after);
+    let parts = blamed.onto.chunks(CHUNK);
+    if let [all] = parts.as_slice() {
+        return ask(all);
+    }
+    // A part's answer holds the landings that started outside that part,
+    // which may have started in another: only those that started outside
+    // them all brought the line.
+    let mut found = Vec::new();
+    for part in &parts {
+        found.extend(ask(part)?.into_iter().filter(brought));
+    }
+    if found.len() < 2 {
+        return Ok(found);
+    }
+    // Each answer is in the ledger's order, but the parts aren't: asked
+    // about the trunk commits those landings made, all in one part, the
+    // ledger orders them.
+    let made: Onto = found.iter().map(|n| n.landing.after.to_string()).collect();
+    Ok(ask(&made)?.into_iter().filter(brought).collect())
 }
 
 #[derive(Deserialize)]
@@ -116,7 +153,7 @@ fn params<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, Error> {
 /// went wrong, which the agent reads as the tool's error.
 pub fn answer(
     line: &str,
-    forward: impl FnOnce(&str, &Value) -> Result<Value, String>,
+    mut forward: impl FnMut(&str, &Value) -> Result<Value, String>,
 ) -> Option<String> {
     let request = match rpc::parse(line) {
         Ok(r) => r,
@@ -139,7 +176,7 @@ pub fn answer(
         "tools/list" => Ok(tools()),
         "tools/call" => params::<Call>(&request.params).and_then(|p| {
             let answered = if p.name == WHY {
-                why(p.arguments, forward)
+                why(p.arguments, &mut forward)
             } else {
                 let method = METHODS
                     .iter()
@@ -165,8 +202,11 @@ pub fn answer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::id::{ChangeId, CommitId, RevisionId};
+    use crate::notes::Links;
+    use crate::op::{Actor, ActorKind, Authority, Body, Repo};
 
-    fn reply(line: &str, forward: impl FnOnce(&str, &Value) -> Result<Value, String>) -> Value {
+    fn reply(line: &str, forward: impl FnMut(&str, &Value) -> Result<Value, String>) -> Value {
         serde_json::from_str(&answer(line, forward).unwrap()).unwrap()
     }
 
@@ -271,5 +311,126 @@ mod tests {
             reply(r#"{"jsonrpc":"2.0","id":6,"method":"ping"}"#, never)["result"],
             json!({})
         );
+    }
+
+    /// A commit id, the `n`th of the SHA-256 ones: the longest there are.
+    fn commit(n: usize) -> CommitId {
+        format!("{n:064x}").parse().unwrap()
+    }
+
+    #[test]
+    fn a_full_part_of_a_blame_fits_in_a_request_line() {
+        let longest = format!("{}/{}", "o".repeat(39), "n".repeat(100));
+        let onto: Onto = (0..CHUNK).map(|n| commit(n).to_string()).collect();
+        // As conaryd's client frames it, with the longest id it sends.
+        let request = json!({"jsonrpc": "2.0", "id": u64::MAX, "method": "landings",
+            "params": {"repo": longest, "commits": onto}});
+        let line = request.to_string().len() + 1;
+        assert!(line <= rpc::MAX_LINE as usize, "{line} bytes");
+        // And the parts aren't needlessly small.
+        assert!(line > rpc::MAX_LINE as usize * 9 / 10, "{line} bytes");
+    }
+
+    #[test]
+    fn a_blame_too_big_for_one_request_is_asked_in_parts_and_answered_in_order() {
+        let repo: Repo = "o/r".parse().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::Store::open(
+            crate::log::Lock::take(dir.path()).unwrap(),
+            ed25519_dalek::SigningKey::from_bytes(&[5; 32]),
+            None,
+        )
+        .unwrap();
+        let mut land = |repo: &Repo, pr, before: CommitId, after: CommitId| {
+            let change = ChangeId::new().unwrap();
+            let revision = RevisionId::new(&before, &after);
+            let by = Authority::Status {
+                login: "steward".into(),
+                id: None,
+            };
+            for body in [
+                Body::Observe {
+                    change,
+                    repo: repo.clone(),
+                    pr,
+                    author: Actor {
+                        kind: ActorKind::Person,
+                        login: "p".into(),
+                        id: None,
+                        session: None,
+                    },
+                },
+                Body::Revision {
+                    change,
+                    base: before.clone(),
+                    head: after.clone(),
+                },
+                Body::Land {
+                    change,
+                    revision,
+                    before,
+                    after,
+                    by,
+                    landed_at: None,
+                },
+            ] {
+                store.record(body).unwrap();
+            }
+        };
+        // The blamed commit is in three parts' worth, asked in order: the
+        // first part, the second, and one more commit.
+        let outside = |n: usize| commit(1 << 40 | n);
+        let in_second = CHUNK + 5;
+        // Brought it, from the second part: the older of the two.
+        land(&repo, 1, outside(1), commit(in_second));
+        // Started in the second part and made a commit in the first, which
+        // the first part's answer holds: it brought nothing.
+        land(&repo, 2, commit(in_second), commit(7));
+        // Brought it too, from the first part: the newer.
+        land(&repo, 3, outside(2), commit(9));
+        // Made nothing it's in, or was in another repository.
+        land(&repo, 4, outside(3), outside(4));
+        land(&"o/other".parse().unwrap(), 5, outside(5), commit(11));
+        // Elsewhere, only a landing that started in the second part and made
+        // a commit in the first: nothing brought it.
+        let alone: Repo = "o/alone".parse().unwrap();
+        land(&alone, 6, commit(in_second), commit(7));
+        let ledger = store.ledger();
+
+        let blamed_in = |repo: &Repo| Blamed {
+            repo: repo.clone(),
+            commit: commit(0),
+            onto: (0..=2 * CHUNK).map(|n| commit(n).to_string()).collect(),
+        };
+        let blamed = blamed_in(&repo);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut forward = |method: &str, params: &Value| {
+            let line = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+            asked.borrow_mut().push(line.to_string().len() + 1);
+            rpc::call(ledger, method, params).map_err(|e| e.message)
+        };
+        let notes = landings(&blamed, &mut forward).unwrap();
+        let got: Vec<u64> = notes.iter().map(|n| n.pr).collect();
+        assert_eq!(got, [1, 3]);
+        let want: Vec<u64> =
+            crate::notes::landed_onto(ledger, &repo, Some(&blamed.onto), Links::Kept)
+                .map(|n| n.pr)
+                .collect();
+        assert_eq!(got, want);
+        // Three parts, then the two landings again for their order.
+        let asked = asked.take();
+        assert_eq!(asked.len(), 4, "{asked:?}");
+        assert!(
+            asked.iter().all(|&n| n <= rpc::MAX_LINE as usize),
+            "{asked:?}"
+        );
+        let why = blamed.why(Source::Ledger, notes);
+        assert_eq!(why.landed.map(|n| n.pr), Some(1));
+
+        let blamed = Blamed {
+            repo: alone,
+            ..blamed_in(&repo)
+        };
+        assert_eq!(landings(&blamed, &mut forward).unwrap(), []);
     }
 }

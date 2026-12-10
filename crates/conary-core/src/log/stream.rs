@@ -8,6 +8,7 @@
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
 
 use ed25519_dalek::VerifyingKey;
 
@@ -35,6 +36,21 @@ pub(crate) struct Streamed {
     pub count: usize,
     /// The last op id verified, or `parent` if none were emitted.
     pub last: Option<OpId>,
+    /// The last line taken without its signature checked, if any was.
+    pub unchecked: Option<Unchecked>,
+    /// BLAKE3 of the bytes read up to where lines stopped being taken
+    /// unchecked, when a hasher was given and the read got that far.
+    pub prefix: Option<blake3::Hash>,
+}
+
+/// The last line a read took without checking its signature: where it
+/// ends, from where the read started, its seq and its id, which chains to
+/// every line before it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Unchecked {
+    pub end: u64,
+    pub seq: usize,
+    pub id: OpId,
 }
 
 /// Checks whether the first `len` bytes of `file` hash to `expected` under
@@ -89,34 +105,9 @@ pub(crate) fn hash_first(file: &mut File, len: u64) -> io::Result<Option<blake3:
     Ok(Some(hasher.finalize()))
 }
 
-/// Checks whether `mark` vouches for `0..mark.len()` of `file` under `key` by
-/// streaming those bytes in 64 KiB chunks.
-fn check_mark(
-    file: &mut File,
-    mark: Option<&Mark>,
-    key: &VerifyingKey,
-) -> io::Result<Option<(u64, blake3::Hash)>> {
-    let Some(m) = mark else {
-        return Ok(None);
-    };
-    if m.len() == 0 {
-        return Ok(None);
-    }
-    let len = m.len() as u64;
-    let Some(hash) = hash_first(file, len)? else {
-        return Ok(None);
-    };
-    if m.verify_hash(&hash, key) {
-        Ok(Some((len, hash)))
-    } else {
-        Ok(None)
-    }
-}
-
 /// Streams and verifies lines from the current position of `file` (at offset
-/// `from`, after `before` ops whose last id is `parent`). With `marked`, no
-/// line's signature is checked: its caller vouches for these exact bytes
-/// otherwise, as a sealed segment's signed hash does.
+/// `from`, after `before` ops whose last id is `parent`), every signature
+/// checked.
 ///
 /// When `include_tail` is `false`, any trailing bytes without a final `\n` are
 /// ignored (for unlocked `prepare`, where a concurrent writer may still be
@@ -127,7 +118,6 @@ fn check_mark(
 ///
 /// `hasher` is updated with every complete `\n`-terminated line read from
 /// `from` (and NOT with torn or unterminated trailing bytes).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_from<E: From<LogError>>(
     file: impl Read,
     key: &VerifyingKey,
@@ -135,256 +125,244 @@ pub(crate) fn stream_from<E: From<LogError>>(
     parent: Option<OpId>,
     hasher: &mut blake3::Hasher,
     include_tail: bool,
-    marked: bool,
+    sink: impl FnMut(usize, Op) -> Result<(), E>,
+) -> Result<Streamed, E> {
+    stream_lines(
+        file,
+        key,
+        before,
+        parent,
+        Some(hasher),
+        include_tail,
+        0,
+        sink,
+    )
+}
+
+/// [`stream_from`], but for the lines in the first `unchecked` bytes read,
+/// whose signatures aren't checked: its caller vouches for those bytes
+/// otherwise, as a sealed segment's signed hash or a mark does, and holds
+/// them to it once they're read. `hasher`, when there is one, also gives
+/// the hash of those bytes ([`Streamed::prefix`]).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stream_lines<E: From<LogError>>(
+    file: impl Read,
+    key: &VerifyingKey,
+    before: usize,
+    parent: Option<OpId>,
+    mut hasher: Option<&mut blake3::Hasher>,
+    include_tail: bool,
+    unchecked: u64,
     mut sink: impl FnMut(usize, Op) -> Result<(), E>,
 ) -> Result<Streamed, E> {
     let mut reader = BufReader::with_capacity(BUF_SIZE, file);
     let mut line = Vec::new();
-    let mut whole_len: u64 = 0;
-    let mut total_len: u64 = 0;
-    let mut count: usize = 0;
-    let mut last = parent;
-
+    let mut read = Streamed {
+        whole_len: 0,
+        total_len: 0,
+        unterminated: Vec::new(),
+        tail: Tail::Whole,
+        count: 0,
+        last: parent,
+        unchecked: None,
+        prefix: None,
+    };
     loop {
         line.clear();
         let n = reader
             .read_until(b'\n', &mut line)
             .map_err(LogError::from)?;
         if n == 0 {
-            return Ok(Streamed {
-                whole_len,
-                total_len,
-                unterminated: Vec::new(),
-                tail: Tail::Whole,
-                count,
-                last,
-            });
+            return Ok(read);
         }
-        total_len += n as u64;
+        let seq = before + read.count + 1;
         if line.ends_with(b"\n") {
-            hasher.update(&line);
-            whole_len += n as u64;
-            let raw = &line[..line.len() - 1];
-            let seq = before + count + 1;
-            let op = verify_line(seq, raw, last, key, marked)?;
-            last = Some(op.id);
-            count += 1;
+            let start = read.whole_len;
+            read.total_len += n as u64;
+            read.whole_len += n as u64;
+            if let Some(h) = hasher.as_deref_mut() {
+                if start < unchecked && unchecked < read.whole_len {
+                    let split = (unchecked - start) as usize;
+                    h.update(&line[..split]);
+                    read.prefix = Some(h.finalize());
+                    h.update(&line[split..]);
+                } else {
+                    h.update(&line);
+                    if read.whole_len == unchecked {
+                        read.prefix = Some(h.finalize());
+                    }
+                }
+            }
+            let taken = read.whole_len <= unchecked;
+            let op = verify_line(seq, &line[..line.len() - 1], read.last, key, taken)?;
+            if taken {
+                read.unchecked = Some(Unchecked {
+                    end: read.whole_len,
+                    seq,
+                    id: op.id,
+                });
+            }
+            read.last = Some(op.id);
+            read.count += 1;
             sink(seq, op)?;
         } else if !include_tail {
             // Trailing non-newline bytes are left for the locked open.
-            return Ok(Streamed {
-                whole_len,
-                total_len: whole_len,
-                unterminated: Vec::new(),
-                tail: Tail::Whole,
-                count,
-                last,
-            });
+            return Ok(read);
         } else if is_cut_short(&line) {
-            return Ok(Streamed {
-                whole_len,
-                total_len,
-                unterminated: Vec::new(),
-                tail: Tail::Torn { at: whole_len },
-                count,
-                last,
-            });
+            read.total_len += n as u64;
+            read.tail = Tail::Torn { at: read.whole_len };
+            return Ok(read);
         } else {
-            let seq = before + count + 1;
-            let op = verify_line(seq, &line, last, key, false)?;
-            last = Some(op.id);
-            count += 1;
+            read.total_len += n as u64;
+            let op = verify_line(seq, &line, read.last, key, false)?;
+            read.last = Some(op.id);
+            read.count += 1;
             sink(seq, op)?;
-            return Ok(Streamed {
-                whole_len,
-                total_len,
-                unterminated: line,
-                tail: Tail::Unterminated,
-                count,
-                last,
-            });
+            read.unterminated = line;
+            read.tail = Tail::Unterminated;
+            return Ok(read);
         }
     }
 }
 
 /// Streams and verifies an entire log file from byte 0, its first line the
-/// op after `start`, honoring `mark` when its signed BLAKE3 prefix matches
-/// the exact bytes read.
+/// op after `start`, in one pass, `make_state` making the sink's state
+/// before it.
 ///
-/// `make_state` builds the sink's state (called once in the normal case, and a
-/// second time without `mark` only if the marked prefix changed mid-read,
-/// preventing any TOCTOU bypass of signature verification).
+/// The lines `mark` covers are taken without their signatures checked and
+/// hashed as they're read; once they're all read, the mark must vouch for
+/// that hash. When it doesn't (a mark for bytes since cut, rewritten or
+/// never there), the lines taken on its word are read again, every
+/// signature checked, and must be the very lines taken: so nothing is
+/// taken back, and `make_state` runs once. A file changed under the read
+/// fails it.
 pub(crate) fn stream_whole<S, E: From<LogError>>(
     file: &mut File,
     key: &VerifyingKey,
     mark: Option<&Mark>,
     start: Option<Anchor>,
     include_tail: bool,
-    mut make_state: impl FnMut() -> Result<S, E>,
+    make_state: impl FnOnce() -> Result<S, E>,
     mut on_op: impl FnMut(&mut S, usize, Op) -> Result<(), E>,
 ) -> Result<(Streamed, blake3::Hasher, S), E> {
-    let checked_mark = check_mark(file, mark, key).map_err(LogError::from)?;
+    // A mark for more than the file holds vouches for none of it.
+    let size = file.metadata().map_err(LogError::from)?.len();
+    let trusted = mark
+        .map(|m| m.len() as u64)
+        .filter(|&len| len <= size)
+        .unwrap_or(0);
     #[cfg(test)]
-    tests::after_check_mark();
-    if let Some((marked_len, expected_hash)) = checked_mark {
-        file.seek(SeekFrom::Start(0)).map_err(LogError::from)?;
-        match stream_whole_marked(
-            file,
-            key,
-            start,
-            marked_len,
-            &expected_hash,
-            include_tail,
-            &mut make_state,
-            &mut on_op,
-        )? {
-            Some(done) => return Ok(done),
-            None => {
-                // Marked prefix changed between pass 1 and pass 2 (TOCTOU):
-                // re-verify from byte 0 with every signature checked.
-            }
-        }
+    if trusted > 0 {
+        tests::at(tests::Stage::Trusting);
     }
-
     file.seek(SeekFrom::Start(0)).map_err(LogError::from)?;
     let mut hasher = blake3::Hasher::new();
     let mut state = make_state()?;
     let (before, parent) = start.map_or((0, None), |s| (s.seq, Some(s.op)));
-    let streamed = stream_from(
+    let streamed = stream_lines(
         &mut *file,
         key,
         before,
         parent,
-        &mut hasher,
+        Some(&mut hasher),
         include_tail,
-        false,
+        trusted,
         |seq, op| on_op(&mut state, seq, op),
     )?;
+    if let (Some(taken), Some(mark)) = (streamed.unchecked, mark)
+        && !streamed.prefix.is_some_and(|h| mark.verify_hash(&h, key))
+    {
+        #[cfg(test)]
+        tests::at(tests::Stage::Rechecking);
+        recheck(file, key, before, parent, taken)?;
+    }
     Ok((streamed, hasher, state))
 }
 
-/// Attempts a single marked streaming pass from byte 0, re-confirming that the
-/// exact bytes read in `0..marked_len` still hash to `expected_hash`. Returns
-/// `Ok(None)` if the prefix differed or ended short of `marked_len`.
-#[allow(clippy::too_many_arguments)]
-fn stream_whole_marked<S, E: From<LogError>>(
-    file: &mut File,
+/// Reads the lines a read took without their signatures again, from the
+/// start of `file`, every signature checked, and holds them to the ones
+/// taken: as many, ending where they did, the last with the id the last
+/// taken had, which chains to every one before it. Reads where it's told,
+/// so `file`'s position stays where the read left it.
+fn recheck(
+    file: &File,
     key: &VerifyingKey,
-    start: Option<Anchor>,
-    marked_len: u64,
-    expected_hash: &blake3::Hash,
-    include_tail: bool,
-    make_state: &mut impl FnMut() -> Result<S, E>,
-    on_op: &mut impl FnMut(&mut S, usize, Op) -> Result<(), E>,
-) -> Result<Option<(Streamed, blake3::Hasher, S)>, E> {
-    let mut reader = BufReader::with_capacity(BUF_SIZE, file);
-    let mut hasher = blake3::Hasher::new();
-    let mut state = make_state()?;
-    let mut line = Vec::new();
-    let mut whole_len: u64 = 0;
-    let mut total_len: u64 = 0;
-    let mut count: usize = 0;
-    let (before, mut last) = start.map_or((0, None), |s| (s.seq, Some(s.op)));
-    let mut mark_confirmed = false;
+    before: usize,
+    parent: Option<OpId>,
+    taken: Unchecked,
+) -> Result<(), LogError> {
+    let again = stream_lines(
+        ReadAt { file, at: 0 }.take(taken.end),
+        key,
+        before,
+        parent,
+        None,
+        false,
+        0,
+        |_, _| Ok::<(), LogError>(()),
+    )?;
+    if again.whole_len == taken.end
+        && before + again.count == taken.seq
+        && again.last == Some(taken.id)
+    {
+        Ok(())
+    } else {
+        Err(LogError::Corrupt {
+            line: taken.seq,
+            reason: "the log changed while it was read".into(),
+        })
+    }
+}
 
-    loop {
-        line.clear();
-        let n = reader
-            .read_until(b'\n', &mut line)
-            .map_err(LogError::from)?;
-        if n == 0 {
-            if !mark_confirmed {
-                return Ok(None);
-            }
-            return Ok(Some((
-                Streamed {
-                    whole_len,
-                    total_len,
-                    unterminated: Vec::new(),
-                    tail: Tail::Whole,
-                    count,
-                    last,
-                },
-                hasher,
-                state,
-            )));
+/// Hashes and counts every byte read through it, and keeps the first error
+/// its reader gave, which a reader of it may have swallowed.
+pub(super) struct Hashing<R> {
+    inner: R,
+    pub(super) hasher: blake3::Hasher,
+    pub(super) len: u64,
+    pub(super) failed: Option<io::Error>,
+}
+
+impl<R> Hashing<R> {
+    pub(super) fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: blake3::Hasher::new(),
+            len: 0,
+            failed: None,
         }
-        total_len += n as u64;
-        if line.ends_with(b"\n") {
-            let prev_len = whole_len;
-            whole_len += n as u64;
-            if !mark_confirmed && whole_len >= marked_len {
-                let split = (marked_len - prev_len) as usize;
-                hasher.update(&line[..split]);
-                if hasher.finalize() != *expected_hash {
-                    return Ok(None);
+    }
+}
+
+impl<R: Read> Read for Hashing<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.inner.read(buf) {
+            Ok(n) => {
+                self.hasher.update(&buf[..n]);
+                self.len += n as u64;
+                Ok(n)
+            }
+            Err(e) => {
+                if e.kind() != io::ErrorKind::Interrupted && self.failed.is_none() {
+                    self.failed = Some(io::Error::new(e.kind(), e.to_string()));
                 }
-                mark_confirmed = true;
-                hasher.update(&line[split..]);
-            } else {
-                hasher.update(&line);
+                Err(e)
             }
-            let raw = &line[..line.len() - 1];
-            let seq = before + count + 1;
-            let marked = whole_len <= marked_len;
-            let op = verify_line(seq, raw, last, key, marked)?;
-            last = Some(op.id);
-            count += 1;
-            on_op(&mut state, seq, op)?;
-        } else if !include_tail {
-            if !mark_confirmed {
-                return Ok(None);
-            }
-            return Ok(Some((
-                Streamed {
-                    whole_len,
-                    total_len: whole_len,
-                    unterminated: Vec::new(),
-                    tail: Tail::Whole,
-                    count,
-                    last,
-                },
-                hasher,
-                state,
-            )));
-        } else {
-            // Trailing non-newline bytes: if the mark wasn't already confirmed
-            // within the complete `\n`-terminated prefix, fall back to unmarked.
-            if !mark_confirmed {
-                return Ok(None);
-            }
-            if is_cut_short(&line) {
-                return Ok(Some((
-                    Streamed {
-                        whole_len,
-                        total_len,
-                        unterminated: Vec::new(),
-                        tail: Tail::Torn { at: whole_len },
-                        count,
-                        last,
-                    },
-                    hasher,
-                    state,
-                )));
-            }
-            let seq = before + count + 1;
-            let op = verify_line(seq, &line, last, key, false)?;
-            last = Some(op.id);
-            count += 1;
-            on_op(&mut state, seq, op)?;
-            return Ok(Some((
-                Streamed {
-                    whole_len,
-                    total_len,
-                    unterminated: line,
-                    tail: Tail::Unterminated,
-                    count,
-                    last,
-                },
-                hasher,
-                state,
-            )));
         }
+    }
+}
+
+/// Reads `file` from `at` on, by position: its own offset never moves.
+struct ReadAt<'f> {
+    file: &'f File,
+    at: u64,
+}
+
+impl Read for ReadAt<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read_at(buf, self.at)?;
+        self.at += n as u64;
+        Ok(n)
     }
 }
 
@@ -392,14 +370,29 @@ fn stream_whole_marked<S, E: From<LogError>>(
 pub(crate) mod tests {
     use std::cell::RefCell;
 
-    thread_local! {
-        static AFTER_CHECK_MARK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// Where in [`super::stream_whole`] a hook runs.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Stage {
+        /// It's decided to take what the mark covers on its word, and
+        /// hasn't read any of it.
+        Trusting,
+        /// The mark didn't vouch for what was read, which is about to be
+        /// read again.
+        Rechecking,
     }
 
-    pub(super) fn after_check_mark() {
-        let hook = AFTER_CHECK_MARK.with(|cell| cell.borrow_mut().take());
-        if let Some(hook) = hook {
-            hook();
+    /// What runs, and where.
+    type Hook = (Stage, Box<dyn FnOnce()>);
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn at(stage: Stage) {
+        let hook =
+            HOOK.with_borrow_mut(|hook| hook.take_if(|(at, _)| *at == stage).map(|(_, then)| then));
+        if let Some(then) = hook {
+            then();
         }
     }
 
@@ -407,18 +400,14 @@ pub(crate) mod tests {
 
     impl Drop for HookGuard {
         fn drop(&mut self) {
-            AFTER_CHECK_MARK.with(|cell| {
-                cell.borrow_mut().take();
-            });
+            HOOK.with_borrow_mut(|hook| hook.take());
         }
     }
 
-    /// Runs `f` once on this thread right after `check_mark` confirms a
-    /// verified prefix and before `stream_whole_marked` reads it.
-    pub(crate) fn on_after_check_mark(f: impl FnOnce() + 'static) -> HookGuard {
-        AFTER_CHECK_MARK.with(|cell| {
-            *cell.borrow_mut() = Some(Box::new(f));
-        });
+    /// Runs `then` once on this thread, the next time a read of a whole
+    /// log gets to `stage`.
+    pub(crate) fn on(stage: Stage, then: impl FnOnce() + 'static) -> HookGuard {
+        HOOK.set(Some((stage, Box::new(then))));
         HookGuard
     }
 }

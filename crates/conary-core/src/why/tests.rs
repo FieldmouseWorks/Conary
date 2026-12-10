@@ -11,7 +11,7 @@ fn c(n: &str) -> CommitId {
     n.repeat(40 / n.len()).parse().unwrap()
 }
 
-fn set(commits: &[&str]) -> HashSet<String> {
+fn set(commits: &[&str]) -> Onto {
     commits.iter().map(|n| c(n).to_string()).collect()
 }
 
@@ -212,4 +212,89 @@ fn a_note_that_isnt_one_is_refused() {
     push_note(&work, &b, &note(&a, &a).text());
     let e = why_from_notes(&work, Path::new("f"), 2).unwrap_err();
     assert!(matches!(e, GitError::NotANote { .. }), "{e}");
+}
+
+/// Every note on the commits asked about, read by two git processes however
+/// many there are, each note's text whole: more than a pipe holds at once.
+#[test]
+fn the_notes_on_a_checkouts_commits_are_read_in_one_batch() {
+    let root = tempfile::tempdir().unwrap();
+    let (work, a, b) = checkout(root.path());
+    let mut commits = vec![a, b];
+    for n in 0..4 {
+        std::fs::write(work.join("g"), format!("{n}\n")).unwrap();
+        git(&work, &["add", "g"]);
+        git(&work, &["commit", "--quiet", "-m", &format!("g {n}")]);
+        commits.push(git(&work, &["rev-parse", "HEAD"]));
+    }
+    let mut want = Vec::new();
+    for (i, on) in commits.iter().enumerate() {
+        // Big enough that the batch's answers fill a pipe several times.
+        let text = format!("{i}:{}\n", "x".repeat(40_000 + i));
+        std::fs::write(work.join("note"), &text).unwrap();
+        let file = work.join("note");
+        git(
+            &work,
+            &[
+                "notes",
+                "--ref",
+                notes::REF,
+                "add",
+                "-f",
+                "-F",
+                file.to_str().unwrap(),
+                on,
+            ],
+        );
+        // The second commit's note is left out of what's asked.
+        if i != 1 {
+            want.push((on.clone(), text));
+        }
+    }
+    let asked: BTreeSet<String> = commits
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != 1)
+        .map(|(_, c)| c.clone())
+        .collect();
+    let before = git::spawned();
+    let mut got = git::notes(&work, notes::REF, &asked).unwrap();
+    assert_eq!(git::spawned() - before, 2, "the list, then one batch");
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+    // Asked about nothing that has a note: the list alone.
+    let before = git::spawned();
+    assert!(
+        git::notes(&work, notes::REF, set(&["c"]).commits())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(git::spawned() - before, 1);
+}
+
+#[test]
+fn the_commits_a_line_is_in_are_asked_about_in_order_and_only_in_full() {
+    let onto = set(&["c", "a", "b"]);
+    assert_eq!(onto.chunks(2), [set(&["a", "b"]), set(&["c"])]);
+    assert_eq!(onto.chunks(0).len(), 3);
+    assert!(Onto::default().chunks(2).is_empty());
+    // A landing that made one of them from one that isn't brought them.
+    assert!(onto.brought(&c("d"), &c("a")));
+    assert!(!onto.brought(&c("a"), &c("b")));
+    assert!(!onto.brought(&c("d"), &c("e")));
+    // Read from elsewhere, they're commit ids in full, and written back in
+    // order.
+    let ids = |n: &[&str]| n.iter().map(|n| c(n).to_string()).collect::<Vec<_>>();
+    let read = |v| serde_json::from_value::<Onto>(v);
+    assert_eq!(
+        read(serde_json::json!(ids(&["b", "a"]))).unwrap(),
+        set(&["a", "b"])
+    );
+    assert!(read(serde_json::json!(["abc1234"])).is_err());
+    assert!(read(serde_json::json!([c("a").to_string().to_uppercase()])).is_err());
+    assert_eq!(
+        serde_json::to_value(&onto).unwrap(),
+        serde_json::json!(ids(&["a", "b", "c"]))
+    );
 }

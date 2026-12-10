@@ -9,7 +9,6 @@ use ed25519_dalek::VerifyingKey;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::id::OpId;
-use crate::ledger::Status;
 use crate::log;
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
@@ -83,15 +82,6 @@ pub(crate) struct Meta {
 }
 
 pub(crate) use crate::ledger::snapshot::StoredLanding;
-
-pub(crate) fn status_str(status: Status) -> &'static str {
-    match status {
-        Status::Open => "open",
-        Status::Closed => "closed",
-        Status::Landed => "landed",
-        Status::Reverted => "reverted",
-    }
-}
 
 /// Applies the index's required SQLite pragmas on an open connection.
 pub(crate) fn apply_pragmas(conn: &Connection) -> rusqlite::Result<()> {

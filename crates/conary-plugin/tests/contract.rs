@@ -332,6 +332,53 @@ fn judgment_words_and_next_steps_validate_strictly() {
     );
 }
 
+/// Each unit enum's names, in declared order: `as_str` borrows the very name
+/// serde writes and reads back, the wire's vocabulary is pinned, and no two
+/// variants share a name.
+#[test]
+fn each_unit_enum_names_its_variants_as_serde_does() {
+    fn named<T>(all: &[T], as_str: fn(T) -> &'static str, wire: &[&str])
+    where
+        T: Copy + std::fmt::Debug + PartialEq + serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let names: Vec<&str> = all.iter().map(|&v| as_str(v)).collect();
+        assert_eq!(names, wire);
+        for (&v, name) in all.iter().zip(names) {
+            assert_eq!(serde_json::to_value(v).unwrap(), json!(name), "{v:?}");
+            assert_eq!(serde_json::from_value::<T>(json!(name)).unwrap(), v);
+        }
+        let unique: std::collections::BTreeSet<&str> = wire.iter().copied().collect();
+        assert_eq!(unique.len(), wire.len(), "two variants share a name");
+    }
+    named(
+        Kind::ALL,
+        Kind::as_str,
+        &["review", "fix", "judge", "proof", "job", "prepare"],
+    );
+    named(
+        Trigger::ALL,
+        Trigger::as_str,
+        &[
+            "r2",
+            "author_engine",
+            "no_ci",
+            "asked",
+            "round_limit",
+            "major_dependency",
+            "changed",
+            "started",
+        ],
+    );
+    named(Severity::ALL, Severity::as_str, &["p0", "p1", "p2", "p3"]);
+    named(Sandbox::ALL, Sandbox::as_str, &["none", "brings", "needs"]);
+    named(
+        Judgment::ALL,
+        Judgment::as_str,
+        &["pass", "fail", "owner", "misdescribed"],
+    );
+    named(Verdict::ALL, Verdict::as_str, &["pass", "fail"]);
+}
+
 #[test]
 fn conformance_fixtures_validate_and_match_expected_answers() {
     let all = fixtures();

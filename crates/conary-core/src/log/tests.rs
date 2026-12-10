@@ -10,6 +10,7 @@ pub(super) mod marks;
 
 mod leftovers;
 mod segments;
+mod single_pass;
 
 thread_local! {
     /// Every directory this thread synced, in order.

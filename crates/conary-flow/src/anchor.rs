@@ -22,7 +22,7 @@ use conary_core::Store;
 use conary_core::log::{self, Anchor, Checked, Lock, LogError};
 use conary_core::store::{Prepared, StoreError};
 
-use crate::api::ApiError;
+use crate::api::{ApiCause, ApiError};
 
 /// An anchor as GitHub keeps it: a commit on the ref, its message, and its
 /// parents, the move before it (a move is never a merge).
@@ -189,10 +189,15 @@ fn checkpoints(
     repo: &str,
     tip: &Kept,
     remote: &Remote,
-    checked: Option<&str>,
+    checked: Option<&Checked>,
 ) -> Result<Vec<Anchor>, AnchorError> {
+    let checked_at = checked.and_then(|c| c.at.as_deref());
+    let mut checked_seq = checked
+        .filter(|c| c.at.is_some())
+        .map(|c| c.anchor.map_or(0, |a| a.seq));
+    let mut checked_seq_verified = checked_seq == Some(0);
     let lost = |what: String| {
-        let since = checked.map_or_else(|| "never".to_owned(), |c| format!("at commit {c}"));
+        let since = checked_at.map_or_else(|| "never".to_owned(), |c| format!("at commit {c}"));
         AnchorError::Lost(format!(
             "{repo}'s {REF} {what}, and the log was last checked {since}"
         ))
@@ -218,12 +223,42 @@ fn checkpoints(
         if newer.is_some() {
             held.extend(r.anchor);
         }
-        if checked == Some(at.commit.as_str()) {
+        if checked_at == Some(at.commit.as_str()) {
             return Ok(held);
+        }
+        // `seq` strictly increases along the ref, so any commit at or below
+        // `checked`'s commit sequence without matching `checked`'s commit can
+        // never have `checked`'s commit as an ancestor. `keep` can pair a
+        // newer `checked.anchor` with an older `checked.at` when upgrading a
+        // commit-less anchor copy, so confirm `checked.at`'s own sequence
+        // once before stopping.
+        if let (Some(checked_at), Some(min)) = (checked_at, checked_seq)
+            && seq <= min
+        {
+            let min = if checked_seq_verified {
+                min
+            } else {
+                let checked_commit = match anchors.commit(repo, checked_at) {
+                    Ok(commit) => commit,
+                    Err(e) if matches!(e.cause(), Some(ApiCause::HttpStatus(404 | 422))) => {
+                        return Err(lost("never passed that commit".into()));
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                let checked_remote = parse(&checked_commit)?;
+                same_ledger(repo, &checked_remote, &remote.key)?;
+                let actual = checked_remote.anchor.map_or(0, |a| a.seq);
+                checked_seq = Some(actual);
+                checked_seq_verified = true;
+                actual
+            };
+            if seq <= min {
+                return Err(lost(format!("went back at commit {}", at.commit)));
+            }
         }
         newer = Some(seq);
         let Some(parent) = at.parents.first().cloned() else {
-            return match (checked, r.anchor) {
+            return match (checked_at, r.anchor) {
                 (None, None) => Ok(held),
                 (None, Some(_)) => Err(lost(format!(
                     "starts at commit {}, not a new ledger",
@@ -350,7 +385,7 @@ pub fn open_from(
     let (kept, remote) = fetch(anchors, repo)?.ok_or_else(|| not_set_up(repo))?;
     same_ledger(repo, &remote, &key.verifying_key())?;
     let checked = log::load_checked(dir)?;
-    let held = checkpoints(anchors, repo, &kept, &remote, checked.at.as_deref())?;
+    let held = checkpoints(anchors, repo, &kept, &remote, Some(&checked))?;
     let opening = Store::open_prepared(prepared.take(), lock, key)?;
     opening.check_all(&held)?;
     if let Some(a) = remote.anchor {
@@ -426,7 +461,7 @@ fn check(
     let checked = log::load_checked(writer.lock().dir())?;
     let (tip, remote) = fetch(anchors, repo)?.ok_or_else(|| not_set_up(repo))?;
     same_ledger(repo, &remote, key)?;
-    let held: Vec<Anchor> = checkpoints(anchors, repo, &tip, &remote, checked.at.as_deref())?
+    let held: Vec<Anchor> = checkpoints(anchors, repo, &tip, &remote, Some(&checked))?
         .into_iter()
         .chain(remote.anchor)
         .collect();
