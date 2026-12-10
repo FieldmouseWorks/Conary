@@ -20,9 +20,11 @@
 //!   delete a row of it.
 //!
 //! conaryd's worker and its webhook listener each keep a connection, and
-//! `cn flow db` opens its own beside them: every change is one `IMMEDIATE`
-//! transaction, in WAL mode with `synchronous = FULL`, and a writer waits
-//! up to [`BUSY`] for another.
+//! `cn flow db` opens its own beside them: every change is one transaction,
+//! `IMMEDIATE` when it reads before it writes or a statement of its own, in
+//! WAL mode with `synchronous = FULL`, and a writer waits up to [`BUSY`]
+//! for another. Nothing that only reads takes the write lock: an open of a
+//! database at [`SCHEMA`] included.
 //!
 //! What came before it, `events.json` and `deliveries.json`, is imported
 //! once as it's first opened ([`legacy`]), and `cn flow export-legacy`
@@ -71,6 +73,9 @@ pub const IDLE_CHECKPOINT_INTERVAL: u64 = 86_400;
 
 /// How long a writer waits for another before its change fails.
 pub const BUSY: Duration = Duration::from_secs(5);
+
+/// `PRAGMA auto_vacuum`'s value for `INCREMENTAL`.
+const INCREMENTAL: i64 = 2;
 
 /// The worker's lock, in the data directory: one conaryd's worker at a
 /// time runs a data directory's mailbox, and `cn flow export-legacy` and
@@ -248,8 +253,12 @@ pub(crate) fn connect(data: &Path, how: Open) -> Result<Connection> {
     // Read before anything is written, so a newer database is left as it
     // is.
     newer(&conn, &path)?;
-    // Before any table, so a new file gives pages back as they free.
-    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+    // Before any table, so a new file gives pages back as they free. Set
+    // only when it isn't already: setting it takes the write lock even when
+    // it changes nothing, and every open but the first finds it set.
+    if conn.pragma_query_value(None, "auto_vacuum", |r| r.get::<_, i64>(0))? != INCREMENTAL {
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+    }
     // A file system without shared memory keeps its rollback journal: it's
     // as durable, its readers waiting on its writers.
     let _: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
@@ -314,8 +323,15 @@ fn newer(conn: &Connection, path: &Path) -> Result<()> {
 
 /// Brings the database to [`SCHEMA`] one step at a time, in one
 /// transaction, unless another opener did while this one waited; then
-/// checks every table of it is there.
+/// checks every table of it is there. One at [`SCHEMA`] already, as every
+/// open but the first finds it, is only checked, by reads: it takes no
+/// write lock, so an open never waits on a writer (the worker's mailbox
+/// change, a pass's record) for a migration it doesn't need.
 fn migrate(conn: &mut Connection, path: &Path) -> Result<()> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version == SCHEMA {
+        return tables(conn, path);
+    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     newer(&tx, path)?;
     let mut version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -348,8 +364,15 @@ fn migrate(conn: &mut Connection, path: &Path) -> Result<()> {
         version += 1;
         tx.pragma_update(None, "user_version", version)?;
     }
+    tables(&tx, path)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Refuses a database at [`SCHEMA`] that's missing a table of it.
+fn tables(conn: &Connection, path: &Path) -> Result<()> {
     for table in TABLES {
-        let there: Option<i64> = tx
+        let there: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1",
                 [table],
@@ -363,7 +386,6 @@ fn migrate(conn: &mut Connection, path: &Path) -> Result<()> {
             )));
         }
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -629,3 +651,6 @@ const SCHEMA_2: &str = "
     CREATE INDEX jobs_repo_state ON jobs (repo, state);
     CREATE INDEX jobs_ended_at ON jobs (ended_at);
 ";
+
+#[cfg(test)]
+mod tests;

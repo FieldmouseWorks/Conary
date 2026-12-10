@@ -303,8 +303,7 @@ fn requester(
     token: &str,
     now: i64,
 ) -> Result<Result<(), String>, ApiError> {
-    let keys = forge.keys()?;
-    let claims = match attest::verified(token, &keys) {
+    let claims = match attest::verified(token, attest::Keyring::new(forge).for_token(token)?) {
         Ok(c) => c,
         Err(why) => return Ok(Err(why)),
     };

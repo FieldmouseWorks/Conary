@@ -1,10 +1,10 @@
 //! [`Source`] on [`Api`]: the read-only GitHub calls ingest needs, over
 //! REST.
 
+use super::conditional::Media;
 use super::{
-    Annotation, Api, ApiError, CheckRun, Comment, Commit, Comparison, Event, History, PER_PAGE,
-    Page, PullNumber, PullRequest, Pulls, Review, Source, Status, compared, paged, read,
-    unreachable,
+    Annotation, Api, ApiCause, ApiError, CheckRun, Comment, Commit, Comparison, Event, History,
+    PER_PAGE, Page, PullNumber, PullRequest, Pulls, Review, Source, Status, compared, paged,
 };
 use conary_core::policy::Paths;
 use serde::Deserialize;
@@ -17,21 +17,16 @@ struct CheckRuns {
 
 impl Source for Api {
     fn diff(&self, repo: &str, base: &str, head: &str) -> Result<String, ApiError> {
+        // Asked on condition like any read, under a key of its own: GitHub's
+        // ETag for a comparison's diff isn't its JSON's.
         let path = format!("/repos/{repo}/compare/{base}...{head}");
-        let url = format!("{}{path}", self.base);
-        let mut response = self
-            .agent
-            .get(&url)
-            .header("Authorization", &self.authorization(&path)?)
-            .header("Accept", "application/vnd.github.diff")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .call()
-            .map_err(|e| unreachable(&url, e))?;
-        if !response.status().is_success() {
-            return Err(self.failed(&url, &mut response));
-        }
-        String::from_utf8(read(&url, &mut response)?)
-            .map_err(|_| ApiError::new("GitHub diff is not UTF-8"))
+        self.read_found(&path, self.call_for, Media::Diff, |body| {
+            String::from_utf8(body.to_vec()).map_err(|_| ApiError::new("GitHub diff is not UTF-8"))
+        })?
+        .ok_or_else(|| {
+            ApiError::new(format!("{}{path}: not found", self.base))
+                .with_cause(ApiCause::HttpStatus(404))
+        })
     }
     fn comments(&self, repo: &str, pr: u64) -> Result<Vec<Comment>, ApiError> {
         self.pages(&format!("/repos/{repo}/issues/{pr}/comments"))
