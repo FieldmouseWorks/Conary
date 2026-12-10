@@ -8,13 +8,12 @@ use ed25519_dalek::VerifyingKey;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 
-use crate::id::OpId;
-use crate::log;
 use crate::log::stream::hash_first;
+use crate::log::{self, Anchor};
 
 use super::apply::check_anchor_in_db;
 use super::schema::{
-    BUSY_TIMEOUT, SCHEMA_VERSION, has_current_schema, read_meta, stamp, verifying_key_hex,
+    BUSY_TIMEOUT, Meta, SCHEMA_VERSION, has_current_schema, read_meta, stamp, verifying_key_hex,
 };
 use super::{DB, IndexError, IndexLock, db_files_are_private, remove_db_files};
 
@@ -198,7 +197,9 @@ pub fn status(index_dir: &Path, ledger_dir: &Path, key: &VerifyingKey) -> IndexS
 }
 
 /// Runs `PRAGMA integrity_check` and verifies `prefix_blake3`, `head_seq`,
-/// `head_op_id`, and `anchor` against `ops.jsonl` without mutating the index.
+/// `head_op_id`, and `anchor` against the log without mutating the index:
+/// `ops` holds only the ops after the base, and an anchor at or below the
+/// base is checked against the sealed segments.
 pub fn verify(index_dir: &Path, ledger_dir: &Path, key: &VerifyingKey) -> IndexVerify {
     let path = index_dir.join(DB);
     let mut details = Vec::new();
@@ -326,12 +327,17 @@ pub fn verify(index_dir: &Path, ledger_dir: &Path, key: &VerifyingKey) -> IndexV
     // Verify prefix_blake3 against ops.jsonl bytes 0..meta.log_len.
     let prefix_ok = verify_prefix(ledger_dir, meta.log_len, &meta.prefix_blake3, &mut details);
 
-    // Verify head_seq and head_op_id against the ops table.
-    let head_ok = verify_head(&conn, meta.head_seq, meta.head_op_id, &mut details);
+    // Verify head_seq and head_op_id against the ops table after the base.
+    let head_ok = verify_head(&conn, &meta, &mut details);
 
-    // Verify current anchor against ops table.
+    // Verify the current anchor: after the base against the ops table, at
+    // or below it against the sealed segments.
+    let base = meta.base_op_id.map(|op| Anchor {
+        seq: meta.base_seq as usize,
+        op,
+    });
     let anchor_ok = match log::load_anchor(ledger_dir) {
-        Ok(anchor) => match check_anchor_in_db(&conn, anchor) {
+        Ok(anchor) => match check_anchor_in_db(&conn, ledger_dir, key, base, anchor) {
             Ok(()) => true,
             Err(e) => {
                 details.push(format!("anchor check failed: {e}"));
@@ -408,33 +414,44 @@ fn verify_prefix(
     }
 }
 
-fn verify_head(
-    conn: &Connection,
-    head_seq: u64,
-    head_op_id: Option<OpId>,
-    details: &mut Vec<String>,
-) -> bool {
-    let row: rusqlite::Result<(i64, Option<i64>)> =
-        conn.query_row("SELECT count(*), max(seq) FROM ops", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+/// The `ops` table holds exactly the ops after the base, `base_seq + 1 ..=
+/// head_seq`, the last of them the head; with none after the base, the
+/// head is the base.
+fn verify_head(conn: &Connection, meta: &Meta, details: &mut Vec<String>) -> bool {
+    let (head_seq, base_seq) = (meta.head_seq, meta.base_seq);
+    let Some(after_base) = head_seq.checked_sub(base_seq) else {
+        details.push(format!(
+            "meta.head_seq ({head_seq}) is below meta.base_seq ({base_seq})"
+        ));
+        return false;
+    };
+    // `seq` is the primary key, so a count of `after_base` with the least
+    // at `base_seq + 1` and the greatest at `head_seq` is exactly that window.
+    let row: rusqlite::Result<(i64, Option<i64>, Option<i64>)> =
+        conn.query_row("SELECT count(*), min(seq), max(seq) FROM ops", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         });
-    let (count, max_seq) = match row {
+    let (count, min_seq, max_seq) = match row {
         Ok(v) => v,
         Err(e) => {
             details.push(format!("querying ops table failed: {e}"));
             return false;
         }
     };
-    let max_u64 = max_seq.and_then(|s| u64::try_from(s).ok()).unwrap_or(0);
-    if count as u64 != head_seq || max_u64 != head_seq {
+    let min_seq = min_seq.and_then(|s| u64::try_from(s).ok());
+    let max_seq = max_seq.and_then(|s| u64::try_from(s).ok());
+    let expected = (after_base > 0).then_some((base_seq + 1, head_seq));
+    if u64::try_from(count).ok() != Some(after_base) || min_seq.zip(max_seq) != expected {
         details.push(format!(
-            "ops count ({count}) / max seq ({max_u64}) disagrees with meta.head_seq ({head_seq})"
+            "ops count ({count}) / seqs ({min_seq:?}..={max_seq:?}) disagree with meta.base_seq ({base_seq}) + 1 ..= meta.head_seq ({head_seq})"
         ));
         return false;
     }
-    if head_seq == 0 {
-        if head_op_id.is_some() {
-            details.push("meta.head_seq is 0 but meta.head_op_id is set".into());
+    let head_op_id = meta.head_op_id;
+    if after_base == 0 {
+        if head_op_id != meta.base_op_id {
+            details
+                .push("meta.head_op_id is not meta.base_op_id with no ops after the base".into());
             return false;
         }
         return true;

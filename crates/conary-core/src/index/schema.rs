@@ -13,7 +13,7 @@ use crate::log;
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
 /// Any mismatch (lower or higher) triggers a clean rebuild from `ops.jsonl`.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Busy timeout for SQLite WAL contention (5 seconds).
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -397,6 +397,7 @@ CREATE TABLE meta (
     base_op_id TEXT
 );
 
+-- Only the ops after meta.base_seq: those sealed are applied, not listed.
 CREATE TABLE ops (
     seq INTEGER PRIMARY KEY,
     op_id TEXT NOT NULL UNIQUE,
