@@ -8,12 +8,14 @@
 //! transaction.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
 
+use ed25519_dalek::VerifyingKey;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::id::{CandidateId, ChangeId, OpId};
 use crate::ledger::{Invalid, Ledger};
-use crate::log::Anchor;
+use crate::log::{Anchor, active};
 use crate::op::{Body, Op, Repo};
 
 use super::IndexError;
@@ -689,14 +691,22 @@ impl ScratchLedger {
     }
 }
 
-/// Checks `anchor` against the `ops` table in O(log N).
+/// Checks `anchor` against the index read up to `base`: one after the base
+/// in the `ops` table in O(log N), one at or below it through the manifest
+/// and the sealed segment holding it, as the log itself checks it.
 pub(crate) fn check_anchor_in_db(
     conn: &Connection,
+    ledger_dir: &Path,
+    key: &VerifyingKey,
+    base: Option<Anchor>,
     anchor: Option<Anchor>,
 ) -> Result<(), IndexError> {
     let Some(a) = anchor else {
         return Ok(());
     };
+    if a.seq <= base.map_or(0, |b| b.seq) {
+        return active::check_anchors(ledger_dir, key, base, &[], &[a]).map_err(IndexError::Log);
+    }
     let found: Option<String> = conn
         .query_row(
             "SELECT op_id FROM ops WHERE seq = ?1",

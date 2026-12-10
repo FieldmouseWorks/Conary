@@ -1,6 +1,8 @@
 //! The index over a log rotated into sealed segments: built cold from them,
 //! and caught up across a rotation from wherever it stopped.
 
+use std::path::Path;
+
 use super::*;
 use crate::index::catch_up::rebuilds;
 use crate::log::Rotation;
@@ -24,13 +26,159 @@ fn assert_indexes(index: &LedgerIndex, store: &Store, case: &str) {
     let head = store.head().map(|h| h.seq as u64);
     assert_eq!(status.freshness, Freshness::Fresh, "{case}");
     assert_eq!(status.head_seq, head, "{case}");
-    assert_eq!(status.ops, head, "{case}");
+    let base = sealed(index.ledger_dir()).map_or(0, |b| b.seq as u64);
+    let head = head.unwrap_or(0);
+    assert_eq!(status.ops, Some(head - base), "{case}");
+    assert_eq!(ops_window(index), (head - base, base + 1, head), "{case}");
     let verified = admin::verify(
         index.index_dir(),
         index.ledger_dir(),
         &key().verifying_key(),
     );
     assert!(verified.ok, "{case}: {verified:?}");
+}
+
+/// The last op the manifest at `ledger_dir` seals.
+fn sealed(ledger_dir: &Path) -> Option<log::Anchor> {
+    log::Manifest::load(ledger_dir, &key().verifying_key())
+        .unwrap()
+        .as_ref()
+        .and_then(log::Manifest::base)
+}
+
+/// The `ops` table's row count and its first and last seq, `(0, base + 1,
+/// base)` read as empty.
+fn ops_window(index: &LedgerIndex) -> (u64, u64, u64) {
+    let conn = Connection::open(index.index_dir().join(DB)).unwrap();
+    let (count, min, max): (i64, Option<i64>, Option<i64>) = conn
+        .query_row("SELECT count(*), min(seq), max(seq) FROM ops", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    let base = sealed(index.ledger_dir()).map_or(0, |b| b.seq as i64);
+    (
+        count as u64,
+        min.unwrap_or(base + 1) as u64,
+        max.unwrap_or(base) as u64,
+    )
+}
+
+/// Every sealed op's anchor, in order.
+fn sealed_ops(ledger_dir: &Path) -> Vec<log::Anchor> {
+    let key = key().verifying_key();
+    let manifest = log::Manifest::load(ledger_dir, &key).unwrap();
+    let mut ops = Vec::new();
+    log::active::sealed_after(ledger_dir, &key, manifest.as_ref(), None, |seq, op| {
+        ops.push(log::Anchor { seq, op: op.id });
+        Ok::<(), LogError>(())
+    })
+    .unwrap();
+    ops
+}
+
+fn set_anchor(ledger_dir: &Path, anchor: log::Anchor) {
+    fs::write(log::anchor_path(ledger_dir), format!("{anchor} c9\n")).unwrap();
+}
+
+#[test]
+fn ops_lists_only_what_follows_the_base_and_an_empty_active_log_verifies() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger_dir = dir.path().join("ledger");
+    let mut store = setup_store(&ledger_dir);
+    let public = key().verifying_key();
+    for pr in 1..=5 {
+        store.record(observe(pr)).unwrap();
+    }
+    store.rotate().unwrap().unwrap();
+    // Nothing after the base: the head is the base, `ops` is empty.
+    let index = LedgerIndex::open(&ledger_dir, &dir.path().join("index"), public).unwrap();
+    assert_eq!(sealed(&ledger_dir).unwrap().seq, 5);
+    assert_eq!(ops_window(&index), (0, 6, 5));
+    assert_indexes(&index, &store, "head at the base");
+    for pr in 6..=8 {
+        store.record(observe(pr)).unwrap();
+    }
+    let cold = LedgerIndex::open(&ledger_dir, &dir.path().join("cold"), public).unwrap();
+    assert_eq!(ops_window(&cold), (3, 6, 8));
+    assert_indexes(&cold, &store, "three after the base");
+
+    // The head or the base disagreeing with what `ops` lists fails verify.
+    let conn = Connection::open(cold.index_dir().join(DB)).unwrap();
+    conn.execute("UPDATE meta SET base_seq = 4", []).unwrap();
+    let verified = admin::verify(cold.index_dir(), &ledger_dir, &public);
+    assert!(!verified.head_ok, "{verified:?}");
+    conn.execute("UPDATE meta SET base_seq = 9", []).unwrap();
+    let verified = admin::verify(cold.index_dir(), &ledger_dir, &public);
+    assert!(!verified.head_ok, "{verified:?}");
+    conn.execute("UPDATE meta SET base_seq = 5", []).unwrap();
+    conn.execute("INSERT INTO ops (seq, op_id, at) SELECT 5, 'x', 0", [])
+        .unwrap();
+    let verified = admin::verify(cold.index_dir(), &ledger_dir, &public);
+    assert!(!verified.head_ok, "{verified:?}");
+    // With nothing after the base, the head must be the base.
+    let conn = Connection::open(index.index_dir().join(DB)).unwrap();
+    let other = sealed_ops(&ledger_dir)[2].op.to_string();
+    conn.execute("UPDATE meta SET head_op_id = ?1", [other])
+        .unwrap();
+    let verified = admin::verify(index.index_dir(), &ledger_dir, &public);
+    assert!(!verified.head_ok, "{verified:?}");
+}
+
+#[test]
+fn anchors_at_or_below_the_base_are_checked_against_the_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger_dir = dir.path().join("ledger");
+    let mut store = setup_store(&ledger_dir);
+    store.set_rotation(Rotation {
+        max_bytes: u64::MAX,
+        max_ops: 3,
+    });
+    let public = key().verifying_key();
+    for pr in 1..=8 {
+        store.record(observe(pr)).unwrap();
+    }
+    let sealed_ops = sealed_ops(&ledger_dir);
+    assert_eq!(sealed(&ledger_dir), sealed_ops.last().copied());
+    assert_eq!(sealed_ops.len(), 6);
+    let index_dir = dir.path().join("index");
+    let index = LedgerIndex::open(&ledger_dir, &index_dir, public).unwrap();
+    // Found: inside an older segment, at a segment's last op, at the base.
+    for a in [sealed_ops[1], sealed_ops[2], sealed_ops[5]] {
+        set_anchor(&ledger_dir, a);
+        let verified = admin::verify(&index_dir, &ledger_dir, &public);
+        assert!(verified.anchor_ok, "{a}: {verified:?}");
+        index.refresh().unwrap();
+        assert!(admin::verify(&index_dir, &ledger_dir, &public).ok, "{a}");
+        LedgerIndex::open(
+            &ledger_dir,
+            &dir.path().join(format!("at{}", a.seq)),
+            public,
+        )
+        .unwrap();
+    }
+    // Mismatched: another op's id at the seq, below the base and at it.
+    for (at, id) in [(1, 0), (2, 1), (5, 4)] {
+        let a = log::Anchor {
+            seq: sealed_ops[at].seq,
+            op: sealed_ops[id].op,
+        };
+        set_anchor(&ledger_dir, a);
+        let verified = admin::verify(&index_dir, &ledger_dir, &public);
+        assert!(!verified.anchor_ok, "{a}: {verified:?}");
+        assert!(index.refresh().is_err(), "{a}");
+        assert!(
+            LedgerIndex::open(&ledger_dir, &dir.path().join(format!("bad{at}")), public).is_err(),
+            "{a}"
+        );
+    }
+    // Missing: the segment holding it is gone.
+    set_anchor(&ledger_dir, sealed_ops[1]);
+    index.refresh().unwrap();
+    for entry in fs::read_dir(ledger_dir.join("segments")).unwrap() {
+        fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    let verified = admin::verify(&index_dir, &ledger_dir, &public);
+    assert!(!verified.anchor_ok, "{verified:?}");
 }
 
 #[test]
