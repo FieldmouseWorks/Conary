@@ -58,7 +58,7 @@ lesson = "Execution engine, model and effort are caller configuration, never pol
 from = ["https://github.com/FieldmouseWorks/burrow/issues/822", "https://github.com/FieldmouseWorks/burrow/issues/914"]
 applies = ["conaryd", "plugin runner", "M6 slice 5c", "M7 standalone setup"]
 status = "built"
-where = ["https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md", "crates/conary-flow/src/events/runtime.rs", "crates/conary-flow/src/flow/pass.rs", "crates/conary-flow/tests/flow_execution.rs"]
+where = ["https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md", "crates/conary-flow/src/events/runtime.rs", "crates/conary-flow/src/flow/pass.rs", "crates/conary-flow/tests/integration/flow_execution.rs"]
 
 [[lessons]]
 id = "fresh-judge"
@@ -66,7 +66,7 @@ lesson = "A grader is independent by session on any engine: start judges fresh, 
 from = ["https://github.com/FieldmouseWorks/burrow/issues/822", "https://github.com/FieldmouseWorks/burrow/issues/914"]
 applies = ["plugin runner", "judgment producers", "M6 slice 5c"]
 status = "built"
-where = ["https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md", "docs/plugins.md#independence-and-execution-failures", "crates/conary-plugin/src/execution.rs", "crates/conary-flow/src/flow/markers.rs", "crates/conary-flow/tests/flow_execution.rs", "crates/conary-flow/src/sim/tests/flow_markers.rs", "https://github.com/FieldmouseWorks/Conary/issues/293"]
+where = ["https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md", "docs/plugins.md#independence-and-execution-failures", "crates/conary-plugin/src/execution.rs", "crates/conary-flow/src/flow/markers.rs", "crates/conary-flow/tests/integration/flow_execution.rs", "crates/conary-flow/src/sim/tests/flow_markers.rs", "https://github.com/FieldmouseWorks/Conary/issues/293"]
 
 # Seeded from #294: the 2026-11-11 audit's lessons (burrow#656)
 # and the owner's additions.
@@ -109,7 +109,7 @@ lesson = "Anything that starts paid work is off or zero until someone turns it o
 from = ["https://github.com/FieldmouseWorks/burrow/issues/647"]
 applies = ["flow settings", "M6 slice 5d", "M7 standalone setup", "M6 slice 5c"]
 status = "built"
-where = ["https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md", "https://github.com/FieldmouseWorks/Conary/issues/312", "https://github.com/FieldmouseWorks/Conary/issues/378", "crates/conary-flow/src/sim/tests/flow_defaults.rs", "https://github.com/FieldmouseWorks/Conary/issues/314", "crates/conary-flow/src/flow/schema.rs", "crates/conary-flow/tests/flow_settings.rs"]
+where = ["https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md", "https://github.com/FieldmouseWorks/Conary/issues/312", "https://github.com/FieldmouseWorks/Conary/issues/378", "crates/conary-flow/src/sim/tests/flow_defaults.rs", "https://github.com/FieldmouseWorks/Conary/issues/314", "crates/conary-flow/src/flow/schema.rs", "crates/conary-flow/tests/integration/flow_settings.rs"]
 
 [[lessons]]
 id = "one-settings-source"
@@ -117,7 +117,7 @@ lesson = "Settings have one self-describing schema that a settings source import
 from = ["https://github.com/FieldmouseWorks/burrow/issues/655"]
 applies = ["flow settings", "M6 slice 5d", "M7 standalone setup"]
 status = "built"
-where = ["https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md", "https://github.com/FieldmouseWorks/Conary/issues/312", "https://github.com/FieldmouseWorks/Conary/issues/313", "crates/conary-flow/src/flow/schema.rs", "crates/conary-flow/tests/flow_settings.rs", "crates/cn/tests/flow_settings.rs"]
+where = ["https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md", "https://github.com/FieldmouseWorks/Conary/issues/312", "https://github.com/FieldmouseWorks/Conary/issues/313", "crates/conary-flow/src/flow/schema.rs", "crates/conary-flow/tests/integration/flow_settings.rs", "crates/cn/tests/integration/flow_settings.rs"]
 
 [[lessons]]
 id = "live-settings"
@@ -125,7 +125,7 @@ lesson = "Every setting is live, read at the next decision; one that needs a dep
 from = ["https://github.com/FieldmouseWorks/burrow/issues/655"]
 applies = ["flow settings", "conaryd", "M6 slice 5d", "M7 standalone setup"]
 status = "built"
-where = ["https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md", "https://github.com/FieldmouseWorks/Conary/issues/312", "https://github.com/FieldmouseWorks/Conary/issues/313", "crates/conary-flow/src/flow/schema.rs", "crates/conary-flow/tests/flow_settings.rs", "crates/conary-github/tests/conaryd_settings.rs", "crates/conaryd/tests/gate_reuse.rs"]
+where = ["https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md", "https://github.com/FieldmouseWorks/Conary/issues/312", "https://github.com/FieldmouseWorks/Conary/issues/313", "crates/conary-flow/src/flow/schema.rs", "crates/conary-flow/tests/integration/flow_settings.rs", "crates/conary-github/tests/conaryd_settings.rs", "crates/conaryd/tests/gate_reuse.rs"]
 
 [[lessons]]
 id = "explicit-priority"
@@ -149,7 +149,7 @@ lesson = "A switch isn't real until something enforces it and a status shows it 
 from = ["https://github.com/FieldmouseWorks/burrow/issues/647"]
 applies = ["flow", "cn flow", "M6 slice 5d"]
 status = "built"
-where = ["https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md", "https://github.com/FieldmouseWorks/Conary/issues/312", "https://github.com/FieldmouseWorks/Conary/issues/313", "https://github.com/FieldmouseWorks/Conary/issues/314", "crates/conary-flow/src/sim/tests/flow_switches.rs", "crates/cn/tests/flow_status/main.rs"]
+where = ["https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md", "https://github.com/FieldmouseWorks/Conary/issues/312", "https://github.com/FieldmouseWorks/Conary/issues/313", "https://github.com/FieldmouseWorks/Conary/issues/314", "crates/conary-flow/src/sim/tests/flow_switches.rs", "crates/cn/tests/integration/flow_status.rs"]
 
 [[lessons]]
 id = "limits-are-design-bugs"
@@ -165,7 +165,7 @@ lesson = "An off switch never depends on the pipeline it stops: it takes effect 
 from = ["https://github.com/FieldmouseWorks/burrow/issues/647", "https://github.com/FieldmouseWorks/burrow/issues/655"]
 applies = ["flow settings", "per-repository landing ownership", "M6 slice 5d"]
 status = "designed"
-where = ["https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md", "https://github.com/FieldmouseWorks/Conary/issues/312", "https://github.com/FieldmouseWorks/Conary/issues/313", "https://github.com/FieldmouseWorks/Conary/issues/314", "crates/cn/tests/flow_pause.rs"]
+where = ["https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md", "https://github.com/FieldmouseWorks/Conary/issues/312", "https://github.com/FieldmouseWorks/Conary/issues/313", "https://github.com/FieldmouseWorks/Conary/issues/314", "crates/cn/tests/integration/flow_pause.rs"]
 
 [[lessons]]
 id = "reusable-modules"

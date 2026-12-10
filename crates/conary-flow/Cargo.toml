@@ -39,7 +39,7 @@ zip = { version = "9.1.3", default-features = false, features = ["deflate-flate2
 [lints]
 workspace = true
 
-# tests/flow_plugin.rs checks the published example against the plugin contract.
+# tests/integration/flow_plugin.rs checks the published example against the plugin contract.
 # Cargo builds it before this package's integration tests, with its real deps.
 [[bin]]
 name = "conary-flow-test-plugin"
@@ -56,5 +56,5 @@ bench = false
 doc = false
 
 [dev-dependencies]
-# tests/workflows.rs reads the repository's workflows: the least YAML a test needs.
+# tests/integration/workflows.rs reads the repository's workflows: the least YAML a test needs.
 serde_yaml_ng = "0.10.0"

@@ -3,10 +3,7 @@
 //! says so once, and passes all the same.
 
 // Shared with `sync.rs`, which uses the rest of it.
-#[allow(dead_code)]
-#[path = "support/github.rs"]
-mod hub;
-use hub::{Pulls, cn, ledger};
+use crate::hub::{self, Pulls, cn, ledger};
 
 /// Two passes of `o/r` with `--data` in `data`: each one's stderr, and how
 /// many of GitHub's answers were asked for on condition.

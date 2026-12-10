@@ -490,7 +490,6 @@ fn fixture_plugin_responses() -> (String, String) {
 fn real_process_worker_leaves_zero_sidecar_files_and_caps_log_tail_at_64kib() {
     use conary_github::events::store::LOG_TAIL_MAX;
     use conary_github::flow::jobs::{self, Launch};
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::{Arc, Condvar, Mutex};
 
     let dir = tempfile::tempdir().unwrap();
@@ -500,7 +499,6 @@ fn real_process_worker_leaves_zero_sidecar_files_and_caps_log_tail_at_64kib() {
 
     let started = data.join("started.flag");
     let release = data.join("release.go");
-    let plugin = data.join("plugin.sh");
     let (describe_resp, fix_resp) = fixture_plugin_responses();
     let script = format!(
         "#!/bin/sh\n\
@@ -519,8 +517,7 @@ fn real_process_worker_leaves_zero_sidecar_files_and_caps_log_tail_at_64kib() {
         started.display(),
         release.display(),
     );
-    std::fs::write(&plugin, script).unwrap();
-    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let plugin = crate::write_executable(data, "plugin.sh", &script);
 
     // Seed PR #3 and job 3-1 via legacy import into flow.db v2.
     let job_path = repo_dir.join("3-1.job");
@@ -854,7 +851,6 @@ fn delete_and_prune_refuse_open_or_uncleaned_records() {
 fn detached_worker_without_reaper_persists_plugin_logs_to_flow_db() {
     use conary_github::events::store::LOG_TAIL_MAX;
     use conary_github::flow::jobs;
-    use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path();
@@ -862,27 +858,23 @@ fn detached_worker_without_reaper_persists_plugin_logs_to_flow_db() {
     std::fs::create_dir_all(&repo_dir).unwrap();
 
     // 1. Successful plugin emitting >64 KiB + sentinel to stderr.
-    let ok_plugin = data.join("ok-plugin.sh");
     let (describe_resp, fix_resp) = fixture_plugin_responses();
-    std::fs::write(
-        &ok_plugin,
-        format!(
+    let ok_plugin = crate::write_executable(
+        data,
+        "ok-plugin.sh",
+        &format!(
             "#!/bin/sh\nreq=$(cat)\ncase \"$req\" in\n  *'\"describe\"'*)\n    printf '%s\\n' '{describe_resp}'\n    ;;\n  *)\n    dd if=/dev/zero bs=1024 count=80 2>/dev/null | tr '\\0' 'L' >&2\n    printf '\\nDETACHED-LOG-END\\n' >&2\n    printf '%s\\n' '{fix_resp}'\n    ;;\nesac\n"
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&ok_plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     // 2. Failing plugin emitting stderr before exiting non-zero.
-    let fail_plugin = data.join("fail-plugin.sh");
-    std::fs::write(
-        &fail_plugin,
-        format!(
+    let fail_plugin = crate::write_executable(
+        data,
+        "fail-plugin.sh",
+        &format!(
             "#!/bin/sh\nreq=$(cat)\ncase \"$req\" in\n  *'\"describe\"'*)\n    printf '%s\\n' '{describe_resp}'\n    ;;\n  *)\n    printf 'DETACHED-FAIL-TAIL\\n' >&2\n    exit 1\n    ;;\nesac\n"
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&fail_plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let now = jobs::now();
     for (pr, plugin) in [(3u64, &ok_plugin), (4u64, &fail_plugin)] {

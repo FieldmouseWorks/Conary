@@ -1,11 +1,11 @@
 //! End-to-end continuation-session tests for `conary-cmd-plugin` and `conary-proof-plugin`.
 
+use crate::write_executable;
 use conary_core::plugin::{
     Answer, Context, FixResult, Limits, Plugin, Problem, REPOSITORY, Task, Verdict,
 };
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 
 fn limits() -> Limits {
@@ -17,32 +17,6 @@ fn limits() -> Limits {
 
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-fn write_executable(dir: &Path, name: &str, body: &str) -> PathBuf {
-    let path = dir.join(name);
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", "cat > \"$1\" && chmod 0755 \"$1\"", "--"])
-        .arg(&path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(body.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "failed to create {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    path
 }
 
 #[test]

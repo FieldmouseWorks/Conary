@@ -4,9 +4,7 @@
 
 use serde_json::Value;
 
-#[path = "support/github.rs"]
-mod hub;
-use hub::{Pulls, cn, ledger};
+use crate::hub::{self, Pulls, cn, ledger};
 
 /// `cn sync` of `repos`: its exit status, and each line's repo and outcome.
 fn sync(github: &[(&str, Pulls)], repos: &[&str]) -> (Option<i32>, Vec<(String, String)>) {

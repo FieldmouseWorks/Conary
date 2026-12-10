@@ -1,13 +1,13 @@
 //! End-to-end contract and behavioral tests for the standalone reference
 //! plugins (`conary-proof-plugin` and `conary-cmd-plugin`).
 
+use crate::write_executable;
 use conary_core::plugin::{
     Answer, Choice, Context, Finding, FixResult, Identity, Judgment, Kind, Limits, Plugin, Problem,
     Sandbox, Severity, Task, Trigger, Verdict, WaitWatch,
 };
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::path::Path;
+use std::process::{Command, Output};
 use std::time::Duration;
 
 fn limits() -> Limits {
@@ -24,34 +24,6 @@ fn cn_plugin_check(path: &Path) -> Output {
         .args(["--deadline-ms", "15000", "--response-bytes", "1048576"])
         .output()
         .unwrap()
-}
-
-fn write_executable(dir: &Path, name: &str, body: &str) -> PathBuf {
-    let path = dir.join(name);
-    // Write and chmod the script in a short-lived child so this test process
-    // never holds a writable fd across another thread's fork() (ETXTBSY).
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", "cat > \"$1\" && chmod 0755 \"$1\"", "--"])
-        .arg(&path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(body.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "failed to create {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    path
 }
 
 fn sh_quote(s: &str) -> String {

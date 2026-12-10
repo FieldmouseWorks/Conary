@@ -12,10 +12,7 @@ use conary_core::op::{Actor, ActorKind, Body};
 use conary_github::{Api, Tokens, anchor};
 
 // Shared with `sync.rs`, which uses the rest of it.
-#[allow(dead_code)]
-#[path = "support/github.rs"]
-mod hub;
-use hub::{ANCHOR, cn, ledger};
+use crate::hub::{self, ANCHOR, cn, ledger};
 
 /// Records `prs` as a writer does, against the anchor at `url`, and moves
 /// the anchor on to them.

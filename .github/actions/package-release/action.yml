@@ -79,4 +79,12 @@ runs:
         stem="$(basename "$ARCHIVE" .tar.gz)"
         for bin in cn conaryd conary-mcp; do
           "$verify_dir/$stem/bin/$bin" --help > /dev/null
+          # The workspace's release profile strips the symbol table. Read
+          # whole first: grep -q leaving early would fail readelf's write,
+          # and pipefail would then read a match as none.
+          sections="$(readelf --section-headers --wide "$verify_dir/$stem/bin/$bin")"
+          if grep -Fq ' .symtab ' <<< "$sections"; then
+            echo "$bin keeps its symbol table: the release profile doesn't strip it" >&2
+            exit 1
+          fi
         done
