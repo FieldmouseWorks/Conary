@@ -396,6 +396,31 @@ fn a_train_pr_still_needs_its_head_s_attested_negative_to_join() {
 }
 
 #[test]
+fn a_red_fix_joins_train_without_negative_when_default_branch_is_red() {
+    let c = gate_on_candidates_only(true);
+    c.hub.edit_pull(REPO, 3, |p| {
+        p["head"]["ref"] = serde_json::json!("autoland/red-cccccccccccc");
+        p["head"]["repo"]["full_name"] = serde_json::json!(REPO);
+    });
+    c.hub.refresh_flow(REPO, 3);
+    c.hub.ci(TRUNK, &[("main-ci", "failure")]);
+    // Negative fails without an attestation because the base itself is red.
+    c.hub.remove_check(&head(3), "negative");
+    c.hub.ci(&head(3), &[("negative", "failure")]);
+    let now = jobs::now();
+    let dry = next(&c.pass(now, true));
+    assert_eq!(dry.step, Step::JoinTrain, "{}", dry.description);
+    assert_eq!(next(&c.pass(now, false)).step, Step::JoinTrain);
+    let seated = next(&c.pass(now + 1, false));
+    assert_eq!(
+        (seated.stage, seated.step),
+        (Stage::Train, Step::Wait { until: None }),
+        "{}",
+        seated.description
+    );
+}
+
+#[test]
 fn a_pr_that_lands_itself_needs_the_gate_attested_on_its_head() {
     // Landing directly: the gate is asked of the head that lands. With no
     // run of it there that could attest it, it's pending: the PR waits on

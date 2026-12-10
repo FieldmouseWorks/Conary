@@ -273,7 +273,7 @@ pub(crate) fn authorize<G: Write>(
         }),
         looked,
     )?;
-    let effective = observations(github, f, &f.revision.head)?;
+    let effective = observations(github, f, &f.revision.head, Some(evidence))?;
     looked.insert(super::Degraded::Read {
         read: super::Reading::Observations,
     });
@@ -311,27 +311,36 @@ pub(crate) fn authorize<G: Write>(
     for name in required {
         check(github, f, &trust, &f.revision.head, &name, None, looked)?;
     }
-    let negatives = evidence.negatives_under(trust.clone())?;
-    let negative = &evidence.negative;
-    let base = told(
-        negative,
-        github
-            .merge_base(
-                &repo,
-                f.base_tip.as_deref().ok_or("negative base unknown")?,
+    if !(f.red_fix && !f.base_held) {
+        let negatives = evidence.negatives_under(trust.clone())?;
+        let negative = &evidence.negative;
+        let base = told(
+            negative,
+            github
+                .merge_base(
+                    &repo,
+                    f.base_tip.as_deref().ok_or("negative base unknown")?,
+                    &f.revision.head,
+                )
+                .map_err(Into::into),
+        )?;
+        let verdict = told(
+            negative,
+            crate::train::verify_negative(
+                github,
+                github,
+                &f.repo,
+                &base,
                 &f.revision.head,
+                &negatives,
             )
             .map_err(Into::into),
-    )?;
-    let verdict = told(
-        negative,
-        crate::train::verify_negative(github, github, &f.repo, &base, &f.revision.head, &negatives)
-            .map_err(Into::into),
-    )?;
-    looked.insert(super::Degraded::Lookup {
-        check: negative.clone(),
-    });
-    verdict.map_err(|why| format!("negative evidence: {why}"))?;
+        )?;
+        looked.insert(super::Degraded::Lookup {
+            check: negative.clone(),
+        });
+        verdict.map_err(|why| format!("negative evidence: {why}"))?;
+    }
 
     let records = github
         .reviews(&repo, f.number)
@@ -456,7 +465,7 @@ fn check<G: Write>(
     receipt: Option<&[u8]>,
     looked: &mut std::collections::BTreeSet<super::Degraded>,
 ) -> Result<()> {
-    let answer = told(name, observations(github, f, head))
+    let answer = told(name, observations(github, f, head, None))
         .and_then(|observed| verify(github, f, trust, head, name, observed.runs, receipt));
     seen(name, answer, looked)
 }
@@ -570,7 +579,12 @@ pub(super) fn attested_pass<G: Write>(
 
 /// The head's checks, read again. A read of them that GitHub didn't answer
 /// can't tell ([`CantTell`]); a PR that moved is the answer no.
-fn observations<G: Write>(github: &G, f: &Facts, head: &str) -> Result<super::ci::Result> {
+fn observations<G: Write>(
+    github: &G,
+    f: &Facts,
+    head: &str,
+    evidence: Option<&Evidence>,
+) -> Result<super::ci::Result> {
     let repo = f.repo.to_string();
     let read = super::Reading::Observations;
     let failed = |e: crate::ApiError| cant(read, super::degraded::why(&e));
@@ -612,9 +626,14 @@ fn observations<G: Write>(github: &G, f: &Facts, head: &str) -> Result<super::ci
         return Err(cant(read, d.why.clone()));
     }
     if head == f.revision.head {
+        let skip_negative = (f.red_fix && !f.base_held)
+            .then(|| evidence.map(|e| e.negative.trim()))
+            .flatten()
+            .filter(|n| !n.is_empty());
         let checks: Vec<_> = observed
             .checks
             .iter()
+            .filter(|c| skip_negative.is_none_or(|n| c.name != n))
             .cloned()
             .map(|mut c| {
                 if let Some((name, _)) = f.settings.proof_recipe(&c.name) {
