@@ -121,7 +121,9 @@ impl<'a> LedgerAccess<'a> {
     }
 
     /// Appends or clears degraded paths for `(repo, pr)` only when the ledger
-    /// actually needs a write, updating `observed_last` in `OnDemand` mode.
+    /// actually needs a write, refusing as overtaken in `OnDemand` mode when
+    /// `observed_last` no longer matches `Change::last()`, and updating
+    /// `observed_last` on success.
     pub(super) fn record_degraded(
         &mut self,
         repo: &Repo,
@@ -134,12 +136,25 @@ impl<'a> LedgerAccess<'a> {
             return Ok(Ok(()));
         }
         let needs = self.with_ledger(false, |ledger| {
-            degraded_needs_write(ledger, repo, pr, seen, &ran)
+            super::super::degraded::needs_write(ledger, repo, pr, seen, &ran)
         })?;
         if !needs {
             return Ok(Ok(()));
         }
+        let expected = self
+            .is_on_demand()
+            .then(|| observed_last.as_deref().copied().flatten())
+            .flatten();
         let Some(outcome) = self.write(|store| -> Result<_> {
+            if let Some(want) = expected {
+                let actual = store
+                    .ledger()
+                    .by_pr(repo, pr)
+                    .and_then(conary_core::ledger::Change::last);
+                if actual != want {
+                    return Err("change was overtaken by another writer".into());
+                }
+            }
             super::super::degraded::record(store, repo, pr, seen, &ran)?;
             Ok(store
                 .ledger()
@@ -239,7 +254,9 @@ impl<'a> LedgerAccess<'a> {
         }
         if self.is_on_demand() {
             let active = self.with_ledger(false, |ledger| {
-                ledger.is_some_and(|l| train_needs_step(l, repo, &decided.out, reports))
+                ledger.is_some_and(|l| {
+                    super::super::train::needs_step(l, repo, &decided.out, reports)
+                })
             })?;
             if !active || matches!(super::super::pause::read(pass.root, repo), Ok(Some(_))) {
                 return Ok(());
@@ -251,28 +268,6 @@ impl<'a> LedgerAccess<'a> {
         .expect("checked can_write above")?;
         super::halt(github)
     }
-}
-
-/// Whether `degraded::record` would actually append a `Degraded` or `Restored`
-/// op for `(repo, pr)` against `ledger`.
-pub(super) fn degraded_needs_write(
-    ledger: Option<&Ledger>,
-    repo: &Repo,
-    pr: u64,
-    seen: &[Degradation],
-    ran: impl Fn(&Degraded) -> bool,
-) -> bool {
-    let Some(change) = ledger.and_then(|l| l.by_pr(repo, pr)) else {
-        return false;
-    };
-    let Some(revision) = change.current else {
-        return false;
-    };
-    let active: Vec<&Degraded> = change.degraded(revision).map(|d| &d.what).collect();
-    seen.iter().any(|d| !active.contains(&&d.what))
-        || active
-            .iter()
-            .any(|what| ran(what) && !seen.iter().any(|d| &d.what == *what))
 }
 
 /// Checks whether the lock-free ledger snapshot already holds `f`'s current
@@ -308,22 +303,8 @@ pub(super) fn already_classified<G: Write>(
         if rev.head.as_str() != f.revision.head {
             return None;
         }
-        let all_raised =
-            conary_core::policy::raises(c.raised().iter().chain(raised).map(String::as_str));
-        let classed = c.class_of(rev_id)?;
-        if classed.policy != policy.digest() || classed.raised != all_raised {
-            return None;
-        }
-        Some((
-            rev.base.to_string(),
-            Classified {
-                class: classed.class,
-                because: classed.because.clone(),
-                docs: classed.docs,
-                raised: classed.raised.clone(),
-            },
-            c.last(),
-        ))
+        let answer = crate::class::answer(c, rev_id, policy, raised)?;
+        Some((rev.base.to_string(), answer.said, c.last()))
     })?;
     let Some((rev_base, said, last)) = candidate else {
         return Ok(None);
@@ -336,37 +317,4 @@ pub(super) fn already_classified<G: Write>(
         }
     }
     Ok(Some((said, last)))
-}
-
-/// Whether `flow::train::step` has active work to step for `repo` (matching
-/// `flow/train.rs::held`'s early returns) so an idle train never opens the
-/// ledger writer lock.
-pub(super) fn train_needs_step(
-    ledger: &Ledger,
-    repo: &Repo,
-    out: &[u64],
-    reports: &[Report],
-) -> bool {
-    let Some(train) = ledger.train(repo) else {
-        return false;
-    };
-    let finished = train.candidates().last().is_none_or(|id| {
-        ledger
-            .candidate(*id)
-            .is_some_and(|c| matches!(c.state, conary_core::ledger::State::Finished { .. }))
-    });
-    if train.joined().is_empty()
-        && train.in_flight().is_none()
-        && finished
-        && ledger.red_alone(repo).is_empty()
-    {
-        return false;
-    }
-    let unseen =
-        |pr: u64| !out.contains(&pr) && reports.iter().any(|r| r.pr == pr && r.error.is_some());
-    !train
-        .joined()
-        .iter()
-        .filter_map(|m| ledger.change(m.change).map(|c| c.pr))
-        .any(unseen)
 }

@@ -349,6 +349,7 @@ impl Pass<'_> {
                             &mut report,
                             (e.met(), &e.reads.answered),
                             &e,
+                            None,
                         );
                     }
                 };
@@ -450,6 +451,7 @@ impl Pass<'_> {
                             &mut report,
                             (met, &facts.reads.answered),
                             &*e,
+                            Some(&mut observed_last),
                         );
                     }
                 };
@@ -738,7 +740,7 @@ impl Pass<'_> {
                                     pr,
                                     &withdrawn.0,
                                     |_| false,
-                                    None,
+                                    Some(&mut observed_last),
                                 )? {
                                     report.error =
                                         Some(format!("{error}; recording it failed: {e}"));
@@ -865,10 +867,11 @@ impl Pass<'_> {
             &std::collections::BTreeSet<super::Degraded>,
         ),
         error: &dyn std::error::Error,
+        observed_last: Option<&mut Option<Option<conary_core::OpId>>>,
     ) -> Result<()> {
         let again = |w: &super::Degraded| answered.contains(w);
         let recorded = if !self.dry_run {
-            access.record_degraded(&report.repo, pull.number, &found, again, None)?
+            access.record_degraded(&report.repo, pull.number, &found, again, observed_last)?
         } else {
             Ok(())
         };

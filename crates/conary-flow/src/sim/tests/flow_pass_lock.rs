@@ -904,3 +904,203 @@ fn a_runtime_pass_does_not_block_concurrent_writers_and_catches_concurrent_raise
         }
     });
 }
+
+// Post-`classify` degradation writes in `OnDemand` mode (`pass.rs:545` and
+// post-`classify` `stopped` at `pass.rs:445`/`871`) refuse as overtaken when
+// another writer appends an op for `(repo, pr)` after `classify`, without
+// mutating the ledger or advancing `observed_last` (so a policy-only R2 raise
+// still cannot bypass `Step::Merge`).
+#[test]
+fn a_runtime_pass_refuses_post_classify_degraded_writes_when_overtaken() {
+    // Subcase A: clearing an earlier `Reading::Pause` degradation at
+    // `pass.rs:545` after another writer records a policy-only R2 raise
+    // between `classify` and `record_degraded`.
+    unblocked(120, || {
+        let c = Case::new();
+        let ledger = tempfile::tempdir().unwrap();
+        let ledger_dir = ledger.path().to_owned();
+        anchor::init(&ledger_dir, &log::key_path(&ledger_dir), &c.hub, ANCHOR).unwrap();
+        let (runtime, queue) = runtime_for_case(&c, Some(ANCHOR));
+        let kept = conary_core::Kept::new(&ledger_dir);
+
+        // First pass classifies PR #3 (no clean review yet, so it waits).
+        let first = runtime
+            .pass_with_github(
+                &c.hub,
+                &kept,
+                &crate::events::Work { repo: REPO.into() },
+                &queue,
+            )
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].error, None, "{first:?}");
+
+        // Seed an active `Reading::Pause` degradation on PR #3's current revision
+        // so `pass.rs:545` (not `pass.rs:388`) will want to record `Body::Restored`.
+        let key = log::load_signing_key(&log::key_path(&ledger_dir)).unwrap();
+        let public = log::load_public_key(&log::public_path(&log::key_path(&ledger_dir))).unwrap();
+        let mut anchored = anchor::open(&ledger_dir, key, &c.hub, ANCHOR).unwrap();
+        let change = anchored
+            .store
+            .ledger()
+            .by_pr(&REPO.parse().unwrap(), 3)
+            .unwrap();
+        let change_id = change.id;
+        let rev_id = change.current.unwrap();
+        anchored
+            .store
+            .record(Body::Degraded {
+                change: change_id,
+                revision: rev_id,
+                what: crate::flow::Degraded::Read {
+                    read: crate::flow::Reading::Pause,
+                },
+                why: "prior".into(),
+            })
+            .unwrap();
+        anchored.publish(&c.hub).unwrap();
+        kept.keep(anchored.store);
+
+        // Now give PR #3 a clean review and race a policy-only R2 raise on the
+        // second `Call::CheckRuns` (inside `evidence::authorize`, after
+        // `classify` and before `pass.rs:545`; the first `CheckRuns` is in
+        // `gather` before `classify`).
+        c.clean_review();
+        let raised: Rc<Cell<bool>> = Rc::default();
+        let checks_seen = Rc::new(Cell::new(0usize));
+        fn arm_second_check_runs(
+            hub: &crate::sim::Hub,
+            at: std::path::PathBuf,
+            raised_flag: Rc<Cell<bool>>,
+            seen: Rc<Cell<usize>>,
+        ) {
+            hub.race(Call::CheckRuns.repo(REPO), move |hub| {
+                let n = seen.get() + 1;
+                seen.set(n);
+                if n < 3 {
+                    return arm_second_check_runs(hub, at, raised_flag, seen);
+                }
+                let key = log::load_signing_key(&log::key_path(&at)).unwrap();
+                let mut other = anchor::open(&at, key, hub, ANCHOR).unwrap();
+                let change = other
+                    .store
+                    .ledger()
+                    .by_pr(&REPO.parse().unwrap(), 3)
+                    .unwrap();
+                let said = change.classes.last().unwrap().clone();
+                other
+                    .store
+                    .record(Body::Classify {
+                        change: change.id,
+                        revision: said.revision,
+                        class: conary_core::Class::R2,
+                        because: Some("it's R2".into()),
+                        docs: false,
+                        policy: said.policy,
+                        raised: vec![],
+                    })
+                    .unwrap();
+                other.publish(hub).unwrap();
+                raised_flag.set(true);
+            });
+        }
+        arm_second_check_runs(
+            &c.hub,
+            ledger_dir.clone(),
+            Rc::clone(&raised),
+            Rc::clone(&checks_seen),
+        );
+        let reports = runtime
+            .pass_with_github(
+                &c.hub,
+                &kept,
+                &crate::events::Work { repo: REPO.into() },
+                &queue,
+            )
+            .unwrap();
+        assert!(raised.get(), "concurrent policy-only R2 raise ran");
+        let error = reports
+            .into_iter()
+            .find(|r| r.pr == 3)
+            .and_then(|r| r.error);
+        assert!(error.is_some(), "expected overtaken error, got {error:?}");
+        assert_eq!(c.hub.merged(REPO, 3), None, "R2 PR must not merge");
+
+        let ops = log::read(&ledger_dir, &public, None).unwrap();
+        assert!(
+            !ops.iter()
+                .any(|o| matches!(o.op.body, Body::Restored { .. })),
+            "overtaken record_degraded must not write Body::Restored"
+        );
+    });
+}
+
+// Unpublished ledger ops left behind by a failed `anchored.publish` in
+// `Runtime::pass_with_github` are detected lock-free and flushed on the next
+// non-rate-limited pass even when no new ledger write is needed.
+#[test]
+fn a_runtime_pass_flushes_unpublished_ops_on_recovery() {
+    unblocked(120, || {
+        let c = Case::new();
+        let ledger = tempfile::tempdir().unwrap();
+        let ledger_dir = ledger.path().to_owned();
+        anchor::init(&ledger_dir, &log::key_path(&ledger_dir), &c.hub, ANCHOR).unwrap();
+        let (runtime, queue) = runtime_for_case(&c, Some(ANCHOR));
+        let kept = conary_core::Kept::new(&ledger_dir);
+
+        // Fail `SetRef` during the first pass so `classify` appends ops to
+        // `ops.jsonl` while `anchored.publish` fails.
+        c.hub.fail(Call::SetRef.repo(ANCHOR));
+        let err = runtime
+            .pass_with_github(
+                &c.hub,
+                &kept,
+                &crate::events::Work { repo: REPO.into() },
+                &queue,
+            )
+            .unwrap_err();
+        let _ = err;
+
+        let public = log::load_public_key(&log::public_path(&log::key_path(&ledger_dir))).unwrap();
+        let head = kept.read(&public).unwrap().head().expect("ops appended");
+        let saved = log::load_anchor(&ledger_dir).unwrap();
+        assert_ne!(saved.map(|a| a.op), Some(head));
+
+        // Second pass: PR #3 is already classified, so `pass.run_anchored`
+        // makes no new writes, yet `pass_with` flushes the unpublished ops.
+        c.hub.heal(Call::SetRef);
+        let second = runtime
+            .pass_with_github(
+                &c.hub,
+                &kept,
+                &crate::events::Work { repo: REPO.into() },
+                &queue,
+            )
+            .unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].error, None, "{second:?}");
+
+        let ops = log::read(&ledger_dir, &public, None).unwrap();
+        let expected = log::Anchor {
+            seq: ops.len(),
+            op: head,
+        };
+        assert_eq!(
+            anchor::verify(&ledger_dir, &public, &c.hub, ANCHOR).unwrap(),
+            Some(expected)
+        );
+
+        // Third pass: now in sync, it does not take the ledger writer lock.
+        let _held = log::Lock::take(&ledger_dir).unwrap();
+        let third = runtime
+            .pass_with_github(
+                &c.hub,
+                &kept,
+                &crate::events::Work { repo: REPO.into() },
+                &queue,
+            )
+            .unwrap();
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].error, None, "{third:?}");
+    });
+}

@@ -329,13 +329,23 @@ impl Unlocked for Given {
 
 /// The ledger's word on a revision of `c` under `policy`, raised by
 /// `raised` and every label that raised the change before, if it has one.
-fn answer(
+pub(crate) fn answer<I, S>(
     c: &Change,
     revision: RevisionId,
     policy: &Policy,
-    raised: Vec<String>,
-) -> Option<Classes> {
-    let raised = raises(c.raised().iter().chain(&raised).map(String::as_str));
+    raised: I,
+) -> Option<Classes>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let base = c.raised();
+    let extra: Vec<S> = raised.into_iter().collect();
+    let raised = raises(
+        base.iter()
+            .map(String::as_str)
+            .chain(extra.iter().map(AsRef::as_ref)),
+    );
     c.class_of(revision)
         .filter(|k| k.policy == policy.digest() && k.raised == raised)
         .map(|k| Classes {
@@ -396,7 +406,7 @@ fn classify(
     raised: Vec<String>,
 ) -> Result<Classes, ClassError> {
     let c = store.ledger().change(change).expect("the caller's change");
-    if let Some(held) = answer(c, revision, policy, raised.clone()) {
+    if let Some(held) = answer(c, revision, policy, &raised) {
         return Ok(held);
     }
     let raised = raises(c.raised().iter().chain(&raised).map(String::as_str));

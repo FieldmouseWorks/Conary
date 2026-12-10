@@ -661,3 +661,72 @@ fn a_retired_repo_with_pending_landing_publishes_and_releases_before_status_clea
         assert!(Data::read(root, &repo, 4).unwrap().cleanup.is_empty());
     });
 }
+
+#[test]
+fn a_retirement_retry_flushes_unpublished_ops_after_reconcile_cleared_landing() {
+    use super::flow_pass_case::REPO;
+    use crate::events::{FlowConfig, Runtime, Work};
+    use std::collections::BTreeMap;
+
+    let fixture = each_retire_fixture();
+    let root = fixture.case.dir.path();
+    let runtime = Runtime {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        secret_path: fixture.secret_path.clone(),
+        repos: vec!["o/keep".parse().unwrap()],
+        data: root.to_path_buf(),
+        flow_config: FlowConfig::Each(BTreeMap::from([(
+            "o/keep".into(),
+            fixture.keep_flow.clone(),
+        )])),
+        policy: fixture.policy_path.clone(),
+        token_command: "true".into(),
+        anchor_repo: Some(EACH_ANCHOR.into()),
+        worker: "/nonexistent".into(),
+        api: "http://127.0.0.1:1".into(),
+    };
+    let kept = conary_core::Kept::new(&fixture.ledger);
+
+    // First retirement pass: `reconcile` appends `Land` and clears
+    // `record.landing`, then `anchored.publish` fails on `SetRef`.
+    fixture
+        .case
+        .hub
+        .fail(crate::sim::Call::SetRef.repo(EACH_ANCHOR));
+    let _ = runtime
+        .retire_with_github(&fixture.case.hub, &kept, &Work { repo: REPO.into() })
+        .unwrap_err();
+
+    let public = conary_core::log::load_public_key(&conary_core::log::public_path(
+        &conary_core::log::key_path(&fixture.ledger),
+    ))
+    .unwrap();
+    let head = kept
+        .read(&public)
+        .unwrap()
+        .head()
+        .expect("land op appended");
+    assert_ne!(
+        conary_core::log::load_anchor(&fixture.ledger)
+            .unwrap()
+            .map(|a| a.op),
+        Some(head)
+    );
+
+    // Second retirement pass: `local.needs_remote` is now false, yet
+    // retirement detects the unpublished op and flushes the anchor.
+    fixture.case.hub.heal(crate::sim::Call::SetRef);
+    let reports = runtime
+        .retire_with_github(&fixture.case.hub, &kept, &Work { repo: REPO.into() })
+        .unwrap();
+    assert!(reports.is_empty(), "{reports:?}");
+    let ops = conary_core::log::read(&fixture.ledger, &public, None).unwrap();
+    assert_eq!(
+        crate::anchor::verify(&fixture.ledger, &public, &fixture.case.hub, EACH_ANCHOR).unwrap(),
+        Some(conary_core::log::Anchor {
+            seq: ops.len(),
+            op: head,
+        })
+    );
+    assert_retired_landed(&fixture);
+}

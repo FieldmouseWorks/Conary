@@ -376,6 +376,13 @@ impl Runtime {
                     as &mut dyn FnMut(&mut dyn FnMut(&mut conary_core::Store)) -> Result<()>,
             ),
         );
+        if reports.is_ok()
+            && let Some(anchor_repo) = anchor_repo
+            && github.limited().is_none()
+            && unpublished_anchor(ledger, &public)?
+        {
+            with_anchored(ledger, github, anchor_repo, |_| ())?;
+        }
         if let Ok(reports) = &reports {
             for report in reports {
                 if let Some(next) = &report.next {
@@ -421,11 +428,13 @@ impl Runtime {
         let Ok(repo) = work.repo.parse::<Repo>() else {
             return Ok(vec![]);
         };
-        if !flow::pause::vacating(&self.data, &repo, now) {
+        let vacating = flow::pause::vacating(&self.data, &repo, now);
+        let unpublished = self.retire_has_unpublished(ledger, &repo, fallback)?;
+        if !vacating && !unpublished {
             return Ok(vec![]);
         }
         let local = flow::retire::local(&self.data, &repo)?;
-        if !local.needs_remote {
+        if !local.needs_remote && !unpublished {
             return Ok(flow::retire::local_reports(&repo, &local.errors));
         }
         if let Some(etags) = etags {
@@ -457,11 +466,13 @@ impl Runtime {
         let Ok(repo) = work.repo.parse::<Repo>() else {
             return Ok(vec![]);
         };
-        if !flow::pause::vacating(&self.data, &repo, now) {
+        let vacating = flow::pause::vacating(&self.data, &repo, now);
+        let unpublished = self.retire_has_unpublished(ledger, &repo, fallback)?;
+        if !vacating && !unpublished {
             return Ok(vec![]);
         }
         let local = flow::retire::local(&self.data, &repo)?;
-        if !local.needs_remote {
+        if !local.needs_remote && !unpublished {
             return Ok(flow::retire::local_reports(&repo, &local.errors));
         }
         self.retire_remote_with(github, ledger, &repo, &local, now, fallback)
@@ -538,7 +549,7 @@ impl Runtime {
                 .ok_or("pending landing needs an anchored ledger")?;
             with_anchored(ledger, github, anchor_repo, write)
         };
-        flow::retire::remote(
+        let reports = flow::retire::remote(
             &self.data,
             repo,
             &settings,
@@ -549,7 +560,27 @@ impl Runtime {
             ),
             now,
             &local.errors,
-        )
+        )?;
+        if let Some(anchor_repo) = anchor_repo.as_deref()
+            && github.limited().is_none()
+            && has_unpublished_anchor(ledger)?
+        {
+            with_anchored(ledger, github, anchor_repo, |_| ())?;
+        }
+        Ok(reports)
+    }
+
+    fn retire_has_unpublished(
+        &self,
+        ledger: &Kept,
+        repo: &Repo,
+        fallback: RetireFallback<'_>,
+    ) -> Result<bool> {
+        let (_, anchor_repo) = self.retire_plan(repo, fallback)?;
+        if anchor_repo.is_none() {
+            return Ok(false);
+        }
+        has_unpublished_anchor(ledger)
     }
 
     /// [`Self::retire_remote_with`], failing with the rate limit `github`
@@ -632,6 +663,25 @@ fn open_anchored(
         ledger.give_back(unused);
     }
     Ok(anchored?)
+}
+
+/// Whether `ledger` has locally appended ops ahead of the saved anchor,
+/// checked lock-free against the [`Kept`] snapshot.
+fn unpublished_anchor(ledger: &Kept, public: &ed25519_dalek::VerifyingKey) -> Result<bool> {
+    let head = ledger.read(public)?.head();
+    Ok(match log::load_anchor(ledger.dir()) {
+        Ok(saved) => saved.map(|a| a.op) != head,
+        Err(_) => true,
+    })
+}
+
+fn has_unpublished_anchor(ledger: &Kept) -> Result<bool> {
+    let public_path = log::public_path(&log::key_path(ledger.dir()));
+    if !public_path.exists() {
+        return Ok(false);
+    }
+    let public = log::load_public_key(&public_path)?;
+    unpublished_anchor(ledger, &public)
 }
 
 /// Runs `write` against an on-demand anchored ledger opened from `ledger`,
