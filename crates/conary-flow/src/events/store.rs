@@ -527,32 +527,31 @@ pub(crate) fn nudge(data: &Path) -> io::Result<()> {
     Ok(())
 }
 
-const RUNTIME_REPOS_KEY: &str = "runtime_repos";
+const RUNTIME_EVENTS_CONFIG_KEY: &str = "runtime_events_config";
 
-/// Records the running `conaryd`'s configured repositories in `schema_meta`
-/// when changed, so `cn flow kick --data` can verify target repositories.
-pub(crate) fn set_runtime_repos(
-    conn: &mut Connection,
-    repos: &[conary_core::op::Repo],
-) -> Result<()> {
-    let mut names: Vec<String> = repos.iter().map(conary_core::op::Repo::canonical).collect();
-    names.sort();
-    names.dedup();
-    let encoded = serde_json::to_string(&names).map_err(|e| FlowDbError::Refused(e.to_string()))?;
+/// Records the running `conaryd`'s live events configuration path in
+/// `schema_meta` so `cn flow kick --data` reads `conaryd`'s current `repos`.
+pub(crate) fn set_events_config(conn: &mut Connection, path: &Path) -> Result<()> {
+    let encoded = path.to_str().ok_or_else(|| {
+        FlowDbError::Refused(format!(
+            "events config path is not valid UTF-8: {}",
+            path.display()
+        ))
+    })?;
     let existing: Option<String> = conn
         .query_row(
             "SELECT value FROM schema_meta WHERE key = ?1",
-            [RUNTIME_REPOS_KEY],
+            [RUNTIME_EVENTS_CONFIG_KEY],
             |r| r.get(0),
         )
         .optional()?;
-    if existing.as_deref() == Some(encoded.as_str()) {
+    if existing.as_deref() == Some(encoded) {
         return Ok(());
     }
     conn.execute(
         "INSERT INTO schema_meta (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        rusqlite::params![RUNTIME_REPOS_KEY, encoded],
+        rusqlite::params![RUNTIME_EVENTS_CONFIG_KEY, encoded],
     )?;
     Ok(())
 }
@@ -590,19 +589,28 @@ pub fn kick_running(
             let stored: Option<String> = tx
                 .query_row(
                     "SELECT value FROM schema_meta WHERE key = ?1",
-                    [RUNTIME_REPOS_KEY],
+                    [RUNTIME_EVENTS_CONFIG_KEY],
                     |r| r.get(0),
                 )
                 .optional()?;
-            let Some(raw) = stored else {
+            let Some(events_path) = stored else {
                 return Err(FlowDbError::Refused(format!(
-                    "running conaryd has not recorded its configured repos in {}; pass --events-config or restart conaryd",
+                    "running conaryd has not recorded its events config in {}; pass --events-config or restart conaryd",
                     data.join(DB).display()
                 )));
             };
-            let list: Vec<String> =
-                serde_json::from_str(&raw).map_err(|e| FlowDbError::Refused(e.to_string()))?;
-            list.iter().any(|r| r == &repo_canon)
+            let bytes = fs::read(&events_path).map_err(|e| {
+                FlowDbError::Refused(format!(
+                    "cannot read running conaryd's events config {events_path}: {e}"
+                ))
+            })?;
+            let (runtime, _) =
+                crate::flow::schema::load::<super::Runtime>(&bytes).map_err(|e| {
+                    FlowDbError::Refused(format!(
+                        "cannot parse running conaryd's events config {events_path}: {e}"
+                    ))
+                })?;
+            runtime.repos.iter().any(|r| r.canonical() == repo_canon)
         }
     };
     if !allowed {

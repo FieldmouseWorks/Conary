@@ -457,16 +457,20 @@ fn flow_kick_enqueues_and_nudges_when_conaryd_holds_mailbox_and_ledger() {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");
     let ledger = tmp.path().join("ledger");
+    let events_cfg = tmp.path().join("events.json");
+    write_events_config(&events_cfg, &data);
     std::fs::create_dir_all(&ledger).unwrap();
     let _ledger_lock = conary_core::log::Lock::take(&ledger).unwrap();
     let queue = conary_github::events::Queue::open(&data).unwrap();
-    queue.set_runtime_repos(&["o/r".parse().unwrap()]).unwrap();
+    queue.set_events_config(&events_cfg).unwrap();
 
     let flow_cfg = tmp.path().join("flow.json");
     let policy_cfg = tmp.path().join("policy.json");
     std::fs::write(&flow_cfg, "{}").unwrap();
     std::fs::write(&policy_cfg, "{}").unwrap();
 
+    // Even if CONARY_EVENTS_CONFIG points to a missing file, `--data` must
+    // ignore it and resolve conaryd's repos from the target data directory.
     let out = Command::new(env!("CARGO_BIN_EXE_cn"))
         .arg("--ledger")
         .arg(&ledger)
@@ -484,6 +488,7 @@ fn flow_kick_enqueues_and_nudges_when_conaryd_holds_mailbox_and_ledger() {
             "o/anchor",
         ])
         .env_clear()
+        .env("CONARY_EVENTS_CONFIG", tmp.path().join("nonexistent.json"))
         .env("GITHUB_API_URL", "http://127.0.0.1:1")
         .env("GH_TOKEN", "token")
         .output()
@@ -505,13 +510,80 @@ fn flow_kick_enqueues_and_nudges_when_conaryd_holds_mailbox_and_ledger() {
 }
 
 #[test]
+fn flow_kick_follows_live_events_config_edits_without_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let events_cfg = tmp.path().join("events.json");
+    write_events_config(&events_cfg, &data);
+    let queue = conary_github::events::Queue::open(&data).unwrap();
+    queue.set_events_config(&events_cfg).unwrap();
+
+    let flow_cfg = tmp.path().join("flow.json");
+    let policy_cfg = tmp.path().join("policy.json");
+    std::fs::write(&flow_cfg, "{}").unwrap();
+    std::fs::write(&policy_cfg, "{}").unwrap();
+
+    // Live edit: replace o/r with o/new in events.json while conaryd is idle.
+    let updated = std::fs::read_to_string(&events_cfg)
+        .unwrap()
+        .replace("o/r", "o/new");
+    std::fs::write(&events_cfg, updated).unwrap();
+
+    // Removed repo o/r must be refused.
+    let removed = Command::new(env!("CARGO_BIN_EXE_cn"))
+        .args([
+            "flow",
+            "kick",
+            "o/r",
+            "--data",
+            data.to_str().unwrap(),
+            "--config",
+            flow_cfg.to_str().unwrap(),
+            "--policy",
+            policy_cfg.to_str().unwrap(),
+        ])
+        .env_clear()
+        .env("GITHUB_API_URL", "http://127.0.0.1:1")
+        .env("GH_TOKEN", "token")
+        .output()
+        .unwrap();
+    assert!(!removed.status.success(), "removed repo must be refused");
+
+    // Newly added repo o/new must be accepted immediately.
+    let added = Command::new(env!("CARGO_BIN_EXE_cn"))
+        .args([
+            "flow",
+            "kick",
+            "o/new",
+            "--data",
+            data.to_str().unwrap(),
+            "--config",
+            flow_cfg.to_str().unwrap(),
+            "--policy",
+            policy_cfg.to_str().unwrap(),
+        ])
+        .env_clear()
+        .env("GITHUB_API_URL", "http://127.0.0.1:1")
+        .env("GH_TOKEN", "token")
+        .output()
+        .unwrap();
+    assert!(
+        added.status.success(),
+        "newly added repo should be accepted: {}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let work = queue.take(100).unwrap().expect("o/new should be queued");
+    assert_eq!(work.repo, "o/new");
+}
+
+#[test]
 fn flow_kick_refuses_unlisted_repo_when_conaryd_is_running() {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");
     let events_cfg = tmp.path().join("events.json");
     write_events_config(&events_cfg, &data);
     let queue = conary_github::events::Queue::open(&data).unwrap();
-    queue.set_runtime_repos(&["o/r".parse().unwrap()]).unwrap();
+    queue.set_events_config(&events_cfg).unwrap();
 
     let flow_cfg = tmp.path().join("flow.json");
     let policy_cfg = tmp.path().join("policy.json");
@@ -555,8 +627,10 @@ fn flow_kick_refuses_unlisted_repo_when_conaryd_is_running() {
 fn flow_kick_refuses_while_legacy_export_is_waiting() {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");
+    let events_cfg = tmp.path().join("events.json");
+    write_events_config(&events_cfg, &data);
     let queue = conary_github::events::Queue::open(&data).unwrap();
-    queue.set_runtime_repos(&["o/r".parse().unwrap()]).unwrap();
+    queue.set_events_config(&events_cfg).unwrap();
     std::fs::write(data.join("events.json"), "{}").unwrap();
 
     let flow_cfg = tmp.path().join("flow.json");

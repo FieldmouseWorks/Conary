@@ -195,7 +195,6 @@ impl Live {
         etags: Option<&Etags>,
     ) -> Result<Vec<flow::Report>> {
         let runtime = self.read()?;
-        let _ = queue.set_runtime_repos(&runtime.repos);
         if !runtime
             .repos
             .iter()
@@ -247,8 +246,8 @@ impl Live {
         cache_dir: Option<&Path>,
         queue: &std::sync::Arc<Queue>,
     ) -> Result<()> {
+        queue.set_events_config(self.path())?;
         self.started().restart(queue)?;
-        queue.set_runtime_repos(&self.started().repos)?;
         // One copy of the ledger for every repository's passes, each read on
         // from where the last left it (FieldmouseWorks/Conary#699).
         let ledger = Kept::new(ledger);

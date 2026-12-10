@@ -221,11 +221,14 @@ pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
     let data = resolve_data(args.data.as_deref(), args.events_config.as_deref())?;
     let dry_run = args.dry_run;
     if is_kick && !dry_run {
-        let runtime = args
-            .events_config
-            .as_deref()
-            .map(load_runtime)
-            .transpose()?;
+        let runtime = if args.data.is_none() {
+            args.events_config
+                .as_deref()
+                .map(load_runtime)
+                .transpose()?
+        } else {
+            None
+        };
         if conary_github::events::store::kick_running(
             &data,
             &args.repo,

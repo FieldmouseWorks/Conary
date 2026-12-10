@@ -179,6 +179,10 @@ impl<T: JsonSchema + Serialize + DeserializeOwned + Consistent> Live<T> {
             waiting: Mutex::default(),
         })
     }
+    /// The configuration file path this live reader reloads from.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
     /// The configuration the daemon started with.
     pub fn started(&self) -> &T {
         &self.value
