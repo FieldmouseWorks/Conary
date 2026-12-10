@@ -286,6 +286,56 @@ impl std::fmt::Display for Withdrawn {
 }
 impl std::error::Error for Withdrawn {}
 
+fn pending(
+    ledger: &conary_core::Ledger,
+    repo: &Repo,
+    pr: u64,
+    seen: &[Degradation],
+    ran: impl Fn(&Degraded) -> bool,
+) -> Vec<Body> {
+    let Some(change) = ledger.by_pr(repo, pr) else {
+        return Vec::new();
+    };
+    let Some(revision) = change.current else {
+        return Vec::new();
+    };
+    let id = change.id;
+    let active: Vec<Degraded> = change.degraded(revision).map(|d| d.what.clone()).collect();
+    let mut ops = Vec::new();
+    for d in seen {
+        if !active.contains(&d.what) {
+            ops.push(Body::Degraded {
+                change: id,
+                revision,
+                what: d.what.clone(),
+                why: d.why.clone(),
+            });
+        }
+    }
+    for what in active {
+        if ran(&what) && !seen.iter().any(|d| d.what == what) {
+            ops.push(Body::Restored {
+                change: id,
+                revision,
+                what,
+            });
+        }
+    }
+    ops
+}
+
+/// Whether [`record`] would append a `Degraded` or `Restored` op for
+/// `(repo, pr)` against `ledger`.
+pub(crate) fn needs_write(
+    ledger: Option<&conary_core::Ledger>,
+    repo: &Repo,
+    pr: u64,
+    seen: &[Degradation],
+    ran: impl Fn(&Degraded) -> bool,
+) -> bool {
+    ledger.is_some_and(|l| !pending(l, repo, pr, seen, ran).is_empty())
+}
+
 /// Bring the ledger in line with what this pass met of one PR's degraded
 /// paths: each path `seen` that the ledger doesn't hold degraded for the
 /// change's current revision is recorded, and each one it holds that `ran`
@@ -299,32 +349,8 @@ pub(crate) fn record(
     seen: &[Degradation],
     ran: impl Fn(&Degraded) -> bool,
 ) -> Result<()> {
-    let Some(change) = store.ledger().by_pr(repo, pr) else {
-        return Ok(());
-    };
-    let Some(revision) = change.current else {
-        return Ok(());
-    };
-    let id = change.id;
-    let active: Vec<Degraded> = change.degraded(revision).map(|d| d.what.clone()).collect();
-    for d in seen {
-        if !active.contains(&d.what) {
-            store.record(Body::Degraded {
-                change: id,
-                revision,
-                what: d.what.clone(),
-                why: d.why.clone(),
-            })?;
-        }
-    }
-    for what in active {
-        if ran(&what) && !seen.iter().any(|d| d.what == what) {
-            store.record(Body::Restored {
-                change: id,
-                revision,
-                what,
-            })?;
-        }
+    for op in pending(store.ledger(), repo, pr, seen, ran) {
+        store.record(op)?;
     }
     Ok(())
 }

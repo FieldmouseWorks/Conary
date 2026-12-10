@@ -196,19 +196,16 @@ pub(super) fn step<G: Write>(
     })?
 }
 
-/// [`step`], under the repository's train lock.
-fn held<G: Write>(
-    pass: &Pass<'_>,
-    github: &G,
+/// Whether `repo`'s train has active work that `step` can act on (not idle
+/// and not held by an unseen errored seated PR).
+pub(super) fn needs_step(
+    ledger: &conary_core::Ledger,
     repo: &Repo,
-    data: &Data,
-    Decided { granted, out }: &Decided,
-    store: &mut Store,
-    reports: &mut [Report],
-) -> Result<()> {
-    let ledger = store.refresh()?;
+    out: &[u64],
+    reports: &[Report],
+) -> bool {
     let Some(train) = ledger.train(repo) else {
-        return Ok(());
+        return false;
     };
     let finished = train.candidates().last().is_none_or(|id| {
         ledger
@@ -220,13 +217,8 @@ fn held<G: Write>(
         && finished
         && ledger.red_alone(repo).is_empty()
     {
-        return Ok(());
+        return false;
     }
-    let seated: Vec<u64> = train
-        .joined()
-        .iter()
-        .filter_map(|m| ledger.change(m.change).map(|c| c.pr))
-        .collect();
     // As the steward: a PR in the train whose decision failed, or that
     // keeps its seat on what couldn't be read, may not be settled any more;
     // wait for a clean read rather than landing it or taking it out. One
@@ -234,12 +226,39 @@ fn held<G: Write>(
     // is about to leave, and doesn't hold the others' landings for it; nor
     // does one decided out, which the step takes out itself.
     let unseen =
-        |pr: &u64| !out.contains(pr) && reports.iter().any(|r| r.pr == *pr && r.error.is_some());
+        |pr: u64| !out.contains(&pr) && reports.iter().any(|r| r.pr == pr && r.error.is_some());
+    !train
+        .joined()
+        .iter()
+        .filter_map(|m| ledger.change(m.change).map(|c| c.pr))
+        .any(unseen)
+}
+
+/// [`step`], under the repository's train lock.
+fn held<G: Write>(
+    pass: &Pass<'_>,
+    github: &G,
+    repo: &Repo,
+    data: &Data,
+    Decided { granted, out }: &Decided,
+    store: &mut Store,
+    reports: &mut [Report],
+) -> Result<()> {
+    let ledger = store.refresh()?;
     let paused = || pause::read(pass.root, repo).map(|paused| paused.is_some());
     // A paused repository has no step to look again for.
-    if seated.iter().any(unseen) || paused()? {
+    if !needs_step(ledger, repo, out, reports) || paused()? {
         return Ok(());
     }
+    let seated: Vec<u64> = ledger
+        .train(repo)
+        .map(|t| {
+            t.joined()
+                .iter()
+                .filter_map(|m| ledger.change(m.change).map(|c| c.pr))
+                .collect()
+        })
+        .unwrap_or_default();
     let check_granted = |store: &mut Store,
                          reports: &mut [Report],
                          Granted { facts, step }: &Granted,
