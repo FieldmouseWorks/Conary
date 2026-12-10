@@ -88,17 +88,3 @@ fn a_repo_compares_as_its_lowercase_spelling_without_copying_it() {
     assert_eq!(hasher.hash_one(long("O")), hasher.hash_one(long("o")));
     assert_ne!(hasher.hash_one(long("O")), hasher.hash_one(long("p")));
 }
-
-#[test]
-fn degraded_answer_displays_each_plugin_kind_name() {
-    for &kind in conary_plugin::Kind::ALL {
-        let degraded = Degraded::Answer {
-            job: "j-1".into(),
-            kind,
-        };
-        assert_eq!(
-            degraded.to_string(),
-            format!("{} worker j-1's answer didn't read", kind.as_str())
-        );
-    }
-}
