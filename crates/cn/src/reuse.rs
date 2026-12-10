@@ -1,4 +1,4 @@
-//! `cn gate-reuse`: gate reuse asked locally (burrow's `docs/CANON.md`,
+//! `cn gate-reuse`: gate reuse asked locally (`docs/gate-reuse.md`,
 //! "Asking locally"). conaryd answers CI's lookup over HTTP; a process on
 //! the machine itself asks here, under the same configuration.
 
@@ -20,7 +20,8 @@ pub enum GateReuseCommand {
     /// every named check: prints one JSON line, `{"evidence":"hit","run":
     /// URL}`, or `miss` or `unknown` with its `why`, and exits 0 whatever
     /// the answer. It reads the ledger at --ledger only to find the train's
-    /// candidates, and writes nothing.
+    /// candidates, building or catching up the ledger index where it may
+    /// write it, and writes nothing else.
     Covers {
         /// The machine's gate-reuse configuration, the file conaryd's
         /// lookup reads: whose attestations count, and GitHub's tokens.

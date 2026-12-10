@@ -1,9 +1,9 @@
 //! Gate reuse: whether CI already attested a pass of a gate on exactly a
 //! tree, so a push of that tree under another commit needn't run the gate
-//! again (burrow's `docs/CANON.md`, rule 3). burrow's `docs/CANON.md` says
-//! what counts as a hit; it answers burrow's `burrow-gate-reuse/v1`
-//! contract (burrow's `crates/burrow-flake-check/README.md`, "Reusing an
-//! attested pass"). It only reads: an answer is never recorded.
+//! again (`docs/gate-reuse.md`, "What's a hit"). It answers burrow's
+//! `burrow-gate-reuse/v1` contract (burrow's
+//! `crates/burrow-flake-check/README.md`, "Reusing an attested pass"), and
+//! only reads: an answer is never recorded.
 
 use std::collections::BTreeSet;
 
@@ -195,7 +195,7 @@ struct Target<'a> {
 }
 
 /// What a pass on the target's tree must be besides attested: the HTTP
-/// request's gate (rules 5 and 6 of burrow's `docs/CANON.md`), or a pass that
+/// request's gate (rules 5 and 6 of `docs/gate-reuse.md`), or a pass that
 /// covers named checks ([`covers`]).
 enum Wanted<'a> {
     Gate(&'a Gate),
@@ -589,7 +589,7 @@ fn pass(
 }
 
 /// The machine's configuration file for the lookup, as conaryd reads it
-/// (burrow's `docs/CANON.md`). A running daemon reads it again at each lookup
+/// (`docs/gate-reuse.md`). A running daemon reads it again at each lookup
 /// ([`Lookup`]), so every option but `listen` takes effect at the next one.
 /// None of them starts paid work: a hit saves a gate's run, and anything
 /// else runs the gate as it would without the lookup.

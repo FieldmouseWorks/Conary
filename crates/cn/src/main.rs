@@ -303,7 +303,7 @@ enum Command {
         #[command(subcommand)]
         command: attest::AttestCommand,
     },
-    /// Gate reuse asked on the machine itself (burrow's docs/CANON.md).
+    /// Gate reuse asked on the machine itself (docs/gate-reuse.md).
     GateReuse {
         #[command(subcommand)]
         command: reuse::GateReuseCommand,
