@@ -401,12 +401,7 @@ impl std::fmt::Display for Degraded {
         match self {
             Self::Record => f.write_str("its flow record didn't read"),
             Self::Answer { job, kind } => {
-                let kind = serde_json::to_value(kind).map_err(|_| std::fmt::Error)?;
-                write!(
-                    f,
-                    "{} worker {job}'s answer didn't read",
-                    kind.as_str().unwrap_or("a")
-                )
+                write!(f, "{} worker {job}'s answer didn't read", kind.as_str())
             }
             Self::Lookup { check } => write!(f, "{check}'s evidence lookup couldn't tell"),
             Self::Read { read } => write!(f, "the read of {read} failed or stopped short"),
