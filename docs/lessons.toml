@@ -125,7 +125,7 @@ lesson = "Every setting is live, read at the next decision; one that needs a dep
 from = ["https://github.com/FieldmouseWorks/burrow/issues/655"]
 applies = ["flow settings", "conaryd", "M6 slice 5d", "M7 standalone setup"]
 status = "built"
-where = ["https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md", "https://github.com/FieldmouseWorks/Conary/issues/312", "https://github.com/FieldmouseWorks/Conary/issues/313", "crates/conary-flow/src/flow/schema.rs", "crates/conary-flow/tests/integration/flow_settings.rs", "crates/conary-github/tests/conaryd_settings.rs", "crates/conaryd/tests/gate_reuse.rs"]
+where = ["https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md", "https://github.com/FieldmouseWorks/Conary/issues/312", "https://github.com/FieldmouseWorks/Conary/issues/313", "crates/conary-flow/src/flow/schema.rs", "crates/conary-flow/tests/integration/flow_settings.rs", "crates/conary-github/tests/integration/conaryd_settings.rs", "crates/conaryd/tests/integration/gate_reuse.rs"]
 
 [[lessons]]
 id = "explicit-priority"

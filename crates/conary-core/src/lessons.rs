@@ -9,7 +9,7 @@
 //! while an `open` entry applies to a component that milestone ships.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Component, Path};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -285,6 +285,36 @@ impl Register {
         &self.lessons
     }
 
+    /// Checks that every `where` entry that isn't a URL names an existing path
+    /// under `root` (with an optional `#section` suffix naming a part of it).
+    pub fn check_paths(&self, root: &Path) -> Result<(), RegisterError> {
+        let mut problems = Vec::new();
+        for l in &self.lessons {
+            for w in &l.held {
+                if w.starts_with("https://") || w.starts_with("http://") {
+                    continue;
+                }
+                let (rel, fragment) = match w.split_once('#') {
+                    Some((path, section)) => (path, Some(section)),
+                    None => (w.as_str(), None),
+                };
+                if !safe_relative(rel) || fragment == Some("") {
+                    problems.push(format!(
+                        "lesson {:?}: where {w:?} isn't a relative repository path",
+                        l.id
+                    ));
+                } else if !root.join(rel).exists() {
+                    problems.push(format!("lesson {:?}: where {w:?} doesn't exist", l.id));
+                }
+            }
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(RegisterError::Invalid(problems))
+        }
+    }
+
     /// The components `milestone` ships.
     pub fn ships(&self, milestone: &str) -> Vec<String> {
         self.components
@@ -333,6 +363,20 @@ impl Register {
 /// Nonblank, with no space at either end.
 fn plain(s: &str) -> bool {
     !s.is_empty() && s.trim() == s
+}
+
+/// A relative path within the repository root (at least one normal component,
+/// no root, prefix or `..`).
+fn safe_relative(path: &str) -> bool {
+    let mut has_normal = false;
+    for c in Path::new(path).components() {
+        match c {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    has_normal
 }
 
 /// Each value, and whether an earlier one was the same.
