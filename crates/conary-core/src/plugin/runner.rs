@@ -520,6 +520,95 @@ impl Plugin {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct MarkerWatcher {
+    fd: rustix::fd::OwnedFd,
+    name: std::ffi::OsString,
+}
+
+#[cfg(target_os = "linux")]
+impl MarkerWatcher {
+    fn new(marker: &Path) -> Option<Self> {
+        use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+        let parent = match marker.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let name = marker.file_name()?.to_os_string();
+        let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).ok()?;
+        inotify::add_watch(
+            &fd,
+            parent,
+            WatchFlags::CREATE | WatchFlags::MOVED_TO | WatchFlags::DELETE | WatchFlags::MOVED_FROM,
+        )
+        .ok()?;
+        Some(Self { fd, name })
+    }
+
+    fn wait(&self, timeout: Duration) {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        use rustix::fs::inotify::{self, ReadFlags};
+        use rustix::io::Errno;
+        use std::mem::MaybeUninit;
+        use std::os::unix::ffi::OsStrExt;
+
+        let until = Instant::now() + timeout;
+        let target = self.name.as_bytes();
+        let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
+        loop {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            let ts = Timespec::try_from(remaining).ok();
+            let mut fds = [PollFd::new(&self.fd, PollFlags::IN)];
+            match poll(&mut fds, ts.as_ref()) {
+                Ok(0) => return,
+                Ok(_) => {
+                    let mut matched = false;
+                    let mut reader = inotify::Reader::new(&self.fd, &mut buf);
+                    loop {
+                        match reader.next() {
+                            Err(Errno::WOULDBLOCK) => break,
+                            Err(Errno::INTR) => continue,
+                            Err(_) => return,
+                            Ok(ev) => {
+                                if ev.events().contains(ReadFlags::QUEUE_OVERFLOW)
+                                    || ev.file_name().map(|n| n.to_bytes()) == Some(target)
+                                {
+                                    matched = true;
+                                }
+                            }
+                        }
+                    }
+                    if matched {
+                        return;
+                    }
+                }
+                Err(Errno::INTR) => continue,
+                Err(_) => {
+                    std::thread::sleep(remaining);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct MarkerWatcher;
+
+#[cfg(not(target_os = "linux"))]
+impl MarkerWatcher {
+    fn new(_marker: &Path) -> Option<Self> {
+        None
+    }
+
+    fn wait(&self, timeout: Duration) {
+        std::thread::sleep(timeout);
+    }
+}
+
 fn execute(
     path: &Path,
     limits: Limits,
@@ -545,12 +634,14 @@ fn execute(
         .stdin(input)
         .stdout(output.try_clone()?)
         .stderr(stderr_io);
-    if let Some(w) = wait.as_deref() {
+    let marker_watch = if let Some(w) = wait.as_deref() {
         let _ = std::fs::remove_file(w.marker);
         command.env(WAITING_ENV, w.marker);
+        MarkerWatcher::new(w.marker)
     } else {
         command.env_remove(WAITING_ENV);
-    }
+        None
+    };
     const INITIAL_POLL: Duration = Duration::from_millis(2);
     const MAX_POLL: Duration = Duration::from_millis(250);
 
@@ -565,10 +656,29 @@ fn execute(
         let now = Instant::now();
         let step = now.saturating_duration_since(last);
         last = now;
-        if waiting {
-            waited = waited.saturating_add(step);
-        } else {
-            active = active.saturating_add(step);
+        let marker_meta = wait
+            .as_deref()
+            .and_then(|w| std::fs::metadata(w.marker).ok());
+        let now_waiting = marker_meta.is_some();
+        match (waiting, now_waiting) {
+            (false, true) => {
+                // Attribute the portion of `step` since the marker was created
+                // to `waited`, so a delayed poll wakeup neither drops wait time
+                // nor falsely triggers the active deadline.
+                let waited_in_step = marker_meta
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|mt| std::time::SystemTime::now().duration_since(mt).ok())
+                    .unwrap_or(Duration::ZERO)
+                    .min(step);
+                active = active.saturating_add(step.saturating_sub(waited_in_step));
+                waited = waited.saturating_add(waited_in_step);
+            }
+            (true, _) => {
+                waited = waited.saturating_add(step);
+            }
+            (false, false) => {
+                active = active.saturating_add(step);
+            }
         }
         let result = (|| {
             if cancelled.as_mut().is_some_and(Cancel::triggered) {
@@ -578,7 +688,6 @@ fn execute(
                 return bad(EXCEEDED_DEADLINE);
             }
             if let Some(w) = wait.as_deref_mut() {
-                let now_waiting = w.marker.exists();
                 if now_waiting != waiting {
                     waiting = now_waiting;
                     poll = INITIAL_POLL;
@@ -608,7 +717,10 @@ fn execute(
                 let ceiling = MAX_POLL.min((budget / 8).max(INITIAL_POLL));
                 let sleep = poll.min(ceiling).min(remaining);
                 if !sleep.is_zero() {
-                    std::thread::sleep(sleep);
+                    match &marker_watch {
+                        Some(watcher) => watcher.wait(sleep),
+                        None => std::thread::sleep(sleep),
+                    }
                 }
                 poll = poll.saturating_mul(2).min(ceiling);
             }
