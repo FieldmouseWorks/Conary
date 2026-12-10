@@ -31,10 +31,17 @@ pub(super) fn owner(f: &Facts, door: Door) -> Decision {
 pub(super) const LOST: &str =
     "Two jobs ended without their answer, or three broke: stalled, no more are started";
 
-/// Strikes of one kind that fail a head's status, and the broken job that
-/// stops its jobs ([`work`]). [`super::state`] still says it as a literal
-/// `3` where it decides that failing (#774): the two must agree.
+/// Strikes of one kind that fail a head's status ([`super::state`]), and
+/// the broken jobs that stop every job on it ([`stopped`]): one number, so
+/// a head never stops without failing, or fails while it still starts jobs.
 pub(super) const STRIKES: u32 = 3;
+
+/// Whether the head's broken jobs reached [`STRIKES`]: no job of any kind,
+/// on any revision of the head, is started, nor a proof prepared or queued
+/// for a slot. Only a push clears them, or a turn that finished ([`work`]).
+fn stopped(m: &Memory) -> bool {
+    m.strikes.get(&Failure::Lost).copied().unwrap_or(0) >= STRIKES
+}
 
 /// A held major waits for the sweep's word. The sweep names no door, so
 /// it's never the owner's to hear of.
@@ -661,6 +668,15 @@ fn proof(f: &Facts, m: &mut Memory, now: u64) -> Decision {
         return decision;
     }
     match plan {
+        // Whatever recipes it selects, and whichever jobs broke, a stopped
+        // head prepares, proves and queues for a slot for no proof. What
+        // already runs is still waited on.
+        Some((stage, step, ..))
+            if stopped(m)
+                && (matches!(step, Step::Prepare | Step::Prove) || stage == Stage::ProofSlot) =>
+        {
+            wait(Stage::Proof, None, LOST)
+        }
         Some((stage, step, description, _)) => (stage, step, description),
         None => wait(Stage::Proof, None, "No machine proof is pending"),
     }
@@ -708,12 +724,8 @@ pub(super) fn work(f: &Facts, m: &mut Memory, now: u64, kind: Kind) -> Decision 
                         due
                     };
                     // Each broken job is counted once, above. The one that
-                    // fails the head's status starts nothing more on it: a
-                    // push does, with its strikes cleared.
-                    if m.strikes.get(&Failure::Lost).copied().unwrap_or(0) >= STRIKES {
-                        return wait(stage, None, LOST);
-                    }
-                    if now < due {
+                    // stops the head waits out no backoff: it stops below.
+                    if now < due && !stopped(m) {
                         return at(
                             stage,
                             Step::Retry {
@@ -732,6 +744,11 @@ pub(super) fn work(f: &Facts, m: &mut Memory, now: u64, kind: Kind) -> Decision 
                 );
             }
         }
+    }
+    // Past the live job and the one just counted: whatever kind is wanted,
+    // on whatever revision, a stopped head starts nothing.
+    if stopped(m) {
+        return wait(stage, None, LOST);
     }
     let step = match kind {
         Kind::Judge => Step::Judge(Vec::new()),
