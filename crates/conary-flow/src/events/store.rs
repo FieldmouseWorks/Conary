@@ -527,6 +527,34 @@ pub(crate) fn nudge(data: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// If a `conaryd` worker holds `data`'s mailbox (`events.lock`), marks `repo`
+/// pending in `flow.db` and nudges the worker so it runs a pass without
+/// competing for the ledger lock; returns `Ok(true)` if handled by a running
+/// worker, or `Ok(false)` when no worker holds `data`.
+pub fn kick_running(data: &Path, repo: &str) -> Result<bool> {
+    let lock_path = data.join(LOCK);
+    match fs::symlink_metadata(&lock_path) {
+        Ok(_) => match WorkerLock::take(data) {
+            Ok(lock) => {
+                drop(lock);
+                return Ok(false);
+            }
+            Err(FlowDbError::Refused(_)) => {}
+            Err(e) => return Err(e),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    }
+    let mut conn = connect(data, Open::Existing)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    mailbox::kick(&tx, repo)?;
+    tx.commit()?;
+    if let Err(e) = nudge(data) {
+        eprintln!("the kick is queued; a sleeping conaryd sees it at its next wake ({e})");
+    }
+    Ok(true)
+}
+
 /// The path of the database in `data`.
 pub fn path(data: &Path) -> PathBuf {
     data.join(DB)

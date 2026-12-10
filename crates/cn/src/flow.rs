@@ -172,7 +172,7 @@ pub(crate) fn resolve_data(
 }
 
 pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
-    let args = match command {
+    let (is_kick, args) = match command {
         FlowCommand::Settings(args) => return settings(args),
         FlowCommand::Db(args) => return db::run(cli, args),
         FlowCommand::ExportLegacy(args) => return db::export(cli, args),
@@ -210,11 +210,18 @@ pub fn run(cli: &super::Cli, command: &FlowCommand) -> super::Result<()> {
             .map_err(own);
         }
         FlowCommand::Status(args) => return status_cmd::run(cli, args),
-        FlowCommand::Pass(args) | FlowCommand::Kick(args) => args,
+        FlowCommand::Pass(args) => (false, args),
+        FlowCommand::Kick(args) => (true, args),
     };
     let ledger = cli.ledger();
     let data = resolve_data(args.data.as_deref(), args.events_config.as_deref())?;
     let dry_run = args.dry_run;
+    if is_kick
+        && !dry_run
+        && conary_github::events::store::kick_running(&data, &args.repo.canonical())?
+    {
+        return Ok(());
+    }
     let config = Config::load(&args.config).map_err(own)?;
     let policy = Policy::load(&args.policy)?;
     let tokens: Tokens = super::choose_tokens(

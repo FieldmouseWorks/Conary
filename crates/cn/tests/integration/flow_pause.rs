@@ -451,3 +451,54 @@ fn undo_and_train_drop_honor_conary_events_config_for_pauses() {
         }
     }
 }
+
+#[test]
+fn flow_kick_enqueues_and_nudges_when_conaryd_holds_mailbox_and_ledger() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let ledger = tmp.path().join("ledger");
+    std::fs::create_dir_all(&ledger).unwrap();
+    let _ledger_lock = conary_core::log::Lock::take(&ledger).unwrap();
+    let queue = conary_github::events::Queue::open(&data).unwrap();
+
+    let flow_cfg = tmp.path().join("flow.json");
+    let policy_cfg = tmp.path().join("policy.json");
+    std::fs::write(&flow_cfg, "{}").unwrap();
+    std::fs::write(&policy_cfg, "{}").unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_cn"))
+        .arg("--ledger")
+        .arg(&ledger)
+        .args([
+            "flow",
+            "kick",
+            "O/R",
+            "--data",
+            data.to_str().unwrap(),
+            "--config",
+            flow_cfg.to_str().unwrap(),
+            "--policy",
+            policy_cfg.to_str().unwrap(),
+            "--anchor-repo",
+            "o/anchor",
+        ])
+        .env_clear()
+        .env("GITHUB_API_URL", "http://127.0.0.1:1")
+        .env("GH_TOKEN", "token")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "cn flow kick should delegate to running conaryd instead of taking ledger lock: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        data.join("flow/mailbox.nudge").exists(),
+        "cn flow kick should touch mailbox.nudge"
+    );
+    let work = queue
+        .take(100)
+        .unwrap()
+        .expect("kick should enqueue repo in flow.db");
+    assert_eq!(work.repo, "o/r");
+}
