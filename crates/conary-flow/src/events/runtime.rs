@@ -578,22 +578,25 @@ impl Runtime {
     }
 
     /// Whether a retirement of `repo` has ops ahead of the ledger's anchor
-    /// to publish, with nothing else left to drain: read lock-free, and the
-    /// anchor repository looked up only when there are.
+    /// to publish, with nothing else left to drain: skipped without reading
+    /// the ledger when no anchor repository is configured or remembered, and
+    /// read lock-free without parsing `retire.json` when one already is.
     fn retire_has_unpublished(
         &self,
         ledger: &Kept,
         repo: &Repo,
         fallback: RetireFallback<'_>,
     ) -> Result<bool> {
+        let has_anchor_repo = self.anchor_repo.is_some()
+            || fallback.anchor_repo.is_some()
+            || flow::retire::remembered(&self.data, repo)?.is_some_and(|s| s.anchor_repo.is_some());
+        if !has_anchor_repo {
+            return Ok(false);
+        }
         let Some(public) = public_key(ledger)? else {
             return Ok(false);
         };
-        if !unpublished_anchor(ledger, &public)? {
-            return Ok(false);
-        }
-        let saved = flow::retire::remembered(&self.data, repo)?;
-        Ok(self.retire_anchor_repo(saved.as_ref(), fallback).is_some())
+        unpublished_anchor(ledger, &public)
     }
 
     /// The anchor repository a retirement of a repository publishes to:
@@ -694,11 +697,7 @@ fn open_anchored(
 /// Whether `ledger` has locally appended ops ahead of the saved anchor,
 /// checked lock-free against the [`Kept`] snapshot.
 fn unpublished_anchor(ledger: &Kept, public: &ed25519_dalek::VerifyingKey) -> Result<bool> {
-    let head = match ledger.read(public) {
-        Ok(read) => read.head(),
-        Err(conary_core::reader::ReadError::Log(log::LogError::NoAnchor(_))) => return Ok(false),
-        Err(e) => return Err(e.into()),
-    };
+    let head = ledger.read(public)?.head();
     Ok(match log::load_anchor(ledger.dir()) {
         Ok(saved) => saved.map(|a| a.op) != head,
         Err(_) => true,

@@ -263,7 +263,7 @@ fn another_writer_at_any_call_of_a_pass_leaves_what_is_kept_whole() {
         // anchor repository on every iteration, reaching `at >= 3`.
         observe(other.lock().unwrap().as_mut().unwrap(), 99);
         calls.store(0, Ordering::SeqCst);
-        assert!(pass() < 5, "at call {at}: the armed pass read whole");
+        assert!(pass() <= 2, "at call {at}: the armed pass read whole");
         let made = calls.swap(DISARMED, Ordering::SeqCst);
         kept_is_whole();
         assert!(pass() <= 1, "at call {at}: the pass after read whole");
