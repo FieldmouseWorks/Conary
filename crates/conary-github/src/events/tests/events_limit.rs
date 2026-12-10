@@ -121,8 +121,8 @@ fn holds_every_repository_for(headers: Vec<(&'static str, String)>, wait: u64) {
     assert_eq!(queue.recovery(LIMITED).unwrap(), None);
 }
 
-/// The limit met opening the ledger, before the pass reads a PR, holds
-/// every repository just the same.
+/// The limit met opening the ledger (when a pass opens it on demand to
+/// flush unpublished ops) holds every repository just the same.
 #[test]
 fn a_limit_met_opening_the_ledger_holds_every_repository() {
     let dir = tempfile::tempdir().unwrap();
@@ -149,6 +149,26 @@ fn a_limit_met_opening_the_ledger_holds_every_repository() {
     };
     let ledger = root.join("ledger");
     anchor::init(&ledger, &log::key_path(&ledger), &api(&base), ANCHOR).unwrap();
+    // An unpublished op so `pass` opens the anchored ledger on demand to flush it.
+    {
+        let key = log::load_signing_key(&log::key_path(&ledger)).unwrap();
+        let anchor = log::load_anchor(&ledger).unwrap();
+        let mut store =
+            conary_core::Store::open(log::Lock::take(&ledger).unwrap(), key, anchor).unwrap();
+        store
+            .record(conary_core::op::Body::Observe {
+                change: conary_core::id::ChangeId::new().unwrap(),
+                repo: "x/y".parse().unwrap(),
+                pr: 1,
+                author: conary_core::op::Actor {
+                    kind: conary_core::op::ActorKind::Person,
+                    login: "someone".into(),
+                    id: None,
+                    session: None,
+                },
+            })
+            .unwrap();
+    }
     let ledger = conary_core::Kept::new(&ledger);
     let runtime = runtime(root, &base);
     let queue = Arc::new(Queue::open(&runtime.data).unwrap());
@@ -162,10 +182,10 @@ fn a_limit_met_opening_the_ledger_holds_every_repository() {
         panic!("the pass didn't fail");
     };
     assert_eq!((repo.as_str(), recovery.at), (LIMITED, t0 + 120));
-    assert_eq!(github.asked().len(), asked + 1, "{:?}", github.asked());
+    assert_eq!(github.asked().len(), asked + 2, "{:?}", github.asked());
     assert_eq!(queue.limited(t0).unwrap(), Some(t0 + 120));
     assert_eq!(queue.run_one(|| t0 + 119, pass).unwrap(), Ran::Idle);
-    assert_eq!(github.asked().len(), asked + 1);
+    assert_eq!(github.asked().len(), asked + 2);
     assert_eq!(queue.run_one(|| t0 + 120, pass).unwrap(), Ran::Finished);
     assert_eq!(queue.run_one(|| t0 + 120, pass).unwrap(), Ran::Finished);
 }
