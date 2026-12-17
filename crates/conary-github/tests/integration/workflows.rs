@@ -196,9 +196,10 @@ fn a_prs_new_run_cancels_its_last_and_nothing_cancels_a_push() {
     );
 }
 
-/// The flake gate: whole on every PR into main (`pr-gate: true`), and reused
-/// on main's push of the tree it passed. The retarget workflow runs the same
-/// gate so a PR moved onto main or another branch gets the identical check.
+/// The flake gate: runs the whole gate on every PR and push to main (no
+/// retired `pr-gate` input), and reuses attested passes on main's push. The
+/// retarget workflow runs the same gate so a PR moved onto main or another
+/// branch gets the identical check.
 #[test]
 fn the_flake_gate_runs_on_main_and_prs() {
     let flake = workflow("flake.yml");
@@ -214,10 +215,9 @@ fn the_flake_gate_runs_on_main_and_prs() {
     for name in ["flake.yml", "flake-retarget.yml"] {
         let wf = workflow(name);
         let with = &wf["jobs"]["check"]["with"];
-        assert_eq!(
-            with["pr-gate"].as_bool(),
-            Some(true),
-            "{name}: a PR into main runs the whole gate"
+        assert!(
+            with["pr-gate"].is_null(),
+            "{name}: retired pr-gate input must not be passed"
         );
         assert_eq!(with["gate-reuse"].as_bool(), Some(true), "{name}");
     }
