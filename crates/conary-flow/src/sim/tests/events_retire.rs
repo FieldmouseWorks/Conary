@@ -811,3 +811,494 @@ fn a_limited_retirement_leaves_its_ops_for_the_next_to_publish() {
         assert!(reports.is_empty(), "{reports:?}");
     });
 }
+
+fn anchor_runtime(root: &std::path::Path, anchor_repo: Option<&str>) -> crate::events::Runtime {
+    use crate::events::{FlowConfig, Runtime};
+
+    let policy_path = root.join("policy.json");
+    let secret_path = root.join("secret");
+    let flow_path = root.join("flow.json");
+    if !policy_path.exists() {
+        std::fs::write(&policy_path, "{}").unwrap();
+    }
+    if !secret_path.exists() {
+        std::fs::write(&secret_path, b"s").unwrap();
+    }
+    if !flow_path.exists() {
+        std::fs::write(&flow_path, "{}").unwrap();
+    }
+    Runtime {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        secret_path,
+        repos: vec!["o/keep".parse().unwrap()],
+        data: root.to_path_buf(),
+        flow_config: FlowConfig::One(flow_path),
+        policy: policy_path,
+        token_command: "true".into(),
+        anchor_repo: anchor_repo.map(ToOwned::to_owned),
+        worker: "/nonexistent".into(),
+        api: "http://127.0.0.1:1".into(),
+    }
+}
+
+fn live_with_cleared_anchor(
+    root: &std::path::Path,
+    initial_anchor: Option<&str>,
+) -> crate::events::Live {
+    use serde_json::json;
+
+    let policy_path = root.join("policy.json");
+    let secret_path = root.join("secret");
+    let flow_path = root.join("flow.json");
+    if !policy_path.exists() {
+        std::fs::write(&policy_path, "{}").unwrap();
+    }
+    if !secret_path.exists() {
+        std::fs::write(&secret_path, b"s").unwrap();
+    }
+    if !flow_path.exists() {
+        std::fs::write(&flow_path, "{}").unwrap();
+    }
+    let events_path = root.join("events-config.json");
+    let write_events = |anchor_repo: Option<&str>| {
+        let doc = json!({
+            "listen": "127.0.0.1:8090",
+            "secret_path": secret_path,
+            "repos": ["o/keep"],
+            "data": root,
+            "flow_config": flow_path,
+            "policy": policy_path,
+            "token_command": "true",
+            "anchor_repo": anchor_repo,
+            "worker": "/nonexistent",
+            "api": "http://127.0.0.1:1",
+        });
+        std::fs::write(&events_path, doc.to_string()).unwrap();
+    };
+    write_events(initial_anchor);
+    let live = crate::events::Live::open(&events_path).unwrap();
+    write_events(None);
+    live
+}
+
+fn append_unpublished_op(ledger: &std::path::Path, pr: u64) {
+    use conary_core::op::{Actor, ActorKind, Body};
+    use conary_core::{ChangeId, Store, log};
+
+    let key = log::load_signing_key(&log::key_path(ledger)).unwrap();
+    let anchor = log::load_anchor(ledger).unwrap();
+    let mut store = Store::open(log::Lock::take(ledger).unwrap(), key, anchor).unwrap();
+    store
+        .record(Body::Observe {
+            change: ChangeId::new().unwrap(),
+            repo: "conary-test/other".parse().unwrap(),
+            pr,
+            author: Actor {
+                kind: ActorKind::Person,
+                login: "someone".into(),
+                id: None,
+                session: None,
+            },
+        })
+        .unwrap();
+}
+
+fn assert_no_anchor_err<T: std::fmt::Debug>(res: crate::flow::persist::Result<T>) {
+    let err = res.unwrap_err();
+    assert!(
+        err.to_string().contains("no anchor for the op log"),
+        "expected LogError::NoAnchor, got: {err}"
+    );
+}
+
+#[test]
+fn pass_with_fails_closed_when_anchor_breaks_mid_pass() {
+    use super::flow_pass_case::{Case, REPO};
+    use crate::anchor;
+    use crate::events::{Queue, Work};
+    use crate::sim::Call;
+    use conary_core::log;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    for corrupt in [false, true] {
+        let case = Case::new();
+        let root = case.dir.path();
+        let ledger = root.join("ledger");
+        anchor::init(&ledger, &log::key_path(&ledger), &case.hub, EACH_ANCHOR).unwrap();
+        let kept = conary_core::Kept::new(&ledger);
+        let queue = Arc::new(Queue::open(root).unwrap());
+        let mut runtime = anchor_runtime(root, Some(EACH_ANCHOR));
+        std::fs::write(
+            root.join("flow.json"),
+            serde_json::to_vec(&case.config).unwrap(),
+        )
+        .unwrap();
+        runtime.repos = vec![REPO.parse().unwrap()];
+        let work = Work { repo: REPO.into() };
+
+        // Break the anchor during `FlowStatus` and fail the status write so
+        // `pass.run_anchored` stops before `scope()` and returns `Ok([report])`;
+        // only `flush_unpublished` observes the broken anchor.
+        let broke = Rc::new(Cell::new(false));
+        let broke_flag = Rc::clone(&broke);
+        let at = ledger.clone();
+        let on_status = Call::FlowStatus.repo(REPO).with(&super::head(3));
+        case.hub.fail(on_status.clone());
+        case.hub.race(on_status, move |_| {
+            append_unpublished_op(&at, 99);
+            let anchor_path = log::anchor_path(&at);
+            if corrupt {
+                std::fs::write(&anchor_path, "corrupt").unwrap();
+            } else {
+                std::fs::remove_file(&anchor_path).unwrap();
+            }
+            broke_flag.set(true);
+        });
+
+        assert_no_anchor_err(runtime.pass_with_github(&case.hub, &kept, &work, &queue));
+        assert!(broke.get(), "race callback must run");
+    }
+}
+
+#[test]
+fn retire_remote_with_fails_closed_on_missing_or_corrupt_anchor_without_pending_landing() {
+    use super::flow_pass_case::{Case, REPO};
+    use crate::anchor;
+    use crate::events::{Queue, Work};
+    use crate::sim::Call;
+    use conary_core::log;
+    use std::sync::Arc;
+
+    enum Source {
+        Runtime,
+        Fallback,
+        Remembered,
+    }
+
+    for source in [Source::Runtime, Source::Fallback, Source::Remembered] {
+        for corrupt in [false, true] {
+            let case = Case::new();
+            let root = case.dir.path();
+            let repo: conary_core::op::Repo = REPO.parse().unwrap();
+            let ledger = root.join("ledger");
+            anchor::init(&ledger, &log::key_path(&ledger), &case.hub, EACH_ANCHOR).unwrap();
+            let kept = conary_core::Kept::new(&ledger);
+            let queue = Arc::new(Queue::open(root).unwrap());
+            let work = Work { repo: REPO.into() };
+
+            // Status cleanup only (no pending landing opens the store).
+            crate::flow::Write::status(
+                &case.hub,
+                REPO,
+                &super::head(3),
+                crate::flow::SETTLED,
+                true,
+                "settled",
+            )
+            .unwrap();
+            {
+                let data = Data::open(root, &repo).unwrap();
+                let mut record = Record::default();
+                record.live.insert(crate::flow::Grant::new(
+                    super::head(3),
+                    crate::flow::SETTLED,
+                ));
+                data.save(3, &record).unwrap();
+            }
+
+            let broke = std::rc::Rc::new(std::cell::Cell::new(false));
+            let broke_flag = std::rc::Rc::clone(&broke);
+            let at = ledger.clone();
+            case.hub.race(
+                Call::FlowStatus.repo(REPO).with(&super::head(3)),
+                move |_| {
+                    append_unpublished_op(&at, 99);
+                    let anchor_path = log::anchor_path(&at);
+                    if corrupt {
+                        std::fs::write(&anchor_path, "corrupt").unwrap();
+                    } else {
+                        std::fs::remove_file(&anchor_path).unwrap();
+                    }
+                    broke_flag.set(true);
+                },
+            );
+
+            match source {
+                Source::Runtime => {
+                    let runtime = anchor_runtime(root, Some(EACH_ANCHOR));
+                    assert_no_anchor_err(runtime.retire_with_github(&case.hub, &kept, &work));
+                }
+                Source::Fallback => {
+                    let live = live_with_cleared_anchor(root, Some(EACH_ANCHOR));
+                    assert_no_anchor_err(live.retire_with_github(&case.hub, &kept, &work));
+                }
+                Source::Remembered => {
+                    crate::flow::remember_anchor(root, &repo, EACH_ANCHOR).unwrap();
+                    let runtime = anchor_runtime(root, None);
+                    assert_no_anchor_err(runtime.retire_with_github(&case.hub, &kept, &work));
+                }
+            }
+            assert!(broke.get(), "race callback must run");
+
+            // Re-seed status cleanup for `retire_with_fallback` (`Runtime::retire` / `Live::work`).
+            {
+                let data = Data::open(root, &repo).unwrap();
+                let mut record = Record::default();
+                record.live.insert(crate::flow::Grant::new(
+                    super::head(3),
+                    crate::flow::SETTLED,
+                ));
+                data.save(3, &record).unwrap();
+            }
+            match source {
+                Source::Runtime => {
+                    let runtime = anchor_runtime(root, Some(EACH_ANCHOR));
+                    assert_no_anchor_err(runtime.retire(
+                        &crate::sim::Unasked,
+                        &kept,
+                        &work,
+                        &queue,
+                        None,
+                    ));
+                }
+                Source::Fallback => {
+                    let live = live_with_cleared_anchor(root, Some(EACH_ANCHOR));
+                    assert_no_anchor_err(live.work(
+                        &crate::sim::Unasked,
+                        &kept,
+                        &work,
+                        &queue,
+                        None,
+                    ));
+                }
+                Source::Remembered => {
+                    let runtime = anchor_runtime(root, None);
+                    assert_no_anchor_err(runtime.retire(
+                        &crate::sim::Unasked,
+                        &kept,
+                        &work,
+                        &queue,
+                        None,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn seed_local_job(root: &std::path::Path, repo: &conary_core::op::Repo) {
+    let data = Data::open(root, repo).unwrap();
+    let mut record = Record::default();
+    record.jobs.push(crate::flow::jobs::Work {
+        purpose: crate::flow::jobs::Purpose::Proof,
+        job: crate::flow::Job {
+            id: "j1".into(),
+            revision: crate::flow::Revision::default(),
+            state: crate::flow::JobState::Running,
+            started: 100,
+            repeated: false,
+        },
+        path: root.join("worker-local"),
+        deadline: crate::flow::jobs::now().saturating_add(1_000),
+        posted: false,
+        recipes: Default::default(),
+        tree: None,
+        slotless: false,
+        sized: None,
+        wait_cap: None,
+        handed: Vec::new(),
+        sent: Default::default(),
+    });
+    data.save(3, &record).unwrap();
+}
+
+#[test]
+fn retire_has_unpublished_fails_closed_on_missing_or_corrupt_anchor_when_anchored() {
+    use super::flow_pass_case::{Case, REPO};
+    use crate::anchor;
+    use crate::events::{Queue, Work};
+    use conary_core::log;
+    use std::sync::Arc;
+
+    enum Source {
+        Runtime,
+        Fallback,
+        Remembered,
+    }
+
+    for source in [Source::Runtime, Source::Fallback, Source::Remembered] {
+        for corrupt in [false, true] {
+            for warm_kept in [false, true] {
+                for vacating in [false, true] {
+                    let case = Case::new();
+                    let root = case.dir.path();
+                    let repo: conary_core::op::Repo = REPO.parse().unwrap();
+                    let ledger = root.join("ledger");
+                    anchor::init(&ledger, &log::key_path(&ledger), &case.hub, EACH_ANCHOR).unwrap();
+                    let kept = conary_core::Kept::new(&ledger);
+                    if warm_kept {
+                        let public =
+                            log::load_public_key(&log::public_path(&log::key_path(&ledger)))
+                                .unwrap();
+                        drop(kept.read(&public).unwrap());
+                    }
+                    append_unpublished_op(&ledger, 99);
+                    let anchor_path = log::anchor_path(&ledger);
+                    if corrupt {
+                        std::fs::write(&anchor_path, "corrupt").unwrap();
+                    } else {
+                        std::fs::remove_file(&anchor_path).unwrap();
+                    }
+
+                    let queue = Arc::new(Queue::open(root).unwrap());
+                    let work = Work { repo: REPO.into() };
+                    let reseed = || {
+                        if vacating {
+                            seed_local_job(root, &repo);
+                        }
+                    };
+                    match source {
+                        Source::Runtime => {
+                            let runtime = anchor_runtime(root, Some(EACH_ANCHOR));
+                            reseed();
+                            assert_no_anchor_err(
+                                runtime.retire_with_github(&case.hub, &kept, &work),
+                            );
+                            reseed();
+                            assert_no_anchor_err(runtime.retire(
+                                &crate::sim::Unasked,
+                                &kept,
+                                &work,
+                                &queue,
+                                None,
+                            ));
+                        }
+                        Source::Fallback => {
+                            let live = live_with_cleared_anchor(root, Some(EACH_ANCHOR));
+                            reseed();
+                            assert_no_anchor_err(live.retire_with_github(&case.hub, &kept, &work));
+                            reseed();
+                            assert_no_anchor_err(live.work(
+                                &crate::sim::Unasked,
+                                &kept,
+                                &work,
+                                &queue,
+                                None,
+                            ));
+                        }
+                        Source::Remembered => {
+                            crate::flow::remember_anchor(root, &repo, EACH_ANCHOR).unwrap();
+                            let runtime = anchor_runtime(root, None);
+                            reseed();
+                            assert_no_anchor_err(
+                                runtime.retire_with_github(&case.hub, &kept, &work),
+                            );
+                            reseed();
+                            assert_no_anchor_err(runtime.retire(
+                                &crate::sim::Unasked,
+                                &kept,
+                                &work,
+                                &queue,
+                                None,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn retire_has_unpublished_skips_ledger_without_anchor_repo_and_skips_retire_json_with_fallback() {
+    use super::flow_pass_case::{Case, REPO};
+    use crate::anchor;
+    use crate::events::{Queue, Work};
+    use conary_core::log;
+    use std::sync::Arc;
+
+    // 1. No anchor_repo in Runtime, RetireFallback, or retire.json: never reads the ledger.
+    for with_retire_json in [false, true] {
+        for corrupt_ledger in [false, true] {
+            for vacating in [false, true] {
+                let case = Case::new();
+                let root = case.dir.path();
+                let repo: conary_core::op::Repo = REPO.parse().unwrap();
+                let ledger = root.join("ledger");
+                log::load_or_create_key(&log::key_path(&ledger)).unwrap();
+                if corrupt_ledger {
+                    std::fs::write(log::anchor_path(&ledger), "corrupt").unwrap();
+                    std::fs::write(log::log_path(&ledger), "not valid jsonl\n").unwrap();
+                }
+                if with_retire_json {
+                    let data = Data::open(root, &repo).unwrap();
+                    crate::flow::retire::remember(&data, &case.config.settings).unwrap();
+                }
+                let kept = conary_core::Kept::new(&ledger);
+                let queue = Arc::new(Queue::open(root).unwrap());
+                let work = Work { repo: REPO.into() };
+                let runtime = anchor_runtime(root, None);
+                let live = live_with_cleared_anchor(root, None);
+                let reseed = || {
+                    if vacating {
+                        seed_local_job(root, &repo);
+                    }
+                };
+
+                reseed();
+                assert!(
+                    runtime
+                        .retire_with_github(&case.hub, &kept, &work)
+                        .unwrap()
+                        .is_empty()
+                );
+                reseed();
+                assert!(
+                    runtime
+                        .retire(&crate::sim::Unasked, &kept, &work, &queue, None)
+                        .unwrap()
+                        .is_empty()
+                );
+                reseed();
+                assert!(
+                    live.retire_with_github(&case.hub, &kept, &work)
+                        .unwrap()
+                        .is_empty()
+                );
+                reseed();
+                assert!(
+                    live.work(&crate::sim::Unasked, &kept, &work, &queue, None)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    // 2. RetireFallback::anchor_repo set and ledger in step: skips parsing retire.json.
+    let case = Case::new();
+    let root = case.dir.path();
+    let repo: conary_core::op::Repo = REPO.parse().unwrap();
+    let ledger = root.join("ledger");
+    anchor::init(&ledger, &log::key_path(&ledger), &case.hub, EACH_ANCHOR).unwrap();
+    let kept = conary_core::Kept::new(&ledger);
+    let queue = Arc::new(Queue::open(root).unwrap());
+    let work = Work { repo: REPO.into() };
+    let live = live_with_cleared_anchor(root, Some(EACH_ANCHOR));
+    let saved = crate::flow::persist::dir(root, &repo).join("retire.json");
+    std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    std::fs::write(saved, "not json").unwrap();
+
+    assert!(
+        live.retire_with_github(&case.hub, &kept, &work)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        live.work(&crate::sim::Unasked, &kept, &work, &queue, None)
+            .unwrap()
+            .is_empty()
+    );
+}
