@@ -142,139 +142,6 @@ fn tells_github_unavailable_from_a_request_refused() {
 }
 
 #[test]
-fn degraded_reads_keep_the_api_errors_cause_without_response_bodies() {
-    use crate::flow::Read as _;
-    use crate::flow::degraded::why;
-
-    let body = r#"{"message":"secret-body-text-must-not-leak"}"#;
-    let secondary =
-        r#"{"message":"You have exceeded a secondary rate limit. secret-body-text-must-not-leak"}"#;
-
-    let cases: Vec<(&str, ApiError, &str)> = vec![
-        ("502", error_with("502 Bad Gateway", "", body), "HTTP 502"),
-        (
-            "503",
-            error_with("503 Service Unavailable", "", body),
-            "HTTP 503",
-        ),
-        (
-            "429",
-            error_with("429 Too Many Requests", "", body),
-            "HTTP 429",
-        ),
-        (
-            "403 primary",
-            error_with("403 Forbidden", "X-RateLimit-Remaining: 0\r\n", body),
-            "HTTP 403 primary rate limit",
-        ),
-        (
-            "403 secondary header",
-            error_with("403 Forbidden", "Retry-After: 60\r\n", body),
-            "HTTP 403 secondary rate limit",
-        ),
-        (
-            "403 secondary body",
-            error_with(
-                "403 Forbidden",
-                "X-RateLimit-Remaining: 4990\r\n",
-                secondary,
-            ),
-            "HTTP 403 secondary rate limit",
-        ),
-        // The primary limit's message, without its header: primary, not
-        // secondary (Conary#678).
-        (
-            "403 primary body",
-            error_with(
-                "403 Forbidden",
-                "X-RateLimit-Remaining: 4990\r\n",
-                r#"{"message":"API rate limit exceeded for installation ID 1."}"#,
-            ),
-            "HTTP 403 primary rate limit",
-        ),
-        (
-            "404 refusal",
-            error_with("404 Not Found", "", body),
-            "HTTP 404",
-        ),
-        (
-            "403 refusal",
-            error_with("403 Forbidden", "X-RateLimit-Remaining: 4999\r\n", body),
-            "HTTP 403",
-        ),
-    ];
-    for (name, err, want) in cases {
-        let reason = why(&err);
-        assert!(
-            reason.contains(want),
-            "{name}: got {reason:?}, want {want:?}"
-        );
-        assert!(
-            !reason.contains("secret-body-text-must-not-leak"),
-            "{name}: leaked body in {reason:?}"
-        );
-    }
-
-    // GraphQL RATE_LIMITED.
-    let gql = whole(
-        "200 OK",
-        r#"{"errors":[{"type":"RATE_LIMITED","message":"secret-body-text-must-not-leak"}]}"#,
-    );
-    let (base, _) = github(vec![gql.leak()]);
-    let err = Api::new(&base, Tokens::given("t"))
-        .snapshot("o/r", 7)
-        .unwrap_err();
-    let reason = why(&err);
-    assert!(reason.contains("GraphQL RATE_LIMITED"), "{reason:?}");
-    assert!(
-        !reason.contains("secret-body-text-must-not-leak"),
-        "{reason:?}"
-    );
-
-    // Call timeout.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    thread::spawn(move || {
-        let (mut conn, _) = listener.accept().unwrap();
-        let mut head = [0; 1024];
-        _ = conn.read(&mut head);
-        thread::sleep(std::time::Duration::from_secs(5));
-    });
-    let err = Api::through(
-        &base,
-        Tokens::given("t"),
-        None,
-        std::time::Duration::from_millis(100),
-    )
-    .pull("o/r", 7)
-    .unwrap_err();
-    let reason = why(&err);
-    assert!(reason.contains("timeout"), "{reason:?}");
-
-    // Connection failure (closed port).
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
-    let err = Api::new(&base, Tokens::given("t"))
-        .pull("o/r", 7)
-        .unwrap_err();
-    let reason = why(&err);
-    assert!(
-        reason.contains("connection") || reason.contains("I/O"),
-        "{reason:?}"
-    );
-
-    // Token command exit 75.
-    let dir = tempfile::tempdir().unwrap();
-    let script = crate::tokens::tests::script(dir.path(), "exit 75");
-    let err = Api::new("http://127.0.0.1:1", Tokens::command(&script).unwrap())
-        .pull("o/r", 7)
-        .unwrap_err();
-    let reason = why(&err);
-    assert!(reason.contains("token command exited 75"), "{reason:?}");
-}
-
-#[test]
 fn a_refusal_keeps_what_github_said_of_it() {
     // A write GitHub won't take says which of its causes it was.
     let invalid = r#"{"message":"Invalid tree info","errors":[{"resource":"Tree","field":"base_tree","code":"invalid"}],"documentation_url":"https://docs.github.com"}"#;
@@ -317,46 +184,16 @@ fn a_refusal_keeps_what_github_said_of_it() {
 }
 
 #[test]
-fn a_rerun_and_a_rerequest_are_asked_as_github_takes_them_and_a_refusal_keeps_its_words() {
-    use crate::{flow::Write as _, train::Forge as _};
-    let refused = r#"{"message":"Unable to re-run this workflow run because it was created over a month ago"}"#;
-    let (base, heads) = github(vec![
-        whole("201 Created", "").leak(),
-        whole("403 Forbidden", refused).leak(),
-        whole("201 Created", "").leak(),
-        whole("201 Created", "{}").leak(),
-    ]);
+fn a_refusal_exposes_what_github_said() {
+    use crate::branches::Branches as _;
+    let refused = r#"{"message":"Resource not accessible by integration"}"#;
+    let (base, heads) = github(vec![whole("403 Forbidden", refused).leak()]);
     let api = Api::new(&base, Tokens::given("t"));
-    api.rerun("o/r", 42).unwrap();
-    assert!(
-        heads
-            .recv()
-            .unwrap()
-            .starts_with("post /repos/o/r/actions/runs/42/rerun http/1.1")
-    );
-    let err = api.rerun("o/r", 43).unwrap_err();
+    let err = api.create_branch("o/r", "b", "s").unwrap_err();
     assert!(!err.unavailable);
-    // GitHub's words, as it gave them, beside the error's own account.
-    assert_eq!(
-        err.said(),
-        Some("Unable to re-run this workflow run because it was created over a month ago")
-    );
+    assert_eq!(err.said(), Some("Resource not accessible by integration"));
     assert!(err.to_string().contains("http status: 403"), "{err}");
     heads.recv().unwrap();
-    api.rerun_failed_jobs("o/r", 42).unwrap();
-    assert!(
-        heads
-            .recv()
-            .unwrap()
-            .starts_with("post /repos/o/r/actions/runs/42/rerun-failed-jobs http/1.1")
-    );
-    api.rerequest("o/r", 9).unwrap();
-    assert!(
-        heads
-            .recv()
-            .unwrap()
-            .starts_with("post /repos/o/r/check-suites/9/rerequest http/1.1")
-    );
     // An error GitHub said nothing of has no words to quote.
     assert_eq!(error("404 Not Found", "").said(), None);
 }
@@ -451,17 +288,12 @@ fn whole(status: &str, body: &str) -> String {
 }
 
 #[test]
-fn a_jobs_attempt_and_its_runs_are_read_as_github_says_them() {
-    use crate::{attest::Actions as _, train::Forge as _};
+fn a_jobs_attempt_is_read_as_github_says_it() {
+    use crate::attest::Actions as _;
     let (base, heads) = github(vec![
         whole(
             "200 OK",
             r#"{"id":7,"run_id":42,"run_attempt":1,"runner_name":"fresh-1"}"#,
-        )
-        .leak(),
-        whole(
-            "200 OK",
-            r#"{"id":42,"run_attempt":2,"status":"in_progress"}"#,
         )
         .leak(),
     ]);
@@ -469,10 +301,6 @@ fn a_jobs_attempt_and_its_runs_are_read_as_github_says_them() {
     let job = api.job("o/r", 7).unwrap().unwrap();
     assert_eq!((job.run_id, job.run_attempt), (42, 1));
     heads.recv().unwrap();
-    let run = api.workflow_run("o/r", 42).unwrap();
-    assert_eq!((run.run_attempt, run.status.as_str()), (2, "in_progress"));
-    let asked = heads.recv().unwrap();
-    assert!(asked.starts_with("get /repos/o/r/actions/runs/42 http/1.1"));
 }
 
 #[test]
@@ -679,146 +507,6 @@ fn the_trains_branches_are_read_made_and_deleted_by_name() {
 }
 
 #[test]
-fn a_prs_merge_is_at_its_head_the_way_the_repo_merges_or_refused() {
-    use crate::train::{Forge, Message, PrMerge};
-    let squash_only =
-        r#"{"allow_squash_merge":true,"allow_merge_commit":false,"allow_rebase_merge":false}"#;
-    let rebase_only =
-        r#"{"allow_squash_merge":false,"allow_merge_commit":false,"allow_rebase_merge":true}"#;
-    let answers: Vec<&'static str> = vec![
-        whole("200 OK", squash_only).leak(),
-        whole("200 OK", r#"{"merged":true}"#).leak(),
-        whole("200 OK", "{}").leak(),
-        whole(
-            "405 Method Not Allowed",
-            r#"{"message":"Required status check \"conary/train\" is expected."}"#,
-        )
-        .leak(),
-        whole("200 OK", rebase_only).leak(),
-        whole("200 OK", r#"{"merged":true}"#).leak(),
-        whole("200 OK", squash_only).leak(),
-        whole("502 Bad Gateway", "{}").leak(),
-    ];
-    let (base, heads) = github(answers);
-    let api = Api::new(&base, Tokens::given("t"));
-    let message = Message::new("area: a change", 7, ["area: x\n\nCo-authored-by: A <a@b>"]);
-    let sent = |heads: &std::sync::mpsc::Receiver<String>, repo: &str| {
-        let merge = heads.recv().unwrap();
-        assert!(
-            merge.starts_with(&format!("put /repos/{repo}/pulls/7/merge ")),
-            "{merge}"
-        );
-        serde_json::from_str::<serde_json::Value>(merge.split("\r\n\r\n").last().unwrap()).unwrap()
-    };
-    assert_eq!(
-        api.land("o/squash", 7, "h", &message).unwrap(),
-        PrMerge::Merged
-    );
-    assert!(heads.recv().unwrap().starts_with("get /repos/o/squash "));
-    assert_eq!(
-        sent(&heads, "o/squash"),
-        serde_json::json!({"sha": "h", "merge_method": "squash",
-            "commit_title": "area: a change (#7)", "commit_message": "Co-authored-by: A <a@b>"})
-    );
-    // A repo whose methods GitHub didn't say gets GitHub's default, a
-    // merge commit, which says the message too.
-    assert_eq!(
-        api.land("o/default", 7, "h", &message).unwrap(),
-        PrMerge::Refused("Required status check \"conary/train\" is expected.".into())
-    );
-    assert!(heads.recv().unwrap().starts_with("get /repos/o/default "));
-    assert_eq!(
-        sent(&heads, "o/default"),
-        serde_json::json!({"sha": "h",
-            "commit_title": "area: a change (#7)", "commit_message": "Co-authored-by: A <a@b>"})
-    );
-    // A rebase makes no commit of its own to say it.
-    assert_eq!(
-        api.land("o/rebase", 7, "h", &message).unwrap(),
-        PrMerge::Merged
-    );
-    assert!(heads.recv().unwrap().starts_with("get /repos/o/rebase "));
-    assert_eq!(
-        sent(&heads, "o/rebase"),
-        serde_json::json!({"sha": "h", "merge_method": "rebase"})
-    );
-    assert!(
-        api.land("o/fail", 7, "h", &message)
-            .unwrap_err()
-            .unavailable
-    );
-}
-
-#[test]
-fn the_trains_status_is_its_own_context() {
-    use crate::train::{Forge, Mark};
-    let answers: Vec<&'static str> = vec![
-        whole("201 Created", "{}").leak(),
-        whole("201 Created", "{}").leak(),
-        whole("201 Created", "{}").leak(),
-    ];
-    let (base, heads) = github(answers);
-    let api = Api::new(&base, Tokens::given("t"));
-    let long = "x".repeat(200);
-    api.mark("o/r", "h", Mark::Landing, &long, None).unwrap();
-    let posted = heads.recv().unwrap();
-    assert!(
-        posted.starts_with("post /repos/o/r/statuses/h "),
-        "{posted}"
-    );
-    let body: serde_json::Value =
-        serde_json::from_str(posted.split("\r\n\r\n").last().unwrap()).unwrap();
-    assert_eq!(
-        body,
-        serde_json::json!({"state": "success", "context": "conary/train", "description": "x".repeat(140)})
-    );
-    api.mark("o/r", "h", Mark::Red, "red", Some("https://ci/1"))
-        .unwrap();
-    let posted = heads.recv().unwrap();
-    let body: serde_json::Value =
-        serde_json::from_str(posted.split("\r\n\r\n").last().unwrap()).unwrap();
-    assert_eq!(
-        body,
-        serde_json::json!({"state": "failure", "context": "conary/train", "description": "red", "target_url": "https://ci/1"})
-    );
-    api.mark("o/r", "h", Mark::Refused, "no", None).unwrap();
-    let posted = heads.recv().unwrap();
-    let body: serde_json::Value =
-        serde_json::from_str(posted.split("\r\n\r\n").last().unwrap()).unwrap();
-    assert_eq!(body["state"], "error");
-}
-
-#[test]
-fn a_422_status_cap_error_is_recognized_distinctly_from_other_422s() {
-    use crate::flow::Write;
-    let cap_body = r#"{"message":"Validation Failed","errors":[{"resource":"Status","code":"custom","message":"This SHA and context has reached the maximum number of statuses."}]}"#;
-    let other_422 = r#"{"message":"No commit found for SHA: deadbeef"}"#;
-    let answers: Vec<&'static str> = vec![
-        whole("422 Unprocessable Entity", cap_body).leak(),
-        whole("422 Unprocessable Entity", other_422).leak(),
-        whole("403 Forbidden", cap_body).leak(),
-    ];
-    let (base, _heads) = github(answers);
-    let api = Api::new(&base, Tokens::given("t"));
-
-    let cap = api
-        .status("o/r", "h", crate::flow::SETTLED, false, "pending")
-        .unwrap_err();
-    assert!(cap.status_cap(), "{cap:?}");
-    assert!(!cap.unavailable);
-
-    let other = api
-        .status("o/r", "h", crate::flow::SETTLED, false, "pending")
-        .unwrap_err();
-    assert!(!other.status_cap(), "{other:?}");
-
-    let forbidden = api
-        .status("o/r", "h", crate::flow::SETTLED, false, "pending")
-        .unwrap_err();
-    assert!(!forbidden.status_cap(), "{forbidden:?}");
-}
-
-#[test]
 fn an_undo_makes_its_revert_opens_its_pr_and_finds_every_one_from_its_branch() {
     use crate::undo::Reverts;
     let answers: Vec<&'static str> = vec![
@@ -970,11 +658,6 @@ fn delete_branch_only_ignores_422_for_missing_reference() {
     let err = api.delete_branch("o/r", "empty").unwrap_err();
     assert_eq!(err.cause(), Some(&ApiCause::HttpStatus(422)));
 }
-
-mod flow;
-
-#[path = "tests/events.rs"]
-mod events;
 
 mod pages;
 

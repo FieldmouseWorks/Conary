@@ -90,23 +90,8 @@ fn the_cache_is_where_it_is_given_or_beside_the_ledger() {
     assert!(stats["result"]["etags"]["ledger"].as_u64().unwrap() > 0);
     assert!(!beside.exists());
 
-    // `--data` names the flow's; one that isn't there is refused, and not
-    // made, so a mistyped directory stays as it was.
-    let data = place.path().join("data");
-    std::fs::create_dir(&data).unwrap();
-    let missing = cn(
-        ledger_dir,
-        &url,
-        &[],
-        &["cache", "--data", data.to_str().unwrap(), "stats"],
-    );
-    assert_eq!(missing.status.code(), Some(65), "{missing:?}");
-    let said = String::from_utf8_lossy(&missing.stderr);
-    assert!(
-        said.contains(&data.join("cache").display().to_string()),
-        "{said}"
-    );
-    assert!(!data.join("cache").exists());
+    // A missing directory under --cache-dir is refused and not made,
+    // so a mistyped directory stays as it was.
     let typo = place.path().join("typo");
     let missing = cn(
         ledger_dir,

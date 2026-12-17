@@ -9,9 +9,8 @@ use std::num::NonZeroU64;
 
 use serde_json::Value;
 
-use super::{Hub, World};
+use super::World;
 use crate::account::Account;
-use crate::api::User;
 
 /// The ids GitHub gave the accounts its recorded answers show, so what the
 /// simulated GitHub says of them agrees with what the real one said.
@@ -43,68 +42,9 @@ pub(crate) fn account(login: &str) -> Account {
     }
 }
 
-/// The account made with `login`, as REST shows it: a `Bot` when its login
-/// is an App's, `SLUG[bot]`.
-pub(crate) fn user(login: &str) -> User {
-    User {
-        login: login.into(),
-        id: id(login),
-        kind: if login.ends_with("[bot]") {
-            "Bot"
-        } else {
-            "User"
-        }
-        .into(),
-    }
-}
-
 impl World {
-    /// `v` as GitHub shows it now: every account in it under its login now.
+    /// `v` as GitHub shows it now.
     pub(super) fn shown(&self, v: &Value) -> Value {
-        let mut v = v.clone();
-        if !self.renamed.is_empty() {
-            self.rename_in(&mut v);
-        }
-        v
+        v.clone()
     }
-
-    fn rename_in(&self, v: &mut Value) {
-        match v {
-            Value::Object(o) => {
-                if let (Some(Value::String(_)), Some(id)) =
-                    (o.get("login"), o.get("id").and_then(Value::as_u64))
-                    && let Some(now) = self.renamed.get(&id)
-                {
-                    o.insert("login".into(), now.clone().into());
-                }
-                o.values_mut().for_each(|v| self.rename_in(v));
-            }
-            Value::Array(a) => a.iter_mut().for_each(|v| self.rename_in(v)),
-            _ => {}
-        }
-    }
-
-    /// `user` as GitHub shows it now, under its login now.
-    pub(super) fn shown_user(&self, user: &User) -> User {
-        let mut user = user.clone();
-        if let Some(now) = self.renamed.get(&user.id) {
-            user.login.clone_from(now);
-        }
-        user
-    }
-}
-
-impl Hub {
-    /// Renames the account made with `from` to `to`, as GitHub does: its id
-    /// stays, and every answer from now on shows it as `to`.
-    pub(crate) fn rename(&self, from: &str, to: &str) {
-        self.world.borrow_mut().renamed.insert(id(from), to.into());
-    }
-}
-
-/// Makes `v`, an account in one of GitHub's answers, the account made with
-/// `login`: its login and its id both, as another account's would be.
-pub(crate) fn as_account(v: &mut Value, login: &str) {
-    v["login"] = login.into();
-    v["id"] = id(login).into();
 }

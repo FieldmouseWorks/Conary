@@ -18,8 +18,7 @@ Group=conary
 # Creates /var/lib/conary (ledger), /run/conary (socket), and /etc/conary (config).
 StateDirectory=conary
 StateDirectoryMode=0700
-# The unit's cache directory, %C/conary: the flow's cache.db, given as
-# --cache-dir below, apart from the state that's backed up.
+# The unit's cache directory, %C/conary, apart from the state that's backed up.
 CacheDirectory=conary
 CacheDirectoryMode=0700
 RuntimeDirectory=conary
@@ -28,24 +27,23 @@ ConfigurationDirectory=conary
 ConfigurationDirectoryMode=0750
 
 # Optional environment overrides (proxy variables, for example: not
-# CONARY_EVENTS_CONFIG or CONARY_GATE_REUSE_CONFIG, which turn the socket off,
-# below). Leading '-' makes it optional.
+# CONARY_GATE_REUSE_CONFIG, which turns the socket off, below). Leading '-'
+# makes it optional.
 EnvironmentFile=-/etc/conary/conaryd.env
 
 ExecStart=/usr/local/bin/conaryd \
     --ledger /var/lib/conary \
     --socket /run/conary/conaryd.sock
-# A conaryd given CONARY_EVENTS_CONFIG or CONARY_GATE_REUSE_CONFIG runs the
-# flow and/or the gate-reuse lookup instead of the socket. Run each in a
-# unit of its own beside this one (a copy of it, say conary-flow.service),
-# with the variable set there or a drop-in override of ExecStart, starting
-# with an empty `ExecStart=` line to clear the default above:
+# A conaryd given CONARY_GATE_REUSE_CONFIG runs the gate-reuse lookup instead
+# of the socket. Run it in a unit of its own beside this one (a copy of it,
+# say conary-gate-reuse.service), with the variable set there or a drop-in
+# override of ExecStart, starting with an empty `ExecStart=` line to clear the
+# default above:
 # [Service]
 # ExecStart=
 # ExecStart=/usr/local/bin/conaryd \
 #     --ledger /var/lib/conary \
-#     --events-config /etc/conary/events.json \
-#     --cache-dir %C/conary
+#     --gate-reuse-config /etc/conary/gate-reuse.json
 
 Restart=on-failure
 RestartSec=5s

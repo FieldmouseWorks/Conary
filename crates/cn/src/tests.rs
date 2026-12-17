@@ -49,17 +49,14 @@ fn at_asks_any_query_and_only_a_query_as_the_ledger_stood_then() {
     for args in [
         &["at", "200", "log", "--repo", "o/r"][..],
         &["at", "200", "why", "f:1", "-C", "/"],
-        &["at", "200", "train", "show", "o/r"],
         &["log"],
         &["why", "f:1"],
-        &["train", "show", "o/r"],
     ] {
         assert!(parse(args).is_ok(), "{args:?}");
     }
     for args in [
         &["at", "200", "undo", "o/r#1"][..],
         &["at", "200", "sync", "o/r"],
-        &["at", "200", "train", "step", "o/r"],
         &["at", "200", "at", "100", "log"],
         &["at", "yesterday", "log"],
         &["at", "200"],
@@ -302,131 +299,4 @@ fn github_unavailable_is_told_through_whatever_wraps_it() {
     assert!(!boxed(IngestError::Api(ApiError::new("refused")).into()));
     assert!(!boxed(AnchorError::Lost("gone".into()).into()));
     assert!(!boxed("no token".into()));
-}
-
-// `cn lessons check` passes a register with an open lesson; `cn lessons
-// exit` fails on it only for the milestone that ships its component, and
-// refuses a broken register either way.
-#[test]
-fn lessons_check_passes_an_open_lesson_that_exit_refuses() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("lessons.toml");
-    let entry = |status: &str| {
-        format!(
-            r#"milestones = ["M6", "M7"]
-[components]
-"flow" = ["M6"]
-"M7 standalone setup" = ["M7"]
-[[lessons]]
-id = "a"
-lesson = "One line."
-from = ["https://github.com/FieldmouseWorks/burrow/issues/1"]
-applies = ["flow"]
-status = "{status}"
-where = ["https://github.com/FieldmouseWorks/Conary/issues/312"]
-"#
-        )
-    };
-    let run = |args: &[&str]| {
-        let register = path.to_str().unwrap();
-        let cli =
-            Cli::try_parse_from([&["cn", "lessons"], args, &["--register", register]].concat())
-                .unwrap();
-        let Command::Lessons { command } = &cli.command else {
-            unreachable!()
-        };
-        lessons::run(&cli, command).map_err(|e| e.to_string())
-    };
-
-    std::fs::write(&path, entry("open")).unwrap();
-    run(&["check"]).unwrap();
-    let e = run(&["exit", "M6"]).unwrap_err();
-    assert!(
-        e.contains("M6 can't exit while 1 open lessons apply"),
-        "{e}"
-    );
-    run(&["exit", "M7"]).unwrap();
-    assert!(
-        run(&["exit", "M8"])
-            .unwrap_err()
-            .contains("no milestone M8")
-    );
-
-    std::fs::write(&path, entry("designed")).unwrap();
-    run(&["exit", "M6"]).unwrap();
-
-    std::fs::write(&path, entry("done")).unwrap();
-    for args in [&["check"][..], &["exit", "M7"]] {
-        let e = run(args).unwrap_err();
-        assert!(e.contains("doesn't parse"), "{args:?}: {e}");
-    }
-}
-
-#[test]
-fn lessons_check_verifies_where_paths_against_root() {
-    let dir = tempfile::tempdir().unwrap();
-    let docs = dir.path().join("docs");
-    std::fs::create_dir_all(&docs).unwrap();
-    std::fs::write(docs.join("plugins.md"), "# Versions\n").unwrap();
-
-    let register_toml = |where_entry: &str| {
-        format!(
-            r#"milestones = ["M6"]
-[components]
-"flow" = ["M6"]
-[[lessons]]
-id = "a"
-lesson = "One line."
-from = ["https://github.com/FieldmouseWorks/burrow/issues/1"]
-applies = ["flow"]
-status = "built"
-where = ["{where_entry}"]
-"#
-        )
-    };
-
-    let run = |args: &[&str]| {
-        let cli = Cli::try_parse_from([&["cn", "lessons", "check"], args].concat()).unwrap();
-        let Command::Lessons { command } = &cli.command else {
-            unreachable!()
-        };
-        lessons::run(&cli, command).map_err(|e| e.to_string())
-    };
-
-    // When --register ends with docs/lessons.toml, root is inferred as the repo root above docs/.
-    let repo_register = docs.join("lessons.toml");
-    let repo_register_str = repo_register.to_str().unwrap();
-    std::fs::write(&repo_register, register_toml("docs/plugins.md#versions")).unwrap();
-    run(&["--register", repo_register_str]).unwrap();
-
-    std::fs::write(&repo_register, register_toml("docs/missing.md")).unwrap();
-    let e = run(&["--register", repo_register_str]).unwrap_err();
-    assert!(
-        e.contains(r#"lesson "a": where "docs/missing.md" doesn't exist"#),
-        "{e}"
-    );
-
-    std::fs::write(&repo_register, register_toml("../outside.rs")).unwrap();
-    let e = run(&["--register", repo_register_str]).unwrap_err();
-    assert!(e.contains("isn't a relative repository path"), "{e}");
-
-    // A custom --register path outside docs/lessons.toml honors --root, and
-    // otherwise checks against the working directory.
-    let custom_register = dir.path().join("custom.toml");
-    let custom_register_str = custom_register.to_str().unwrap();
-    let root_str = dir.path().to_str().unwrap();
-    std::fs::write(&custom_register, register_toml("docs/plugins.md")).unwrap();
-    run(&["--register", custom_register_str, "--root", root_str]).unwrap();
-
-    std::fs::write(&custom_register, register_toml("docs/missing.md")).unwrap();
-    let e = run(&["--register", custom_register_str, "--root", root_str]).unwrap_err();
-    assert!(
-        e.contains(r#"lesson "a": where "docs/missing.md" doesn't exist"#),
-        "{e}"
-    );
-    let e = run(&["--register", custom_register_str]).unwrap_err();
-    assert!(
-        e.contains(r#"lesson "a": where "docs/missing.md" doesn't exist"#),
-        "{e}"
-    );
 }

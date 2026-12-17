@@ -14,9 +14,7 @@ Tagged releases publish a Linux archive (`conary-<version>-<target>.tar.gz`)
 and `SHA256SUMS` built by
 [`.github/workflows/release.yml`](../.github/workflows/release.yml). Each
 archive contains `bin/cn`, `bin/conaryd`, `bin/conary-mcp`, `LICENSE`, and
-`systemd/conaryd.service` (test and example binaries such as
-`conary-flow-test-plugin`, `conary-execution-test-plugin`, and
-`conary-example-plugin` are excluded).
+`systemd/conaryd.service`.
 
 Download the archive and `SHA256SUMS` for a release tag, verify the checksum,
 and install the binaries to `/usr/local/bin`:
@@ -65,16 +63,14 @@ A non-NixOS sample unit lives at
 (and inside each release tarball at `systemd/conaryd.service`). It uses
 standard Linux paths managed by systemd:
 
-- Binaries: `/usr/local/bin/conaryd` (and `/usr/local/bin/cn` when flow
-  workers are enabled)
+- Binaries: `/usr/local/bin/conaryd`
 - Ledger state: `/var/lib/conary` (`StateDirectory=conary`, mode `0700`)
 - Unix socket: `/run/conary/conaryd.sock` (`RuntimeDirectory=conary`, mode
   `0750`)
 - Configuration and secrets: `/etc/conary` (`ConfigurationDirectory=conary`,
   mode `0750`)
 - Optional environment file: `/etc/conary/conaryd.env`
-- Cache: the unit's cache directory, `%C/conary` (`CacheDirectory=conary`,
-  mode `0700`), for the flow's `--cache-dir` ([The cache](#the-cache))
+- Cache: `%C/conary` (`CacheDirectory=conary`, mode `0700`) ([The cache](#the-cache))
 
 ### Initial setup
 
@@ -115,139 +111,50 @@ standard Linux paths managed by systemd:
    sudo systemctl status conaryd.service
    ```
 
-4. Optional listeners (`--events-config` and `--gate-reuse-config`):
+4. Optional gate-reuse listener (`--gate-reuse-config`):
 
    The sample unit serves the read-only ledger Unix socket at
-   `/run/conary/conaryd.sock`. A conaryd given `--events-config` or
-   `--gate-reuse-config` runs verified webhook ingress and flow passes (in
-   [the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)),
-   or [gate-reuse lookups](gate-reuse.md),
-   instead of the socket, so each runs in a unit of its own beside it:
+   `/run/conary/conaryd.sock`. A conaryd given `--gate-reuse-config` serves
+   [gate-reuse lookups](gate-reuse.md) instead of the socket, so it runs in a
+   unit of its own beside it:
 
-   - Place your machine-owned JSON configs and webhook secret in
-     `/etc/conary` owned by `conary:conary` with restrictive permissions
-     (`0600` for secrets). Keep the flow's `data` under `/var/lib/conary`
-     (for example `/var/lib/conary/data`), which `ProtectSystem=strict` keeps
-     writable via `StateDirectory=conary`, and back it up
-     ([The flow's database](#the-flows-database)).
-   - The events configuration is machine-owned JSON, with unknown fields
-     rejected; `cn flow settings --schema` prints every option. A minimal
-     `/etc/conary/events.json`:
-
-     ```json
-     {
-       "listen": "127.0.0.1:8090",
-       "secret_path": "/etc/conary/webhook-secret",
-       "repos": ["example/project"],
-       "data": "/var/lib/conary/data",
-       "flow_config": "/etc/conary/flow.json",
-       "policy": "/etc/conary/policy.json",
-       "token_command": "/usr/local/bin/conary-token",
-       "anchor_repo": "example/ledger",
-       "worker": "/usr/local/bin/cn"
-     }
-     ```
-
-   - Copy the sample unit (to `conary-flow.service`, say) and give the copy
-     `CONARY_EVENTS_CONFIG=/etc/conary/events.json` and/or
-     `CONARY_GATE_REUSE_CONFIG=/etc/conary/gate-reuse.json`, or override its
-     `ExecStart` as shown in the comments in
+   - Place your machine-owned JSON config in `/etc/conary/gate-reuse.json`
+     owned by `conary:conary` with restrictive permissions.
+   - Copy the sample unit (to `conary-gate-reuse.service`, say) and give the
+     copy `CONARY_GATE_REUSE_CONFIG=/etc/conary/gate-reuse.json`, or override
+     its `ExecStart` as shown in
      [`packaging/systemd/conaryd.service`](../packaging/systemd/conaryd.service).
-     Whatever stops a role's work stops its conaryd, for its unit to start
-     again.
-   - To pause or resume `conaryd` against its configured `data` directory,
-     pass `--events-config /etc/conary/events.json` (or `--data
-     /var/lib/conary/data`) as the `conary` user:
-
-     ```sh
-     sudo -u conary /usr/local/bin/cn flow pause --all --events-config /etc/conary/events.json --reason "maintenance"
-     sudo -u conary /usr/local/bin/cn flow resume --all --events-config /etc/conary/events.json
-     ```
-   - Give the flow's unit `--cache-dir %C/conary` (or `CONARY_CACHE_DIR`),
-     so the cache of GitHub's answers sits apart from the state you back up
-     ([The cache](#the-cache)).
-   - If you run custom flow plugins or token helpers that require a JIT
-     runtime (such as Node.js), relax `MemoryDenyWriteExecute=no` in a
-     drop-in override.
-   - Terminate TLS in front of the HTTP listener(s).
-
-## Two-tier standalone model
-
-A standalone Linux deployment without Nix or external infrastructure supports
-two clear operating tiers:
-
-- **Tier 1 — Core standalone (zero plugins):** `cn`, `conaryd`, and `conary-mcp`
-  work out of the box with no plugins configured. You get the signed,
-  GitHub-anchored ledger (`cn init`, `sync`, `ingest`, `backfill`, `verify`),
-  `cn why` (including from `refs/notes/conary` in a fresh clone), `cn search`,
-  `cn class`, `cn policy`, `cn undo`, `cn attest`, gate reuse
-  (`conaryd --gate-reuse-config`), and the merge train (`cn train`, plus
-  `conaryd --events-config` landing changes whose CI checks are green and need
-  no plugin step). In `conaryd --events-config`, any flow step whose executable
-  is omitted from `plugins` in `flow.json` simply waits with no plugin
-  configured.
-- **Tier 2 — Full automated landing flow (with plugins):** Configure
-  [`conary-plugin v5`](plugins.md) executables under `plugins` in `flow.json`
-  (`fix`, `judge`, `proof`, and optionally `job`). You can supply your own
-  executables, use an external plugin suite, or build Conary's distro-agnostic
-  reference plugins (`conary-proof-plugin` and `conary-cmd-plugin`) from source
-  with plain Cargo:
-
-  ```sh
-  cargo build --release --locked --bin conary-proof-plugin --bin conary-cmd-plugin
-  cn plugin check target/release/conary-proof-plugin
-  cn plugin check target/release/conary-cmd-plugin
-  ```
-
-  Point `plugins` in `flow.json` at small executable wrappers (or systemd
-  environment settings) that pass `CONARY_PROOF_CONFIG` and
-  `CONARY_CMD_PLUGIN_CONFIG` to those binaries:
-
-  ```json
-  {
-    "plugins": {
-      "proof": "/usr/local/lib/conary/proof-wrapper",
-      "fix": "/usr/local/lib/conary/cmd-wrapper",
-      "judge": "/usr/local/lib/conary/cmd-wrapper"
-    }
-  }
-  ```
-
-  See [`docs/plugins.md#standalone-reference-plugins`](plugins.md#standalone-reference-plugins)
-  for configuration schemas, tree-binding guarantees, and evidence attestation
-  requirements.
+     Whatever stops its listener stops `conaryd`, for its unit to start again.
+   - If a token helper requires a JIT runtime (such as Node.js), relax
+     `MemoryDenyWriteExecute=no` in a drop-in override.
+   - Terminate TLS in front of the HTTP listener.
 
 ## The cache
 
-`cn` and `conaryd`'s flow keep GitHub's answers, each with its ETag, and the
+`cn` keeps GitHub's answers, each with its ETag, and the
 merge bases GitHub worked out in one SQLite database, `cache.db`, so a read
 that finds nothing new costs none of the primary rate limit; a comparison's
 diff is kept apart from its JSON, under the URL with `#diff` after it. What
 a commit, or a comparison of two, named by full SHAs says is fixed by them,
-so each pass (and the gate-reuse lookup, while its configuration stays)
+so the gate-reuse lookup, while its configuration stays,
 also keeps those answers in memory, up to 16 MiB, and asks GitHub for each
 only once.
 It's only a cache: losing it costs API calls, never a decision.
 
-- **Where:** `--cache-dir` / `CONARY_CACHE_DIR` on `cn` and `conaryd`, or by
-  default `cache` in the reader's own directory: the ledger's for `cn`'s
-  writer (`sync`, `ingest`, `class`, ...), the events configuration's `data`
-  for the flow (`conaryd`, `cn flow`). Pointing both at one directory shares
-  one database; the writer's and the flow's answers stay apart in it, as
-  their tokens differ. The directory is made mode `0700` and gets a
+- **Where:** `--cache-dir` / `CONARY_CACHE_DIR` on `cn`, or by
+  default `cache` in the ledger's directory for `cn`'s writer (`sync`,
+  `ingest`, `class`, ...). The directory is made mode `0700` and gets a
   `CACHEDIR.TAG`, so backups that honour the convention skip it.
 - **Limits:** an answer no read has used for 14 days goes, and past 512 MiB
-  the least recently used go, both at each open and each flow pass. Merge
-  bases never change and are kept.
+  the least recently used go at each open. Merge bases never change and are kept.
 - **Repair:** a database that's missing, isn't one, is damaged, or was made
   by another version's schema (its `user_version`, older or newer) is made
-  again, empty, without failing a start or a pass. `cn cache` looks into it
-  and repairs it by hand while the daemons run: `stats`, `list`, `get`,
+  again, empty, without failing a start. `cn cache` looks into it
+  and repairs it by hand: `stats`, `list`, `get`,
   `delete`, `prune`, `clear` and `audit`. Every change needs `--reason` and
   is recorded, with who made it, in the database's append-only audit table.
-  It opens the writer's cache, or the flow's with `--data` or
-  `--events-config`, or the one `--cache-dir` names, and refuses one that
-  isn't there rather than make it:
+  It opens the writer's cache, or the one `--cache-dir` names, and refuses one
+  that isn't there rather than make it:
 
   ```sh
   sudo -u conary /usr/local/bin/cn cache --cache-dir <dir> stats
@@ -360,140 +267,6 @@ their segments when a rotation came between.
   masked. `cn index status`, `cn index verify`, `cn index rebuild`, and
   `cn index clear` inspect, verify, rebuild, or remove the index by hand.
 
-## The flow's database
-
-`conaryd`'s flow keeps its operational state in one private SQLite WAL
-database, `flow.db` (`user_version = 2`):
-
-- the mailbox (repositories whose passes are pending or running, their waits,
-  failures and recoveries, GitHub's rate-limit hold and the machine's pause),
-- webhook deliveries and owned status markers (kept for 24 hours),
-- per-PR flow records (`pr_records`, with only open PRs loaded on each pass),
-  and
-- worker job records (`jobs`, holding each job's request, answer, cancellation
-  reason, slot-wait state, and `log_tail` capped at 64 KiB instead of lingering
-  `.job`/`.answer`/`.cancel`/`.wait`/`.log` sidecar files).
-
-It's the flow's working state, not a cache: it has no `CACHEDIR.TAG`, nothing
-rebuilds it, and it's backed up with the rest of `data`. A clean `SIGTERM` or
-`SIGINT` shutdown checkpoints `flow.db-wal` into `flow.db` via `TRUNCATE` once
-no other connection holds the log, while a crash or `SIGKILL` (or an active
-reader at shutdown) can still leave committed pages in `flow.db-wal`: include
-`flow.db-wal` when copying or backing up `flow.db`, or run
-`cn flow db checkpoint --reason "..."` first so `flow.db` alone holds them.
-
-- **Where and what stays on disk:** `flow.db`, with its `-wal` and `-shm`, in
-  the events configuration's `data`. `conaryd` makes the directory mode `0700`;
-  one already there must belong to `conaryd`'s user and not be writable by
-  group or others. The database and its sidecars are mode `0600`. A symlink in
-  place of any of them, or one of another user's, is refused. Three things stay
-  files beside `flow.db`:
-  - `events.lock`, so one `conaryd` works a data directory at a time;
-  - pause files (`data/flow/machine.pause` and `data/flow/<owner>/<repo>/pause`),
-    so `cn flow pause` stops landing immediately without touching `conaryd` or
-    SQLite; and
-  - ephemeral kernel-`flock`ed `.running` lock files **only while a worker
-    process is alive** (removed immediately on worker exit/reap so zero sidecar
-    files linger once a job finishes).
-- **Retention and compaction:** automatic upkeep prunes deliveries and owned
-  statuses older than 24 hours, closed `pr_records` older than 14 days (when no
-  active jobs remain), and finished `jobs` older than 14 days (for non-open
-  PRs), followed by `PRAGMA incremental_vacuum` and a daily-on-idle
-  `wal_checkpoint(TRUNCATE)`. Open PRs and active or unreaped jobs are never
-  pruned.
-- **Refused, never rebuilt:** a database from a newer `conaryd` (its
-  `user_version`), one that isn't the flow's, or one missing a table fails the
-  start, the database left as it was. Restore it from a backup, or move it
-  aside with its `-wal` and `-shm` for `conaryd` to start an empty one: its
-  repositories' passes run again at their next event.
-- **Unified local status:** `cn flow status OWNER/REPO [PR]` (or `--pr N`,
-  `--json`, `--human`, `--socket`, optional `--config`) joins `flow.db`
-  (`READONLY`) with `ledger-index.db` (`READONLY`, falling back to `conaryd`'s
-  Unix socket and degrading cleanly when unavailable) locally with zero GitHub
-  API calls; it asks `conaryd` on one connection, each ask within 2 s, and no
-  more once one goes unanswered, showing stage, next step, wait/retry countdowns,
-  class and raises, train seat/candidate state, active and recent jobs, and any
-  degraded paths. Its `ledger_source` says where the ledger's facts came from:
-  `"index"`, `"socket"` (`conaryd` answered an ask, `"result": null` for a
-  change it doesn't hold included) or `"unavailable"`. Then, and only then,
-  `ledger_unavailable` beside it says why, for the index and the socket each,
-  and `--human` says the same on its first line, as
-  `ledger: unavailable (index absent; socket timed out)`:
-
-  ```json
-  "ledger_source": "unavailable",
-  "ledger_unavailable": {"index": {"error": "ledger index sqlite: file is not a database"}, "socket": "refused"}
-  ```
-
-  - `index`: `"absent"` (no `ledger-index.db` in the index directory),
-    `"not_ready"` (one that isn't a regular file, has a schema other than this
-    build's, or whose build isn't finished) or `{"error": "..."}` (one that
-    fails to open or read).
-  - `socket`: `"not_given"` (no `--socket` or `CONARY_SOCKET`), `"not_asked"`
-    (one given, but no PR with a record in `flow.db` to ask it about),
-    `"unreachable"` (nothing at the path, or nothing listening on it:
-    `ECONNREFUSED` from a socket file a daemon left behind is here, not under
-    `refused`), `"refused"` (`conaryd` turned the connection away: its backlog
-    full, or serving all the connections it takes), `"timed_out"` (an ask had
-    no reply within its 2 s) or `{"error": "..."}` (anything else: the error
-    `conaryd` answered with, a reply that doesn't read, or the connection
-    closed unanswered). It is the last unanswered ask's reason: the one that
-    ended the asking, when one did.
-
-  When `ledger_source` is `"index"` or `"socket"` and a subsequent read or ask
-  fails (a corrupt, unreadable, or missing referenced row in `ledger-index.db`,
-  or a socket ask that times out, is refused or errors after another ask
-  succeeded), the affected entry in `details[]` carries `ledger_unread` using
-  the same vocabulary (`{"index": {"error": "..."}}` or
-  `{"socket": "timed_out"}`), and a failed or partial repository train read
-  carries top-level `train_unread`. Clean absence (no change or train in the
-  ledger, or `"result": null` from `conaryd`) omits both fields. `--human`
-  appends `[ledger unread: ...]` to the PR line and prints `train: unread (...)`
-  or `[unread: ...]` on the train line.
-
-  None is fatal: status still answers from `flow.db`.
-- **Repair:** `cn flow db` looks into `flow.db` and repairs it by hand, while
-  `conaryd` runs: `status`, `mailbox show [--repo OWNER/REPO]`,
-  `mailbox clear-recovery OWNER/REPO`, `mailbox clear-limit`,
-  `mailbox unstick-running OWNER/REPO` (refused while `conaryd` runs, as it
-  does this for every repository as it starts), `deliveries prune`,
-  `deliveries clear`, `records` (`list`, `show`, `reopen`, `delete`, `prune`),
-  `jobs` (`list`, `show`, `cancel`, `delete`, `prune`), `checkpoint` (moves the
-  log into the database and truncates it) and `audit [--limit N]`. Every change
-  needs `--reason`, runs in one transaction, and is recorded with who made it
-  in the database's append-only audit table. Clearing a recovery or the limit
-  wakes a sleeping `conaryd` at once. It opens the database `--data` or
-  `--events-config` names and refuses to make one; a refusal exits `65`:
-
-  ```sh
-  sudo -u conary /usr/local/bin/cn flow db --events-config /etc/conary/events.json status
-  sudo -u conary /usr/local/bin/cn flow db --events-config /etc/conary/events.json mailbox clear-recovery example/project --reason "token fixed"
-  sudo -u conary /usr/local/bin/cn flow db --events-config /etc/conary/events.json records list --repo example/project
-  sudo -u conary /usr/local/bin/cn flow db --events-config /etc/conary/events.json jobs list --repo example/project
-  ```
-
-- **Before it:** a `conaryd` from before kept the mailbox in
-  `data/events.json` (a file of its own, not the events configuration),
-  deliveries in `data/deliveries.json`, and per-PR records and job sidecars
-  under `data/flow/<owner>/<repo>/` (`<pr>.json`, `open`, `.job`, `.answer`,
-  `.cancel`, `.wait`, `.log`). On first open, `conaryd` upgrades `v1 -> v2`
-  transactionally (leaving v1 tables untouched), imports any legacy files into
-  `flow.db` once, and renames each imported file to `<name>.migrated`
-  (`.migrated.1` and on, when taken); a corrupt file rolls back all renames,
-  fails the start loudly, and stays untouched.
-- **Rolling back:** stop `conaryd`, write the legacy mailbox, deliveries, open
-  PR records, and active job sidecars back into `data` from `flow.db`, then
-  start the earlier `conaryd`:
-
-  ```sh
-  sudo -u conary /usr/local/bin/cn flow export-legacy --events-config /etc/conary/events.json
-  ```
-
-  It's refused while `conaryd` runs, and over files already there unless
-  `--force`. Starting this `conaryd` again imports what the earlier one left
-  in them. Until then, `cn flow db` refuses changes to what they hold, which
-  the import would replace.
-
 ## GitHub App prerequisites
 
 ### Required repository permissions
@@ -503,16 +276,16 @@ Every GitHub API call Conary makes lives in
 [`crates/conary-github/src/api/`](../crates/conary-github/src/api/). Grant
 only the permissions needed for the modes you run:
 
-| GitHub App repository permission | Anchor repo (`CONARY_ANCHOR_REPO`) | Ledger + git notes (`cn init`/`sync`/`ingest`/`backfill`/`class`) | Gate reuse (`conaryd --gate-reuse-config`) | `cn undo` | Merge train (`cn train`) | Full `conaryd` landing flow (`--events-config` / `cn flow`) |
-| --- | --- | --- | --- | --- | --- | --- |
-| **Metadata** | Read | Read | Read | Read | Read | Read |
-| **Contents** | Read & write *(Read only for `cn verify`)* | Read & write *(writes `refs/notes/conary`; Read only if not writing notes)* | Read | Read & write | Read & write | Read & write |
-| **Pull requests** | — | Read | Read | Read & write | Read & write | Read & write |
-| **Issues** | — | Read | — | Read | Read | Read & write |
-| **Checks** | — | Read | Read | Read | Read | Read & write |
-| **Commit statuses** | — | Read | — | Read | Read & write | Read & write |
-| **Actions** | — | — | Read | — | Read & write *(Read only if never rerunning runs)* | Read & write |
-| **Workflows** | — | — | — | Read & write *(only if reverting `.github/workflows/*`)* | Read & write *(only if merging PRs that edit `.github/workflows/*`)* | Read & write *(only if landing/updating PRs that edit `.github/workflows/*`)* |
+| GitHub App repository permission | Anchor repo (`CONARY_ANCHOR_REPO`) | Ledger + git notes (`cn init`/`sync`/`ingest`/`backfill`/`class`) | Gate reuse (`conaryd --gate-reuse-config`) | `cn undo` |
+| --- | --- | --- | --- | --- |
+| **Metadata** | Read | Read | Read | Read |
+| **Contents** | Read & write *(Read only for `cn verify`)* | Read & write *(writes `refs/notes/conary`; Read only if not writing notes)* | Read | Read & write |
+| **Pull requests** | — | Read | Read | Read & write |
+| **Issues** | — | Read | — | Read |
+| **Checks** | — | Read | Read | Read |
+| **Commit statuses** | — | Read | — | Read |
+| **Actions** | — | — | Read | — |
+| **Workflows** | — | — | — | Read & write *(only if reverting `.github/workflows/*`)* |
 
 Notes:
 
@@ -569,21 +342,6 @@ in `crates/conary-github/src/api/`:
     `GET /repos/{repo}/actions/artifacts/{id}/zip`
   - Public OIDC signing keys (`https://token.actions.githubusercontent.com/.well-known/jwks`)
     are fetched unauthenticated.
-- **Merge train** ([`api/writes.rs`](../crates/conary-github/src/api/writes.rs),
-  `Branches` and `train::Forge`; plus `Source`, `Actions`, `Anchors`, `Notes`):
-  - **Metadata: Read** — `GET /repos/{repo}` (default branch and allowed merge
-    methods)
-  - **Contents: Read & write** — `GET /repos/{repo}/git/ref/heads/{name}`,
-    `GET /repos/{repo}/git/matching-refs/heads/{prefix}`,
-    `GET /repos/{repo}/git/commits/{sha}`, `POST /repos/{repo}/git/refs`,
-    `DELETE /repos/{repo}/git/refs/heads/{name}`, `POST /repos/{repo}/merges`
-  - **Commit statuses: Read & write** — `POST /repos/{repo}/statuses/{sha}`
-    (`conary/train`)
-  - **Pull requests: Read & write** (and **Contents: Read & write**, plus
-    **Workflows: Read & write** when landing changes under
-    `.github/workflows/`) — `PUT /repos/{repo}/pulls/{pr}/merge`
-  - **Actions: Read & write** — `GET /repos/{repo}/actions/runs/{run}`,
-    `POST /repos/{repo}/actions/runs/{run}/rerun`
 - **Undo** ([`api/writes.rs`](../crates/conary-github/src/api/writes.rs),
   `undo::Reverts` and `Branches`; plus `Source`, `Anchors`, `Notes`):
   - **Contents: Read & write** — `POST /repos/{repo}/git/commits`,
@@ -592,38 +350,3 @@ in `crates/conary-github/src/api/`:
     reverted change touched `.github/workflows/`)
   - **Pull requests: Read & write** — `POST /repos/{repo}/pulls`,
     `GET /repos/{repo}/pulls?state=all&head=...`
-- **Full `conaryd` landing flow**
-  ([`api/flow.rs`](../crates/conary-github/src/api/flow.rs), `flow::Read`;
-  [`api/flow_write.rs`](../crates/conary-github/src/api/flow_write.rs),
-  `flow::Write`; plus `Source`, `Actions`, `Branches`, `train::Forge`):
-  - **Contents: Read** — `GET /repos/{repo}/activity`
-  - **Actions: Read & write** —
-    `GET /repos/{repo}/actions/workflows/{workflow}/runs`,
-    `GET /repos/{repo}/actions/runs/{run}`,
-    `POST /repos/{repo}/actions/workflows/{workflow}/dispatches`,
-    `POST /repos/{repo}/actions/runs/{run}/cancel`,
-    `POST /repos/{repo}/actions/runs/{run}/rerun-failed-jobs`
-  - **Checks: Read & write** —
-    `POST /repos/{repo}/check-suites/{suite}/rerequest`
-  - **Commit statuses: Read & write** — `POST /repos/{repo}/statuses/{head}`
-    (`review-settled`, and the train's `conary/train`)
-  - **Issues: Read & write** — `POST /repos/{repo}/issues/{pr}/labels`,
-    `DELETE /repos/{repo}/issues/{pr}/labels/{label}`,
-    `POST /repos/{repo}/issues/{number}/comments`, and for a two-pass
-    review's follow-up issue (`settings.review_shape` `two_pass`)
-    `POST /repos/{repo}/issues` and
-    `GET /repos/{repo}/issues?state=all&sort=created&direction=desc&per_page=100`
-  - **Pull requests: Read & write** (and **Contents: Read & write** for branch
-    updates) — `PATCH /repos/{repo}/pulls/{pr}`,
-    `PUT /repos/{repo}/pulls/{pr}/update-branch`, plus GraphQL
-    (`POST /graphql`) reads (`repository`, `pullRequest`, `reviewThreads`,
-    `timelineItems`, `checkSuites`) and mutations
-    (`addPullRequestReviewThreadReply`, `resolveReviewThread`,
-    `disablePullRequestAutoMerge`)
-
-### Webhook events
-
-For the exact list of webhook events to subscribe to when running
-`conaryd --events-config` (exported programmatically by
-`conary_flow::events::hook_events()`), authentication requirements, and
-receiver configuration, see [the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md).

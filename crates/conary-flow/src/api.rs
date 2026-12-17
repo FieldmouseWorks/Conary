@@ -126,22 +126,6 @@ pub struct CheckOutput {
     pub text: Option<String>,
 }
 
-/// One run of a workflow, as the workflow's run list shows it.
-#[derive(Debug, Clone, Deserialize)]
-pub struct WorkflowRun {
-    pub id: u64,
-    /// The workflow's `run-name`. A dispatched run's carries its dispatch id.
-    #[serde(default)]
-    pub display_title: Option<String>,
-    pub status: String,
-    #[serde(default)]
-    pub conclusion: Option<String>,
-    /// The commit the run is on: a dispatch's is its ref's tip, never the
-    /// PR's head, and its jobs' check runs are on that commit.
-    #[serde(default)]
-    pub head_sha: String,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct CheckSuite {
     pub id: u64,
@@ -156,36 +140,6 @@ pub struct Status {
     pub created_at: Option<String>,
     /// Who posted it: anyone who can push can post any context.
     pub creator: Option<User>,
-}
-
-/// The `state` of `statuses`'s newest entry for `context` when written by one
-/// of `authors`; `None` if `context` is absent or its newest entry is by
-/// another account.
-pub(crate) fn own_status_state(
-    statuses: &[Status],
-    context: &str,
-    authors: &crate::account::Accounts,
-) -> Option<String> {
-    statuses
-        .iter()
-        .find(|s| s.context == context)
-        .filter(|s| authors.has(s.creator.as_ref()))
-        .map(|s| s.state.clone())
-}
-
-/// Whether `statuses` (newest first, as GitHub lists them) already has `state`
-/// as the newest status of `context` written by one of `authors`.
-///
-/// Checking the newest status of `context` first ensures a status written by
-/// another account never counts as the flow's own, and a newer status from
-/// another account does not hide behind an older one from the flow.
-pub(crate) fn status_state_matches(
-    statuses: &[Status],
-    context: &str,
-    state: &str,
-    authors: &crate::account::Accounts,
-) -> bool {
-    own_status_state(statuses, context, authors).as_deref() == Some(state)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -283,35 +237,6 @@ pub struct Annotation {
     pub message: String,
 }
 
-/// Whether a check run's annotations say GitHub stopped it at its timeout,
-/// which it concludes as cancelled.
-pub(crate) fn overran(annotations: &[Annotation]) -> bool {
-    annotations.iter().any(|a| {
-        a.message
-            .contains("has exceeded the maximum execution time")
-    })
-}
-
-/// Whether one failure annotation is GitHub's, saying the job's runner went
-/// away rather than a step failing (burrow-upkeep's `runner_gone`, burrow#1486):
-/// shut down under it, its process got SIGTERM and the step wrote no verdict
-/// of its own (exit 143); or GitHub lost the runner altogether.
-fn runner_gone(message: &str) -> bool {
-    message == "Process completed with exit code 143."
-        || message.starts_with("The hosted runner lost communication with the server.")
-}
-
-/// Whether a failed check run's annotations say only that its runner went
-/// away: at least one failure annotation, every one of them GitHub's
-/// runner-gone words, and none of the step's own.
-pub(crate) fn runner_lost(annotations: &[Annotation]) -> bool {
-    let mut failures = annotations
-        .iter()
-        .filter(|a| a.level == "failure")
-        .peekable();
-    failures.peek().is_some() && failures.all(|a| runner_gone(&a.message))
-}
-
 pub use error::{ApiCause, ApiError, unavailable};
 pub use limit::{MAX_WAIT, Stop, UNSAID_WAIT, holding, limit};
 
@@ -370,5 +295,3 @@ pub use history::History;
 mod limit;
 mod source;
 pub use source::{COMPARED_FILES, ComparedFile, Comparison, Pulls, Source, compared};
-mod threads;
-pub use threads::ThreadNode;

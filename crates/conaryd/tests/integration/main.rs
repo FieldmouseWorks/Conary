@@ -11,7 +11,6 @@
 //! a port for a conaryd is one `support::free` holds, never one a listener
 //! gave up.
 
-mod events;
 mod gate_reuse;
 mod index_serve;
 mod mcp;

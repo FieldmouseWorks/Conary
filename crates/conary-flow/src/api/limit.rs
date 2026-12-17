@@ -58,12 +58,6 @@ impl Stop {
         }
     }
 
-    /// Forgets the limit met, as a new pass's API has met none.
-    #[cfg(test)]
-    pub(crate) fn forget(&self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
-
     /// The rate limit met, as the error a later call fails with: its cause,
     /// and the wait GitHub gave as it was met.
     pub fn met(&self) -> Option<ApiError> {

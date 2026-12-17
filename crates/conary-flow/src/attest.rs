@@ -1,5 +1,5 @@
-//! Attested evidence (burrow's `docs/CANON.md`): the one verifier the
-//! flow and the train count a producer's result through.
+//! Attested evidence (burrow's `docs/CANON.md`): the verifier for CI and
+//! service producer attestations.
 //!
 //! - CI (`docs/ci-attestation.md`): a private repo's gate result, or a PR's
 //!   negative run, signed with its job's own GitHub OIDC token, whose
@@ -19,7 +19,11 @@ use sha2::{Digest, Sha256};
 use conary_core::op::{Attest, Outcome, Repo};
 
 use crate::api::{ApiError, CheckRun, Source};
-use crate::train::Forge;
+
+/// GitHub reads needed to verify CI attestations and gate reuse.
+pub trait Verify: crate::branches::Branches + Actions {}
+
+impl<T: crate::branches::Branches + Actions + ?Sized> Verify for T {}
 
 /// The issuer of GitHub Actions' OIDC tokens.
 pub const ISSUER: &str = "https://token.actions.githubusercontent.com";
@@ -246,7 +250,7 @@ pub fn may_attest(
 }
 
 pub fn attested(
-    forge: &dyn Forge,
+    forge: &dyn Verify,
     source: &dyn Source,
     repo: &Repo,
     subject: Subject,
@@ -316,7 +320,7 @@ pub fn attested(
 /// repo's default branch (rule 2). The rules a token can't say alone,
 /// which take asking GitHub.
 fn placed(
-    forge: &dyn Forge,
+    forge: &dyn Verify,
     source: &dyn Source,
     signer: &Signer,
     fresh: Option<&str>,
@@ -411,7 +415,7 @@ fn asked_by(workflow: &str, signer: &Signer) -> bool {
 /// Whether a commit of the signer's repo is on its default branch: the tip,
 /// or behind it.
 fn on_main(
-    forge: &dyn Forge,
+    forge: &dyn Verify,
     source: &dyn Source,
     repo: &Repo,
     sha: &str,

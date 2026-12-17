@@ -8,9 +8,8 @@ use serde_json::{Map, Value};
 
 use conary_core::op::Repo;
 
-use super::{AUDIENCE, Keyring, Signer, check_run_id, hosted, issued, placed, verified};
+use super::{AUDIENCE, Keyring, Signer, Verify, check_run_id, hosted, issued, placed, verified};
 use crate::api::{ApiError, Source};
-use crate::train::Forge;
 
 /// How far a token's `exp` and `nbf` may be from the checker's clock and
 /// still hold: no two clocks agree to the second.
@@ -58,7 +57,7 @@ pub struct Door<'a> {
 /// An attestation's audience is refused: its token counts only with its
 /// statement, which a bare token isn't checked against.
 pub fn admitted(
-    forge: &dyn Forge,
+    forge: &dyn Verify,
     source: &dyn Source,
     token: &str,
     door: &Door,

@@ -53,15 +53,13 @@ pub(super) struct Repo {
     pub(super) branches: BTreeMap<String, String>,
     /// PRs as GitHub's REST API shows them, by number.
     pub(super) pulls: BTreeMap<u64, Value>,
+    /// Reviews as GitHub's REST API shows them.
     pub(super) reviews: HashMap<u64, Vec<Value>>,
     pub(super) comments: HashMap<u64, Vec<Value>>,
-    pub(super) flow: HashMap<u64, crate::flow::Snapshot>,
     /// Each PR's timeline events, oldest first.
     pub(super) timeline: HashMap<u64, Vec<Value>>,
     /// The PRs each commit is linked to: a PR's merge links its commit.
     pub(super) linked: HashMap<String, Vec<u64>>,
-    /// Issues as GitHub's REST API shows them, oldest first.
-    pub(super) issues: Vec<Value>,
 }
 
 impl Hub {
@@ -69,31 +67,6 @@ impl Hub {
 
     pub(crate) fn default_of(&self, repo: &str) -> String {
         self.world.borrow().repos[repo].default.clone()
-    }
-
-    /// The repo's default branch is `branch` now, as every PR shows.
-    pub(crate) fn set_default(&self, repo: &str, branch: &str) {
-        self.repo_mut(repo, |r| {
-            r.default = branch.into();
-            for p in r.pulls.values_mut() {
-                p["base"]["repo"]["default_branch"] = json!(branch);
-            }
-        });
-    }
-
-    /// Renames branch `from` to `to`, as GitHub does: the PRs onto it are
-    /// onto `to` now, and a default branch renamed is still the default.
-    pub(crate) fn rename_branch(&self, repo: &str, from: &str, to: &str) {
-        let sha = self.remove_branch(repo, from).unwrap();
-        self.set_branch(repo, to, &sha);
-        if self.default_of(repo) == from {
-            self.set_default(repo, to);
-        }
-        self.repo_mut(repo, |r| {
-            for p in r.pulls.values_mut().filter(|p| p["base"]["ref"] == from) {
-                p["base"]["ref"] = json!(to);
-            }
-        });
     }
 
     pub(crate) fn branch_at(&self, repo: &str, name: &str) -> Option<String> {
@@ -240,31 +213,6 @@ impl Hub {
         self.edit_pull(repo, number, |p| p["head"]["sha"] = json!(sha));
     }
 
-    /// Merges PR `number`'s base branch into its head, as GitHub's update
-    /// of a PR's branch does: a merge GitHub makes, of the head and the
-    /// base's tip, holding their three-way merge and `edits`, the lines a
-    /// merge by hand changes besides. The new head, on the PR.
-    pub(crate) fn update_branch(&self, repo: &str, number: u64, edits: &[&str]) -> String {
-        let head = self.head_of(repo, number);
-        let base = self.pull_json(repo, number)["base"]["ref"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let tip = self.branch_at(repo, &base).unwrap();
-        let mut merged = self.world.borrow().three_way(&head, &tip).unwrap();
-        merged.extend(edits.iter().map(|e| (*e).to_owned()));
-        let sha = self.next_sha();
-        self.commit_as(&sha, &[head, tip], merged);
-        self.by_github(&sha);
-        self.edit_pull(repo, number, |p| p["head"]["sha"] = json!(sha));
-        sha
-    }
-
-    /// PR `number` now targets `base`.
-    pub(crate) fn retarget(&self, repo: &str, number: u64, base: &str) {
-        self.edit_pull(repo, number, |p| p["base"]["ref"] = json!(base));
-    }
-
     /// PR `number`'s labels are `labels`, each it didn't have put on by a
     /// person.
     pub(crate) fn label(&self, repo: &str, number: u64, labels: &[&str]) {
@@ -294,53 +242,6 @@ impl Hub {
             let labels: Vec<Value> = labels.iter().map(|l| json!({"name": l})).collect();
             p["labels"] = json!(labels);
         });
-    }
-
-    /// Head `head` does just what `other`'s does: it holds `other`'s patch
-    /// in place of its own.
-    pub(crate) fn does_as(&self, head: &str, other: &str) {
-        let mut w = self.world.borrow_mut();
-        let c = w.commits.get_mut(head).unwrap();
-        c.patches.remove(head);
-        c.patches.insert(other.into());
-        let patches = c.patches.clone();
-        w.trees.insert(tree_of(&names(&patches)), patches);
-    }
-
-    /// Head `head` is made on `under`'s branch: merging or landing it
-    /// brings `under` too.
-    pub(crate) fn stack(&self, head: &str, under: &str) {
-        let mut patches = self.patches(under);
-        patches.insert(head.into());
-        self.commit_as(head, &[under.into()], patches);
-    }
-
-    /// PR `number`'s merge commit, once it's merged.
-    pub(crate) fn merged(&self, repo: &str, number: u64) -> Option<String> {
-        self.pull_json(repo, number)["merge_commit_sha"]
-            .as_str()
-            .map(str::to_owned)
-    }
-
-    /// The PRs merged in `repo`.
-    pub(crate) fn landed(&self, repo: &str) -> Vec<u64> {
-        self.pull_numbers(repo)
-            .into_iter()
-            .filter(|n| self.merged(repo, *n).is_some())
-            .collect()
-    }
-
-    /// GitHub takes every PR's merge again.
-    pub(crate) fn unrefuse(&self) {
-        self.world.borrow_mut().refused.clear();
-    }
-
-    /// GitHub refuses PR `number`'s merge, saying `why`.
-    pub(crate) fn refuse(&self, repo: &str, number: u64, why: &str) {
-        self.world
-            .borrow_mut()
-            .refused
-            .insert((RepoKey::new(repo), number), why.into());
     }
 
     /// PR `number` closes or reopens: `state` is `closed` or `open`.
@@ -379,11 +280,6 @@ impl Hub {
         }
     }
 
-    /// Changes PR `number`'s timeline events, oldest first, in place.
-    pub(crate) fn edit_timeline(&self, repo: &str, number: u64, f: impl FnOnce(&mut Vec<Value>)) {
-        self.repo_mut(repo, |r| f(r.timeline.entry(number).or_default()));
-    }
-
     /// Puts an event GitHub's API sent on PR `number`'s timeline.
     pub(crate) fn put_event(&self, repo: &str, number: u64, event: &str, at: &str) {
         let mut e = fixtures::event();
@@ -392,41 +288,14 @@ impl Hub {
         self.repo_mut(repo, |r| r.timeline.entry(number).or_default().push(e));
     }
 
-    /// Lands PR `number` as the steward does outside the train: settled at
-    /// its head, then merged with the message the train would give it.
-    /// Trunk's new tip.
+    /// Lands PR `number` as the steward does: settled at its head, then
+    /// squashed onto its base branch. Trunk's new tip.
     pub(crate) fn steward_lands(&self, repo: &str, number: u64) -> String {
         let head = self.head_of(repo, number);
         self.settle(&head);
         let p = self.pull_json(repo, number);
-        let tip = self
-            .branch_at(repo, p["base"]["ref"].as_str().unwrap())
-            .unwrap();
-        let messages: Vec<String> = {
-            let w = self.world.borrow();
-            let excluded: BTreeSet<_> = w.ancestors(&tip).into_iter().collect();
-            let mut commits: Vec<String> = w
-                .ancestors(&head)
-                .into_iter()
-                .filter(|c| !excluded.contains(c))
-                .collect();
-            commits.reverse();
-            commits
-                .iter()
-                .map(|c| {
-                    w.commit_record(repo, c)
-                        .ok()
-                        .and_then(|c| c.commit)
-                        .and_then(|c| c.message)
-                        .unwrap_or_default()
-                })
-                .collect()
-        };
-        let message = crate::train::Message::new(
-            p["title"].as_str().unwrap(),
-            number,
-            messages.iter().map(String::as_str),
-        );
+        let title = p["title"].as_str().unwrap().trim();
+        let message = format!("{title} (#{number})");
         match self.squash(repo, number, &head, &message) {
             Ok(sha) => sha,
             Err(why) => panic!("#{number} won't land: {why}"),

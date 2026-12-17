@@ -583,22 +583,22 @@ fn cn_index_rebuild_recovers_missing_corrupt_and_existing_index() {
 }
 
 #[test]
-fn cn_train_show_propagates_indexed_change_lookup_error_instead_of_pr_zero() {
+fn cn_log_propagates_indexed_change_lookup_error_instead_of_silently_defaulting() {
     let dir = tempfile::tempdir().unwrap();
     let ledger = dir.path().join("ledger");
     let index_dir = dir.path().join("index");
     let _store = seed_ledger(&ledger);
 
-    // Build a fresh index and confirm `cn train show` succeeds with PR 10.
+    // Build a fresh index and confirm `cn log` succeeds with PR 10.
     let st = json_ok(&cn(&ledger, &index_dir, &["index", "rebuild"]));
     assert_eq!(st["freshness"], "fresh");
-    let before = json_ok(&cn(&ledger, &index_dir, &["train", "show", "Org/Alpha"]));
-    assert_eq!(before["candidates"][0]["prs"], serde_json::json!([10]));
+    let before = json_ok(&cn(&ledger, &index_dir, &["log", "--repo", "Org/Alpha"]));
+    assert_eq!(before[0]["pr"], serde_json::json!(10));
 
     // Corrupt only `author_json` inside the `changes` row in place (same byte
     // length, leaving `meta`, `trains`, and `candidates` intact) so
-    // `LedgerIndex::open`, `idx.train`, and `idx.candidate` all succeed while
-    // `idx.change` fails with a decode error.
+    // `LedgerIndex::open` succeeds while reading the `changes` row fails with a
+    // decode error.
     let needle = br#""login":"alice""#;
     let corrupt = br#""login":!!!!!!! "#;
     assert_eq!(needle.len(), corrupt.len() - 1);
@@ -620,45 +620,42 @@ fn cn_train_show_propagates_indexed_change_lookup_error_instead_of_pr_zero() {
     fs::write(&db_path, &bytes).unwrap();
 
     // Make `ops.jsonl` unreadable without changing its `(dev, ino, len, mtime)`
-    // stamp so `LedgerIndex::open`, `idx.train`, and `idx.candidate` all
-    // succeed from the fresh index, while `idx.change` hits the corrupted
-    // `changes` row and fails when attempting to rebuild from `ops.jsonl`.
+    // stamp so `LedgerIndex::open` succeeds from the fresh index, while
+    // `log` hits the corrupted `changes` row and fails when attempting to
+    // rebuild from `ops.jsonl`.
     let log_path = log::log_path(&ledger);
     fs::set_permissions(&log_path, Permissions::from_mode(0o000)).unwrap();
-    let json_out = cn(&ledger, &index_dir, &["train", "show", "Org/Alpha"]);
-    // Restore the corrupted DB snapshot before testing `--human` so both paths
-    // pass `open()`, `train()`, and `candidate()` and fail inside `idx.change()`.
+    let json_out = cn(&ledger, &index_dir, &["log", "--repo", "Org/Alpha"]);
+    // Restore the corrupted DB snapshot before testing `--human`.
     fs::write(&db_path, &bytes).unwrap();
     let human_out = cn(
         &ledger,
         &index_dir,
-        &["--human", "train", "show", "Org/Alpha"],
+        &["--human", "log", "--repo", "Org/Alpha"],
     );
     fs::set_permissions(&log_path, Permissions::from_mode(0o644)).unwrap();
 
-    // JSON output must fail and propagate the error instead of emitting PR 0.
     assert!(
         !json_out.status.success(),
-        "cn train show must fail on indexed change lookup error; stdout={}",
+        "cn log must fail on indexed change lookup error; stdout={}",
         String::from_utf8_lossy(&json_out.stdout)
     );
     assert!(json_out.stdout.is_empty());
     let json_err = String::from_utf8_lossy(&json_out.stderr);
     assert!(
         !json_err.is_empty(),
-        "expected error message in stderr for failed cn train show"
+        "expected error message in stderr for failed cn log"
     );
 
-    // Human output must also fail and propagate the error instead of `#0`.
     assert!(
         !human_out.status.success(),
-        "cn --human train show must fail on indexed change lookup error; stdout={}",
+        "cn --human log must fail on indexed change lookup error; stdout={}",
         String::from_utf8_lossy(&human_out.stdout)
     );
     assert!(human_out.stdout.is_empty());
     let human_err = String::from_utf8_lossy(&human_out.stderr);
     assert!(
         !human_err.is_empty(),
-        "expected error message in stderr for failed cn --human train show"
+        "expected error message in stderr for failed cn --human log"
     );
 }

@@ -3,9 +3,10 @@
 //! conaryd and `cn` use it. Each change is one transaction with its audit
 //! row, and needs a reason.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use clap::{Subcommand, ValueEnum};
+use clap::Subcommand;
+use clap::ValueEnum;
 use serde_json::json;
 
 use conary_core::op::Repo;
@@ -13,18 +14,10 @@ use conary_github::cache::{self, Audit, Cache, Scope, Table};
 
 use crate::{Cli, Result};
 
-/// Which cache: the flow's, under `--data` or the events configuration's
-/// `data`, when either is given, else the ledger writer's. `--cache-dir`
+/// Which cache: the ledger's default cache directory, unless `--cache-dir`
 /// (`CONARY_CACHE_DIR`) names it outright.
 #[derive(clap::Args)]
 pub struct CacheArgs {
-    /// The flow's data directory: its cache is `cache` in it, unless
-    /// `--cache-dir` says otherwise.
-    #[arg(long, env = "CONARY_DATA")]
-    data: Option<PathBuf>,
-    /// `conaryd`'s events configuration, used for its `data` directory when `--data` / `CONARY_DATA` isn't set.
-    #[arg(long, env = "CONARY_EVENTS_CONFIG")]
-    events_config: Option<PathBuf>,
     #[command(subcommand)]
     command: CacheCommand,
 }
@@ -148,14 +141,9 @@ pub(crate) fn actor() -> String {
     format!("{login} (uid {})", rustix::process::getuid().as_raw())
 }
 
-/// The cache `args` name.
-fn open(cli: &Cli, args: &CacheArgs) -> Result<Cache> {
-    let home = if args.data.is_some() || args.events_config.is_some() {
-        crate::flow::resolve_data(args.data.as_deref(), args.events_config.as_deref())?
-    } else {
-        cli.ledger()
-    };
-    open_in(cli.cache_dir.as_deref(), &home)
+/// The cache `cli` names.
+fn open(cli: &Cli) -> Result<Cache> {
+    open_in(cli.cache_dir.as_deref(), &cli.ledger())
 }
 
 /// The cache in `given`, or beside `home`: refused when there's none
@@ -164,7 +152,7 @@ fn open_in(given: Option<&Path>, home: &Path) -> Result<Cache> {
     let dir = Cache::dir(given, home);
     if !dir.join(cache::DB).is_file() {
         return Err(Box::new(cache::CacheError::Refused(format!(
-            "no cache in {}: check --cache-dir, --data or the ledger",
+            "no cache in {}: check --cache-dir or the ledger",
             dir.display()
         ))));
     }
@@ -172,7 +160,7 @@ fn open_in(given: Option<&Path>, home: &Path) -> Result<Cache> {
 }
 
 pub fn run(cli: &Cli, args: &CacheArgs) -> Result<()> {
-    let cache = open(cli, args)?;
+    let cache = open(cli)?;
     let audit = |why: &Why| match &why.reason {
         Some(reason) => Audit::new(&actor(), reason),
         None => Err(cache::CacheError::Refused(

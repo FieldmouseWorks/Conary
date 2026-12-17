@@ -9,19 +9,10 @@ use std::process::{Command, Stdio};
 mod attest;
 mod attest_ci;
 mod cache;
-mod flow_db;
-mod flow_pause;
-mod flow_settings;
-mod flow_status;
-mod flow_store;
-mod flow_worker_reap;
 mod gate_reuse;
 mod hub;
 mod index;
 mod ledger;
-mod plugin;
-mod reference_cmd_continue;
-mod reference_plugins;
 mod sync;
 
 /// Write an executable script in a short-lived child so this multithreaded

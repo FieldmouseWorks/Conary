@@ -231,61 +231,65 @@ fn the_pushs_own_earlier_attested_pass_is_a_hit() {
     assert_eq!(ask(&hub, &g), hit(run));
 }
 
-/// The train settings the machine steps `Acme/app`'s train with: [`CHECK`]
-/// required, attested as [`config`] trusts.
-fn train_settings() -> crate::train::Settings {
-    crate::train::Settings {
-        size: 8,
-        require: vec![CHECK.into()],
-        trust: config().trust,
-    }
-}
-
-/// The steward who settled PR #8.
-fn steward() -> crate::ingest::Config {
-    crate::ingest::Config {
-        reviewers: [crate::sim::account(crate::sim::STEWARD)].into(),
-        review_authors: Default::default(),
-        review_adapter: Default::default(),
-        own_contexts: vec!["review-settled".into()],
-    }
-}
-
-/// PR #8, open at `head` on [`TRUNK`], settled and joined to its train,
-/// whose first candidate is gating: the store holding the ledger, in
-/// `dir`, and the candidate.
+/// PR #8, open at `head` on [`TRUNK`], with a candidate recorded in the
+/// ledger: the store holding the ledger, in `dir`, and the candidate.
 fn gating(
     hub: &Hub,
     dir: &std::path::Path,
     head: &str,
 ) -> (conary_core::store::Store, conary_core::CandidateId) {
-    use crate::train::{self, Now};
-    use conary_core::Policy;
+    use conary_core::op::{Actor, ActorKind, Body, Member};
     use conary_core::store::Store;
+    use conary_core::{CandidateId, ChangeId, RevisionId};
 
     hub.pr(REPO, 8, head);
     let lock = conary_core::log::Lock::take(dir).unwrap();
     let mut store =
         Store::open(lock, ed25519_dalek::SigningKey::from_bytes(&[5; 32]), None).unwrap();
-    let policy = Policy::parse(br#"{"r2": []}"#).unwrap();
-    train::join(
-        &mut store,
-        hub,
-        hub,
-        &steward(),
-        &repo(),
-        8,
-        head,
-        &[],
-        &policy,
-        None,
-    )
-    .unwrap();
-    let stepped =
-        train::step(&mut store, hub, hub, &steward(), &repo(), &train_settings()).unwrap();
-    let Now::Gating { candidate, .. } = stepped.now else {
-        panic!("not gating: {:?}", stepped.now);
-    };
+    let change = ChangeId::new().unwrap();
+    let base = TRUNK.parse().unwrap();
+    let head_id = head.parse().unwrap();
+    let revision = RevisionId::new(&base, &head_id);
+    let candidate = CandidateId::new().unwrap();
+    let commit = "0000000000000000000000000000000000000c08";
+    hub.change(commit, TRUNK, head);
+    let tree = hub.tree_at(commit).parse().unwrap();
+    for body in [
+        Body::Observe {
+            change,
+            repo: repo(),
+            pr: 8,
+            author: Actor {
+                kind: ActorKind::Agent,
+                login: "alice".into(),
+                id: None,
+                session: None,
+            },
+        },
+        Body::Revision {
+            change,
+            base: base.clone(),
+            head: head_id,
+        },
+        Body::Join {
+            change,
+            revision,
+            alone: false,
+            raised: Vec::new(),
+        },
+        Body::Candidate {
+            candidate,
+            repo: repo(),
+            trunk: "main".into(),
+            base,
+            changes: vec![Member { change, revision }],
+            commit: commit.parse().unwrap(),
+            tree,
+            of: None,
+        },
+    ] {
+        store.record(body).unwrap();
+    }
     (store, candidate)
 }
 

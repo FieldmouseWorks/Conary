@@ -1,9 +1,8 @@
 //! GitHub misbehaving on cue: what a test can make any call do.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
-use crate::api::{ApiCause, ApiError, PER_PAGE, Page, READ_FOR, Stop, paged};
-use crate::train::Mark;
+use crate::api::{ApiCause, ApiError, PER_PAGE, Page, READ_FOR, paged};
 
 use super::{Hub, RepoKey, World};
 
@@ -11,25 +10,6 @@ use super::{Hub, RepoKey, World};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Call {
     Pull,
-    FlowSnapshot,
-    CheckSuites,
-    FlowStatus,
-    FlowStage,
-    FlowComment,
-    OpenIssue,
-    Issues,
-    FlowReply,
-    FlowResolve,
-    FlowUpdate,
-    FlowRerun,
-    FlowRerunFailedJobs,
-    FlowRerequest,
-    FlowClose,
-    FlowOwner,
-    FlowDisable,
-    Dispatch,
-    CancelRun,
-    WorkflowRuns,
     Annotations,
     Pulls,
     CheckRuns,
@@ -38,14 +18,12 @@ pub(crate) enum Call {
     Comments,
     Commit,
     CompareCommits,
-    Pushes,
     CommitPulls,
     Timeline,
     MergeBase,
     Files,
     Diff,
     Job,
-    WorkflowRun,
     Artifacts,
     Artifact,
     Keys,
@@ -56,8 +34,6 @@ pub(crate) enum Call {
     DeleteBranch,
     Merge,
     Tree,
-    Mark,
-    Land,
     MakeCommit,
     OpenPull,
     PullsFrom,
@@ -69,14 +45,12 @@ pub(crate) enum Call {
 }
 
 /// Which calls a fault is for: a kind, and if a test narrows it, only in
-/// one repo, about one PR, or posting one kind of the train's status.
+/// one repo or about one PR.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct On {
     call: Call,
     repo: Option<RepoKey>,
     pr: Option<u64>,
-    mark: Option<Mark>,
-    arg: Option<String>,
 }
 
 impl From<Call> for On {
@@ -85,8 +59,6 @@ impl From<Call> for On {
             call,
             repo: None,
             pr: None,
-            mark: None,
-            arg: None,
         }
     }
 }
@@ -98,10 +70,6 @@ impl Call {
 
     pub(crate) fn pr(self, pr: u64) -> On {
         On::from(self).pr(pr)
-    }
-
-    pub(crate) fn with(self, arg: &str) -> On {
-        On::from(self).with(arg)
     }
 }
 
@@ -116,23 +84,10 @@ impl On {
         self
     }
 
-    pub(crate) fn mark(mut self, mark: Mark) -> Self {
-        self.mark = Some(mark);
-        self
-    }
-
-    /// Only calls one of whose arguments is `arg`: a head's, say.
-    pub(crate) fn with(mut self, arg: &str) -> Self {
-        self.arg = Some(arg.into());
-        self
-    }
-
-    fn covers(&self, asked: &Asked<'_>, args: &[&str]) -> bool {
-        self.arg.as_deref().is_none_or(|a| args.contains(&a))
-            && self.call == asked.call
+    fn covers(&self, asked: &Asked<'_>) -> bool {
+        self.call == asked.call
             && self.repo.as_ref().is_none_or(|r| r.matches(asked.repo))
             && self.pr.is_none_or(|n| Some(n) == asked.pr)
-            && self.mark.is_none_or(|m| Some(m) == asked.mark)
     }
 }
 
@@ -142,7 +97,6 @@ pub(super) struct Asked<'a> {
     pub(super) call: Call,
     pub(super) repo: &'a str,
     pub(super) pr: Option<u64>,
-    pub(super) mark: Option<Mark>,
 }
 
 impl<'a> Asked<'a> {
@@ -151,7 +105,6 @@ impl<'a> Asked<'a> {
             call,
             repo,
             pr: None,
-            mark: None,
         }
     }
 
@@ -159,15 +112,9 @@ impl<'a> Asked<'a> {
         self.pr = Some(pr);
         self
     }
-
-    pub(super) fn mark(mut self, mark: Mark) -> Self {
-        self.mark = Some(mark);
-        self
-    }
 }
 
 type Race = Box<dyn FnOnce(&Hub)>;
-type Watch = Box<dyn Fn(&Hub)>;
 
 #[derive(Default)]
 pub(super) struct Faults {
@@ -175,22 +122,12 @@ pub(super) struct Faults {
     failing: RefCell<Vec<On>>,
     /// Calls GitHub refuses, doing nothing, with their HTTP status and words, until healed.
     refusing: RefCell<Vec<(On, u16, String)>>,
-    /// Calls that meet GitHub's secondary rate limit, with the wait it gives
-    /// if any, until healed.
-    limiting: RefCell<Vec<(On, Option<u64>)>>,
-    /// The first rate limit met: every call after it fails with it, unasked
-    /// and unlogged, as the flow's API does.
-    pub(super) stop: Stop,
     /// Writes that are done, and their answer lost, until healed.
     losing: RefCell<Vec<On>>,
     /// Reads that answer from GitHub as it was, until fresh again.
     stale: RefCell<Vec<(On, World)>>,
     /// What happens on GitHub just before a call, once.
     races: RefCell<Vec<(On, Race)>>,
-    /// What's run just before every call.
-    watch: RefCell<Option<Watch>>,
-    /// How many calls go before the one that fails, of whatever kind, once.
-    nth: Cell<Option<usize>>,
 }
 
 impl Hub {
@@ -214,39 +151,10 @@ impl Hub {
             .push((on.into(), status, said.into()));
     }
 
-    /// Calls `on` covers meet GitHub's secondary rate limit, doing nothing,
-    /// GitHub asking to be left alone `retry_after` seconds if it says, until
-    /// [`Hub::heal`]ed. Once one is met, every call fails with it unasked.
-    pub(crate) fn limit(&self, on: impl Into<On>, retry_after: Option<u64>) {
-        self.faults
-            .limiting
-            .borrow_mut()
-            .push((on.into(), retry_after));
-    }
-
-    /// Every call's kind, in the order asked: a call failed unasked, after
-    /// a limit, isn't one.
-    pub(crate) fn calls(&self) -> Vec<Call> {
-        self.log.borrow().iter().map(|(c, _)| *c).collect()
-    }
-
-    /// A new pass asks through an API of its own: the limit the last one
-    /// met is forgotten, and what's limiting still limits.
-    pub(crate) fn new_pass(&self) {
-        self.faults.stop.forget();
-    }
-
     /// Writes `on` covers are done, and GitHub's answer is lost, until
     /// [`Hub::heal`]ed.
     pub(crate) fn lose(&self, on: impl Into<On>) {
         self.faults.losing.borrow_mut().push(on.into());
-    }
-
-    /// The call `n` calls from now (the next one at 0), whatever it is,
-    /// fails as GitHub's own error, doing nothing, and only it: one sweep
-    /// fails each call of a pass in turn.
-    pub(crate) fn fail_call(&self, n: usize) {
-        self.faults.nth.set(Some(n));
     }
 
     /// Calls of this kind fail and lose nothing any more.
@@ -257,10 +165,6 @@ impl Hub {
             .borrow_mut()
             .retain(|(f, _, _)| f.call != call);
         self.faults.losing.borrow_mut().retain(|f| f.call != call);
-        self.faults
-            .limiting
-            .borrow_mut()
-            .retain(|(f, _)| f.call != call);
     }
 
     /// Reads `on` covers answer from GitHub as it is now, whatever
@@ -287,23 +191,8 @@ impl Hub {
             .push((on.into(), Box::new(then)));
     }
 
-    /// Just before every call from now on, `each` sees GitHub and may change
-    /// it. A call `each` makes itself isn't watched.
-    pub(crate) fn watch(&self, each: impl Fn(&Hub) + 'static) {
-        *self.faults.watch.borrow_mut() = Some(Box::new(each));
-    }
-
-    /// Runs what watches, logs a call, runs what races it, and fails it if
-    /// it's failing.
+    /// Logs a call, runs what races it, and fails it if it's failing.
     fn begin(&self, asked: &Asked<'_>, args: &[&str]) -> Result<(), ApiError> {
-        if let Some(limit) = self.faults.stop.met() {
-            return Err(limit);
-        }
-        let watch = self.faults.watch.take();
-        if let Some(watch) = watch {
-            watch(self);
-            *self.faults.watch.borrow_mut() = Some(watch);
-        }
         self.log
             .borrow_mut()
             .push((asked.call, args.iter().map(|a| (*a).to_owned()).collect()));
@@ -311,46 +200,13 @@ impl Hub {
             let mut races = self.faults.races.borrow_mut();
             races
                 .iter()
-                .position(|(on, _)| on.covers(asked, args))
+                .position(|(on, _)| on.covers(asked))
                 .map(|i| races.remove(i).1)
         };
         if let Some(race) = race {
             race(self);
         }
-        match self.faults.nth.get() {
-            Some(0) => {
-                self.faults.nth.set(None);
-                return Err(ApiError::unavailable(
-                    ApiCause::HttpStatus(500),
-                    format!("{:?}: Server Error", asked.call),
-                ));
-            }
-            Some(n) => self.faults.nth.set(Some(n - 1)),
-            None => {}
-        }
-        let limit = self
-            .faults
-            .limiting
-            .borrow()
-            .iter()
-            .find(|(f, _)| f.covers(asked, args))
-            .map(|(_, wait)| *wait);
-        if let Some(wait) = limit {
-            let limit = ApiError::unavailable(
-                ApiCause::SecondaryRateLimit(403),
-                format!("{:?}: http status: 403: secondary rate limit", asked.call),
-            );
-            let limit = crate::api::holding(limit, wait);
-            self.faults.stop.meet(&limit);
-            return Err(limit);
-        }
-        if self
-            .faults
-            .failing
-            .borrow()
-            .iter()
-            .any(|f| f.covers(asked, args))
-        {
+        if self.faults.failing.borrow().iter().any(|f| f.covers(asked)) {
             return Err(ApiError::unavailable(
                 ApiCause::HttpStatus(500),
                 format!("{:?}: Server Error", asked.call),
@@ -361,7 +217,7 @@ impl Hub {
             .refusing
             .borrow()
             .iter()
-            .find(|(f, _, _)| f.covers(asked, args))
+            .find(|(f, _, _)| f.covers(asked))
         {
             return Err(
                 ApiError::new(format!("{:?}: http status: {status}: {said}", asked.call))
@@ -381,7 +237,7 @@ impl Hub {
     ) -> Result<T, ApiError> {
         self.begin(&asked, args)?;
         let stale = self.faults.stale.borrow();
-        if let Some((_, then)) = stale.iter().find(|(on, _)| on.covers(&asked, args)) {
+        if let Some((_, then)) = stale.iter().find(|(on, _)| on.covers(&asked)) {
             return answer(then);
         }
         drop(stale);
@@ -421,13 +277,7 @@ impl Hub {
     ) -> Result<T, ApiError> {
         self.begin(&asked, args)?;
         let made = make()?;
-        if self
-            .faults
-            .losing
-            .borrow()
-            .iter()
-            .any(|f| f.covers(&asked, args))
-        {
+        if self.faults.losing.borrow().iter().any(|f| f.covers(&asked)) {
             return Err(ApiError::unavailable(
                 ApiCause::Io(std::io::ErrorKind::ConnectionReset),
                 format!("{:?}: answer lost", asked.call),
