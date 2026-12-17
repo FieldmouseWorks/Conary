@@ -5,12 +5,18 @@ use conary_core::lessons::{self, Register};
 #[derive(clap::Subcommand)]
 pub enum LessonsCommand {
     /// Check the register as the gate does: every field present and well
-    /// formed, each id once, every `applies` value a declared component. An
-    /// open lesson passes; whether a milestone may exit is `exit`.
+    /// formed, each id once, every `applies` value a declared component, and
+    /// every non-URL `where` path present under the repository root. An open
+    /// lesson passes; whether a milestone may exit is `exit`.
     Check {
         /// The register, from the repository's root.
         #[arg(long, default_value = lessons::PATH)]
         register: PathBuf,
+        /// The repository root that non-URL `where` entries resolve against
+        /// (inferred from `--register` when it ends with `docs/lessons.toml`,
+        /// or `.` otherwise).
+        #[arg(long)]
+        root: Option<PathBuf>,
     },
     /// The lessons part of a milestone's exit check: fails while an open
     /// lesson applies to a component the milestone ships. Passing it doesn't
@@ -26,8 +32,10 @@ pub enum LessonsCommand {
 
 pub fn run(cli: &super::Cli, command: &LessonsCommand) -> super::Result<()> {
     match command {
-        LessonsCommand::Check { register } => {
+        LessonsCommand::Check { register, root } => {
             let r = Register::load(register)?;
+            let root = root.clone().unwrap_or_else(|| lessons::root_for(register));
+            r.check_paths(&root)?;
             if cli.human {
                 println!(
                     "{}: {} lessons, valid",
