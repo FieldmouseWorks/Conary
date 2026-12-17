@@ -291,7 +291,7 @@ fn dispatch(request: &Request, config: &CmdConfig) -> Result<Response, Failure> 
     let argv = config.command_for(kind).ok_or_else(|| {
         Failure(format!(
             "conary-cmd-plugin: no command configured for kind '{}'; set {CONFIG_ENV} or {}",
-            kind_word(kind),
+            kind.as_str(),
             kind_env(kind)
         ))
     })?;
@@ -458,7 +458,7 @@ fn default_session_for(request: &Request, kind: Kind) -> Result<String, Failure>
             Context::Fresh | Context::Fork { .. } => {}
         }
     }
-    fresh_session(&format!("cmd-{}", kind_word(kind)))
+    fresh_session(&format!("cmd-{}", kind.as_str()))
 }
 
 fn enforce_independence(request: &Request, by: &Identity) -> Result<(), Failure> {
@@ -544,7 +544,7 @@ fn run_wrapped_command(
         .stderr(Stdio::inherit())
         // Security: never let a wrapped command spoof the slot-wait marker.
         .env_remove(WAITING_ENV)
-        .env("CONARY_PLUGIN_KIND", kind_word(kind))
+        .env("CONARY_PLUGIN_KIND", kind.as_str())
         .env("CONARY_PLUGIN_CONTRACT", &request.contract)
         .env("CONARY_PLUGIN_SESSION", default_session);
     if let Some(repo) = task_repo(&request.task) {
@@ -616,7 +616,7 @@ fn parse_command_output(stdout: &[u8], expected_kind: Kind) -> Result<ParsedOutp
     if !obj.contains_key("kind") {
         obj.insert(
             "kind".into(),
-            serde_json::Value::String(kind_word(expected_kind).into()),
+            serde_json::Value::String(expected_kind.as_str().into()),
         );
     }
     let answer: Answer = serde_json::from_value(value)
@@ -658,17 +658,6 @@ fn task_repo(task: &Task) -> Option<&str> {
         | Task::Proof { repo, .. }
         | Task::Prepare { repo, .. }
         | Task::Job { repo, .. } => Some(repo.as_str()),
-    }
-}
-
-fn kind_word(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Review => "review",
-        Kind::Fix => "fix",
-        Kind::Judge => "judge",
-        Kind::Proof => "proof",
-        Kind::Job => "job",
-        Kind::Prepare => "prepare",
     }
 }
 
