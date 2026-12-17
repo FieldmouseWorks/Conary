@@ -13,6 +13,7 @@ use conary_core::mcp;
 #[derive(Parser)]
 #[command(
     name = "conary-mcp",
+    version,
     about = "conary-mcp: the ledger's calls as MCP tools, over stdio, answered by conaryd"
 )]
 struct Cli {

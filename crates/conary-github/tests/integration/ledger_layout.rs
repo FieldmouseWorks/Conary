@@ -1,13 +1,12 @@
 //! Verifies that Conary's exported ledger layout (`layout`) covers every
-//! top-level file and directory produced by `log`, `LedgerIndex`, and `Cache`
-//! (including legacy store retirement).
+//! top-level file and directory produced by `log`, `LedgerIndex`, and `Cache`.
 use conary_core::Store;
 use conary_core::id::ChangeId;
 use conary_core::index::{self, LedgerIndex};
 use conary_core::log::{self, Lock};
 use conary_core::op::{Actor, ActorKind, Body};
-use conary_flow::cache::Cache;
-use conary_flow::layout::{self, EntryKind};
+use conary_github::cache::Cache;
+use conary_github::layout::{self, EntryKind};
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -16,23 +15,6 @@ use std::os::unix::fs::PermissionsExt;
 fn log_index_cache_and_train_match_exported_layout() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-
-    // Pre-populate legacy cache entries and verify classify covers them before retirement.
-    for legacy_dir in [layout::LEGACY_ETAGS_DIR, layout::LEGACY_FLOW_ETAGS_DIR] {
-        assert_eq!(layout::classify(legacy_dir), Some(EntryKind::PrivateDir));
-        let path = root.join(legacy_dir);
-        fs::create_dir(&path).unwrap();
-        fs::write(
-            path.join("CACHEDIR.TAG"),
-            "Signature: 8a477f597d28d172789f06886806bc55\n",
-        )
-        .unwrap();
-    }
-    assert_eq!(
-        layout::classify(layout::LEGACY_MERGE_BASES_FILE),
-        Some(EntryKind::WritableFile)
-    );
-    fs::write(root.join(layout::LEGACY_MERGE_BASES_FILE), "").unwrap();
 
     let key_path = log::key_path(root);
     let key = log::load_or_create_key(&key_path).unwrap();
@@ -132,12 +114,5 @@ fn log_index_cache_and_train_match_exported_layout() {
         layout::INDEX_DIR,
     ] {
         assert!(entries.contains(expected), "missing {expected}");
-    }
-    for retired in [
-        layout::LEGACY_ETAGS_DIR,
-        layout::LEGACY_FLOW_ETAGS_DIR,
-        layout::LEGACY_MERGE_BASES_FILE,
-    ] {
-        assert!(!entries.contains(retired), "{retired} should be retired");
     }
 }

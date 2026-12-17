@@ -1,6 +1,6 @@
-//! `cn`, Conary's command line: a thin layer over conary-core and
-//! conary-github (with provenance helpers in conary-flow). JSON on stdout by
-//! default, for agents; `--human` for people.
+//! `cn`, Conary's command line: a thin layer over `conary-core` and
+//! `conary-github`. JSON on stdout by default, for agents; `--human` for
+//! people.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -38,6 +38,7 @@ use undo_cmd::{noted, print_gone, print_undone, print_unrecorded};
 #[derive(Parser)]
 #[command(
     name = "cn",
+    version,
     about = "Conary: the ledger of every change and why it was made",
     after_help = "Exits 75 when GitHub couldn't be asked just now (its rate limit, its own errors, the network): run it again later. Exits 65 when the ledger refused what was asked, so nothing was done: asked again, it refuses again until the ledger changes. `cn attest job` exits 65 when the token doesn't hold."
 )]

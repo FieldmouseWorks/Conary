@@ -89,7 +89,7 @@ impl Cache {
 
     /// Keeps `merge_base` as that of `base` and `head` in `repo`. Only whole
     /// commit ids are kept; failing to keep one is only a miss next time.
-    pub(crate) fn keep_merge_base(
+    pub fn keep_merge_base(
         &self,
         repo: &Repo,
         base: &str,

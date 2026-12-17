@@ -1,9 +1,8 @@
 //! Authoritative on-disk layout of Conary's ledger directory.
 //!
-//! Every top-level file and directory that `conary-core` or `conary-flow`
-//! creates or retires in the ledger root is declared here once so host access
-//! renderers (such as POSIX ACL setup for a separate flow controller) never
-//! drift from the filenames Conary actually opens.
+//! Every top-level file and directory that `conary-core` or `conary-github`
+//! creates in the ledger root is declared here once so host access renderers
+//! never drift from the filenames Conary actually opens.
 
 /// The ledger's ed25519 signing key (`0600`, read-only to a separate controller).
 pub const KEY_FILE: &str = "key";
@@ -17,10 +16,8 @@ pub const LOG_FILE: &str = "ops.jsonl";
 pub const ANCHOR_FILE: &str = "anchor";
 /// Verified-prefix signature mark, replaced atomically via rename.
 pub const VERIFIED_FILE: &str = "verified";
-/// Sealed segment/checkpoint manifest, replaced atomically via rename.
+/// Signed segment/checkpoint manifest, replaced atomically via rename.
 pub const MANIFEST_FILE: &str = "manifest.json";
-/// Legacy merge-bases cache file (retired into `cache/cache.db`).
-pub const LEGACY_MERGE_BASES_FILE: &str = "merge-bases";
 
 /// Shared per-repository merge-train locks directory.
 pub const TRAIN_DIR: &str = "train";
@@ -33,13 +30,9 @@ pub const CHECKPOINTS_DIR: &str = "checkpoints";
 pub const CACHE_DIR: &str = "cache";
 /// Per-consumer rebuildable SQLite WAL ledger index directory (`0700`).
 pub const INDEX_DIR: &str = "index";
-/// Legacy per-answer ledger ETag directory (`0700`, retired into `cache/cache.db`).
-pub const LEGACY_ETAGS_DIR: &str = "etags";
-/// Legacy per-answer flow ETag directory (`0700`, retired into `cache/cache.db`).
-pub const LEGACY_FLOW_ETAGS_DIR: &str = "flow-etags";
 
 /// Top-level regular files that writers open or modify in place.
-pub const WRITABLE_FILES: &[&str] = &[LOCK_FILE, LOG_FILE, ANCHOR_FILE, LEGACY_MERGE_BASES_FILE];
+pub const WRITABLE_FILES: &[&str] = &[LOCK_FILE, LOG_FILE, ANCHOR_FILE];
 
 /// Top-level regular files staged beside their target and renamed into place.
 pub const REPLACED_FILES: &[&str] = &[PUBLIC_KEY_FILE, VERIFIED_FILE, MANIFEST_FILE];
@@ -48,12 +41,7 @@ pub const REPLACED_FILES: &[&str] = &[PUBLIC_KEY_FILE, VERIFIED_FILE, MANIFEST_F
 pub const WRITABLE_DIRS: &[&str] = &[TRAIN_DIR, SEGMENTS_DIR, CHECKPOINTS_DIR];
 
 /// Top-level subdirectories private (`0700`) to a single Unix user.
-pub const PRIVATE_DIRS: &[&str] = &[
-    CACHE_DIR,
-    INDEX_DIR,
-    LEGACY_ETAGS_DIR,
-    LEGACY_FLOW_ETAGS_DIR,
-];
+pub const PRIVATE_DIRS: &[&str] = &[CACHE_DIR, INDEX_DIR];
 
 /// Role of a top-level entry in the ledger directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

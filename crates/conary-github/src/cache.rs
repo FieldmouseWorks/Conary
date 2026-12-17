@@ -47,7 +47,6 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 mod admin;
 mod bases;
 mod etags;
-mod legacy;
 #[cfg(test)]
 mod tests;
 
@@ -88,6 +87,7 @@ const TAGGED: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
 # For information about cache directory tags, see https://bford.info/cachedir/\n";
 
 /// The convention's signature, which a tag's first line is.
+#[cfg(test)]
 pub(crate) const SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
 
 /// How long an etag entry is kept without a read, and how many bytes of
@@ -178,14 +178,9 @@ impl Cache {
         given.map_or_else(|| home.join(DIR), Path::to_path_buf)
     }
 
-    /// The cache of a reader whose own directory is `home`, in
-    /// [`Self::dir`]. What came before it in `home`, the stores of a file
-    /// per answer and the merge bases' file, is retired: the merge bases
-    /// moved into it, the rest removed.
+    /// The cache of a reader whose own directory is `home`, in [`Self::dir`].
     pub fn open_for(given: Option<&Path>, home: &Path) -> io::Result<Self> {
-        let opened = Self::open(&Self::dir(given, home));
-        legacy::retire(home, opened.as_ref().ok());
-        opened
+        Self::open(&Self::dir(given, home))
     }
 
     /// The cache in `dir`, with the default [`Limits`].

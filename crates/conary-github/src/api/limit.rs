@@ -1,6 +1,6 @@
 //! GitHub's rate limits as its answers name them: the wait a refusal's
 //! headers ask for. What a limit holds and the stop it makes are
-//! conary-flow's ([`conary_flow::api::Stop`]).
+//! in [`super::Stop`].
 
 /// The seconds GitHub asked to be left alone, from a refusal's headers, as
 /// its rate-limit guidance has it: `Retry-After` when given, or, the primary

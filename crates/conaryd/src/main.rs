@@ -15,30 +15,22 @@ use conaryd::{Limits, Shared};
 #[derive(Parser)]
 #[command(
     name = "conaryd",
+    version,
     about = "conaryd: the ledger's calls, served over a Unix socket"
 )]
 struct Cli {
     /// The ledger's directory.
     #[arg(long, env = "CONARY_LEDGER", default_value_os_t = log::default_dir())]
     ledger: PathBuf,
-    /// Run the flow, with verified flow ingress, using this machine-owned
-    /// JSON configuration, instead of serving the socket.
-    #[arg(long, env = "CONARY_EVENTS_CONFIG")]
-    events_config: Option<PathBuf>,
     /// Answer gate-reuse lookups over HTTP, using this machine-owned JSON
     /// configuration (docs/gate-reuse.md), instead of serving the
     /// socket.
     #[arg(long, env = "CONARY_GATE_REUSE_CONFIG")]
     gate_reuse_config: Option<PathBuf>,
-    /// The socket to listen on, when conaryd runs neither the flow nor the
-    /// gate-reuse lookup; ignored when it does.
+    /// The socket to listen on, when conaryd does not serve gate-reuse
+    /// lookups; ignored when it does.
     #[arg(long, env = "CONARY_SOCKET", default_value_os_t = conaryd::default_socket())]
     socket: PathBuf,
-    /// Where the flow keeps `cache.db`, GitHub's answers, for a place no
-    /// backup reads (default: `cache` in the events configuration's
-    /// `data`). Read once, as it starts.
-    #[arg(long, env = "CONARY_CACHE_DIR")]
-    cache_dir: Option<PathBuf>,
     /// Dedicated directory for `ledger-index.db`, the rebuildable SQLite WAL
     /// index over the op log (default: `$CACHE_DIRECTORY/ledger-index` or a
     /// per-consumer cache directory).
@@ -244,10 +236,8 @@ mod tests {
     fn test_cli(ledger: PathBuf, index_dir: Option<PathBuf>) -> Cli {
         Cli {
             ledger,
-            events_config: None,
             gate_reuse_config: None,
             socket: PathBuf::from("/tmp/unused.sock"),
-            cache_dir: None,
             index_dir,
         }
     }
@@ -262,7 +252,7 @@ mod tests {
         let unwritable = blocker.join("ledger-index");
         let repo: conary_core::op::Repo = "example/project".parse().unwrap();
 
-        // Lazy default path (e.g., --events-config + --gate-reuse-config without --index-dir):
+        // Lazy default path (e.g., --gate-reuse-config without --index-dir):
         // defers opening, then falls back cleanly to in-memory Reader on first lookup.
         let cli_default = test_cli(ledger_dir.clone(), None);
         let shared = open_shared_at(&cli_default, &unwritable, public, true).unwrap();
