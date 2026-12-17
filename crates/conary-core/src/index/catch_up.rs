@@ -8,6 +8,10 @@
 //! sealed since its head from their segments, then the new active log from
 //! its start, so an op at a segment's edge is indexed once, neither lost
 //! nor read twice.
+//!
+//! The `ops` table holds only the ops after the base, those of the active
+//! log: the sealed ones are applied but not listed, and an anchor at or
+//! below the base is found through the manifest and its segments.
 
 use std::fs::File;
 use std::io;
@@ -28,18 +32,25 @@ use super::IndexError;
 use super::apply::{ScratchLedger, check_anchor_in_db};
 use super::schema::{self, Meta, Stamp, clear_tables, verifying_key_hex, write_meta};
 
-/// Ops as they're indexed in one transaction: each inserted and applied.
+/// Ops as they're indexed in one transaction: each applied, and inserted
+/// into `ops` when it's after the base.
 struct Indexer<'t> {
     tx: &'t Transaction<'t>,
+    base: Option<Anchor>,
     scratch: ScratchLedger,
     invalid: Option<(OpId, Invalid)>,
     head: Option<Anchor>,
 }
 
 impl<'t> Indexer<'t> {
-    fn new(tx: &'t Transaction<'t>, head: Option<Anchor>) -> Result<Self, IndexError> {
+    fn new(
+        tx: &'t Transaction<'t>,
+        base: Option<Anchor>,
+        head: Option<Anchor>,
+    ) -> Result<Self, IndexError> {
         Ok(Self {
             tx,
+            base,
             scratch: ScratchLedger::open(tx)?,
             invalid: None,
             head,
@@ -47,7 +58,9 @@ impl<'t> Indexer<'t> {
     }
 
     fn take(&mut self, seq: usize, op: Op) -> Result<(), IndexError> {
-        insert_op(self.tx, seq, &op)?;
+        if seq > self.base.map_or(0, |b| b.seq) {
+            insert_op(self.tx, seq, &op)?;
+        }
         if self.invalid.is_none() {
             match self.scratch.apply_op(self.tx, &op)? {
                 Err(e) => self.invalid = Some((op.id, e)),
@@ -76,14 +89,15 @@ impl<'t> Indexer<'t> {
     /// unless an op didn't apply.
     fn finish(
         mut self,
+        ledger_dir: &Path,
         key: &VerifyingKey,
         stamp: Stamp,
         anchor: Option<Anchor>,
-        base: Option<Anchor>,
         active: Option<(&stream::Streamed, blake3::Hasher)>,
     ) -> Result<Result<(), IndexError>, IndexError> {
         self.scratch.flush_dirty(self.tx)?;
-        if let Err(e) = check_anchor_in_db(self.tx, anchor) {
+        let base = self.base;
+        if let Err(e) = check_anchor_in_db(self.tx, ledger_dir, key, base, anchor) {
             return Ok(Err(e));
         }
         if let Some((id, e)) = self.invalid {
@@ -147,7 +161,8 @@ fn rebuild_once(
     let mut active = Active::open(ledger_dir, key)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     clear_tables(&tx)?;
-    let mut indexer = Indexer::new(&tx, None)?;
+    let base = active.start.base;
+    let mut indexer = Indexer::new(&tx, base, None)?;
     active::sealed_after(
         ledger_dir,
         key,
@@ -156,12 +171,11 @@ fn rebuild_once(
         |seq, op| indexer.take(seq, op),
     )?;
     let (streamed, hasher) = indexer.take_active(&mut active, key, mark.as_ref())?;
-    let base = active.start.base;
     indexer.finish(
+        ledger_dir,
         key,
         stamp,
         anchor,
-        base,
         streamed.as_ref().map(|s| (s, hasher)),
     )??;
     tx.commit()?;
@@ -209,7 +223,7 @@ pub(crate) fn try_incremental(
                 return Ok(Incremental::NeedsRebuild);
             }
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            check_anchor_in_db(&tx, anchor)?;
+            check_anchor_in_db(&tx, ledger_dir, key, base, anchor)?;
             let updated = Meta {
                 stamp: now_stamp,
                 anchor_seq: anchor.map(|a| a.seq as u64),
@@ -281,7 +295,7 @@ pub(crate) fn try_incremental(
 
     scratch.flush_dirty(&tx)?;
     // A rotation since the stamp was taken may have cut what was read.
-    if check_anchor_in_db(&tx, anchor).is_err()
+    if check_anchor_in_db(&tx, ledger_dir, key, base, anchor).is_err()
         || invalid.is_some()
         || schema::stamp(ledger_dir).manifest != now_stamp.manifest
     {
@@ -332,7 +346,12 @@ fn sealed_since(
             }));
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut indexer = Indexer::new(&tx, head)?;
+        // The ops sealed since are no longer after the base.
+        tx.execute(
+            "DELETE FROM ops WHERE seq <= ?1",
+            [base.map_or(0, |b| b.seq) as i64],
+        )?;
+        let mut indexer = Indexer::new(&tx, base, head)?;
         active::sealed_after(
             ledger_dir,
             key,
@@ -348,10 +367,10 @@ fn sealed_since(
             }));
         }
         indexer.finish(
+            ledger_dir,
             key,
             now_stamp,
             anchor,
-            base,
             streamed.as_ref().map(|s| (s, hasher)),
         )??;
         tx.commit()?;
