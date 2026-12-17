@@ -1,21 +1,20 @@
 //! The simulated GitHub behind every trait the code talks to GitHub
 //! through, answering as GitHub's REST API does.
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use conary_core::policy::Paths;
 
 use crate::api::{
-    Annotation, ApiError, CheckRun, Commit, Comparison, Event, PER_PAGE, Page, PullRequest, Pulls,
-    READ_FOR, Review, Source, Status, compared, paged,
+    Annotation, ApiError, CheckRun, Commit, Comparison, Event, PullRequest, Pulls, Review, Source,
+    Status, compared,
 };
 use crate::attest::{Actions, Artifact, Job, Key, testing};
 use crate::branches::{Branches, Merged};
-use crate::train::{CONTEXT, Forge, Mark, PrMerge, WorkflowRun};
 use crate::undo::Reverts;
 
 use super::faults::{Asked, Call};
-use super::{FRESH, Hub, RepoKey, STEWARD, World, fixtures, parse};
+use super::{FRESH, Hub, STEWARD, World, fixtures, parse};
 
 /// GitHub's 404, with its cause as [`crate::Api`] gives it.
 pub(super) fn not_found(what: impl std::fmt::Display) -> ApiError {
@@ -80,17 +79,11 @@ impl Source for Hub {
     fn pull(&self, repo: &str, number: u64) -> Result<PullRequest, ApiError> {
         let n = number.to_string();
         self.read(Asked::new(Call::Pull, repo).pr(number), &[repo, &n], |w| {
-            let mut p = repo_of(w, repo)?
+            let p = repo_of(w, repo)?
                 .pulls
                 .get(&number)
                 .cloned()
                 .ok_or_else(|| not_found(format!("#{number}")))?;
-            if p["state"] == "open"
-                && p["merge_commit_sha"].is_null()
-                && let Some((sha, _, _)) = w.preview(repo, number)
-            {
-                p["merge_commit_sha"] = json!(sha);
-            }
             Ok(parse(&w.shown(&p)))
         })
     }
@@ -415,308 +408,5 @@ impl Reverts for Hub {
                 .filter_map(|p| p["number"].as_u64())
                 .collect())
         })
-    }
-}
-
-impl Forge for Hub {
-    fn workflow_run(&self, repo: &str, run: u64) -> Result<WorkflowRun, ApiError> {
-        let n = run.to_string();
-        self.read(Asked::new(Call::WorkflowRun, repo), &[repo, &n], |w| {
-            Ok(w.workflow_run_for(repo, run))
-        })
-    }
-
-    fn rerun(&self, repo: &str, run: u64) -> Result<(), ApiError> {
-        self.write(
-            Asked::new(Call::FlowRerun, repo),
-            &[repo, &run.to_string()],
-            || {
-                let suite = self
-                    .world
-                    .borrow()
-                    .suite_of(repo, run)
-                    .ok_or_else(|| ApiError::new("Not Found").saying("Not Found"))?;
-                self.run_all_again(suite);
-                Ok(())
-            },
-        )
-    }
-
-    fn mark(
-        &self,
-        repo: &str,
-        sha: &str,
-        mark: Mark,
-        description: &str,
-        url: Option<&str>,
-    ) -> Result<(), ApiError> {
-        let asked = Asked::new(Call::Mark, repo).mark(mark);
-        self.write(asked, &[repo, sha, description], || {
-            let state = match mark {
-                Mark::Landing => "success",
-                Mark::Waiting => "pending",
-                Mark::Red => "failure",
-                Mark::Refused => "error",
-            };
-            let at = self.now();
-            self.post_status(
-                sha,
-                super::built(
-                    fixtures::status(),
-                    &json!({"context": CONTEXT, "state": state, "description": description,
-                            "target_url": url, "created_at": at,
-                            "creator": fixtures::user(STEWARD, "Bot")}),
-                ),
-            );
-            Ok(())
-        })
-    }
-
-    fn land(
-        &self,
-        repo: &str,
-        pr: u64,
-        head: &str,
-        message: &crate::train::Message,
-    ) -> Result<PrMerge, ApiError> {
-        let n = pr.to_string();
-        self.write(
-            Asked::new(Call::Land, repo).pr(pr),
-            &[repo, &n, head, &message.title, &message.body],
-            || {
-                let refused = self
-                    .world
-                    .borrow()
-                    .refused
-                    .get(&(RepoKey::new(repo), pr))
-                    .cloned();
-                if let Some(why) = refused {
-                    return Ok(PrMerge::Refused(why));
-                }
-                let p: Value = self.pull_json(repo, pr);
-                if p["head"]["sha"] != head {
-                    return Ok(PrMerge::Refused("Head branch was modified".into()));
-                }
-                if p["state"] != "open" {
-                    return Ok(PrMerge::Refused("Pull Request is not mergeable".into()));
-                }
-                Ok(match self.squash(repo, pr, head, message) {
-                    Ok(_) => PrMerge::Merged,
-                    Err(why) => PrMerge::Refused(why),
-                })
-            },
-        )
-    }
-}
-
-impl crate::flow::Read for Hub {
-    fn limited(&self) -> Option<ApiError> {
-        self.faults.stop.met()
-    }
-
-    fn pushes(
-        &self,
-        repo: &str,
-        branch: &str,
-    ) -> Result<std::collections::BTreeMap<String, crate::api::User>, ApiError> {
-        self.read(Asked::new(Call::Pushes, repo), &[repo, branch], |w| {
-            Ok((w.pushes.get(&(RepoKey::new(repo), branch.into())))
-                .into_iter()
-                .flatten()
-                .map(|(head, by)| (head.clone(), w.shown_user(by)))
-                .collect())
-        })
-    }
-
-    fn workflow_runs(
-        &self,
-        repo: &str,
-        workflow: &str,
-        _since: u64,
-    ) -> Result<Vec<crate::api::WorkflowRun>, ApiError> {
-        self.read(
-            Asked::new(Call::WorkflowRuns, repo),
-            &[repo, workflow],
-            |w| {
-                if w.list_incomplete {
-                    return Err(ApiError::new("workflow runs: GitHub listed 1000 of 1500"));
-                }
-                Ok(w.workflow_runs
-                    .get(&RepoKey::new(repo))
-                    .into_iter()
-                    .flatten()
-                    .filter(|r| r["workflow"] == workflow)
-                    .take(w.list_cap.unwrap_or(usize::MAX))
-                    .map(parse)
-                    .collect())
-            },
-        )
-    }
-
-    fn dispatched_run(
-        &self,
-        repo: &str,
-        run: u64,
-    ) -> Result<Option<crate::api::WorkflowRun>, ApiError> {
-        self.read(
-            Asked::new(Call::WorkflowRuns, repo),
-            &[repo, &run.to_string()],
-            |w| {
-                Ok(w.workflow_runs
-                    .get(&RepoKey::new(repo))
-                    .into_iter()
-                    .flatten()
-                    .find(|r| r["id"] == run)
-                    .map(parse))
-            },
-        )
-    }
-
-    /// The PR and its head's first page of check suites in one call, as
-    /// GitHub's query answers, then the rest a page at a time, on that
-    /// head, through the pager the API reads GitHub's with.
-    fn snapshot(&self, repo: &str, number: u64) -> Result<crate::flow::Snapshot, ApiError> {
-        let n = number.to_string();
-        let mut first = None;
-        let mut head = String::new();
-        let suites = paged(&format!("flow #{number}"), READ_FOR, |page, _| {
-            if page == 1 {
-                let snapshot = self.read(
-                    Asked::new(Call::FlowSnapshot, repo).pr(number),
-                    &[repo, &n],
-                    |w| {
-                        let mut snapshot = repo_of(w, repo)?
-                            .flow
-                            .get(&number)
-                            .cloned()
-                            .ok_or_else(|| not_found(format!("flow #{number}")))?;
-                        for thread in snapshot.threads.values_mut() {
-                            for comment in &mut thread.comments {
-                                *comment = super::flow::read_back(w, comment);
-                            }
-                        }
-                        if snapshot.default_branch.is_none() {
-                            snapshot.default_branch = w.base_observation(repo);
-                        }
-                        snapshot.suites = suites(w, &snapshot.suites, &snapshot.revision.head);
-                        Ok(snapshot)
-                    },
-                );
-                let mut snapshot = snapshot?;
-                head.clone_from(&snapshot.revision.head);
-                let all = std::mem::take(&mut snapshot.suites);
-                first = Some(snapshot);
-                Ok(suite_page(all, 1))
-            } else {
-                self.read(
-                    Asked::new(Call::CheckSuites, repo).pr(number),
-                    &[repo, &head],
-                    |w| {
-                        let named = &repo_of(w, repo)?
-                            .flow
-                            .get(&number)
-                            .ok_or_else(|| not_found(format!("flow #{number}")))?
-                            .suites;
-                        Ok(suite_page(suites(w, named, &head), page))
-                    },
-                )
-            }
-        })?;
-        let mut snapshot = first.expect("a paged read reads its first page");
-        snapshot.suites = suites.into_iter().collect();
-        Ok(snapshot)
-    }
-}
-
-/// Every suite of the head's check runs, as GitHub's snapshot holds them:
-/// those a test `named`, and one it didn't is an App's that runs no
-/// workflow.
-fn suites(
-    w: &World,
-    named: &std::collections::BTreeMap<u64, crate::flow::Suite>,
-    head: &str,
-) -> std::collections::BTreeMap<u64, crate::flow::Suite> {
-    let mut suites = named.clone();
-    for run in w.checks.get(head).into_iter().flatten() {
-        let Some(id) = run["check_suite"]["id"].as_u64() else {
-            continue;
-        };
-        let suite = suites.entry(id).or_insert_with(|| crate::flow::Suite {
-            status: "completed".into(),
-            conclusion: None,
-            app: String::new(),
-            workflow: None,
-        });
-        if suite.app.is_empty() && run["status"] != "completed" {
-            suite.status = "in_progress".into();
-        }
-    }
-    suites
-}
-
-/// Page `n` of a head's suites, oldest first.
-fn suite_page(
-    all: std::collections::BTreeMap<u64, crate::flow::Suite>,
-    n: usize,
-) -> Page<(u64, crate::flow::Suite)> {
-    let more = all.len() > n * PER_PAGE;
-    Page {
-        items: all
-            .into_iter()
-            .skip((n - 1) * PER_PAGE)
-            .take(PER_PAGE)
-            .collect(),
-        more,
-    }
-}
-
-impl Hub {
-    pub(crate) fn flow_snapshot(&self, repo: &str, number: u64, snapshot: crate::flow::Snapshot) {
-        self.world
-            .borrow_mut()
-            .repos
-            .get_mut(repo)
-            .expect("repo exists")
-            .flow
-            .insert(number, snapshot);
-    }
-}
-
-impl Hub {
-    pub(crate) fn flow_suites(
-        &self,
-        repo: &str,
-        pr: u64,
-        suites: std::collections::BTreeMap<u64, crate::flow::Suite>,
-    ) {
-        self.world
-            .borrow_mut()
-            .repos
-            .get_mut(repo)
-            .unwrap()
-            .flow
-            .get_mut(&pr)
-            .unwrap()
-            .suites = suites;
-    }
-    /// GitHub's notes on check run `run`, each at the failure level.
-    pub(crate) fn annotations(&self, run: u64, messages: &[&str]) {
-        self.annotate(
-            run,
-            &messages.iter().map(|m| ("failure", *m)).collect::<Vec<_>>(),
-        );
-    }
-    /// GitHub's notes on check run `run`, each with its level.
-    pub(crate) fn annotate(&self, run: u64, notes: &[(&str, &str)]) {
-        self.world.borrow_mut().annotations.insert(
-            run,
-            notes
-                .iter()
-                .map(|(level, message)| Annotation {
-                    level: (*level).into(),
-                    message: (*message).into(),
-                })
-                .collect(),
-        );
     }
 }

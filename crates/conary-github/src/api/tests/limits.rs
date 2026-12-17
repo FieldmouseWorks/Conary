@@ -1,7 +1,12 @@
 //! GitHub's rate limits: the wait each carries, cut to an hour, and an API
 //! serving one pass that asks nothing after the first one it meets.
 use super::*;
-use crate::flow::Read as _;
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 #[test]
 fn the_wait_is_retry_after_or_the_spent_primary_limits_reset() {
@@ -78,29 +83,9 @@ fn a_limit_carries_the_wait_github_asked_for_cut_to_an_hour() {
         assert_eq!(err.retry_after(), wait, "{name}: {err}");
     }
     // The primary limit spent: until its reset, a second's clock aside.
-    let primary = || {
-        let reset = crate::flow::jobs::now() + 120;
-        &*format!("X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {reset}\r\n").leak()
-    };
-    let err = error_with("403 Forbidden", primary(), body);
-    assert!(err.limited(), "{err}");
-    assert!(
-        err.retry_after().is_some_and(|s| (119..=120).contains(&s)),
-        "{:?}",
-        err.retry_after()
-    );
-
-    // GraphQL's, from the same headers.
-    let gql = r#"{"errors":[{"type":"RATE_LIMITED","message":"m"}]}"#;
-    let answer = format!(
-        "HTTP/1.1 200 OK\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{gql}",
-        primary(),
-        gql.len()
-    );
-    let (base, _) = github(vec![answer.leak()]);
-    let err = Api::new(&base, Tokens::given("t"))
-        .snapshot("o/r", 7)
-        .unwrap_err();
+    let reset = now_secs() + 120;
+    let primary = format!("X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {reset}\r\n");
+    let err = error_with("403 Forbidden", &primary, body);
     assert!(err.limited(), "{err}");
     assert!(
         err.retry_after().is_some_and(|s| (119..=120).contains(&s)),
@@ -123,7 +108,7 @@ fn an_api_serving_a_pass_asks_nothing_after_the_first_limit() {
     heads.recv().unwrap();
     // Every call after it, a write too, fails with it unasked.
     let later = api.pull("o/r", 8).unwrap_err();
-    let wrote = crate::flow::Write::comment(&api, "o/r", 8, "hi").unwrap_err();
+    let wrote = crate::branches::Branches::create_branch(&api, "o/r", "b", "h").unwrap_err();
     for err in [&later, &wrote, &api.limited().unwrap()] {
         assert!(err.limited() && err.unavailable, "{err}");
         assert_eq!(err.retry_after(), Some(30), "{err}");
@@ -147,36 +132,4 @@ fn an_api_serving_a_pass_asks_nothing_after_the_first_limit() {
     assert_eq!(api.pull("o/r", 7).unwrap().number, 7);
     assert_eq!(heads.iter().take(2).count(), 2);
     assert!(api.limited().is_none());
-}
-
-/// A GraphQL mutation GitHub answers with `RATE_LIMITED` meets the limit as
-/// a query does: the API stops there, with the wait GitHub's headers give,
-/// or a minute when they give none.
-#[test]
-fn a_mutation_that_meets_graphqls_limit_stops_the_api_too() {
-    let gql = r#"{"errors":[{"type":"RATE_LIMITED","message":"m"}]}"#;
-    let reset = crate::flow::jobs::now() + 120;
-    for (headers, wait) in [
-        (
-            format!("X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {reset}\r\n"),
-            119..=120,
-        ),
-        (String::new(), 60..=60),
-    ] {
-        let answer = format!(
-            "HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{gql}",
-            gql.len()
-        );
-        let (base, heads) = github(vec![answer.leak()]);
-        let api = Api::new(&base, Tokens::given("t")).stopping_at_limits();
-        let err = crate::flow::Write::resolve(&api, "o/r", 7, "T_1").unwrap_err();
-        heads.recv().unwrap();
-        assert!(err.limited() && err.unavailable, "{err}");
-        assert!(
-            err.retry_after().is_some_and(|s| wait.contains(&s)),
-            "{headers:?}: {:?}",
-            err.retry_after()
-        );
-        assert!(api.limited().is_some(), "the API went on past it");
-    }
 }

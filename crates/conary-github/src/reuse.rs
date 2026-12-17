@@ -14,7 +14,7 @@ use crate::{Api, Tokens};
 
 /// GitHub as the lookup reads it: at `settings`' `api`, with its
 /// `token_command`'s tokens, and nothing kept between runs.
-fn api(settings: &Settings) -> Result<Api, String> {
+pub(crate) fn api(settings: &Settings) -> Result<Api, String> {
     let tokens = Tokens::command(&settings.token_command).map_err(|e| e.to_string())?;
     Ok(Api::new(&settings.api, tokens))
 }
@@ -28,14 +28,14 @@ pub fn covers_as_configured<L: CandidateLookup + ?Sized>(
     ledger: Result<&L, String>,
     asked: &Asked,
 ) -> Answer {
-    let settings = std::fs::read(path)
+    let configured = std::fs::read(path)
         .map_err(|e| e.to_string())
         .and_then(|file| {
-            crate::flow::schema::load::<Settings>(&file)
+            crate::schema::load::<Settings>(&file)
                 .map(|(settings, _)| settings)
                 .map_err(|e| e.to_string())
-        });
-    let configured = settings.and_then(|s| Ok((s.config(), api(&s)?)));
+        })
+        .and_then(|s| Ok((s.config(), api(&s)?)));
     match configured {
         Ok((config, api)) => covers(&api, &api, ledger, &config, asked),
         Err(e) => Answer::Unknown {
@@ -47,7 +47,7 @@ pub fn covers_as_configured<L: CandidateLookup + ?Sized>(
 /// The lookup as conaryd runs it: its configuration file read again at
 /// each request, but for `listen`, which keeps the address it bound.
 pub struct Lookup {
-    settings: crate::flow::schema::Live<Settings>,
+    settings: crate::schema::Live<Settings>,
     /// The API the last request read GitHub through, kept while its root
     /// and token command stay the same, so its tokens and GitHub's keys are
     /// read once rather than at each request.
@@ -59,8 +59,7 @@ impl Lookup {
     /// file that doesn't read, or whose options don't, is refused here, so a
     /// daemon never starts on one.
     pub fn open(path: &Path) -> Result<Self, String> {
-        let settings =
-            crate::flow::schema::Live::<Settings>::open(path).map_err(|e| e.to_string())?;
+        let settings = crate::schema::Live::<Settings>::open(path).map_err(|e| e.to_string())?;
         let lookup = Self {
             settings,
             api: Mutex::default(),

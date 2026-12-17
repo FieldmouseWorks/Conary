@@ -25,7 +25,7 @@ fn config() -> Config {
     Config {
         reviewers: [crate::sim::account(STEWARD)].into(),
         review_authors: [crate::sim::account(CONNECTOR)].into(),
-        review_adapter: crate::flow::ReviewAdapter::Codex,
+        review_adapter: crate::reviews::ReviewAdapter::Codex,
         own_contexts: vec!["review-settled".into()],
     }
 }
@@ -590,7 +590,7 @@ fn ingest_refuses_to_run_without_the_steward_configured() {
         },
         // The train's own status is never the steward's word.
         Config {
-            own_contexts: vec![crate::train::CONTEXT.into()],
+            own_contexts: vec![crate::ingest::TRAIN_CONTEXT.into()],
             ..config()
         },
     ] {

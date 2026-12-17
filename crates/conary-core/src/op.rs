@@ -278,10 +278,7 @@ pub enum Degraded {
     /// marker doesn't say why it was stopped: it was taken as still
     /// running, holding its proof slot if it's a proof, and counts as no
     /// answer.
-    Answer {
-        job: String,
-        kind: crate::plugin::Kind,
-    },
+    Answer { job: String, kind: JobKind },
     /// A lookup of `check`'s attested result couldn't tell whether it holds:
     /// GitHub or the producer's attestation didn't answer.
     Lookup { check: String },
@@ -295,6 +292,32 @@ pub enum Degraded {
     /// doesn't parse: the PR waits on it, and what it would have said
     /// counts for nothing.
     Mark { mark: Mark },
+}
+
+/// Historical worker kind recorded in [`Degraded::Answer`] entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobKind {
+    Review,
+    Fix,
+    Judge,
+    Proof,
+    Job,
+    Prepare,
+}
+
+impl JobKind {
+    /// Its name, as the wire writes it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Review => "review",
+            Self::Fix => "fix",
+            Self::Judge => "judge",
+            Self::Proof => "proof",
+            Self::Job => "job",
+            Self::Prepare => "prepare",
+        }
+    }
 }
 
 /// Which mark a [`Degraded::Mark`] names: a closed set, one per mark the

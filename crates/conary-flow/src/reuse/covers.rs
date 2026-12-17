@@ -19,8 +19,7 @@ use conary_core::op::Repo;
 use super::{Answer, Config, Gate, Target, Wanted, held, search};
 use crate::api::ApiCause;
 use crate::api::Source;
-use crate::attest::{self, Gated};
-use crate::train::Forge;
+use crate::attest::{self, Gated, Verify};
 
 /// What a local caller asks: whether CI attested a pass on `tree`, which
 /// `commit` of `repo` holds, that covers `checks`, each by its bare flake
@@ -44,7 +43,7 @@ pub struct Asked {
 /// `build-skip` names any. GitHub not answering, or the ledger not reading,
 /// is `unknown`; so is a repository the configuration doesn't name.
 pub fn covers<L: CandidateLookup + ?Sized>(
-    forge: &dyn Forge,
+    forge: &dyn Verify,
     source: &dyn Source,
     ledger: Result<&L, String>,
     config: &Config,

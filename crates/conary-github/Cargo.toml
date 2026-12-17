@@ -26,7 +26,5 @@ ureq = { version = "3.5.0", features = ["json", "platform-verifier"] }
 workspace = true
 
 [dev-dependencies]
-# api/tests/events.rs signs webhook deliveries as GitHub does.
-ring = "0.17.14"
 # tests/integration/flow_boundary.rs reads the workspace's manifest and lock.
 toml = "1.2.1"

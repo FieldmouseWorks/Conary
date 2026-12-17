@@ -21,8 +21,6 @@ pub enum ClassError {
     Ingest(IngestError),
     Store(StoreError),
     Read(ReadError),
-    /// Taking the repository's train lock failed.
-    Lock(std::io::Error),
     /// The PR's head isn't the one the caller asked about.
     Moved {
         pr: u64,
@@ -37,7 +35,6 @@ impl std::fmt::Display for ClassError {
             Self::Ingest(e) => e.fmt(f),
             Self::Store(e) => e.fmt(f),
             Self::Read(e) => e.fmt(f),
-            Self::Lock(e) => write!(f, "taking the train's lock: {e}"),
             Self::Moved { pr, head } => write!(f, "#{pr}'s head is {head} now"),
         }
     }
@@ -50,7 +47,6 @@ impl std::error::Error for ClassError {
             Self::Ingest(e) => Some(e),
             Self::Store(e) => Some(e),
             Self::Read(e) => Some(e),
-            Self::Lock(e) => Some(e),
             Self::Moved { .. } => None,
         }
     }
@@ -211,7 +207,7 @@ pub fn ask(
 }
 
 /// The class of a PR at `head`, once the ledger holds the PR as GitHub
-/// shows it now and that is its head ([`of`]), raised by the PR's labels as
+/// shows it now and that is its head, raised by the PR's labels as
 /// they are now, from what [`ask`] read. While the last op the ledger
 /// holds about the PR's change is the one it held before that read, no
 /// other writer can have recorded the PR as it was since, so what was read
@@ -235,43 +231,37 @@ pub fn class(
         paths,
         last,
     } = read;
-    // Serialize classification writes under the repository's train lock first,
-    // then the ledger's writer lock, so a newer-policy R2 upgrade cannot land
-    // between a train step's class check and its merge.
-    crate::train::holding_repo(store, &repo, |store| {
-        store.holding(|store| {
-            let number = pr.number;
-            let (got, pr) = if store.ledger().by_pr(&repo, number).and_then(Change::last) == last {
-                let got = ingest::record(store, source, &config, &repo, &pr, base, read)?;
-                (got, pr)
-            } else {
-                ingest::pulled(store, source, &config, &repo, number)?
-            };
-            // The files a revision changes never change.
-            let paths = paths.filter(|_| got.revision == revision);
-            let c = store
-                .ledger()
-                .change(got.change)
-                .expect("ingest recorded it");
-            let now = &c.revision(got.revision).expect("ingest recorded it").head;
-            if now.as_str() != head {
-                return Err(ClassError::Moved {
-                    pr: number,
-                    head: now.to_string(),
-                });
-            }
-            classify(
-                store,
-                policy,
-                &repo,
-                files(source, &repo, paths),
-                got.change,
-                got.revision,
-                pr.raises(),
-            )
-        })
-    })
-    .map_err(ClassError::Lock)??
+    store.holding(|store| {
+        let number = pr.number;
+        let (got, pr) = if store.ledger().by_pr(&repo, number).and_then(Change::last) == last {
+            let got = ingest::record(store, source, &config, &repo, &pr, base, read)?;
+            (got, pr)
+        } else {
+            ingest::pulled(store, source, &config, &repo, number)?
+        };
+        // The files a revision changes never change.
+        let paths = paths.filter(|_| got.revision == revision);
+        let c = store
+            .ledger()
+            .change(got.change)
+            .expect("ingest recorded it");
+        let now = &c.revision(got.revision).expect("ingest recorded it").head;
+        if now.as_str() != head {
+            return Err(ClassError::Moved {
+                pr: number,
+                head: now.to_string(),
+            });
+        }
+        classify(
+            store,
+            policy,
+            &repo,
+            files(source, &repo, paths),
+            got.change,
+            got.revision,
+            pr.raises(),
+        )
+    })?
 }
 
 /// [`ask`] on the ledger `store` holds, then [`class`] when it didn't hold
@@ -368,34 +358,7 @@ fn files<'a>(
     }
 }
 
-/// The class of a revision the ledger holds, raised by its PR's labels
-/// (`raised`, [`PullRequest::raises`](crate::api::PullRequest::raises))
-/// and by every label that raised the change before: a raise stays once
-/// it's recorded. The ledger's word for it under this policy and these
-/// raises is the answer when it has one; otherwise the files the revision
-/// changes from its merge base are read, and what the policy says of them,
-/// raised, is recorded.
-pub(crate) fn of(
-    store: &mut Store,
-    source: &dyn Source,
-    policy: &Policy,
-    repo: &Repo,
-    change: ChangeId,
-    revision: RevisionId,
-    raised: Vec<String>,
-) -> Result<Classes, ClassError> {
-    classify(
-        store,
-        policy,
-        repo,
-        files(source, repo, None),
-        change,
-        revision,
-        raised,
-    )
-}
-
-/// [`of`], with the revision's files from `files` when they're needed.
+/// Classifies a revision with the files from `files` when they're needed.
 fn classify(
     store: &mut Store,
     policy: &Policy,
@@ -413,18 +376,15 @@ fn classify(
     let r = c.revision(revision).expect("the caller's revision");
     let paths = files(r.base.as_str(), r.head.as_str())?;
     let said = policy.classify(repo, &paths).raise(raised);
-    crate::train::holding_repo(store, repo, |store| {
-        store.record(Body::Classify {
-            change,
-            revision,
-            class: said.class,
-            because: said.because.clone(),
-            docs: said.docs,
-            policy: policy.digest().to_owned(),
-            raised: said.raised.clone(),
-        })
-    })
-    .map_err(ClassError::Lock)??;
+    store.record(Body::Classify {
+        change,
+        revision,
+        class: said.class,
+        because: said.because.clone(),
+        docs: said.docs,
+        policy: policy.digest().to_owned(),
+        raised: said.raised.clone(),
+    })?;
     Ok(Classes {
         change,
         revision,

@@ -1,14 +1,12 @@
 //! How conaryd stops: SIGTERM or SIGINT asks every role it runs to stop
 //! ([`Stop`]). Each takes nothing new, lets what it's running end, and drops
-//! what it holds, so the flow's `flow.db` takes its write-ahead log back
-//! before conaryd exits 0. A second signal ends conaryd at once, by that
-//! signal, as it would have ended with no handler.
+//! what it holds before conaryd exits 0. A second signal ends conaryd at once,
+//! by that signal, as it would have ended with no handler.
 //!
 //! Handlers, never a blocked mask: `sigwait` and `signalfd` need the signals
-//! blocked in every thread, and a process conaryd starts (the flow's
-//! workers, a token command) inherits the mask, so each would ignore the
-//! service manager's SIGTERM. A handler goes back to the default in a child
-//! as it execs.
+//! blocked in every thread, and a process conaryd starts (such as a token
+//! command) inherits the mask, so each would ignore the service manager's
+//! SIGTERM. A handler goes back to the default in a child as it execs.
 
 use std::collections::BTreeMap;
 use std::io::{self, PipeReader, PipeWriter, Write};
@@ -37,8 +35,7 @@ struct Inner {
 struct State {
     /// Dropped as a stop is asked, which ends `asked`.
     ask: Option<PipeWriter>,
-    /// Run once, as a stop is asked: what waits on something else than a
-    /// listener (the flow's worker, on its mailbox).
+    /// Run once, as a stop is asked.
     hooks: Vec<Box<dyn FnOnce() + Send>>,
 }
 

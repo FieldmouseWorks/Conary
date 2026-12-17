@@ -1,10 +1,9 @@
 # AGENTS.md
 
-Conary is the ledger and landing engine for code that agents write, on top of
-git and GitHub: every change carries its intent and proof, lands when the proof
-is green, and can always be undone. [The Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md) is
-the spec: the platform's architecture, the roadmap, and the rules for switching
-a repository's pipeline. Where the rest lives:
+Conary is the signed provenance ledger for code that agents write, on top of
+git and GitHub: every change carries its intent and evidence, lands in trunk,
+and can always be undone. [The Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md) documents
+the architecture. Where the rest lives:
 
 - [README](README.md): what it does today, and building it with plain cargo.
 - [docs/standalone.md](docs/standalone.md): standalone Linux installation,
@@ -13,15 +12,8 @@ a repository's pipeline. Where the rest lives:
 - [docs/ci-attestation.md](docs/ci-attestation.md): how CI and services
   attest evidence, and the negative runs. Its path is the attestations'
   predicate type (`#v1`, `#negative-v1`): never move it.
-- [docs/plugins.md](docs/plugins.md): the executable plugin contract.
 - [docs/gate-reuse.md](docs/gate-reuse.md): the gate-reuse lookup's side of
   `burrow-gate-reuse/v1`, `cn gate-reuse covers`, and running it.
-- [docs/lessons.toml](docs/lessons.toml): the lessons register, compiled into
-  `conary-core`'s tests: never move it.
-
-`cn flow pause OWNER/REPO --reason TEXT` (`--all`: the machine; pass `--data` / `--events-config` or `CONARY_DATA` / `CONARY_EVENTS_CONFIG` to target `conaryd`'s `data`) stops landing at once and needs no conaryd, GitHub, build or deploy; `cn flow resume` lifts it. A red
-default branch's repair goes on a branch starting with the flow's
-`red_fix_branch` setting, `conary/red-` unless the machine sets another.
 
 <!-- house:rules v1 begin. Copied from FieldmouseWorks/burrow house/rules.md, verbatim. Change it there, not here: burrow's house sync rewrites everything between these markers. -->
 ## House rules
@@ -63,10 +55,10 @@ attested gate in `.github/workflows/flake.yml`. Beside them,
 `.github/workflows/house.yml` holds each PR to the house rules a machine can
 read, its title and body included.
 
-All logic lives in the libraries, `conary-plugin`, `conary-core`,
-`conary-flow` (the landing flow, train, undo and attestation, with no HTTP
-client) and `conary-github` (its GitHub side, over HTTP); conaryd, the MCP
-server and the `cn` CLI stay thin layers over them.
+All logic lives in the libraries, `conary-core`, `conary-flow` (ingest,
+gate reuse, undo, and attestation, with no HTTP client) and `conary-github`
+(its GitHub side, over HTTP); conaryd, the MCP server and the `cn` CLI stay
+thin layers over them.
 
 Nix is never something the code needs. Paths, the socket, keys and the service
 manager are configuration the binary reads, so a systemd unit, a Nix module or

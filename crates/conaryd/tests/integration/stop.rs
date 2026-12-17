@@ -1,7 +1,6 @@
 //! conaryd stopped by SIGTERM or SIGINT, in each of its roles: it takes
 //! nothing new, lets what it's running end, drops what it holds, and exits
-//! 0, the flow's `flow.db` holding what its write-ahead log held. A second
-//! signal ends it at once.
+//! 0. A second signal ends it at once.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -16,7 +15,7 @@ use std::time::{Duration, Instant};
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 
-use crate::support::{Daemon, conaryd, events_config, free, ledger, mailbox};
+use crate::support::{Daemon, conaryd, free, ledger};
 
 /// How long a stop may take here: far less than a connection's idle time
 /// (60 seconds), so an idle client that held conaryd up fails it.
@@ -39,167 +38,6 @@ fn ended(daemon: &mut Daemon, within: Duration) -> (ExitStatus, String) {
         );
         thread::sleep(Duration::from_millis(20));
     }
-}
-
-/// The size of `data`'s `flow.db-wal`, 0 when it's gone.
-fn wal(data: &Path) -> u64 {
-    std::fs::metadata(data.join("flow.db-wal")).map_or(0, |m| m.len())
-}
-
-/// It stopped as asked: exited 0 with `flow.db`'s write-ahead log moved
-/// into it, both said at once so a failure shows how it ended.
-fn stopped_cleanly(status: ExitStatus, data: &Path, err: &str) {
-    let left = wal(data);
-    assert!(
-        status.success() && left == 0,
-        "conaryd ended {status}, flow.db-wal holding {left} bytes:\n{err}"
-    );
-}
-
-/// Waits up to `within` for `repo`'s recovery to be booked in `data`'s
-/// mailbox, conaryd alive: the mailbox then.
-fn recovery_booked(daemon: &mut Daemon, data: &Path, within: Duration) -> Value {
-    let started = Instant::now();
-    loop {
-        daemon.alive();
-        let state = mailbox(data);
-        if state["recovery"]["o/r"].is_object() {
-            return state;
-        }
-        assert!(started.elapsed() < within, "no recovery booked: {state}");
-        thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// conaryd running the flow from `root`'s configuration, its webhook at
-/// `listen` and GitHub at `api`, with `extra` arguments.
-fn flow(root: &Path, listen: SocketAddr, api: &str, extra: &[&str]) -> Daemon {
-    ledger(&root.join("ledger"));
-    let config = events_config(root, listen, api);
-    Daemon(
-        conaryd()
-            .arg("--ledger")
-            .arg(root.join("ledger"))
-            .arg("--socket")
-            .arg(root.join("run/conaryd.sock"))
-            .arg("--events-config")
-            .arg(config)
-            .args(extra)
-            .spawn()
-            .unwrap(),
-    )
-}
-
-/// The issue's own case: one delivery taken, then SIGTERM. conaryd exits 0,
-/// and `flow.db-wal`, which held the delivery and its kick, is empty or
-/// gone, both in `flow.db`.
-#[test]
-fn sigterm_stops_the_flow_with_its_log_moved_into_flow_db() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let data = root.join("data");
-    let listen = free();
-    // GitHub, down: the pass conaryd starts with fails, and is booked.
-    let mut daemon = flow(root, listen, &format!("http://{}", free()), &[]);
-    let booked = recovery_booked(&mut daemon, &data, Duration::from_secs(30));
-    let (answer, _) = daemon.deliver(listen, "one", json!(null));
-    assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
-    let held = wal(&data);
-    assert!(
-        held > 0,
-        "flow.db-wal is empty before the stop: nothing to show"
-    );
-
-    send(&daemon, Signal::TERM);
-    let (status, err) = ended(&mut daemon, STOP_WITHIN);
-    stopped_cleanly(status, &data, &err);
-    assert!(err.contains("SIGTERM: stopping"), "{err}");
-    assert!(err.ends_with("conaryd: stopped\n"), "{err}");
-    // What it took is kept: the delivery's kick, waiting for its recovery.
-    let state = mailbox(&data);
-    assert_eq!(state["pending"], json!(["o/r"]), "{state}");
-    assert_eq!(state["running"], json!([]), "{state}");
-    assert_eq!(state["recovery"], booked["recovery"], "{state}");
-}
-
-/// GitHub, holding the first request it's sent: the pass conaryd starts
-/// with is running while it's held. Dropping what this returns answers it
-/// by closing, and refuses any after.
-fn holding_github() -> (String, impl FnOnce(), mpsc::Receiver<()>) {
-    let github = TcpListener::bind("127.0.0.1:0").unwrap();
-    let api = format!("http://{}", github.local_addr().unwrap());
-    let (asked, heard) = mpsc::channel();
-    let (release, released) = mpsc::channel::<()>();
-    thread::spawn(move || {
-        let (held, _) = github.accept().unwrap();
-        asked.send(()).unwrap();
-        let _ = released.recv();
-        drop((held, github));
-    });
-    (api, move || drop(release), heard)
-}
-
-/// Waits up to 30 seconds for conaryd's pass to reach GitHub, which
-/// `asked` hears, conaryd alive.
-fn reached(daemon: &mut Daemon, asked: &mpsc::Receiver<()>) {
-    let started = Instant::now();
-    while asked.recv_timeout(Duration::from_millis(50)).is_err() {
-        daemon.alive();
-        if started.elapsed() > Duration::from_secs(30) {
-            daemon.0.kill().unwrap();
-            daemon.0.wait().unwrap();
-            panic!("the pass never reached GitHub:\n{}", daemon.log());
-        }
-    }
-}
-
-/// A pass running when SIGTERM comes ends first: conaryd waits for it,
-/// books it, and only then exits 0, nothing left running in the mailbox.
-#[test]
-fn a_pass_running_when_sigterm_comes_ends_before_conaryd_does() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let data = root.join("data");
-    let (api, release, asked) = holding_github();
-    let mut daemon = flow(root, free(), &api, &[]);
-    reached(&mut daemon, &asked);
-
-    send(&daemon, Signal::TERM);
-    thread::sleep(Duration::from_millis(500));
-    assert!(
-        daemon.0.try_wait().unwrap().is_none(),
-        "conaryd didn't wait for its pass"
-    );
-    release();
-    let (status, err) = ended(&mut daemon, STOP_WITHIN);
-    stopped_cleanly(status, &data, &err);
-    let state = mailbox(&data);
-    assert_eq!(state["running"], json!([]), "{state}");
-    assert_eq!(state["recovery"]["o/r"]["attempts"], 1, "{state}");
-}
-
-/// A second signal doesn't wait: conaryd ends by it, its pass cut off, as
-/// it would have with no handler.
-#[test]
-fn a_second_signal_ends_conaryd_at_once() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let (api, release, asked) = holding_github();
-    let mut daemon = flow(root, free(), &api, &[]);
-    reached(&mut daemon, &asked);
-
-    send(&daemon, Signal::TERM);
-    thread::sleep(Duration::from_millis(200));
-    daemon.alive();
-    send(&daemon, Signal::INT);
-    let (status, err) = ended(&mut daemon, STOP_WITHIN);
-    release();
-    assert_eq!(
-        status.signal(),
-        Some(Signal::INT.as_raw()),
-        "{status}:\n{err}"
-    );
-    assert!(err.contains("SIGINT: stopping now"), "{err}");
 }
 
 /// The ledger's socket, a client connected and idle: SIGTERM ends its
@@ -255,9 +93,8 @@ fn sigterm_stops_the_socket_with_an_idle_client_connected() {
     assert!(rest.is_empty());
 }
 
-/// conaryd running the gate-reuse lookup from `root`, at `listen`, beside
-/// the flow when `flow_at` gives its webhook's address.
-fn lookup(root: &Path, listen: SocketAddr, flow_at: Option<SocketAddr>) -> Daemon {
+/// conaryd running the gate-reuse lookup from `root`, at `listen`.
+fn lookup(root: &Path, listen: SocketAddr) -> Daemon {
     let config = json!({
         "listen": listen.to_string(),
         "repos": ["o/r"],
@@ -266,32 +103,20 @@ fn lookup(root: &Path, listen: SocketAddr, flow_at: Option<SocketAddr>) -> Daemo
         "api": format!("http://{}", free()),
     });
     std::fs::write(root.join("gate-reuse.json"), config.to_string()).unwrap();
-    let args = [
-        "--gate-reuse-config",
-        root.join("gate-reuse.json").to_str().unwrap(),
-        "--index-dir",
-        root.join("index").to_str().unwrap(),
-    ]
-    .map(str::to_owned);
-    let mut daemon = match flow_at {
-        Some(webhook) => {
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            flow(root, webhook, &format!("http://{}", free()), &args)
-        }
-        None => {
-            ledger(&root.join("ledger"));
-            Daemon(
-                conaryd()
-                    .arg("--ledger")
-                    .arg(root.join("ledger"))
-                    .arg("--socket")
-                    .arg(root.join("run/conaryd.sock"))
-                    .args(&args)
-                    .spawn()
-                    .unwrap(),
-            )
-        }
-    };
+    ledger(&root.join("ledger"));
+    let mut daemon = Daemon(
+        conaryd()
+            .arg("--ledger")
+            .arg(root.join("ledger"))
+            .arg("--socket")
+            .arg(root.join("run/conaryd.sock"))
+            .arg("--gate-reuse-config")
+            .arg(root.join("gate-reuse.json"))
+            .arg("--index-dir")
+            .arg(root.join("index"))
+            .spawn()
+            .unwrap(),
+    );
     let started = Instant::now();
     while TcpStream::connect(listen).is_err() {
         daemon.alive();
@@ -308,29 +133,40 @@ fn lookup(root: &Path, listen: SocketAddr, flow_at: Option<SocketAddr>) -> Daemo
 #[test]
 fn sigint_stops_the_gate_reuse_lookup() {
     let dir = tempfile::tempdir().unwrap();
-    let mut daemon = lookup(dir.path(), free(), None);
+    let mut daemon = lookup(dir.path(), free());
     send(&daemon, Signal::INT);
     let (status, err) = ended(&mut daemon, STOP_WITHIN);
     assert!(status.success(), "conaryd ended {status}:\n{err}");
     assert!(err.contains("SIGINT: stopping"), "{err}");
 }
 
-/// The lookup beside the flow: one SIGTERM stops both, and `flow.db`
-/// takes its log back.
+/// A second signal doesn't wait: conaryd ends by it, its in-flight
+/// connection cut off, as it would have with no handler.
 #[test]
-fn sigterm_stops_the_flow_and_the_lookup_beside_it() {
+fn a_second_signal_ends_conaryd_at_once() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let data = root.join("data");
-    let webhook = free();
-    let mut daemon = lookup(root, free(), Some(webhook));
-    recovery_booked(&mut daemon, &data, Duration::from_secs(30));
-    let (answer, _) = daemon.deliver(webhook, "one", json!(null));
-    assert!(answer.starts_with("HTTP/1.1 202"), "{answer}");
-    assert!(wal(&data) > 0, "flow.db-wal is empty before the stop");
+    let listen = free();
+    let mut daemon = lookup(dir.path(), listen);
+    let mut held = TcpStream::connect(listen).unwrap();
+    write!(
+        held,
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n"
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(100));
+
     send(&daemon, Signal::TERM);
+    thread::sleep(Duration::from_millis(200));
+    daemon.alive();
+    send(&daemon, Signal::INT);
     let (status, err) = ended(&mut daemon, STOP_WITHIN);
-    stopped_cleanly(status, &data, &err);
+    drop(held);
+    assert_eq!(
+        status.signal(),
+        Some(Signal::INT.as_raw()),
+        "{status}:\n{err}"
+    );
+    assert!(err.contains("SIGINT: stopping now"), "{err}");
 }
 
 /// A handler that panics loses its own connection alone: the listener

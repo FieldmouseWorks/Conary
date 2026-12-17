@@ -1,5 +1,5 @@
 {
-  description = "Conary: the ledger and landing engine for code that agents write";
+  description = "Conary: the signed provenance ledger for code that agents write";
 
   inputs = {
     nixpkgs.url = "git+https://github.com/NixOS/nixpkgs?ref=nixos-26.05&shallow=1";
@@ -181,7 +181,7 @@
         let
           craneLib = craneFor pkgs;
           # Full cleaned source so tests can read fixtures outside crates/
-          # (e.g. docs/lessons.toml and JSON fixtures under crates/).
+          # (e.g. JSON fixtures under crates/).
           src = lib.cleanSource self;
           common = {
             pname = "conary";
@@ -223,10 +223,7 @@
             // {
               inherit cargoArtifacts;
               nativeBuildInputs = [ pkgs.git ];
-              passthru.testFiles = [
-                "docs/lessons.toml"
-              ]
-              ++ map (name: "crates/${name}/**") workspaceMembers;
+              passthru.testFiles = map (name: "crates/${name}/**") workspaceMembers;
             }
           );
           package-git = import ./checks/package-git.nix {

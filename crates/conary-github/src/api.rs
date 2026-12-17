@@ -1,8 +1,6 @@
 //! GitHub's REST API over HTTP: [`Api`], the client that asks it, and its
-//! answers to each of the traits conary-flow reaches GitHub through. REST
-//! only, but for the flow's one GraphQL read: it's billed per call, not by
-//! the shape of the query, and every automation on the box shares the
-//! quota. The answers' shapes are conary-flow's, re-exported here.
+//! answers to each of the traits conary-flow reaches GitHub through. The
+//! answers' shapes are conary-flow's, re-exported here.
 
 use std::time::Duration;
 
@@ -31,10 +29,6 @@ pub struct Api {
     etags: Option<Etags>,
     /// What it read that full SHAs fix, for as long as it lasts.
     immutable: conditional::Immutable,
-    /// A repository's merge methods, kept for the pass while GitHub accepts
-    /// them.
-    merge_methods: writes::KeptMergeMethods,
-    event_queue: Option<std::sync::Arc<crate::events::Queue>>,
     /// For an API serving one pass, the first rate limit it met, which every
     /// call after it fails with unasked.
     stop: Option<Stop>,
@@ -83,19 +77,10 @@ impl Api {
             tokens,
             etags: None,
             immutable: conditional::Immutable::default(),
-            merge_methods: writes::KeptMergeMethods::default(),
-            event_queue: None,
             stop: None,
             call_for,
             read_for: READ_FOR,
         }
-    }
-
-    /// Record exact status response IDs so ingress can distinguish echoes
-    /// from external writes, without suppressing permission revocations.
-    pub fn with_event_queue(mut self, queue: std::sync::Arc<crate::events::Queue>) -> Self {
-        self.event_queue = Some(queue);
-        self
     }
 
     /// Reads ask GitHub whether what's kept in `etags` is still current, and
@@ -209,21 +194,6 @@ impl Api {
             return Err(self.failed(&url, &mut response));
         }
         let bytes = read(&url, &mut response)?;
-        if path.split('/').nth(4) == Some("statuses")
-            && let Some(queue) = &self.event_queue
-        {
-            let status: serde_json::Value = parse(&url, &bytes)?;
-            let id = status["id"]
-                .as_u64()
-                .ok_or_else(|| ApiError::new("status response lacks ID"))?;
-            queue
-                .own_status(
-                    repo_of(path).expect("authorized repository path"),
-                    id,
-                    crate::flow::jobs::now(),
-                )
-                .map_err(|_| ApiError::new("could not record owned status ID"))?;
-        }
         parse(&url, &bytes)
     }
 
@@ -397,13 +367,20 @@ fn status_error(url: &str, response: &mut Response) -> ApiError {
     }
 }
 
+/// Current Unix timestamp in whole seconds.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// The wait a response's headers ask for, from now ([`limit::asked`]).
 fn waited(response: &Response) -> Option<u64> {
     limit::asked(
         header(response, "retry-after"),
         header(response, "x-ratelimit-remaining"),
         header(response, "x-ratelimit-reset"),
-        crate::flow::jobs::now(),
+        now_secs(),
     )
 }
 
@@ -443,23 +420,8 @@ const MAX_SAID: usize = 300;
 /// The most of an error answer read for its message.
 const MAX_MESSAGE: u64 = 64 * 1024;
 
-/// RFC 3986 percent-encoding for a path segment or query value.
-pub(super) fn percent_encode(s: &str) -> String {
-    s.bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect()
-}
-
 mod actions;
 mod conditional;
-mod flow;
-mod flow_write;
 mod history;
 mod limit;
 mod source;

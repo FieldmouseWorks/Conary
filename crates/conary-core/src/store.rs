@@ -487,7 +487,7 @@ mod tests {
             (
                 Degraded::Answer {
                     job: "3-1".into(),
-                    kind: crate::plugin::Kind::Proof,
+                    kind: crate::op::JobKind::Proof,
                 },
                 r#"{"path":"answer","job":"3-1","kind":"proof"}"#,
             ),

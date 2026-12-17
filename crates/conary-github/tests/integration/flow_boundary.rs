@@ -1,8 +1,7 @@
-//! The line between the flow and GitHub's HTTP (FieldmouseWorks/Conary#620):
-//! the landing flow, the merge train, undo and attestation are conary-flow,
-//! a workspace crate of their own that reaches GitHub only through traits,
-//! so it links no HTTP client. conary-github is the REST client that
-//! implements them, over conary-flow.
+//! The line between provenance logic and GitHub's HTTP (FieldmouseWorks/Conary#620):
+//! ingest, gate reuse, undo, and attestation live in conary-flow, a workspace crate
+//! of its own that reaches GitHub only through traits, so it links no HTTP client.
+//! conary-github is the REST client that implements them, over conary-flow.
 //!
 //! Read from the workspace's `Cargo.lock`: every dependency of every kind,
 //! on every target and under every feature, wider than what a build of

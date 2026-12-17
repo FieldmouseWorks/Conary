@@ -68,12 +68,10 @@ fn pr_passes_checking(hub: &Hub, gate: &Value, skipped: &[&str], checks: Option<
 
 #[test]
 fn a_landed_candidates_attested_pass_covering_the_checks_is_a_hit_and_the_ledger_only_says_where() {
-    use crate::train;
-
     let hub = Hub::new(REPO, TRUNK);
     let head = "0000000000000000000000000000000000000008";
     let dir = tempfile::tempdir().unwrap();
-    let (mut store, candidate) = gating(&hub, dir.path(), head);
+    let (store, candidate) = gating(&hub, dir.path(), head);
     let c = store.ledger().candidate(candidate).unwrap();
     let (commit, tree) = (c.commit.to_string(), c.tree.to_string());
     let g = gate(&hub, SIGNER_SHA);
@@ -85,26 +83,14 @@ fn a_landed_candidates_attested_pass_covering_the_checks_is_a_hit_and_the_ledger
             tree: &tree,
         },
         &g,
-        // The train counts no pass that skipped a check unless a machine
-        // proof of the candidate covers it, and none does here.
         &[],
         Some(&evaluated()),
         |_| {},
         |s| s,
     );
-    // The train lands it on that pass, as the machine's does, and then the
-    // deploy step asks about the commit trunk is at.
-    let stepped = train::step(
-        &mut store,
-        &hub,
-        &hub,
-        &steward(),
-        &repo(),
-        &train_settings(),
-    )
-    .unwrap();
-    assert_eq!(stepped.landed, [8], "{:?}", stepped.now);
-    let landed = hub.merged(REPO, 8).unwrap();
+    // PR #8 lands onto trunk as another commit of the same tree, and the
+    // deploy step asks about trunk's commit.
+    let landed = hub.steward_lands(REPO, 8);
     assert_ne!(landed, commit);
     assert_eq!(hub.tree_at(&landed), tree);
     let ledger = store.ledger();

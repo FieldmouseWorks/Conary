@@ -8,11 +8,10 @@ use sha2::{Digest, Sha256};
 use conary_core::op::Repo;
 
 use super::{
-    ARTIFACT, AUDIENCE, Artifact, Key, Keyring, Predicate, Signer, Trust, check_run_id,
+    ARTIFACT, AUDIENCE, Artifact, Key, Keyring, Predicate, Signer, Trust, Verify, check_run_id,
     commit_statement, hex, hosted, is_commit, issued, parts, placed, service, unzip, verified,
 };
 use crate::api::{ApiError, CheckRun, Source};
-use crate::train::Forge;
 
 /// Whether a failed gate check run carries a validly signed `result: "error"`
 /// attestation from `trust` for `head` (matching `docs/ci-attestation.md`'s
@@ -21,7 +20,7 @@ use crate::train::Forge;
 /// unattested failures). Never counts as a passing gate. Only GitHub not
 /// answering is an error.
 pub fn gate_error(
-    forge: &dyn Forge,
+    forge: &dyn Verify,
     source: &dyn Source,
     repo: &Repo,
     head: &str,

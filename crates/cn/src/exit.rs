@@ -6,7 +6,6 @@ use std::error::Error;
 use std::process::ExitCode;
 
 use conary_github::cache;
-use conary_github::events::store::FlowDbError;
 use conary_github::undo::Stopped;
 
 use crate::{Unnamed, attest, sync};
@@ -35,15 +34,13 @@ pub(crate) fn status(e: &(dyn Error + 'static)) -> ExitCode {
 }
 
 /// Whether what was asked was refused, before anything was done: by the
-/// ledger, the cache or the flow's database.
+/// ledger or the cache.
 pub(crate) fn refused(e: &(dyn Error + 'static)) -> bool {
     e.downcast_ref::<Stopped>().is_some_and(Stopped::refused)
         || e.is::<Unnamed>()
         || e.is::<attest::Refused>()
         || e.downcast_ref::<cache::CacheError>()
             .is_some_and(cache::CacheError::refused)
-        || e.downcast_ref::<FlowDbError>()
-            .is_some_and(FlowDbError::refused)
 }
 
 /// Whether the error comes down to GitHub being unavailable: for a sync,

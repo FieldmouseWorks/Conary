@@ -1,6 +1,6 @@
 # Conary
 
-The ledger and landing engine for code that agents write, on top of git and
+The signed provenance ledger for code that agents write, on top of git and
 GitHub.
 
 ## Why it exists
@@ -32,12 +32,11 @@ Conary keeps that record and builds on it:
   result counts only when it came from outside the authoring session and its
   producer vouches for it. A new test has to fail on the old code. Evidence
   names the exact tree it ran on, and never stands in for another.
-- **Changes land when their proof allows.** The train checks every change
-  that's ready with one gate run instead of one per PR, and lands the green
-  ones in order.
+- **Changes record their provenance and evidence.** Each candidate check
+  names the tree it ran on and attests its result.
 - **Anything can be undone.** One change, every change one agent session
   landed, or everything since a point in time. An undo is always a new
-  change through the same flow; nothing is rewritten.
+  change; nothing is rewritten.
 - **Only what undo can't fix waits for a person.** Leaked secrets, dropped
   data and the owner's own decisions (class R2) still need someone to say
   yes. Everything else lands on evidence.
@@ -54,34 +53,12 @@ The design, the platform it runs in and what's parked and why live in
 
 ## Where it stands
 
-Early. `conaryd` lands the repositories its machine configures: it records
-every PR, decides each change's class (which ones need a review round, and
-which a person), asks for reviews, runs proofs and the merge train, lands
-what the evidence allows, and opens undos. `cn flow pause OWNER/REPO --reason
-TEXT` (pointed at `conaryd`'s data directory with `--data`/`CONARY_DATA` or
-`--events-config`/`CONARY_EVENTS_CONFIG`) stops a repository's landing at once,
-with no conaryd, GitHub or deploy needed, and `cn flow resume` carries on from
-each PR's saved state. `cn flow pause --all` stops the whole machine's: conaryd
-then passes a repository only while its records show work to take off (workers,
-seats, grants, a submitted merge, a deferred run), and once there's none asks
-GitHub nothing for it until `cn flow resume --all`.
+Conary provides the signed ledger (`cn init`/`sync`/`ingest`/`backfill`/`verify`),
+`cn why` (including from `refs/notes/conary` in a fresh clone), `cn search`,
+`cn class`, `cn policy`, `cn undo`, `cn attest`, and gate reuse
+(`conaryd --gate-reuse-config`, `cn gate-reuse covers`).
 
-Where it's going, what's done and what's next are in the Canon's roadmap.
-
-### Standalone modes
-
-Conary runs on standard Linux without Nix in two tiers
-([details](docs/standalone.md#two-tier-standalone-model)):
-
-- **Tier 1 (zero plugins):** the ledger (`cn init`/`sync`/`ingest`/`verify`),
-  `cn why`, `cn search`, `cn class`, `cn undo`, `cn attest`, gate reuse, and
-  the merge train work with no plugins configured; any omitted flow plugin step
-  waits with no plugin configured.
-- **Tier 2 (full automated flow):** configure
-  [`conary-plugin v5`](docs/plugins.md) executables for `fix`, `judge`, `proof`,
-  and optionally `job` — either your own executables or Conary's distro-agnostic
-  reference plugins (`conary-proof-plugin` and `conary-cmd-plugin`, documented
-  in [docs/plugins.md](docs/plugins.md#standalone-reference-plugins)).
+Details of standalone Linux setup live in [docs/standalone.md](docs/standalone.md).
 
 ## Trying it
 
@@ -104,9 +81,8 @@ is anchored at a ref in the repository `CONARY_ANCHOR_REPO` names (the token
 writes it): `cn init` sets it up once, and every write moves it on, so a log
 that loses ops is refused. It prints JSON; add `--human` for people.
 
-An account the machine trusts, on the command line (`LOGIN:ID`) or in the
-flow's configuration (`{"login": …, "id": …}`), is matched by its numeric id
-alone: the login is a label, so renaming an App changes only that label. An
+An account the machine trusts on the command line (`LOGIN:ID`) is matched by its
+numeric id alone: the login is a label, so renaming an App changes only that label. An
 account's id is `gh api users/LOGIN --jq .id` (an App's bot is
 `users/SLUG%5Bbot%5D`, whose id is the App's `accountId`, not its App id).
 
@@ -140,15 +116,6 @@ policy and labels, so asking again costs no more than reading the PR.
 a key it doesn't know, so a machine that checks its file when it builds it
 can't pair a newer policy with an older cn.
 
-A repository's train ([the
-train](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)) is the landing flow's
-to join, step and land, in conaryd. `cn train show` prints it as the ledger
-holds it, and `cn train drop` drops a candidate whose gate never finished,
-refused while the machine or the repository is paused.
-
-    cn train show owner/repo --human
-    cn train drop owner/repo <candidate>
-
 `cn undo` opens the PR that reverts a landed change and records it as the
 change's undo ([undo](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)); by session or time, one PR
 per repo reverts each change, newest first. A revert that conflicts with
@@ -174,23 +141,13 @@ with `--sign` signs it with the job's own OIDC token (the job needs
 token, on stdin, may hand the machine something
 ([a job's own token](docs/ci-attestation.md#a-jobs-own-token)).
 
-`cn plugin check PATH` checks an executable against the versioned
-[plugin contract](docs/plugins.md), alongside the copyable Rust example
-(`conary-example-plugin`) and the standalone reference plugins
-(`conary-proof-plugin`, `conary-cmd-plugin`).
-
-`cn lessons check` checks the [lessons register](docs/lessons.toml) as the
-gate does, and `cn lessons exit M6` is the lessons part of a milestone's exit
-check: it fails while an open lesson applies to a component the milestone
-ships ([the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)).
-
 `cn --help` and each command's `--help` list the rest, environment variables
 included.
 
 `conaryd` serves the same ledger over a Unix socket, as JSON-RPC, for
 anything on the box, and `conary-mcp` offers it to agents as MCP tools. A
 conaryd of its own can tell a gate whether CI already attested a pass on the
-same tree, and another runs the flow; neither serves the socket.
+same tree (`--gate-reuse-config`); it serves no socket.
 Their calls and configuration are in [the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md).
 
 ## Building
@@ -212,9 +169,8 @@ SQLite, for the cache of GitHub's answers, is compiled in by the default
 `bundled-sqlite` feature (a C compiler is all it needs); build with
 `--no-default-features` to link the system's `libsqlite3` instead.
 
-It runs all of them on each merge train candidate, where it is one of the
-candidate's checks, so the standalone build gates every landing, and on
-`main`; a PR runs the first two, formatting and clippy, for a fast answer.
+CI runs the full workspace suite on `main`, and formatting and clippy on
+every PR.
 
 For standalone Linux installation from release tarballs or plain Cargo, the
 sample non-NixOS systemd unit

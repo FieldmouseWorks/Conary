@@ -1,7 +1,7 @@
 //! The reviewer's word on a PR's head, recorded as `review` results that
-//! nothing attests (burrow's `docs/CANON.md`): what the configured reviewer adapter reads
-//! from `review_authors`'s posts, and the markers the steward put on the
-//! reviews it posted before.
+//! nothing attests (burrow's `docs/CANON.md`): what the configured
+//! [`crate::reviews::ReviewAdapter`] reads from `review_authors`'s posts,
+//! and the markers the steward put on the reviews it posted before.
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -70,12 +70,12 @@ pub(super) fn review_marker(
     })
 }
 
-/// What the reviewer said of this head, as the flow reads it through the
-/// configured [`crate::flow::ReviewAdapter`]: each finished verdict, a pass
-/// for clean and a fail for findings, recorded unattested, since nothing
-/// attests a reviewer's word (burrow's `docs/CANON.md`). Its posts name the commit and
-/// not the base, so only those dated at or after the last retarget
-/// (`since`) are about this revision.
+/// What the reviewer said of this head, as read through the configured
+/// [`crate::reviews::ReviewAdapter`]: each finished verdict, a pass for
+/// clean and a fail for findings, recorded unattested, since nothing
+/// attests a reviewer's word (burrow's `docs/CANON.md`). Its posts name the
+/// commit and not the base, so only those dated at or after the last
+/// retarget (`since`) are about this revision.
 pub(super) fn reviewer(
     config: &Config,
     pr: &PullRequest,
@@ -85,10 +85,8 @@ pub(super) fn reviewer(
     comments: &[Comment],
     since: Option<&str>,
 ) -> Result<Vec<Body>, IngestError> {
-    use crate::flow::{Verdict, reviews};
-    let since = since.map(reviews::timestamp).transpose()?;
-    // A summary whose mark didn't parse said nothing to record: the flow's
-    // decision is what counts it failed.
+    use crate::reviews::{Verdict, timestamp};
+    let since = since.map(timestamp).transpose()?;
     let said =
         config
             .review_adapter
@@ -126,7 +124,7 @@ pub(super) fn reviewer(
 /// when GitHub dated it. A reviewer may rewrite its summary comment in
 /// place, so its address alone would make a later word the same record as
 /// an earlier one with the same result, and the ledger would drop it.
-fn publication(w: &crate::flow::reviews::Word<'_>, check_name: &str, pr: u64) -> String {
+fn publication(w: &crate::reviews::Word<'_>, check_name: &str, pr: u64) -> String {
     let at = i64::try_from(w.at)
         .ok()
         .and_then(|s| jiff::Timestamp::from_second(s).ok())
@@ -141,7 +139,7 @@ fn publication(w: &crate::flow::reviews::Word<'_>, check_name: &str, pr: u64) ->
 mod tests {
     use super::*;
     use crate::api::{Ref, User};
-    use crate::flow::{CustomReviewAdapter, ReviewAdapter};
+    use crate::reviews::{CustomReviewAdapter, ReviewAdapter};
 
     const HEAD: &str = "3333333333333333333333333333333333333333";
     const BASE: &str = "1111111111111111111111111111111111111111";

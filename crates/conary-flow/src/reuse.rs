@@ -17,8 +17,7 @@ use conary_core::ledger::Ledger;
 use conary_core::op::Repo;
 
 use crate::api::{ApiError, CheckRun, Source};
-use crate::attest::{self, Signer, Subject, Trust, attested, gated};
-use crate::train::Forge;
+use crate::attest::{self, Signer, Subject, Trust, Verify, attested, gated};
 
 mod covers;
 pub use covers::{Asked, covers};
@@ -258,7 +257,7 @@ impl Request {
 /// or says why it can't be read. Only a request that doesn't read, or a
 /// requester that isn't trusted, gets anything but 200.
 pub fn answer<L: CandidateLookup + ?Sized>(
-    forge: &dyn Forge,
+    forge: &dyn Verify,
     source: &dyn Source,
     ledger: Result<&L, String>,
     config: &Config,
@@ -298,7 +297,7 @@ pub fn answer<L: CandidateLookup + ?Sized>(
 /// in the workflow its gate names at that workflow's commit, and it hasn't
 /// expired. Only GitHub not answering is an error.
 fn requester(
-    forge: &dyn Forge,
+    forge: &dyn Verify,
     request: &Request,
     token: &str,
     now: i64,
@@ -358,7 +357,7 @@ fn requester(
 
 /// Looks for the pass, once the requester is trusted.
 fn lookup<L: CandidateLookup + ?Sized>(
-    forge: &dyn Forge,
+    forge: &dyn Verify,
     source: &dyn Source,
     ledger: Result<&L, String>,
     config: &Config,
@@ -401,7 +400,7 @@ fn lookup<L: CandidateLookup + ?Sized>(
 
 /// Why `target`'s commit doesn't hold its tree, as GitHub has it, or
 /// `None` when it does.
-fn held(forge: &dyn Forge, target: &Target) -> Result<Option<String>, ApiError> {
+fn held(forge: &dyn Verify, target: &Target) -> Result<Option<String>, ApiError> {
     let t = forge.tree(target.repository, target.commit)?;
     Ok(
         (t != target.tree)
@@ -413,7 +412,7 @@ fn held(forge: &dyn Forge, target: &Target) -> Result<Option<String>, ApiError> 
 /// `target`'s tree, whose attestation holds and is what `wanted` asks: a
 /// hit naming its run; else why none is, or that it couldn't tell.
 fn search<L: CandidateLookup + ?Sized>(
-    forge: &dyn Forge,
+    forge: &dyn Verify,
     source: &dyn Source,
     ledger: Result<&L, String>,
     config: &Config,
@@ -508,7 +507,7 @@ fn commits<L: CandidateLookup + ?Sized>(
 /// named checks. Its run, if it is; why not, if not. Only GitHub not
 /// answering is an error.
 fn pass(
-    forge: &dyn Forge,
+    forge: &dyn Verify,
     source: &dyn Source,
     config: &Config,
     target: &Target,

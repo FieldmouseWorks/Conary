@@ -1,126 +1,16 @@
 //! Verifies that Conary's exported ledger layout (`layout`) covers every
-//! top-level file and directory produced by `log`, `LedgerIndex`, `Cache`
-//! (including legacy store retirement), and `train` locks.
+//! top-level file and directory produced by `log`, `LedgerIndex`, and `Cache`
+//! (including legacy store retirement).
+use conary_core::Store;
 use conary_core::id::ChangeId;
 use conary_core::index::{self, LedgerIndex};
 use conary_core::log::{self, Lock};
-use conary_core::op::{Actor, ActorKind, Body, Repo};
-use conary_core::policy::Paths;
-use conary_core::{CandidateId, Store};
-use conary_flow::api::{
-    Annotation, ApiError, CheckRun, Comment, Commit, Event, History, PullRequest, Pulls, Review,
-    Source, Status,
-};
-use conary_flow::attest::{Actions, Artifact, Job, Key};
-use conary_flow::branches::{Branches, Merged};
+use conary_core::op::{Actor, ActorKind, Body};
 use conary_flow::cache::Cache;
-use conary_flow::ingest::Config as IngestConfig;
 use conary_flow::layout::{self, EntryKind};
-use conary_flow::train::{self, Forge, Mark, Message, PrMerge, TrainError, WorkflowRun};
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-
-struct Stub;
-
-impl Source for Stub {
-    fn diff(&self, _: &str, _: &str, _: &str) -> Result<String, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn comments(&self, _: &str, _: u64) -> Result<Vec<Comment>, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn compare_commits(&self, _: &str, _: &str, _: &str) -> Result<History, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn pull(&self, _: &str, _: u64) -> Result<PullRequest, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn pulls(&self, _: &str, _: Pulls) -> Result<Vec<PullRequest>, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn check_runs(&self, _: &str, _: &str) -> Result<Vec<CheckRun>, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn annotations(&self, _: &str, _: u64) -> Result<Vec<Annotation>, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn statuses(&self, _: &str, _: &str) -> Result<Vec<Status>, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn reviews(&self, _: &str, _: u64) -> Result<Vec<Review>, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn commit(&self, _: &str, _: &str) -> Result<Commit, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn commit_pulls(&self, _: &str, _: &str) -> Result<Vec<u64>, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn timeline(&self, _: &str, _: u64) -> Result<Vec<Event>, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn merge_base(&self, _: &str, _: &str, _: &str) -> Result<String, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn files(&self, _: &str, _: &str, _: &str) -> Result<Paths, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-}
-
-impl Branches for Stub {
-    fn default_branch(&self, _: &str) -> Result<String, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn branch(&self, _: &str, _: &str) -> Result<Option<String>, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn branches(&self, _: &str, _: &str) -> Result<Vec<String>, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn create_branch(&self, _: &str, _: &str, _: &str) -> Result<(), ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn delete_branch(&self, _: &str, _: &str) -> Result<(), ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn merge(&self, _: &str, _: &str, _: &str, _: &str) -> Result<Merged, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn tree(&self, _: &str, _: &str) -> Result<String, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-}
-
-impl Actions for Stub {
-    fn job(&self, _: &str, _: u64) -> Result<Option<Job>, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn artifacts(&self, _: &str, _: u64) -> Result<Vec<Artifact>, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn artifact(&self, _: &str, _: u64) -> Result<Vec<u8>, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn keys(&self) -> Result<Vec<Key>, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-}
-
-impl Forge for Stub {
-    fn mark(&self, _: &str, _: &str, _: Mark, _: &str, _: Option<&str>) -> Result<(), ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn land(&self, _: &str, _: u64, _: &str, _: &Message) -> Result<PrMerge, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn workflow_run(&self, _: &str, _: u64) -> Result<WorkflowRun, ApiError> {
-        Err(ApiError::new("unused"))
-    }
-    fn rerun(&self, _: &str, _: u64) -> Result<(), ApiError> {
-        Err(ApiError::new("unused"))
-    }
-}
 
 #[test]
 fn log_index_cache_and_train_match_exported_layout() {
@@ -185,20 +75,14 @@ fn log_index_cache_and_train_match_exported_layout() {
         )
         .unwrap();
 
-    // Taking a repo train lock creates `<ledger>/train/<sha256>.lock`.
-    let repo: Repo = "o/r".parse().unwrap();
-    let candidate = CandidateId::new().unwrap();
-    let res = train::drop_candidate_if(
-        &mut store,
-        &Stub,
-        &Stub,
-        &IngestConfig::default(),
-        &repo,
-        candidate,
-        || Err("stop after train lock".into()),
-    );
-    assert!(matches!(res, Err(TrainError::Refused(_))), "{res:?}");
     drop(store);
+
+    // Ensure `<ledger>/train/` classification remains covered by declared layout.
+    assert_eq!(
+        layout::classify(layout::TRAIN_DIR),
+        Some(EntryKind::WritableDir)
+    );
+    fs::create_dir(root.join(layout::TRAIN_DIR)).unwrap();
 
     // Reopen to leave verified mark, open LedgerIndex, and open Cache (retiring legacy files).
     let _store = Store::open(Lock::take(root).unwrap(), key.clone(), None).unwrap();

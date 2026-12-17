@@ -218,10 +218,10 @@ refused:
   without a shell. Its arguments may carry a credential, so its value is
   never printed. It reads check runs, Actions jobs and artifacts, commits
   and PRs ([the permissions](standalone.md#endpoint-to-permission-audit)).
-- `signer`: the workflow whose attestations count, as for the train
+- `signer`: the workflow whose attestations count, matching `cn attest`
   (`CONARY_SIGNER_WORKFLOW`), `OWNER/REPO/.github/workflows/FILE`.
 - `fresh`: what the names of self-hosted runners started fresh for one job
-  start with, as for the train (`CONARY_FRESH_RUNNERS`); `null` counts
+  start with, matching `cn attest` (`CONARY_FRESH_RUNNERS`); `null` counts
   GitHub's hosted runners alone.
 - `api` and `server`: GitHub's API root and web root, github.com's when left
   out.
@@ -232,12 +232,10 @@ bound as it started: a change to it is logged once, by its name, as waiting
 for a restart. While the file doesn't read (a `signer` or a repository that
 doesn't parse included), every lookup is refused with 503, its reason in
 conaryd's log, never its values, and the gate runs; conaryd doesn't start
-on one. `cn flow settings --schema` prints each option's schema under
-`gate_reuse`, and `cn flow settings --gate-reuse-config PATH` lists a file's
-effective options, the ones that wait for a restart apart.
+on one.
 
 It reads conaryd's ledger (`--ledger`, `CONARY_LEDGER`) through its index
-for the trains' candidates. Without the option, no listener starts. A
+for recorded candidates. Without the option, no listener starts. A
 caller's workflow names the lookup's external URL as its
 `gate-reuse-lookup`, with `gate-reuse` on, as this repository's
 [`flake.yml`](../.github/workflows/flake.yml) does.

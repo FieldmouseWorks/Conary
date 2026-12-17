@@ -2,7 +2,6 @@
 //! target against the whole dependency graph, so every test here is a
 //! module of this one rather than a target of its own.
 
-mod conaryd_settings;
 mod exports;
 mod flow_boundary;
 

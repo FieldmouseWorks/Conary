@@ -22,6 +22,10 @@ use crate::api::{
 };
 use crate::undo::Marker as Undo;
 
+/// Historical merge-train status context excluded from external CI evidence
+/// and steward settlement detection.
+pub const TRAIN_CONTEXT: &str = "conary/train";
+
 /// What ingest trusts, from the machine's configuration. Both are needed:
 /// without them no merge could be told from a bypass.
 #[derive(Debug, Clone, Default)]
@@ -38,12 +42,12 @@ pub struct Config {
     pub review_authors: Accounts,
     /// The reviewer protocol adapter used to parse `review_authors`'s posts
     /// and name their review check in the ledger.
-    pub review_adapter: crate::flow::ReviewAdapter,
+    pub review_adapter: crate::reviews::ReviewAdapter,
     /// The steward's own status contexts. Its "settled" status is its landing
     /// decision, not evidence about the change, and a merge into trunk is a
-    /// landing only on a head it settled. The train's own status is neither,
-    /// whether it's listed or not: [`Config::settles`] and
-    /// [`Config::is_check`] each leave it out.
+    /// landing only on a head it settled. Historical train statuses are
+    /// neither, whether listed or not: [`Config::settles`] and
+    /// [`Config::is_check`] each leave them out.
     pub own_contexts: Vec<String>,
 }
 
@@ -51,19 +55,15 @@ impl Config {
     /// Whether a status in `context` is a check's result about its commit:
     /// neither the steward's word nor the train's own status.
     pub(crate) fn is_check(&self, context: &str) -> bool {
-        !self.own_contexts.iter().any(|c| c == context) && context != crate::train::CONTEXT
+        !self.own_contexts.iter().any(|c| c == context) && context != TRAIN_CONTEXT
     }
 
     /// Whether `status` is the steward's word on whether its commit may land:
     /// in one of its own contexts and posted by one of its accounts. Anyone
     /// who can push can post its context; only the steward's own accounts
     /// say it, by id, whatever their logins are now.
-    /// The train's status never is, listed or not: it says where the train
-    /// is, not whether the steward settled the head, and its pending, newer
-    /// than the success a PR joined on, would unsettle every PR in the train.
-    /// So every writer reads one merge alike, whatever its list holds.
     pub(crate) fn settles(&self, status: &CommitStatus) -> bool {
-        status.context != crate::train::CONTEXT
+        status.context != TRAIN_CONTEXT
             && self.own_contexts.contains(&status.context)
             && self.reviewers.has(status.creator.as_ref())
     }
@@ -72,7 +72,7 @@ impl Config {
         if self.reviewers.is_empty() {
             return Err(IngestError::Config("no reviewer accounts: the steward's"));
         }
-        if !(self.own_contexts.iter()).any(|c| c != crate::train::CONTEXT) {
+        if !(self.own_contexts.iter()).any(|c| c != TRAIN_CONTEXT) {
             return Err(IngestError::Config(
                 "no own status contexts: the steward's settled status",
             ));
@@ -181,23 +181,6 @@ pub(crate) fn pulled(
     let base = base(source, repo, &pr)?;
     let read = Read::of(source, &full, &pr)?;
     Ok((record(store, source, config, repo, &pr, base, read)?, pr))
-}
-
-mod submission;
-pub(crate) use submission::{CLEANUP, Permission, Submission};
-
-pub(crate) fn submitted(
-    store: &mut Store,
-    source: &dyn Source,
-    config: &Config,
-    repo: &Repo,
-    pr: &PullRequest,
-    submissions: &[Submission],
-) -> Result<Ingested, IngestError> {
-    config.check()?;
-    let base = base(source, repo, pr)?;
-    let read = Read::of(source, &repo.to_string(), pr)?;
-    record_with_submission(store, source, config, repo, pr, base, read, submissions)
 }
 
 /// Where the head branched from the base branch: the tree the PR's diff and
@@ -482,20 +465,6 @@ pub(crate) fn record(
     base: CommitId,
     read: Read,
 ) -> Result<Ingested, IngestError> {
-    record_with_submission(store, source, config, repo, pr, base, read, &[])
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_with_submission(
-    store: &mut Store,
-    source: &dyn Source,
-    config: &Config,
-    repo: &Repo,
-    pr: &PullRequest,
-    base: CommitId,
-    read: Read,
-    submissions: &[Submission],
-) -> Result<Ingested, IngestError> {
     let Read {
         timeline,
         results:
@@ -612,7 +581,7 @@ fn record_with_submission(
         Some(m) => at.is_some_and(|t| t <= m),
         None => !pr.is_merged(),
     };
-    let mut settled = statuses
+    let settled = statuses
         .iter()
         .filter(|s| config.settles(s))
         .filter(|s| before_merge(s.created_at.as_deref()))
@@ -623,17 +592,6 @@ fn record_with_submission(
             login: u.login.clone(),
             id: Some(u.id),
         });
-    if settled.is_none() {
-        settled = submission::authority(
-            source,
-            config,
-            repo,
-            pr,
-            &statuses,
-            since.as_deref(),
-            submissions,
-        )?;
-    }
     for review in &reviews {
         if current(review.submitted_at.as_deref()) {
             evidence.extend(review_marker(config, pr, change, revision, review));

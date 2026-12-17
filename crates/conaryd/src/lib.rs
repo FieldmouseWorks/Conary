@@ -1,14 +1,12 @@
 //! conaryd (burrow's `docs/CANON.md`): the ledger's calls ([`conary_core::rpc`])
 //! over a Unix socket, one JSON-RPC request per line, each connection on its
 //! own thread. Socket calls only read the ledger, refreshing it when it moves,
-//! and accept no executable paths. Optional machine-owned event configuration
-//! enables a separate verified webhook worker which executes flow passes,
-//! and optional gate-reuse configuration a lookup of CI's attested passes.
+//! and accept no executable paths. Optional gate-reuse configuration enables an
+//! HTTP lookup of CI's attested passes.
 
 pub mod http;
 pub mod reuse;
 pub mod signal;
-pub mod webhook;
 
 use std::cell::Cell;
 use std::fs::{self, File, TryLockError};

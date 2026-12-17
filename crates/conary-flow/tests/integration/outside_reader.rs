@@ -1,24 +1,15 @@
-//! A reader written outside this crate, as the machine's judge has one in
-//! its tests: it implements [`Source`], [`Branches`] and [`flow::Read`] from
-//! the public API alone, method by method.
-//!
-//! It names every method those traits require and nothing else, so it stops
-//! building the moment one of them asks for something new. That is the
-//! point. A method added without a default breaks every such reader at its
-//! next pin of this crate, where nothing here would have said so. Give a new
-//! method a default, or add it here knowing the readers outside need it in
-//! the same change that moves their pin.
-
-use std::collections::BTreeMap;
+//! A reader written outside this crate: it implements [`Source`],
+//! [`Branches`], and [`Actions`] (hence [`Verify`]) from the public API
+//! alone, method by method.
 
 use conary_core::policy::Paths;
+use conary_flow::Source;
 use conary_flow::api::{
-    Annotation, CheckRun, Comment, Commit, Event, History, PullRequest, Pulls, Review, Status,
-    User, WorkflowRun,
+    Annotation, ApiError, CheckRun, Comment, Commit, Event, History, PullRequest, Pulls, Review,
+    Status,
 };
+use conary_flow::attest::{Actions, Artifact, Job, Key, Verify};
 use conary_flow::branches::{Branches, Merged};
-use conary_flow::flow::{self, Snapshot};
-use conary_flow::{ApiError, Source};
 
 /// It answers nothing: only that it builds, and what it's given by default.
 struct Outside;
@@ -96,25 +87,27 @@ impl Branches for Outside {
     }
 }
 
-impl flow::Read for Outside {
-    fn pushes(&self, _: &str, _: &str) -> Result<BTreeMap<String, User>, ApiError> {
+impl Actions for Outside {
+    fn job(&self, _: &str, _: u64) -> Result<Option<Job>, ApiError> {
         none()
     }
-    fn snapshot(&self, _: &str, _: u64) -> Result<Snapshot, ApiError> {
+    fn artifacts(&self, _: &str, _: u64) -> Result<Vec<Artifact>, ApiError> {
         none()
     }
-    fn dispatched_run(&self, _: &str, _: u64) -> Result<Option<WorkflowRun>, ApiError> {
+    fn artifact(&self, _: &str, _: u64) -> Result<Vec<u8>, ApiError> {
         none()
     }
-    fn workflow_runs(&self, _: &str, _: &str, _: u64) -> Result<Vec<WorkflowRun>, ApiError> {
+    fn keys(&self) -> Result<Vec<Key>, ApiError> {
         none()
     }
 }
 
-/// A reader that says nothing of rate limits has met none: a pass reading
-/// through it is never stopped for one.
+/// An outside verifier implementing [`Source`], [`Branches`], and
+/// [`Actions`] satisfies [`Verify`] cleanly.
 #[test]
-fn a_reader_written_outside_builds_and_has_met_no_limit() {
-    let reader: &dyn flow::Read = &Outside;
-    assert!(reader.limited().is_none());
+fn an_outside_reader_satisfies_verify() {
+    let source: &dyn Source = &Outside;
+    let verify: &dyn Verify = &Outside;
+    assert!(source.pull("o/r", 1).is_err());
+    assert!(verify.default_branch("o/r").is_err());
 }

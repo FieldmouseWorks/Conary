@@ -1,6 +1,6 @@
 //! `cn`, Conary's command line: a thin layer over conary-core and
-//! conary-github, with the flow it re-exports from conary-flow. JSON on
-//! stdout by default, for agents; `--human` for people.
+//! conary-github (with provenance helpers in conary-flow). JSON on stdout by
+//! default, for agents; `--human` for people.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -20,22 +20,17 @@ use conary_github::account::Accounts;
 use conary_github::anchor::{self, Anchored};
 use conary_github::cache::{self, Cache, Scope};
 use conary_github::class;
-use conary_github::flow::pause;
 use conary_github::undo::{self, Undid, UndoError};
 use conary_github::{Api, Config, Ingested, Tokens, ingest, notes};
 
 mod attest;
 mod cache_cmd;
 mod exit;
-mod flow;
 mod index_cmd;
 mod ledger_cmd;
-mod lessons;
-mod plugin;
 mod reuse;
 mod search_cmd;
 mod sync;
-mod train;
 mod undo_cmd;
 
 use undo_cmd::{noted, print_gone, print_undone, print_unrecorded};
@@ -54,8 +49,7 @@ struct Cli {
     #[arg(long, global = true)]
     human: bool,
     /// Where `cache.db`, GitHub's answers and merge bases, is kept, for a
-    /// place no backup reads (default: `cache` in the ledger's directory,
-    /// and the flow's in its data directory).
+    /// place no backup reads (default: `cache` in the ledger's directory).
     #[arg(long, global = true, env = "CONARY_CACHE_DIR")]
     cache_dir: Option<PathBuf>,
     /// Dedicated directory for `ledger-index.db`, the rebuildable SQLite WAL
@@ -134,24 +128,6 @@ struct GithubArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the landing flow explicitly; no daemon or repository is switched over.
-    Flow {
-        #[command(subcommand)]
-        command: flow::FlowCommand,
-    },
-    #[command(hide = true)]
-    FlowWorker { path: PathBuf },
-    /// The lessons register, docs/lessons.toml: check it, or ask whether
-    /// a milestone's open lessons let it exit.
-    Lessons {
-        #[command(subcommand)]
-        command: lessons::LessonsCommand,
-    },
-    /// Check an executable against the published plugin contract.
-    Plugin {
-        #[command(subcommand)]
-        command: plugin::PluginCommand,
-    },
     /// Set the ledger up: its key, and its anchor on GitHub. Run again, it
     /// finishes a set-up that stopped partway; a ledger whose key was lost
     /// is refused until the key is back.
@@ -210,7 +186,7 @@ enum Command {
         /// In milliseconds since the Unix epoch.
         time: i64,
         #[command(subcommand)]
-        query: AtQuery,
+        query: Query,
     },
     /// Check the log against its anchor on GitHub: the ref's tip, every
     /// checkpoint's signature, the newest one's state, and every op after
@@ -252,14 +228,6 @@ enum Command {
         /// The repo `--since` reverts, as OWNER/NAME.
         #[arg(long, requires = "since")]
         repo: Option<Repo>,
-        /// The flow's data directory, where its pauses are: an undo is
-        /// refused while the machine is paused, or the repository it
-        /// reverts in, or a pause there doesn't read.
-        #[arg(long, env = "CONARY_DATA")]
-        data: Option<PathBuf>,
-        /// `conaryd`'s events configuration, used for its `data` directory when `--data` / `CONARY_DATA` isn't set.
-        #[arg(long, env = "CONARY_EVENTS_CONFIG")]
-        events_config: Option<PathBuf>,
         #[command(flatten)]
         github: GithubArgs,
     },
@@ -291,11 +259,6 @@ enum Command {
         /// The class policy, a JSON file.
         #[arg(env = "CONARY_POLICY")]
         policy: PathBuf,
-    },
-    /// A repo's train: the changes ready to land, gated together.
-    Train {
-        #[command(subcommand)]
-        command: train::TrainCommand,
     },
     /// Attest a gate's or a negative run's result, as a CI job signs it
     /// (docs/ci-attestation.md).
@@ -338,23 +301,7 @@ enum Query {
     },
 }
 
-/// What `at` asks: any query.
-#[derive(Subcommand)]
-enum AtQuery {
-    #[command(flatten)]
-    Query(Query),
-    /// A repo's train.
-    Train {
-        #[command(subcommand)]
-        command: train::TrainQuery,
-    },
-}
-
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-/// The library's errors, as this command's.
-fn own(e: Box<dyn std::error::Error + Send + Sync>) -> Box<dyn std::error::Error> {
-    e
-}
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -381,11 +328,6 @@ impl std::error::Error for Unnamed {}
 
 fn run(cli: &Cli) -> Result<()> {
     match &cli.command {
-        Command::Flow { command } => flow::run(cli, command)?,
-        Command::Lessons { command } => lessons::run(cli, command)?,
-        Command::FlowWorker { path } => {
-            conary_github::flow::jobs::worker(path).map_err(|e| e.to_string())?
-        }
         Command::Policy { policy } => {
             let digest = Policy::load(policy)?.digest().to_owned();
             if cli.human {
@@ -537,72 +479,29 @@ fn run(cli: &Cli) -> Result<()> {
         }
         Command::Ledger { command } => ledger_cmd::run(cli, command)?,
         Command::Query(q) => query(cli, q, None)?,
-        Command::At { time, query: q } => match q {
-            AtQuery::Query(q) => query(cli, q, Some(*time))?,
-            AtQuery::Train { command } => train::query(cli, command, Some(*time))?,
-        },
+        Command::At { time, query: q } => query(cli, q, Some(*time))?,
         Command::Undo {
             reason,
             change,
             actor,
             since,
             repo,
-            data,
-            events_config,
             github,
         } => {
-            let data = flow::resolve_data(data.as_deref(), events_config.as_deref())?;
-            // Before anything is opened, the anchor's a read of GitHub: the
-            // machine's pause and the repository's named here.
-            let named_repo = change
-                .as_deref()
-                .and_then(|c| c.split_once('#'))
-                .and_then(|(r, _)| r.parse::<Repo>().ok());
-            let known: Vec<Repo> = repo.iter().cloned().chain(named_repo).collect();
-            pause::refuse(&data, &known).map_err(own)?;
             let (mut a, api, config) = write(cli, github)?;
             let got = match (change, actor, since.zip(repo.as_ref())) {
                 (Some(change), ..) => {
                     let id = named(a.store.ledger(), change)?;
-                    // A change named by its id: its repository's pause, once
-                    // the ledger says which, before anything is asked of it.
-                    let reverts = a.store.ledger().change(id).map(|c| c.repo.clone());
-                    pause::refuse(&data, reverts.as_slice()).map_err(own)?;
-                    undo::undo_if(&mut a.store, &api, &api, &config, id, reason, |r| {
-                        pause::refuse(&data, std::slice::from_ref(r))
-                    })
-                    .map(|u| Undid {
+                    undo::undo(&mut a.store, &api, &api, &config, id, reason).map(|u| Undid {
                         undos: vec![u],
                         gone: Vec::new(),
                     })
                 }
                 (_, Some(session), _) => {
-                    let mut repos: Vec<Repo> = a
-                        .store
-                        .ledger()
-                        .changes()
-                        .filter(|c| c.author.session.as_deref() == Some(session.as_str()))
-                        .map(|c| c.repo.clone())
-                        .collect();
-                    repos.sort();
-                    repos.dedup();
-                    pause::refuse(&data, &repos).map_err(own)?;
-                    undo::undo_actor_if(&mut a.store, &api, &api, &config, session, reason, |r| {
-                        pause::refuse(&data, std::slice::from_ref(r))
-                    })
+                    undo::undo_actor(&mut a.store, &api, &api, &config, session, reason)
                 }
                 (_, _, Some((since, repo))) => {
-                    pause::refuse(&data, std::slice::from_ref(repo)).map_err(own)?;
-                    undo::undo_since_if(
-                        &mut a.store,
-                        &api,
-                        &api,
-                        &config,
-                        repo,
-                        since,
-                        reason,
-                        |r| pause::refuse(&data, std::slice::from_ref(r)),
-                    )
+                    undo::undo_since(&mut a.store, &api, &api, &config, repo, since, reason)
                 }
                 _ => unreachable!("clap asks for one of them"),
             };
@@ -646,10 +545,8 @@ fn run(cli: &Cli) -> Result<()> {
             got?;
             notes?;
         }
-        Command::Train { command } => train::run(cli, command)?,
         Command::Attest { command } => attest::run(cli, command)?,
         Command::GateReuse { command } => reuse::run(cli, command)?,
-        Command::Plugin { command } => plugin::run(command)?,
         Command::Cache(args) => cache_cmd::run(cli, args)?,
         Command::Search(args) => search_cmd::run(cli, args)?,
         Command::Index(args) => index_cmd::run(cli, args)?,
@@ -767,18 +664,11 @@ fn write(cli: &Cli, github: &GithubArgs) -> Result<(Anchored, Api, Config)> {
 }
 
 /// The ledger, open for writing without holding its writer lock: for `cn
-/// train` and `cn class`, whose operations take the repository's train lock
-/// first and take the ledger's writer lock only after it (never in reverse).
+/// class`, whose operations take the ledger lock only when recording.
 fn open_unlocked(cli: &Cli, github: &GithubArgs, api: &Api) -> Result<Anchored> {
     let ledger = cli.ledger();
     let key = log::load_signing_key(&log::key_path(&ledger))?;
     Ok(anchor::open(&ledger, key, api, &github.remote.anchor_repo)?)
-}
-
-fn write_train(cli: &Cli, github: &GithubArgs) -> Result<(Anchored, Api, Config)> {
-    let (api, config) = writer(cli, github)?;
-    let anchored = open_unlocked(cli, github, &api)?;
-    Ok((anchored, api, config))
 }
 
 /// GitHub as the ledger's writer reads it, and what ingest trusts: neither
@@ -793,8 +683,8 @@ fn writer(cli: &Cli, github: &GithubArgs) -> Result<(Api, Config)> {
     let api = Api::new(&github.remote.api, tokens(&github.remote)?)
         .with_store(cache.map(|c| c.etags(Scope::Ledger)));
     let review_adapter = match github.review_adapter.as_deref() {
-        Some(spec) => conary_github::flow::ReviewAdapter::parse(spec)?,
-        None => conary_github::flow::ReviewAdapter::default(),
+        Some(spec) => conary_github::reviews::ReviewAdapter::parse(spec)?,
+        None => conary_github::reviews::ReviewAdapter::default(),
     };
     let config = Config {
         reviewers: github.reviewers.iter().collect(),
@@ -806,8 +696,7 @@ fn writer(cli: &Cli, github: &GithubArgs) -> Result<(Api, Config)> {
 }
 
 /// The ledger, open for writing: this takes its lock, held until it's
-/// dropped. A command's reads under it must still hold when it writes,
-/// unlike a flow pass's, which takes the lock only for each write.
+/// dropped. A command's reads under it must still hold when it writes.
 fn open(cli: &Cli, github: &GithubArgs, api: &Api) -> Result<Anchored> {
     let ledger = cli.ledger();
     let key = log::load_signing_key(&log::key_path(&ledger))?;

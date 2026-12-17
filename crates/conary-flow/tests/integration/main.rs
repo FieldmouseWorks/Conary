@@ -2,17 +2,6 @@
 //! target against the whole dependency graph, so every test here is a
 //! module of this one rather than a target of its own.
 
-mod flow_adapter_settings;
-mod flow_execution;
-mod flow_key_files;
-mod flow_plugin;
-mod flow_priority_settings;
-mod flow_proof_names;
-mod flow_settings;
-mod flow_single_owner_settings;
-mod flow_slot_wait;
-mod flow_stage_labels_settings;
-mod hook_events;
 mod ledger_layout;
 mod outside_reader;
 mod workflows;

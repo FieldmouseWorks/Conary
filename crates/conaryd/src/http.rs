@@ -1,7 +1,7 @@
-//! Bounded HTTP/1.1 for conaryd's TCP listeners (the webhook receiver and
-//! the gate-reuse lookup): one POST per connection, read within one time
-//! budget, its head and body capped, and the connection closed after one
-//! answer. Each connection is served on its own thread, up to a limit.
+//! Bounded HTTP/1.1 for conaryd's TCP gate-reuse lookup: one POST per
+//! connection, read within one time budget, its head and body capped, and the
+//! connection closed after one answer. Each connection is served on its own
+//! thread, up to a limit.
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -96,8 +96,8 @@ fn map_read_error(e: io::Error) -> io::Result<u16> {
 /// Reads one POST from `stream` within the time budget: a head of at most
 /// [`MAX_HEAD`] bytes, then, once `admit` takes its headers, a body of
 /// exactly its `Content-Length`, at most `max` bytes. `Err` is the status
-/// to answer instead: 401 for another method than POST (as the webhook
-/// always has), 431 for a head too long, 413 for a body too long, 408 for a
+/// answer instead: 401 for another method than POST,
+/// 431 for a head too long, 413 for a body too long, 408 for a
 /// request too slow, 400 for one that doesn't read, or `admit`'s.
 pub fn read(
     stream: &mut TcpStream,

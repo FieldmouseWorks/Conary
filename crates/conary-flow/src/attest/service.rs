@@ -50,8 +50,7 @@ pub struct Statement {
     /// The check run it reports as.
     pub check: String,
     /// The SHA-256, in lowercase hex, of the check's definition as the
-    /// machine configures it (a flow proof's recipe,
-    /// [`crate::flow::recipe_digest`]): what ran, not only its name. `None`
+    /// machine configures it: what ran, not only its name. `None`
     /// for a check the machine defines no recipe for. Always present in the
     /// predicate, `null` included.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -72,8 +71,7 @@ pub struct Revision {
 }
 
 /// The SHA-256 of the run's output, in lowercase hex: for a judgment or a
-/// dependency decision, its receipt ([`crate::flow::judgment_receipt_by`]
-/// and the rest).
+/// dependency decision, its receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Log {

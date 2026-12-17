@@ -39,7 +39,6 @@ use sha1::{Digest, Sha1};
 use conary_core::policy::Touched;
 
 use crate::attest::testing;
-use crate::train::Mark;
 use repos::{Repo, RepoKey, Repos};
 
 mod accounts;
@@ -47,69 +46,17 @@ mod anchors;
 mod ci;
 mod faults;
 mod fixtures;
-mod flow;
-mod flow_write;
 mod forge;
 mod notes;
 mod repos;
 
-pub(crate) use accounts::{account, as_account, id, user};
-pub(crate) use faults::{Call, On};
-
-/// conaryd's passes each reaching a simulated GitHub of their own, made new
-/// with nothing in it but [`REMI`]: for passes that fail before they ask
-/// GitHub anything.
-pub(crate) struct Unasked;
-
-impl crate::events::Connect for Unasked {
-    type GitHub = Hub;
-
-    fn connect(
-        &self,
-        _: &crate::events::Runtime,
-        _: Option<&crate::Etags>,
-        _: &std::sync::Arc<crate::events::Queue>,
-    ) -> crate::flow::persist::Result<Hub> {
-        Ok(Hub::new(REMI, &"1".repeat(40)))
-    }
-}
-
-/// An executable at `dir/script` that runs `body` with /bin/sh, for a
-/// worker. A child writes it: were it written here, a test on another
-/// thread forking at that moment would hold it open for writing until its
-/// exec, and running it would fail with ETXTBSY.
-pub(crate) fn script(dir: &std::path::Path, body: &str) -> String {
-    let script = dir.join("script");
-    let written = std::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg(r#"printf '#!/bin/sh\n%s\n' "$1" > "$0" && chmod 755 "$0""#)
-        .arg(&script)
-        .arg(body)
-        .status()
-        .unwrap();
-    assert!(written.success(), "{written}");
-    script.display().to_string()
-}
+pub(crate) use accounts::{account, id};
+pub(crate) use faults::Call;
 
 /// The steward's App, whose `review-settled` statuses settle a head.
 pub(crate) const STEWARD: &str = "fieldmouseworks-steward[bot]";
-/// Codex's GitHub connector, whose posts are the reviewer's word.
+/// The external reviewer connector account id recorded in tests.
 pub(crate) const CONNECTOR: &str = "chatgpt-codex-connector[bot]";
-/// The flow settings of the machine the tests stand in for: Conary's own
-/// defaults name none of these.
-pub(crate) fn settings() -> crate::flow::Settings {
-    crate::flow::Settings {
-        proof_slots: None,
-        judge_engines: ["codex".into()].into(),
-        review_adapter: crate::flow::ReviewAdapter::Codex,
-        review_authors: [account(CONNECTOR)].into(),
-        flow_authors: [account(STEWARD)].into(),
-        bot_emails: ["49699333+dependabot[bot]@users.noreply.github.com".into()].into(),
-        red_fix_branch: "autoland/red-".into(),
-        owner_label: Some("needs-peter".into()),
-        ..Default::default()
-    }
-}
 /// The repos the tests are about.
 pub(crate) const REMI: &str = "FieldmouseWorks/remi";
 /// What the runners a job gets to itself are named, then its job's id.
@@ -143,12 +90,6 @@ pub(crate) struct World {
     /// Check runs by commit, as GitHub lists them.
     checks: HashMap<String, Vec<Value>>,
     annotations: HashMap<u64, Vec<crate::api::Annotation>>,
-    /// Dispatched workflow runs by repo, as `dispatch` starts them.
-    workflow_runs: HashMap<RepoKey, Vec<Value>>,
-    pushes: HashMap<(RepoKey, String), BTreeMap<String, crate::api::User>>,
-    history_limits: HashMap<(String, String), usize>,
-    commit_records: HashMap<String, Value>,
-    diffs: HashMap<(String, String), String>,
     /// Each check run's job's artifacts, by the job's check run id: name
     /// and GitHub's zip of it.
     artifacts: HashMap<u64, Vec<(String, Vec<u8>)>>,
@@ -156,12 +97,6 @@ pub(crate) struct World {
     expired: BTreeSet<u64>,
     /// The runner each job ran on, when it isn't a fresh one of its own.
     runners: HashMap<u64, String>,
-    /// Cancel requests GitHub accepts and does nothing about.
-    cancel_ignored: bool,
-    /// A workflow's run list shows only this many of the newest runs.
-    list_cap: Option<usize>,
-    /// The run list cannot be read whole.
-    list_incomplete: bool,
     /// Pairs of patches that change the same lines.
     clashes: BTreeSet<(String, String)>,
     /// Patches that change lines every other patch does.
@@ -172,8 +107,6 @@ pub(crate) struct World {
     merges: Vec<(RepoKey, String, String)>,
     /// Commits made, as (tree, parent, message), by `make_commit`.
     made: Vec<(String, String, String)>,
-    /// PRs whose merge GitHub refuses, and what it says.
-    refused: HashMap<(RepoKey, u64), String>,
     /// The last commit sha, check run id and PR number given out.
     shas: u64,
     runs: u64,
@@ -183,8 +116,9 @@ pub(crate) struct World {
     ref_commits: HashMap<String, crate::anchor::Kept>,
     /// Each repo's notes refs, by repo and name.
     notes: HashMap<(RepoKey, String), crate::notes::Kept>,
-    /// The login each renamed account has now, by its id ([`Hub::rename`]).
-    renamed: HashMap<u64, String>,
+    history_limits: HashMap<(String, String), usize>,
+    commit_records: HashMap<String, Value>,
+    diffs: HashMap<(String, String), String>,
 }
 
 #[derive(Clone, Debug)]
@@ -193,15 +127,6 @@ struct Commit {
     patches: BTreeSet<String>,
     /// Made and signed by GitHub, as its merges are.
     by_github: bool,
-}
-
-/// A status the train posted, read back.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Posted {
-    pub(crate) sha: String,
-    pub(crate) mark: Mark,
-    pub(crate) description: String,
-    pub(crate) url: Option<String>,
 }
 
 /// The name of the tree holding `patches`: forty hex digits, as git's are.
@@ -279,6 +204,16 @@ impl Hub {
                 by_github: false,
             },
         );
+    }
+
+    /// Commit `sha` on `parents`, holding what its first parent does and a
+    /// patch of its own: made and signed by GitHub, as its merges are, or
+    /// by someone else.
+    pub(crate) fn commit_response(&self, sha: &str, value: Value) {
+        self.world
+            .borrow_mut()
+            .commit_records
+            .insert(sha.into(), value);
     }
 
     /// Commit `sha` on `parents`, holding what its first parent does and a
@@ -463,13 +398,7 @@ impl Hub {
     /// closed, its branch deleted if it's the repo's own.
     /// Squashes PR `number` at `head` onto its base, as a commit saying
     /// `message`, the way GitHub's merge does.
-    fn squash(
-        &self,
-        repo: &str,
-        number: u64,
-        head: &str,
-        message: &crate::train::Message,
-    ) -> Result<String, String> {
+    fn squash(&self, repo: &str, number: u64, head: &str, message: &str) -> Result<String, String> {
         let p = self.pull_json(repo, number);
         let base = p["base"]["ref"].as_str().unwrap().to_owned();
         let tip = self.branch_at(repo, &base).ok_or("no base branch")?;
@@ -482,7 +411,7 @@ impl Hub {
         self.commit_as(&sha, &[tip], merged);
         self.by_github(&sha);
         let mut record = fixtures::commit();
-        record["commit"]["message"] = json!(message.whole());
+        record["commit"]["message"] = json!(message);
         self.commit_response(&sha, record);
         self.set_branch(repo, &base, &sha);
         self.link(repo, &sha, &[number]);
@@ -504,6 +433,68 @@ impl Hub {
 }
 
 impl World {
+    pub(super) fn preview(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Option<(String, Vec<String>, BTreeSet<String>)> {
+        let r = self.repos.get(repo)?;
+        let p = r.pulls.get(&number)?;
+        let base = r.branches.get(p["base"]["ref"].as_str()?)?;
+        let head = p["head"]["sha"].as_str()?;
+        let patches = self.three_way(base, head)?;
+        let sha = tree_of(&[base.as_str(), head, &tree_of(&names(&patches))]);
+        Some((sha, vec![base.clone(), head.into()], patches))
+    }
+
+    pub(super) fn preview_for(
+        &self,
+        repo: &str,
+        sha: &str,
+    ) -> Option<(Vec<String>, BTreeSet<String>)> {
+        for n in self.repos.get(repo)?.pulls.keys() {
+            if let Some((got, parents, patches)) = self.preview(repo, *n)
+                && got == sha
+            {
+                return Some((parents, patches));
+            }
+        }
+        None
+    }
+
+    pub(super) fn commit_record(
+        &self,
+        repo: &str,
+        sha: &str,
+    ) -> Result<crate::api::Commit, crate::api::ApiError> {
+        let (parents, github) = if let Some(c) = self.commits.get(sha) {
+            (c.parents.clone(), c.by_github)
+        } else if let Some((parents, _)) = self.preview_for(repo, sha) {
+            (parents, true)
+        } else {
+            return Err(crate::api::ApiError::new(format!(
+                "commit {sha}: Not Found"
+            )));
+        };
+        let mut v = self
+            .commit_records
+            .get(sha)
+            .cloned()
+            .unwrap_or_else(fixtures::commit);
+        v["sha"] = json!(sha);
+        v["parents"] = json!(
+            parents
+                .iter()
+                .map(|p| json!({"sha": p}))
+                .collect::<Vec<_>>()
+        );
+        if !github {
+            v["committer"] = fixtures::user("TusanHomichi", "User");
+            v["commit"]["verification"]["verified"] = json!(false);
+        }
+        Ok(parse(&self.shown(&v)))
+    }
+
     fn reaches(&self, at: &str, commit: &str) -> bool {
         let mut todo = vec![at.to_owned()];
         let mut seen = BTreeSet::new();
