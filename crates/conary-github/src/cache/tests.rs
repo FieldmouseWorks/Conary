@@ -536,66 +536,6 @@ fn a_database_damaged_past_its_first_page_is_made_again_when_used() {
     assert_eq!(sql::<i64>(&cache, "SELECT count(*) FROM etags"), 1);
 }
 
-/// What came before the database is retired at open: the merge bases'
-/// file moved into it, the stores of a file per answer removed, but only
-/// ones that say they're caches, and never the cache itself.
-#[test]
-fn what_came_before_is_retired() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path();
-    let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
-    fs::write(
-        home.join("merge-bases"),
-        format!(
-            "FieldmouseWorks/burrow {a} {b} {c}\nbroken line\no/r {a} {b} {}",
-            "c".repeat(20)
-        ),
-    )
-    .unwrap();
-    for store in ["etags", "flow-etags"] {
-        fs::create_dir(home.join(store)).unwrap();
-        fs::write(home.join(store).join(TAG), format!("{SIGNATURE}\n")).unwrap();
-        fs::write(home.join(store).join("a".repeat(40)), "\"1\"\n[1]").unwrap();
-    }
-    // Not a cache: left.
-    let theirs = dir.path().join("other");
-    fs::create_dir(&theirs).unwrap();
-    fs::create_dir(theirs.join("etags")).unwrap();
-    fs::write(theirs.join("etags").join("keep"), "x").unwrap();
-
-    let cache = Cache::open_for(None, home).unwrap();
-    assert!(!home.join("merge-bases").exists());
-    assert!(!home.join("etags").exists() && !home.join("flow-etags").exists());
-    assert_eq!(
-        cache.merge_base(&repo("fieldmouseworks/BURROW"), &a, &b),
-        Some(c)
-    );
-    assert_eq!(sql::<i64>(&cache, "SELECT count(*) FROM merge_bases"), 1);
-    Cache::open_for(None, &theirs).unwrap();
-    assert!(theirs.join("etags").join("keep").exists());
-
-    // A cache given the old store's place is never removed as one.
-    let given = home.join("etags");
-    let cache = Cache::open_for(Some(&given), home).unwrap();
-    cache
-        .etags(Scope::Ledger)
-        .put("https://x/a", "\"1\"", b"1")
-        .unwrap();
-    let again = Cache::open_for(Some(&given), home).unwrap();
-    assert!(again.etags(Scope::Ledger).get("https://x/a").is_some());
-}
-
-/// With no cache, the merge bases' file stays for the next open to move.
-#[test]
-fn the_merge_bases_file_stays_until_it_can_be_moved() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path();
-    fs::write(home.join("merge-bases"), "o/r x y z\n").unwrap();
-    fs::write(home.join(DIR), "not a directory").unwrap();
-    assert!(Cache::open_for(None, home).is_err());
-    assert!(home.join("merge-bases").exists());
-}
-
 #[test]
 fn a_change_by_hand_needs_an_actor_and_a_one_line_reason() {
     assert!(Audit::new("me", " ").unwrap_err().refused());

@@ -55,10 +55,9 @@ attested gate in `.github/workflows/flake.yml`. Beside them,
 `.github/workflows/house.yml` holds each PR to the house rules a machine can
 read, its title and body included.
 
-All logic lives in the libraries, `conary-core`, `conary-flow` (ingest,
-gate reuse, undo, and attestation, with no HTTP client) and `conary-github`
-(its GitHub side, over HTTP); conaryd, the MCP server and the `cn` CLI stay
-thin layers over them.
+All logic lives in the libraries, `conary-core` and `conary-github` (ingest,
+gate reuse, undo, attestation, and its GitHub REST client); `conaryd`, the MCP
+server and the `cn` CLI stay thin layers over them.
 
 Nix is never something the code needs. Paths, the socket, keys and the service
 manager are configuration the binary reads, so a systemd unit, a Nix module or

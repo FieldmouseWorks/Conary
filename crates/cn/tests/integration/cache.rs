@@ -104,22 +104,25 @@ fn the_cache_is_where_it_is_given_or_beside_the_ledger() {
 }
 
 /// `cn cache`: stats, list and get read; delete, prune and clear change,
-/// each with a reason, each audited, and the audit is listed. The merge
-/// bases' file that came before is moved in by the first sync.
+/// each with a reason, each audited, and the audit is listed.
 #[test]
 fn cn_cache_looks_and_changes_by_hand_with_an_audit() {
     let (url, _) = hub::github_with(&[("o/r", Pulls::Empty)]);
     let dir = ledger(&url);
     let ledger_dir = dir.path();
     let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
-    std::fs::write(
-        ledger_dir.join("merge-bases"),
-        format!("FieldmouseWorks/burrow {a} {b} {c}\n"),
-    )
-    .unwrap();
     let out = cn(ledger_dir, &url, &[], &["sync", "o/r"]);
     assert!(out.status.success(), "{out:?}");
-    assert!(!ledger_dir.join("merge-bases").exists());
+    let kept = conary_github::cache::Cache::open_for(None, ledger_dir)
+        .unwrap()
+        .keep_merge_base(
+            &"FieldmouseWorks/burrow".parse().unwrap(),
+            &a,
+            &b,
+            &c,
+            conary_github::cache::now_ms(),
+        );
+    assert!(kept);
     let run = |args: &[&str]| cn(ledger_dir, &url, &[], &[&["cache"], args].concat());
 
     let stats = json(&run(&["stats"]))["result"].clone();

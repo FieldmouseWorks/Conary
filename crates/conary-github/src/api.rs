@@ -1,6 +1,5 @@
-//! GitHub's REST API over HTTP: [`Api`], the client that asks it, and its
-//! answers to each of the traits conary-flow reaches GitHub through. The
-//! answers' shapes are conary-flow's, re-exported here.
+//! GitHub's REST API over HTTP ([`Api`], [`Tokens`]) and the REST answer
+//! shapes and read traits shared with ingest, attestation, and gate reuse.
 
 use std::time::Duration;
 
@@ -14,7 +13,8 @@ use conary_core::policy::Touched;
 use crate::cache::{Cache, Etags};
 use crate::tokens::Tokens;
 
-pub use conary_flow::api::*;
+mod types;
+pub use types::*;
 
 #[derive(Debug, Deserialize)]
 struct PullNumber {

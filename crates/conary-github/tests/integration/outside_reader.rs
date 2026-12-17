@@ -3,13 +3,13 @@
 //! alone, method by method.
 
 use conary_core::policy::Paths;
-use conary_flow::Source;
-use conary_flow::api::{
+use conary_github::Source;
+use conary_github::api::{
     Annotation, ApiError, CheckRun, Comment, Commit, Event, History, PullRequest, Pulls, Review,
     Status,
 };
-use conary_flow::attest::{Actions, Artifact, Job, Key, Verify};
-use conary_flow::branches::{Branches, Merged};
+use conary_github::attest::{Actions, Artifact, Job, Key, Verify};
+use conary_github::branches::{Branches, Merged};
 
 /// It answers nothing: only that it builds, and what it's given by default.
 struct Outside;

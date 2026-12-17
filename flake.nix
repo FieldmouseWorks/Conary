@@ -36,6 +36,7 @@
         );
 
       rev = self.rev or self.dirtyRev or null;
+      version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
       toolchainSpec = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain;
       toolchainFor =
         pkgs: extra:
@@ -126,14 +127,14 @@
           src = craneLib.cleanCargoSource self;
           cargoArtifacts = craneLib.buildDepsOnly {
             pname = "conary";
-            version = "0.0.0";
+            inherit version;
             inherit src;
             strictDeps = true;
             cargoExtraArgs = "--locked --workspace";
           };
           unwrapped = craneLib.buildPackage {
             pname = "conary-unwrapped";
-            version = "0.0.0";
+            inherit version;
             inherit src cargoArtifacts;
             strictDeps = true;
             cargoExtraArgs = "--locked " + lib.concatMapStringsSep " " (b: "--bin ${b}") packageBins;
@@ -147,10 +148,10 @@
             {
               git ? pkgs.git,
             }:
-            pkgs.runCommand "conary-0.0.0"
+            pkgs.runCommand "conary-${version}"
               {
                 pname = "conary";
-                version = "0.0.0";
+                inherit version;
                 nativeBuildInputs = [ pkgs.makeWrapper ];
                 meta.mainProgram = "cn";
                 passthru = {
@@ -185,7 +186,7 @@
           src = lib.cleanSource self;
           common = {
             pname = "conary";
-            version = "0.0.0";
+            inherit version;
             inherit src;
             strictDeps = true;
             cargoExtraArgs = "--locked --workspace";
@@ -205,7 +206,7 @@
         {
           rust-fmt = craneLib.cargoFmt {
             pname = "conary";
-            version = "0.0.0";
+            inherit version;
             inherit src;
             cargoExtraArgs = "--all";
             passthru.testFiles = [ ];

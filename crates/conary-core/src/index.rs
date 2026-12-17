@@ -36,14 +36,12 @@ mod apply;
 mod catch_up;
 mod changes;
 mod query;
-mod readonly;
 mod schema;
 #[cfg(test)]
 mod tests;
 
 pub use admin::{Freshness, IndexCleared, IndexStatus, IndexVerify, clear, status, verify};
 pub use query::{SearchFilter, SearchHit};
-pub use readonly::{ReadOnlyLedgerIndex, Unopened};
 pub use schema::SCHEMA_VERSION;
 
 /// The index database filename inside its dedicated index directory.

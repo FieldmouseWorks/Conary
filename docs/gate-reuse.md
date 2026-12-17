@@ -13,12 +13,12 @@ it reads the answer. This page is Conary's side: what the lookup accepts,
 what it counts as a hit, the same question asked locally, and how a machine
 runs it.
 
-The rules and the configuration's options are `conary-flow`'s
-[`reuse`](../crates/conary-flow/src/reuse.rs) (the local question's in
-[`reuse/covers.rs`](../crates/conary-flow/src/reuse/covers.rs)); reading the
-configuration file again at each lookup, and GitHub through its REST client
-with the file's tokens, is `conary-github`'s
-[`reuse`](../crates/conary-github/src/reuse.rs). conaryd's
+The rules and the configuration's options are `conary-github`'s
+[`reuse`](../crates/conary-github/src/reuse.rs) (the local question's in
+[`reuse/covers.rs`](../crates/conary-github/src/reuse/covers.rs)); reading
+the configuration file again at each lookup, and GitHub through its REST
+client with the file's tokens, is
+[`reuse/lookup.rs`](../crates/conary-github/src/reuse/lookup.rs). conaryd's
 [listener](../crates/conaryd/src/reuse.rs) serves it over HTTP, and
 [`cn gate-reuse covers`](../crates/cn/src/reuse.rs) asks it locally.
 
@@ -137,7 +137,7 @@ candidates' passes can be hits.
 ## Asking locally
 
 A process on the machine asks for itself, with no request and no token: a
-deploy step that may trust what the merge train already gated on the tree it
+deploy step that may trust what CI already gated on the tree it
 deploys, rather than build those checks again (FieldmouseWorks/Conary#707;
 the Canon's "Host update and gate reuse").
 
