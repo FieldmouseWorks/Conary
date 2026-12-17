@@ -31,6 +31,9 @@ pub struct Api {
     etags: Option<Etags>,
     /// What it read that full SHAs fix, for as long as it lasts.
     immutable: conditional::Immutable,
+    /// A repository's merge methods, kept for the pass while GitHub accepts
+    /// them.
+    merge_methods: writes::KeptMergeMethods,
     event_queue: Option<std::sync::Arc<crate::events::Queue>>,
     /// For an API serving one pass, the first rate limit it met, which every
     /// call after it fails with unasked.
@@ -80,6 +83,7 @@ impl Api {
             tokens,
             etags: None,
             immutable: conditional::Immutable::default(),
+            merge_methods: writes::KeptMergeMethods::default(),
             event_queue: None,
             stop: None,
             call_for,

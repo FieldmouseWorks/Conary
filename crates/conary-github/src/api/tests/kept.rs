@@ -163,3 +163,199 @@ fn what_is_kept_stays_within_its_bound() {
     assert!(kept.get("big").is_none());
     assert!(kept.held().1 <= Immutable::MOST);
 }
+
+const SQUASH_ONLY: &str =
+    r#"{"allow_squash_merge":true,"allow_merge_commit":false,"allow_rebase_merge":false}"#;
+const MERGE_ONLY: &str =
+    r#"{"allow_squash_merge":false,"allow_merge_commit":true,"allow_rebase_merge":false}"#;
+const REBASE_ONLY: &str =
+    r#"{"allow_squash_merge":false,"allow_merge_commit":false,"allow_rebase_merge":true}"#;
+
+fn land_message() -> crate::train::Message {
+    crate::train::Message::new("area: a change", 7, ["area: x"])
+}
+
+fn put_body(heads: &mpsc::Receiver<String>, path: &str) -> serde_json::Value {
+    let req = heads.recv().unwrap();
+    assert!(req.starts_with(&format!("put {path} ")), "{req}");
+    serde_json::from_str(req.split("\r\n\r\n").last().unwrap()).unwrap()
+}
+
+/// Landing a train of PRs in the same repo reads `GET /repos/{repo}` once
+/// for the pass; a second repo keeps its own methods.
+#[test]
+fn merge_methods_are_read_once_per_repo_in_a_pass() {
+    use crate::train::{Forge, PrMerge};
+    let (base, heads) = github(vec![
+        whole("200 OK", SQUASH_ONLY).leak(),
+        whole("200 OK", r#"{"merged":true}"#).leak(),
+        whole("200 OK", r#"{"merged":true}"#).leak(),
+        whole("200 OK", REBASE_ONLY).leak(),
+        whole("200 OK", r#"{"merged":true}"#).leak(),
+    ]);
+    let api = Api::new(&base, Tokens::given("t"));
+    let msg = land_message();
+    assert_eq!(api.land("o/r", 7, "h1", &msg).unwrap(), PrMerge::Merged);
+    assert_eq!(api.land("o/r", 8, "h2", &msg).unwrap(), PrMerge::Merged);
+    assert_eq!(api.land("o/other", 9, "h3", &msg).unwrap(), PrMerge::Merged);
+
+    assert!(heads.recv().unwrap().starts_with("get /repos/o/r "));
+    assert_eq!(
+        put_body(&heads, "/repos/o/r/pulls/7/merge")["merge_method"],
+        "squash"
+    );
+    assert_eq!(
+        put_body(&heads, "/repos/o/r/pulls/8/merge")["merge_method"],
+        "squash"
+    );
+    assert!(heads.recv().unwrap().starts_with("get /repos/o/other "));
+    assert_eq!(
+        put_body(&heads, "/repos/o/other/pulls/9/merge")["merge_method"],
+        "rebase"
+    );
+    assert!(!asked_again(&heads), "GitHub was asked again");
+}
+
+/// A 405 or 422 refusal naming the merge method drops the kept methods,
+/// re-reads `GET /repos/{repo}`, and retries the merge with the new method.
+#[test]
+fn a_method_refusal_drops_kept_merge_methods_and_asks_again() {
+    use crate::train::{Forge, PrMerge};
+    let (base, heads) = github(vec![
+        // PR 7: initial read caches squash_only, merge succeeds.
+        whole("200 OK", SQUASH_ONLY).leak(),
+        whole("200 OK", r#"{"merged":true}"#).leak(),
+        // PR 8: uses kept squash -> 405 naming squash -> re-reads merge_only -> retries with merge.
+        whole(
+            "405 Method Not Allowed",
+            r#"{"message":"Squash merges are not allowed on this repository."}"#,
+        )
+        .leak(),
+        whole("200 OK", MERGE_ONLY).leak(),
+        whole("200 OK", r#"{"merged":true}"#).leak(),
+        // PR 9: uses newly kept merge_only without a GET.
+        whole("200 OK", r#"{"merged":true}"#).leak(),
+        // PR 10: uses kept merge -> 422 naming merge_method in errors -> re-reads rebase_only -> retries with rebase.
+        whole(
+            "422 Unprocessable Entity",
+            r#"{"message":"Validation Failed","errors":[{"resource":"PullRequest","field":"merge_method","code":"invalid"}]}"#,
+        )
+        .leak(),
+        whole("200 OK", REBASE_ONLY).leak(),
+        whole("200 OK", r#"{"merged":true}"#).leak(),
+    ]);
+    let api = Api::new(&base, Tokens::given("t"));
+    let msg = land_message();
+
+    assert_eq!(api.land("o/r", 7, "h7", &msg).unwrap(), PrMerge::Merged);
+    assert_eq!(api.land("o/r", 8, "h8", &msg).unwrap(), PrMerge::Merged);
+    assert_eq!(api.land("o/r", 9, "h9", &msg).unwrap(), PrMerge::Merged);
+    assert_eq!(api.land("o/r", 10, "h10", &msg).unwrap(), PrMerge::Merged);
+
+    assert!(heads.recv().unwrap().starts_with("get /repos/o/r "));
+    assert_eq!(
+        put_body(&heads, "/repos/o/r/pulls/7/merge")["merge_method"],
+        "squash"
+    );
+    assert_eq!(
+        put_body(&heads, "/repos/o/r/pulls/8/merge")["merge_method"],
+        "squash"
+    );
+    assert!(heads.recv().unwrap().starts_with("get /repos/o/r "));
+    assert_eq!(
+        put_body(&heads, "/repos/o/r/pulls/8/merge")["merge_method"],
+        "merge"
+    );
+    assert_eq!(
+        put_body(&heads, "/repos/o/r/pulls/9/merge")["merge_method"],
+        "merge"
+    );
+    assert_eq!(
+        put_body(&heads, "/repos/o/r/pulls/10/merge")["merge_method"],
+        "merge"
+    );
+    assert!(heads.recv().unwrap().starts_with("get /repos/o/r "));
+    let retry_rebase = put_body(&heads, "/repos/o/r/pulls/10/merge");
+    assert_eq!(retry_rebase["merge_method"], "rebase");
+    assert!(retry_rebase.get("commit_title").is_none());
+    assert!(!asked_again(&heads), "GitHub was asked again");
+}
+
+/// Refusals that don't name the merge method keep the cached methods and
+/// don't re-read; a method refusal whose re-read returns the same method
+/// does not send a duplicate PUT.
+#[test]
+fn non_method_refusal_keeps_cache_and_unchanged_method_does_not_retry_put() {
+    use crate::train::{Forge, PrMerge};
+    let (base, heads) = github(vec![
+        // PR 7 caches rebase_only.
+        whole("200 OK", REBASE_ONLY).leak(),
+        whole("200 OK", r#"{"merged":true}"#).leak(),
+        // PR 8: 405 not naming the method -> refused without re-reading.
+        whole(
+            "405 Method Not Allowed",
+            r#"{"message":"Pull Request is not mergeable"}"#,
+        )
+        .leak(),
+        // PR 9: 409 conflict -> refused without re-reading.
+        whole(
+            "409 Conflict",
+            r#"{"message":"Head branch was modified. Review and try the merge again."}"#,
+        )
+        .leak(),
+        // PR 10: 422 naming rebase -> re-reads GET /repos/o/r, still rebase_only -> refused without a second PUT.
+        whole(
+            "422 Unprocessable Entity",
+            r#"{"message":"This branch cannot be rebased due to conflicts"}"#,
+        )
+        .leak(),
+        whole("200 OK", REBASE_ONLY).leak(),
+    ]);
+    let api = Api::new(&base, Tokens::given("t"));
+    let msg = land_message();
+
+    assert_eq!(api.land("o/r", 7, "h7", &msg).unwrap(), PrMerge::Merged);
+    assert_eq!(
+        api.land("o/r", 8, "h8", &msg).unwrap(),
+        PrMerge::Refused("Pull Request is not mergeable".into())
+    );
+    assert_eq!(
+        api.land("o/r", 9, "h9", &msg).unwrap(),
+        PrMerge::Refused("Head branch was modified. Review and try the merge again.".into())
+    );
+    assert_eq!(
+        api.land("o/r", 10, "h10", &msg).unwrap(),
+        PrMerge::Refused("This branch cannot be rebased due to conflicts".into())
+    );
+
+    assert!(heads.recv().unwrap().starts_with("get /repos/o/r "));
+    put_body(&heads, "/repos/o/r/pulls/7/merge");
+    put_body(&heads, "/repos/o/r/pulls/8/merge");
+    put_body(&heads, "/repos/o/r/pulls/9/merge");
+    put_body(&heads, "/repos/o/r/pulls/10/merge");
+    assert!(heads.recv().unwrap().starts_with("get /repos/o/r "));
+    assert!(!asked_again(&heads), "GitHub was asked again");
+}
+
+/// Kept merge methods are not served once an API stopping at limits has met
+/// one.
+#[test]
+fn kept_merge_methods_are_not_served_past_a_limit() {
+    use crate::train::{Forge, PrMerge};
+    let limited = whole("403 Forbidden", r#"{"message":"x"}"#)
+        .replacen("\r\n", "\r\nRetry-After: 30\r\n", 1)
+        .leak();
+    let (base, heads) = github(vec![
+        whole("200 OK", SQUASH_ONLY).leak(),
+        whole("200 OK", r#"{"merged":true}"#).leak(),
+        limited,
+    ]);
+    let api = Api::new(&base, Tokens::given("t")).stopping_at_limits();
+    let msg = land_message();
+    assert_eq!(api.land("o/r", 7, "h7", &msg).unwrap(), PrMerge::Merged);
+    assert!(api.pull("o/r", 7).unwrap_err().limited());
+    let err = api.land("o/r", 8, "h8", &msg).unwrap_err();
+    assert!(err.limited() && err.unavailable, "{err}");
+    assert_eq!(heads.iter().take(3).count(), 3);
+    assert!(!asked_again(&heads), "GitHub was asked past a limit");
+}
