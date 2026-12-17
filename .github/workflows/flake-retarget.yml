@@ -3,8 +3,8 @@
 # new base, so a title or body edit starts one here too, and its job skips.
 # That's why this is a file of its own: in flake.yml the skipped run would become
 # that workflow's latest, and a ruleset requiring `check / check` would stop
-# counting the push's. It keeps flake.yml's name (autoland and the shared
-# workflow's concurrency group take the two as one workflow).
+# counting the push's. It keeps flake.yml's name (the shared workflow's
+# concurrency group takes the two as one workflow).
 name: flake
 on:
   pull_request:
@@ -20,16 +20,15 @@ permissions:
 jobs:
   check:
     if: github.event.changes.base
-    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@955f7950e872cb59a485c2173e97c4c72ef336ff # main
+    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@46df61769c13969d2bb5fc7032776bc24bb16d1e # main
     # What the shared workflow needs to attest its result.
     permissions:
       contents: read
       id-token: write
       attestations: write
     with:
-      # flake.yml's gate exactly: a PR moved onto main checks only its
-      # commits, as one opened there does, and one moved onto another branch
-      # gets the whole gate, whose pass a push can reuse too.
-      pr-gate: false
+      # Matches flake.yml: a PR into main runs the full gate, and one moved
+      # onto another branch gets the same gate whose pass a push can reuse.
+      pr-gate: true
       gate-reuse: true
       gate-reuse-lookup: https://remi.fieldmouseworks.com/conary/gate-reuse

@@ -4,24 +4,19 @@
 # included, runs on remi. Jobs the flake can't hold (browsers, VMs) go
 # alongside.
 #
-# Conary lands through its merge train (burrow's docs/CANON.md): a push to a
-# conary/train/ branch is a candidate, main with the PRs in it on top, and the gate on it attests the tree that
-# lands, which is the only run conaryd counts for a required check. So a PR
-# into main runs no gate of its own (pr-gate off): its run checks its commits
-# and its negative, and the gate runs once, on the candidate that would land
-# it (FieldmouseWorks/Conary#706). A PR into any other branch, which the train
-# doesn't land, still runs the whole gate.
+# Conary lands directly into main, so every PR and every push to main runs
+# the full flake gate (`pr-gate: true`), alongside commit and negative checks.
 name: flake
 on:
   # A PR retargeted onto another branch runs from flake-retarget.yml.
   pull_request:
   push:
-    branches: [main, "conary/train/**"]
+    branches: [main]
 # A PR's new run (a push, a reopen, or a retarget from flake-retarget.yml,
 # which has this name) cancels its last one the moment it's made, every job of
 # it, so a head or base the PR no longer has never holds a runner its new run
 # waits for. The shared workflow's own job groups cancel a job only once its
-# successor is queued. A push's run (main's, a train candidate's), and
+# successor is queued. A push's run (main's), and
 # flake-retarget.yml's for a title or body edit, are their own and never
 # cancel another: cargo.yml's key.
 concurrency:
@@ -31,15 +26,15 @@ permissions:
   contents: read
 jobs:
   check:
-    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@955f7950e872cb59a485c2173e97c4c72ef336ff # main
+    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@46df61769c13969d2bb5fc7032776bc24bb16d1e # main
     # What the shared workflow needs to attest its result.
     permissions:
       contents: read
       id-token: write
       attestations: write
     with:
-      # The train gates what lands; a PR into main checks only its commits.
-      pr-gate: false
+      # Every PR into main runs the full gate.
+      pr-gate: true
       # Names this gate in what it attests, so a later push of the same tree
       # can be matched to it; only main's push asks the machine's lookup
       # (burrow's docs/CANON.md) and, on a hit, builds nothing.
