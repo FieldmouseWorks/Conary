@@ -246,6 +246,7 @@ impl Live {
         cache_dir: Option<&Path>,
         queue: &std::sync::Arc<Queue>,
     ) -> Result<()> {
+        queue.set_events_config(self.path())?;
         self.started().restart(queue)?;
         // One copy of the ledger for every repository's passes, each read on
         // from where the last left it (FieldmouseWorks/Conary#699).
