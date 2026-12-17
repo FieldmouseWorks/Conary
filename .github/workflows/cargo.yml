@@ -2,22 +2,18 @@
 # with no Nix and no FieldmouseWorks/burrow dependency, using the toolchain
 # pinned in rust-toolchain.toml via the runner's stock rustup.
 #
-# What lands (each merge train candidate, a push to a conary/train/ branch,
-# where it is one of the candidate's checks, so the train lands nothing it
-# failed on, and main) gets `cargo`: the tests, the release build and the
-# release archive, on the plain-Cargo path a standalone install takes. Its
-# formatting and clippy are the flake gate's (flake.yml, its `rust-fmt` and
+# Pushes to main run `cargo`: the tests, the release build and the release
+# archive, on the plain-Cargo path a standalone install takes. Its formatting
+# and clippy run in the flake gate (flake.yml, its `rust-fmt` and
 # `rust-clippy`), which checks the same tree with the same toolchain, so they
-# don't run here twice. A PR gets `lint` alone (formatting and clippy), since
-# the gate doesn't run on a PR into main, so its author hears of either within
-# a minute or two of a push; the tree that lands is the candidate's, and that
-# is where the tests and the release build run (FieldmouseWorks/Conary#706).
+# don't run twice on main. A PR gets `lint` alone (formatting and clippy),
+# giving fast feedback within a minute or two of a push while the full flake
+# gate runs via flake.yml.
 #
 # Each job caches its build. A run reads only its own ref's caches and the
-# default branch's, so `cargo` saves from main alone (a candidate's branch
-# never runs again, and its cache would only push main's out), and `lint`
-# saves its PR's, so the PR's later pushes start warm; its first starts cold,
-# as nothing on main runs clippy.
+# default branch's, so `cargo` saves from main alone and `lint` saves its
+# PR's, so the PR's later pushes start warm; its first starts cold, as
+# nothing on main runs clippy.
 name: cargo
 on:
   pull_request:
@@ -25,7 +21,7 @@ on:
     # or body edit runs nothing (the job's `if`).
     types: [opened, synchronize, reopened, edited]
   push:
-    branches: [main, "conary/train/**"]
+    branches: [main]
 # A PR's new run (a push, a reopen or a retarget) cancels its previous
 # in-progress run; push runs, and title or body edits, are independent and
 # never cancel another run.

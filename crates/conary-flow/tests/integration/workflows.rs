@@ -56,21 +56,22 @@ fn steps<'a>(wf: &'a Value, job: &str) -> &'a [Value] {
         .unwrap_or_else(|| panic!("no job {job}"))
 }
 
-/// The plain-cargo build: on each train candidate and main, the tests, the
-/// release build and its archive, so the standalone build gates every
-/// landing; on a PR only its fast part, formatting and clippy. What lands
-/// gets its formatting and clippy from the flake gate, which runs on the
-/// same pushes (below) with the same toolchain, so they don't run twice.
+/// The plain-cargo build: on main pushes, the tests, the release build and its
+/// archive, so the standalone build checks what lands; on a PR only its fast
+/// part, formatting and clippy. What lands gets its formatting and clippy from
+/// the flake gate, which runs with the same toolchain, so they don't run twice.
 #[test]
 fn plain_cargo_tests_and_builds_what_lands_and_lints_a_pr() {
     let wf = workflow("cargo.yml");
     let branches = pushed(&wf);
-    for branch in ["main", "conary/train/**"] {
-        assert!(
-            branches.iter().any(|b| b == branch),
-            "no push of {branch} runs it: {branches:?}"
-        );
-    }
+    assert!(
+        branches.iter().any(|b| b == "main"),
+        "no push of main runs it: {branches:?}"
+    );
+    assert!(
+        !branches.iter().any(|b| b == "conary/train/**"),
+        "merge train branch still triggered: {branches:?}"
+    );
     assert!(!wf["on"]["pull_request"].is_null(), "a PR runs none of it");
 
     // What lands: the tests, the release build and its archive.
@@ -122,9 +123,8 @@ fn plain_cargo_tests_and_builds_what_lands_and_lints_a_pr() {
 
 /// Each plain-cargo job restores its build from the Actions cache, pinned
 /// to a commit, before it runs Cargo. A run reads only its own ref's caches
-/// and the default branch's, so what lands saves from main alone (a train
-/// candidate's branch never runs again, and its cache would push main's
-/// out), and a PR's lint saves its own, for the PR's later pushes.
+/// and the default branch's, so `cargo` saves from main alone, and a PR's
+/// lint saves its own, for the PR's later pushes.
 #[test]
 fn plain_cargo_caches_its_build_saving_from_main_and_a_prs_own_runs() {
     let wf = workflow("cargo.yml");
@@ -163,11 +163,11 @@ fn plain_cargo_caches_its_build_saving_from_main_and_a_prs_own_runs() {
 }
 
 /// One concurrency key for every workflow that has one: a PR's new run (a
-/// push, a reopen or a retarget) cancels its last one, and a push's run (a
-/// train candidate's, main's) or a title or body edit's is its own, so it
-/// never cancels another. flake-retarget.yml is named as flake.yml is, so
-/// a retarget cancels the gate's run for the PR's old base, and a title or
-/// body edit's run there, whose job skips, never cancels the PR's gate.
+/// push, a reopen or a retarget) cancels its last one, and a push's run
+/// (main's) or a title or body edit's is its own, so it never cancels
+/// another. flake-retarget.yml is named as flake.yml is, so a retarget
+/// cancels the gate's run for the PR's old base, and a title or body edit's
+/// run there, whose job skips, never cancels the PR's gate.
 #[test]
 fn a_prs_new_run_cancels_its_last_and_nothing_cancels_a_push() {
     let names = [
@@ -196,29 +196,27 @@ fn a_prs_new_run_cancels_its_last_and_nothing_cancels_a_push() {
     );
 }
 
-/// The flake gate: whole on each train candidate, where it's the one run
-/// conaryd counts for `check / check`, and reused on main's push of the
-/// tree it passed. A PR to main is landed by the train, so its own run
-/// checks only its commits and its negative (burrow's `pr-gate` off). The
-/// retarget workflow runs the same gate, so a PR moved onto main is checked
-/// as one opened there, and one moved onto another branch gets the whole
-/// gate (burrow skips it only for a PR to the default branch).
+/// The flake gate: whole on every PR into main (`pr-gate: true`), and reused
+/// on main's push of the tree it passed. The retarget workflow runs the same
+/// gate so a PR moved onto main or another branch gets the identical check.
 #[test]
-fn the_flake_gate_runs_on_each_candidate_and_a_pr_into_main_checks_only_its_commits() {
+fn the_flake_gate_runs_on_main_and_prs() {
     let flake = workflow("flake.yml");
     let branches = pushed(&flake);
-    for branch in ["main", "conary/train/**"] {
-        assert!(
-            branches.iter().any(|b| b == branch),
-            "no push of {branch} runs the gate: {branches:?}"
-        );
-    }
+    assert!(
+        branches.iter().any(|b| b == "main"),
+        "no push of main runs the gate: {branches:?}"
+    );
+    assert!(
+        !branches.iter().any(|b| b == "conary/train/**"),
+        "merge train branch still triggered: {branches:?}"
+    );
     for name in ["flake.yml", "flake-retarget.yml"] {
         let wf = workflow(name);
         let with = &wf["jobs"]["check"]["with"];
         assert_eq!(
             with["pr-gate"].as_bool(),
-            Some(false),
+            Some(true),
             "{name}: a PR into main runs the whole gate"
         );
         assert_eq!(with["gate-reuse"].as_bool(), Some(true), "{name}");
