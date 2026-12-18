@@ -20,7 +20,7 @@ permissions:
 jobs:
   check:
     if: github.event.changes.base
-    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@0f0a7ce1787791ea4369fa98ef616e6b24c4b623 # main
+    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@dcaef6c5a3811939c075f2ae4e4b11310ded8b9d # main
     # What the shared workflow needs to attest its result.
     permissions:
       contents: read
