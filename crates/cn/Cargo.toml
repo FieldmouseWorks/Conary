@@ -23,7 +23,7 @@ conary-core = { path = "../conary-core", default-features = false }
 conary-github = { path = "../conary-github", default-features = false }
 ed25519-dalek = "3.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
-rustix = { version = "1.1.6", features = ["process"] }
+rustix = { version = "1.1.6", features = ["process", "fs"] }
 serde_json = "1.0.154"
 
 [dev-dependencies]

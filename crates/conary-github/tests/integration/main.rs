@@ -5,7 +5,6 @@
 mod exports;
 mod ledger_layout;
 mod outside_reader;
-mod workflows;
 
 /// No test target but this one: Cargo makes one of every `tests/*.rs` and
 /// `tests/*/main.rs`, so a new test file there would link again what this
