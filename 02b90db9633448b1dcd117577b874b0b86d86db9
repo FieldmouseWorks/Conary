@@ -1,0 +1,67 @@
+{
+  "conary": "note v1",
+  "change": "6pmtb9we1sbfsgz7c37f5zte7x",
+  "repo": {
+    "owner": "FieldmouseWorks",
+    "name": "Conary"
+  },
+  "pr": 834,
+  "url": "https://github.com/FieldmouseWorks/Conary/pull/834",
+  "summary": "ci: bump burrow house action pin",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "f4c75709290087848297b627c34979f90f3c9bc7c93e5bda634d0a40e1aa6b6b",
+    "before": "f137c7ddb82695d9a6e1b289e61631f2ea96a729",
+    "after": "02b90db9633448b1dcd117577b874b0b86d86db9",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797636952000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "cargo",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50410954321/job/155536963132"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50410954334/job/155536962691"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#834)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50410954334"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#834)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50410954334"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#834)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50410954334"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#834)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50410954334"
+    }
+  ]
+}
