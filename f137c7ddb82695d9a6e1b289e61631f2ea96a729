@@ -1,0 +1,67 @@
+{
+  "conary": "note v1",
+  "change": "3ajzw6dcw7zjbfnezg0vc2pxa8",
+  "repo": {
+    "owner": "FieldmouseWorks",
+    "name": "Conary"
+  },
+  "pr": 833,
+  "url": "https://github.com/FieldmouseWorks/Conary/pull/833",
+  "summary": "standalone: add cn ledger access, owner sync, NixOS module, and plain-Cargo CI",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "25aba6640ca58e18c3e29228bd3268eb4d0590d16a34acf564d173f4f6859d3b",
+    "before": "d929ca103792a65671e975fb32deaf290630ec18",
+    "after": "f137c7ddb82695d9a6e1b289e61631f2ea96a729",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797625579000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "cargo",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50380584443/job/155431910804"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50380584462/job/155431910164"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#833)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50380584462"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#833)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50380584462"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#833)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50380584462"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#833)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50380584462"
+    }
+  ]
+}
