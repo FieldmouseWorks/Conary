@@ -889,3 +889,112 @@ fn admin_status_verify_rebuild_and_clear() {
         Freshness::Missing
     );
 }
+
+#[test]
+fn outside_close_reopen_and_merge_land_roundtrips_across_index_and_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger_dir = dir.path().join("ledger");
+    let index_dir = dir.path().join("index");
+    let mut store = setup_store(&ledger_dir);
+    let r = repo("FieldmouseWorks/remi");
+
+    let c1 = ChangeId::new().unwrap();
+    let c2 = ChangeId::new().unwrap();
+    let rev1 = RevisionId::new(&commit("1"), &commit("2"));
+    let rev2 = RevisionId::new(&commit("2"), &commit("3"));
+
+    for body in [
+        Body::Observe {
+            change: c1,
+            repo: r.clone(),
+            pr: 2223,
+            author: actor("TusanHomichi", None),
+        },
+        Body::Intent {
+            change: c1,
+            summary: "ops: direct merge".into(),
+            body: "body".into(),
+            task: None,
+        },
+        Body::Revision {
+            change: c1,
+            base: commit("1"),
+            head: commit("2"),
+        },
+        Body::Outside {
+            repo: r.clone(),
+            before: None,
+            after: commit("a"),
+        },
+        Body::Close { change: c1 },
+        Body::Observe {
+            change: c2,
+            repo: r.clone(),
+            pr: 2224,
+            author: actor("ghost", None),
+        },
+        Body::Revision {
+            change: c2,
+            base: commit("2"),
+            head: commit("3"),
+        },
+        Body::Outside {
+            repo: r.clone(),
+            before: None,
+            after: commit("b"),
+        },
+        Body::Close { change: c2 },
+    ] {
+        store.record_at(body, 1_000).unwrap();
+    }
+    let head = store.head();
+    log::save_anchor(store.writer().unwrap().lock(), head, "a1").unwrap();
+
+    let index = LedgerIndex::open(&ledger_dir, &index_dir, key().verifying_key()).unwrap();
+    assert_equivalent(store.ledger(), &index, &["FieldmouseWorks/remi"], &[]);
+
+    for body in [
+        Body::Reopen { change: c1 },
+        Body::Land {
+            change: c1,
+            revision: rev1,
+            before: commit("1"),
+            after: commit("a"),
+            by: Authority::Merge {
+                login: Some("TusanHomichi".into()),
+                id: Some(41281403),
+            },
+            landed_at: Some(2_000),
+        },
+        Body::Reopen { change: c2 },
+        Body::Land {
+            change: c2,
+            revision: rev2,
+            before: commit("a"),
+            after: commit("b"),
+            by: Authority::Merge {
+                login: None,
+                id: None,
+            },
+            landed_at: Some(3_000),
+        },
+    ] {
+        store.record_at(body, 4_000).unwrap();
+    }
+    let head = store.head();
+    log::save_anchor(store.writer().unwrap().lock(), head, "a2").unwrap();
+
+    index.refresh().unwrap();
+    assert_equivalent(store.ledger(), &index, &["FieldmouseWorks/remi"], &[]);
+
+    let snap = store.ledger().state_json();
+    let restored = Ledger::from_snapshot(serde_json::from_str(&snap).unwrap());
+    assert_eq!(restored.state_json(), snap);
+    assert_eq!(restored.change(c1).unwrap().status(), Status::Landed);
+    assert_eq!(restored.change(c2).unwrap().status(), Status::Landed);
+    assert_eq!(restored.landed_as(&r, &commit("a")).unwrap().id, c1);
+    assert_eq!(restored.landed_as(&r, &commit("b")).unwrap().id, c2);
+
+    index.rebuild().unwrap();
+    assert_equivalent(store.ledger(), &index, &["FieldmouseWorks/remi"], &[]);
+}

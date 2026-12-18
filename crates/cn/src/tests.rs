@@ -300,3 +300,82 @@ fn github_unavailable_is_told_through_whatever_wraps_it() {
     assert!(!boxed(AnchorError::Lost("gone".into()).into()));
     assert!(!boxed("no token".into()));
 }
+
+#[test]
+fn reconcile_outside_since_is_cli_only_on_ingest_sync_and_backfill() {
+    use clap::CommandFactory;
+    let cmd = Cli::command();
+    for name in ["ingest", "sync", "backfill"] {
+        let sub = cmd.find_subcommand(name).expect(name);
+        let arg = sub
+            .get_arguments()
+            .find(|a| a.get_long() == Some("reconcile-outside-since"))
+            .unwrap_or_else(|| panic!("cn {name} missing --reconcile-outside-since"));
+        assert!(
+            arg.get_env().is_none(),
+            "cn {name} --reconcile-outside-since must have no env var"
+        );
+    }
+    assert!(
+        Cli::try_parse_from([
+            "cn",
+            "sync",
+            "--anchor-repo",
+            "o/l",
+            "--reconcile-outside-since",
+            "1797549600000",
+            "o/r",
+        ])
+        .is_ok()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "cn",
+            "ingest",
+            "--anchor-repo",
+            "o/l",
+            "--reconcile-outside-since",
+            "1797549600000",
+            "o/r",
+            "9",
+        ])
+        .is_ok()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "cn",
+            "backfill",
+            "--anchor-repo",
+            "o/l",
+            "--reconcile-outside-since",
+            "1797549600000",
+            "o/r",
+        ])
+        .is_ok()
+    );
+}
+
+#[test]
+fn authority_line_formats_status_and_merge_authorities() {
+    assert_eq!(
+        authority_line(&Authority::Status {
+            login: "steward[bot]".into(),
+            id: Some(1),
+        }),
+        "landed on steward[bot]'s settled status (unattested)"
+    );
+    assert_eq!(
+        authority_line(&Authority::Merge {
+            login: Some("TusanHomichi".into()),
+            id: Some(41281403),
+        }),
+        "merged on GitHub by TusanHomichi (unattested)"
+    );
+    assert_eq!(
+        authority_line(&Authority::Merge {
+            login: None,
+            id: None,
+        }),
+        "merged on GitHub (unattested)"
+    );
+}

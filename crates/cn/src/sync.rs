@@ -40,8 +40,13 @@ impl std::fmt::Display for Unsynced {
 
 impl std::error::Error for Unsynced {}
 
-pub(crate) fn run(cli: &Cli, repos: &[Repo], github: &GithubArgs) -> Result<()> {
-    let (api, config) = writer(cli, github)?;
+pub(crate) fn run(
+    cli: &Cli,
+    repos: &[Repo],
+    github: &GithubArgs,
+    reconcile_outside_since: Option<i64>,
+) -> Result<()> {
+    let (api, config) = writer(cli, github, reconcile_outside_since)?;
     let targets: Vec<Target> = repos
         .iter()
         .map(|repo| Target {

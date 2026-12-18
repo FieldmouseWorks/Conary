@@ -373,4 +373,23 @@ mod tests {
         assert!(Note::parse(&text).is_err());
         assert!(Note::parse("{}").is_err());
     }
+
+    #[test]
+    fn a_note_roundtrips_direct_merge_authority() {
+        for by in [
+            Authority::Merge {
+                login: Some("TusanHomichi".into()),
+                id: Some(41281403),
+            },
+            Authority::Merge {
+                login: None,
+                id: None,
+            },
+        ] {
+            let mut note = note("o/r#3", Links::Kept);
+            note.landing.by = by.clone();
+            let text = note.text();
+            assert_eq!(Note::parse(&text).unwrap(), note);
+        }
+    }
 }

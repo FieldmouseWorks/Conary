@@ -420,9 +420,15 @@ impl Hub {
             p["state"] = json!("closed");
             p["merged"] = json!(true);
             p["merged_at"] = json!(at);
+            p["merged_by"] = fixtures::user(STEWARD, "Bot");
             p["merge_commit_sha"] = json!(sha);
         });
-        self.happened(repo, number, "merged");
+        let mut merged = fixtures::event();
+        merged["event"] = json!("merged");
+        merged["commit_id"] = json!(sha);
+        merged["created_at"] = json!(at);
+        merged["actor"] = fixtures::user(STEWARD, "Bot");
+        self.repo_mut(repo, |r| r.timeline.entry(number).or_default().push(merged));
         self.happened(repo, number, "closed");
         let branch = p["head"]["ref"].as_str().unwrap();
         if self.branch_at(repo, branch).as_deref() == Some(head) {

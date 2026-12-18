@@ -96,9 +96,9 @@ struct Remote {
 struct GithubArgs {
     #[command(flatten)]
     remote: Remote,
-    /// Accounts whose review markers are reviews, as LOGIN:ID (a list
-    /// comma-separated), matched by the numeric id: the steward's App's bot,
-    /// SLUG[bot]:ACCOUNT_ID.
+    /// Accounts whose review markers are reviews and whose statuses are
+    /// landing decisions when `own-context` is set, as LOGIN:ID (a
+    /// comma-separated list), matched by numeric id: e.g. SLUG[bot]:ACCOUNT_ID.
     #[arg(long = "reviewer", env = "CONARY_REVIEWERS")]
     reviewers: Vec<Accounts>,
     /// Accounts whose posts are the reviewer's word, recorded unattested, as
@@ -109,7 +109,10 @@ struct GithubArgs {
     /// or a JSON adapter object). Defaults to `conary`.
     #[arg(long = "review-adapter", env = "CONARY_REVIEW_ADAPTER")]
     review_adapter: Option<String>,
-    /// Status contexts that are the steward's own, not checks.
+    /// Status contexts that are a steward's own landing gate, not checks.
+    /// When empty (the default), direct GitHub merges onto trunk land without
+    /// a steward status; when non-empty (excluding `conary/train`), `reviewer`
+    /// must also be set and unsettled merges stay outside.
     #[arg(
         long = "own-context",
         env = "CONARY_OWN_CONTEXTS",
@@ -143,6 +146,11 @@ enum Command {
         repo: Repo,
         /// The PR's number.
         pr: u64,
+        /// Reconcile `Outside` + `Closed` direct GitHub merges whose earliest
+        /// `Outside` op is at or after this Unix-epoch millisecond timestamp
+        /// by appending `Reopen` + `Land` (stewardless mode only).
+        #[arg(long)]
+        reconcile_outside_since: Option<i64>,
         #[command(flatten)]
         github: GithubArgs,
     },
@@ -169,6 +177,11 @@ enum Command {
         /// The repositories, as owner/name.
         #[arg(required = true)]
         repos: Vec<Repo>,
+        /// Reconcile `Outside` + `Closed` direct GitHub merges whose earliest
+        /// `Outside` op is at or after this Unix-epoch millisecond timestamp
+        /// by appending `Reopen` + `Land` (stewardless mode only).
+        #[arg(long)]
+        reconcile_outside_since: Option<i64>,
         #[command(flatten)]
         github: GithubArgs,
     },
@@ -176,6 +189,11 @@ enum Command {
     Backfill {
         /// The repository, as owner/name.
         repo: Repo,
+        /// Reconcile `Outside` + `Closed` direct GitHub merges whose earliest
+        /// `Outside` op is at or after this Unix-epoch millisecond timestamp
+        /// by appending `Reopen` + `Land` (stewardless mode only).
+        #[arg(long)]
+        reconcile_outside_since: Option<i64>,
         #[command(flatten)]
         github: GithubArgs,
     },
@@ -337,17 +355,30 @@ fn run(cli: &Cli) -> Result<()> {
                 println!("{}", serde_json::json!({ "digest": digest }));
             }
         }
-        Command::Ingest { repo, pr, github } => {
-            let (mut a, api, config) = write(cli, github)?;
+        Command::Ingest {
+            repo,
+            pr,
+            reconcile_outside_since,
+            github,
+        } => {
+            let (mut a, api, config) = write(cli, github, *reconcile_outside_since)?;
             let got = ingest::pull(&mut a.store, &api, &config, repo, *pr);
             // What was recorded before a failure is anchored all the same.
             a.publish(&api)?;
             write_notes(&api, &a, github, repo)?;
             print_ingested(cli, repo, *pr, got?, a.store.ledger());
         }
-        Command::Sync { repos, github } => sync::run(cli, repos, github)?,
-        Command::Backfill { repo, github } => {
-            let (api, config) = writer(cli, github)?;
+        Command::Sync {
+            repos,
+            reconcile_outside_since,
+            github,
+        } => sync::run(cli, repos, github, *reconcile_outside_since)?,
+        Command::Backfill {
+            repo,
+            reconcile_outside_since,
+            github,
+        } => {
+            let (api, config) = writer(cli, github, *reconcile_outside_since)?;
             let mut a = open(cli, github, &api)?;
             let got = ingest::backfill(&mut a.store, &api, &config, repo);
             a.publish(&api)?;
@@ -374,7 +405,7 @@ fn run(cli: &Cli) -> Result<()> {
             github,
         } => {
             let policy = Policy::load(policy)?;
-            let (api, config) = writer(cli, github)?;
+            let (api, config) = writer(cli, github, None)?;
             // The ledger as it is before GitHub is read, then GitHub,
             // before the lock: a class the ledger holds needs no lock, and
             // other writers wait only for the recording.
@@ -489,7 +520,7 @@ fn run(cli: &Cli) -> Result<()> {
             repo,
             github,
         } => {
-            let (mut a, api, config) = write(cli, github)?;
+            let (mut a, api, config) = write(cli, github, None)?;
             let got = match (change, actor, since.zip(repo.as_ref())) {
                 (Some(change), ..) => {
                     let id = named(a.store.ledger(), change)?;
@@ -658,8 +689,12 @@ fn choose_tokens(
 
 /// The ledger, open for writing once its log holds the anchor on GitHub,
 /// holding its writer lock until dropped.
-fn write(cli: &Cli, github: &GithubArgs) -> Result<(Anchored, Api, Config)> {
-    let (api, config) = writer(cli, github)?;
+fn write(
+    cli: &Cli,
+    github: &GithubArgs,
+    reconcile_outside_since: Option<i64>,
+) -> Result<(Anchored, Api, Config)> {
+    let (api, config) = writer(cli, github, reconcile_outside_since)?;
     let anchored = open(cli, github, &api)?;
     Ok((anchored, api, config))
 }
@@ -674,7 +709,11 @@ fn open_unlocked(cli: &Cli, github: &GithubArgs, api: &Api) -> Result<Anchored> 
 
 /// GitHub as the ledger's writer reads it, and what ingest trusts: neither
 /// takes the ledger's lock.
-fn writer(cli: &Cli, github: &GithubArgs) -> Result<(Api, Config)> {
+fn writer(
+    cli: &Cli,
+    github: &GithubArgs,
+    reconcile_outside_since: Option<i64>,
+) -> Result<(Api, Config)> {
     // A cache that can't be opened isn't used: every read is asked in full,
     // and the command goes on.
     let cache = cache::kept(
@@ -691,8 +730,16 @@ fn writer(cli: &Cli, github: &GithubArgs) -> Result<(Api, Config)> {
         reviewers: github.reviewers.iter().collect(),
         review_authors: github.review_authors.iter().collect(),
         review_adapter,
-        own_contexts: github.own_contexts.clone(),
+        own_contexts: github
+            .own_contexts
+            .iter()
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        reconcile_outside_since,
     };
+    config.check()?;
     Ok((api, config))
 }
 
@@ -824,11 +871,7 @@ fn print_why(cli: &Cli, why: &Why) {
     }
     let session = n.author.session.as_deref().unwrap_or("no session");
     println!("  by {} ({session})", n.author.login);
-    match &n.landing.by {
-        Authority::Status { login, .. } => {
-            println!("  landed on {login}'s settled status (unattested)");
-        }
-    }
+    println!("  {}", authority_line(&n.landing.by));
     for e in &n.evidence {
         println!(
             "  {} {}: {} ({})",
@@ -840,6 +883,18 @@ fn print_why(cli: &Cli, why: &Why) {
     }
     if why.source == why::Source::Notes {
         println!("  (from the notes: unsigned, as the ledger said when they were written)");
+    }
+}
+
+fn authority_line(by: &Authority) -> String {
+    match by {
+        Authority::Status { login, .. } => {
+            format!("landed on {login}'s settled status (unattested)")
+        }
+        Authority::Merge {
+            login: Some(login), ..
+        } => format!("merged on GitHub by {login} (unattested)"),
+        Authority::Merge { login: None, .. } => "merged on GitHub (unattested)".into(),
     }
 }
 

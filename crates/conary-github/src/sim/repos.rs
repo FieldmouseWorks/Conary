@@ -139,6 +139,7 @@ impl Hub {
         p["created_at"] = json!(self.now());
         p["merged"] = json!(false);
         p["merged_at"] = Value::Null;
+        p["merged_by"] = Value::Null;
         p["merge_commit_sha"] = Value::Null;
         p["base"]["ref"] = json!(base);
         p["base"]["sha"] = json!(tip);
@@ -267,6 +268,7 @@ impl Hub {
     pub(crate) fn happened(&self, repo: &str, number: u64, event: &str) {
         let mut e = fixtures::event();
         e["event"] = json!(event);
+        e["commit_id"] = Value::Null;
         e["created_at"] = json!(self.now());
         self.repo_mut(repo, |r| r.timeline.entry(number).or_default().push(e));
     }
@@ -284,6 +286,7 @@ impl Hub {
     pub(crate) fn put_event(&self, repo: &str, number: u64, event: &str, at: &str) {
         let mut e = fixtures::event();
         e["event"] = json!(event);
+        e["commit_id"] = Value::Null;
         e["created_at"] = json!(at);
         self.repo_mut(repo, |r| r.timeline.entry(number).or_default().push(e));
     }
@@ -306,6 +309,14 @@ impl Hub {
     pub(crate) fn link(&self, repo: &str, sha: &str, prs: &[u64]) {
         self.repo_mut(repo, |r| {
             r.linked.insert(sha.into(), prs.to_vec());
+        });
+    }
+
+    /// Puts raw timeline events for PR `number`, as a test writes GitHub's answer.
+    pub(crate) fn put_timeline_events(&self, repo: &str, number: u64, events: Value) {
+        let events = events.as_array().unwrap().clone();
+        self.repo_mut(repo, |r| {
+            r.timeline.insert(number, events);
         });
     }
 

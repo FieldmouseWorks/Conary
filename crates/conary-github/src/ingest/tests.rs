@@ -27,6 +27,7 @@ fn config() -> Config {
         review_authors: [crate::sim::account(CONNECTOR)].into(),
         review_adapter: crate::reviews::ReviewAdapter::Codex,
         own_contexts: vec!["review-settled".into()],
+        reconcile_outside_since: None,
     }
 }
 
@@ -124,9 +125,17 @@ fn open() -> (tempfile::TempDir, Store) {
 /// A sync as `cn sync` runs one, gathered, then recorded, that refused
 /// nothing: what it recorded.
 fn synced(store: &mut Store, f: &Hub) -> Result<Vec<Ingested>, IngestError> {
+    synced_with(store, f, &config())
+}
+
+fn synced_with(
+    store: &mut Store,
+    f: &dyn Source,
+    cfg: &Config,
+) -> Result<Vec<Ingested>, IngestError> {
     let gathered = gather(
         f,
-        &config(),
+        cfg,
         &repo(),
         Some(&crate::cache::Cache::beside(store.dir())),
     )?;
@@ -576,39 +585,58 @@ fn a_pr_merged_in_another_prs_landing_closes_without_a_second_one() {
 }
 
 #[test]
-fn ingest_refuses_to_run_without_the_steward_configured() {
+fn ingest_validates_steward_gated_and_stewardless_configs() {
     let (_dir, mut store) = open();
     let f = fake();
-    for config in [
+    for valid in [
+        Config::default(),
+        Config {
+            own_contexts: vec![crate::ingest::TRAIN_CONTEXT.into()],
+            ..Config::default()
+        },
+        Config {
+            reconcile_outside_since: Some(1_000),
+            ..Config::default()
+        },
+    ] {
+        assert!(valid.check().is_ok(), "{valid:?}");
+    }
+    for invalid in [
+        // Steward-gated requires reviewers.
         Config {
             reviewers: Default::default(),
             ..config()
         },
+        // Blank contexts are rejected.
         Config {
-            own_contexts: vec![],
-            ..config()
+            own_contexts: vec!["".into()],
+            ..Config::default()
         },
-        // The train's own status is never the steward's word.
         Config {
-            own_contexts: vec![crate::ingest::TRAIN_CONTEXT.into()],
+            own_contexts: vec!["   ".into()],
+            ..Config::default()
+        },
+        // Reconciling outside merges is only allowed in stewardless mode.
+        Config {
+            reconcile_outside_since: Some(1_000),
             ..config()
         },
     ] {
         assert!(matches!(
-            pull(&mut store, &f, &config, &repo(), 9),
+            pull(&mut store, &f, &invalid, &repo(), 9),
             Err(IngestError::Config(_))
         ));
         assert!(matches!(
             gather(
                 &f,
-                &config,
+                &invalid,
                 &repo(),
                 Some(&crate::cache::Cache::beside(store.dir()))
             ),
             Err(IngestError::Config(_))
         ));
         assert!(matches!(
-            backfill(&mut store, &f, &config, &repo()),
+            backfill(&mut store, &f, &invalid, &repo()),
             Err(IngestError::Config(_))
         ));
     }
@@ -689,6 +717,7 @@ fn results_from_before_a_retarget_stay_on_the_old_revision() {
 mod pass;
 mod reread;
 mod spelling;
+mod stewardless;
 mod sync;
 mod undo;
 

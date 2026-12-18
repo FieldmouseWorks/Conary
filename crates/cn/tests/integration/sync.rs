@@ -121,3 +121,70 @@ fn a_sync_runs_with_no_store_when_the_store_cant_be_kept() {
         );
     }
 }
+
+#[test]
+fn stewardless_env_syncs_and_invalid_steward_config_fails_fast() {
+    use std::process::Command;
+
+    let r = "o/r";
+    let url = hub::github(&[(r, Pulls::Empty)]);
+    let dir = ledger(&url);
+    let run = |envs: &[(&str, &str)], args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cn"));
+        cmd.args(args)
+            .env_clear()
+            .env("CONARY_LEDGER", dir.path())
+            .env("GITHUB_API_URL", &url)
+            .env("CONARY_ANCHOR_REPO", hub::ANCHOR)
+            .env("GH_TOKEN", "a token");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    };
+
+    // Unset reviewers/own-contexts and empty string values both sync cleanly.
+    for envs in [
+        &[][..],
+        &[("CONARY_OWN_CONTEXTS", ""), ("CONARY_REVIEWERS", "")][..],
+    ] {
+        let out = run(envs, &["sync", r]);
+        assert!(out.status.success(), "{envs:?}: {out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let line: Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert_eq!(line["repo"], r);
+        assert_eq!(line["outcome"], "done");
+    }
+
+    // Non-empty own-context without reviewers fails fast before emitting repo lines.
+    for envs in [
+        &[("CONARY_OWN_CONTEXTS", "review-settled")][..],
+        &[
+            ("CONARY_OWN_CONTEXTS", "review-settled"),
+            ("CONARY_REVIEWERS", ""),
+        ][..],
+    ] {
+        let out = run(envs, &["sync", r]);
+        assert_eq!(out.status.code(), Some(1), "{envs:?}: {out:?}");
+        assert!(
+            out.stdout.is_empty(),
+            "expected no stdout on config error: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // --reconcile-outside-since in steward-gated mode fails fast.
+    let out = run(
+        &[
+            ("CONARY_OWN_CONTEXTS", "review-settled"),
+            ("CONARY_REVIEWERS", "fieldmouse-steward:1"),
+        ],
+        &["sync", "--reconcile-outside-since", "1000", r],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        out.stdout.is_empty(),
+        "expected no stdout on config error: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}

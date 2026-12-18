@@ -49,6 +49,8 @@ pub struct PullRequest {
     /// a close or reopen, an edit, a comment. To the second.
     pub updated_at: Option<String>,
     pub merged_at: Option<String>,
+    #[serde(default)]
+    pub merged_by: Option<User>,
     pub merge_commit_sha: Option<String>,
     pub auto_merge: Option<serde_json::Value>,
     pub base: Ref,
@@ -222,6 +224,9 @@ pub struct Verification {
 pub struct Event {
     pub event: Option<String>,
     pub created_at: Option<String>,
+    /// The commit an event refers to (for `merged`, the merge commit on trunk).
+    #[serde(default)]
+    pub commit_id: Option<String>,
     /// Who did it: a `User` or a `Bot`, or `None` for a deleted account.
     pub actor: Option<User>,
     /// The label a `labeled` or `unlabeled` event is about.
