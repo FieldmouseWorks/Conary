@@ -129,6 +129,31 @@ standard Linux paths managed by systemd:
      `MemoryDenyWriteExecute=no` in a drop-in override.
    - Terminate TLS in front of the HTTP listener.
 
+## NixOS module (`nixosModules.default`)
+
+On NixOS, Conary exports a standalone module (`inputs.conary.nixosModules.default`)
+configuring `services.conary.*` with no external module dependencies:
+
+- `conary-access.service`: normalizes ledger directory ownership, modes, and ACLs via `cn ledger access`
+- `conary-sync.service`, `conary-sync.timer`, `conary-sync@.service`: runs `cn sync --init-if-missing` on `syncInterval` (accepting exit `75` for transient GitHub unavailability)
+- `conaryd.service`, `conaryd.path`: hardened read-only Unix-socket daemon (`DynamicUser`, `PrivateNetwork`, `ProtectHome`) serving `/run/conary/conaryd.sock`
+
+```nix
+{
+  imports = [ inputs.conary.nixosModules.default ];
+
+  services.conary = {
+    enable = true;
+    user = "conary";
+    anchorRepo = "owner/ledger";
+    owners = [ "owner" ];
+    auth = {
+      envFile = "/run/secrets/conary-github.env"; # or tokenCommand = "/usr/local/bin/gh-token get";
+    };
+  };
+}
+```
+
 ## The cache
 
 `cn` keeps GitHub's answers, each with its ETag, and the
@@ -319,6 +344,12 @@ in `crates/conary-github/src/api/`:
     `POST /repos/{repo}/git/commits`, `POST /repos/{repo}/git/refs`,
     `PATCH /repos/{repo}/git/refs/{ref}` (creates and updates
     `refs/notes/conary`)
+- **Owner repository discovery** ([`api/owners.rs`](../crates/conary-github/src/api/owners.rs),
+  `cn sync --owner`):
+  - **Metadata: Read** — `GET /installation/repositories` (GitHub App
+    installation tokens), or fallback for personal access tokens:
+    `GET /orgs/{owner}/repos`, `GET /user`, `GET /user/repos`,
+    `GET /users/{owner}/repos`
 - **Ledger ingest, sync, backfill, and classification**
   ([`api.rs`](../crates/conary-github/src/api.rs),
   [`api/history.rs`](../crates/conary-github/src/api/history.rs), `Source`):

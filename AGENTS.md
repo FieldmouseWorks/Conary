@@ -45,9 +45,9 @@ Plain Cargo is the primary standalone build and check path, using the toolchain
     cargo test --workspace --locked
     cargo build --release --locked --bin cn --bin conaryd --bin conary-mcp
 
-`flake.nix` is an optional standalone Nix packaging and dev-shell wrapper
-(`nix develop`, `nix build`, `nix flake check`) that also backs the existing
-attested gate in `.github/workflows/flake.yml`. Beside them,
+`flake.nix` is an optional standalone Nix packaging, NixOS module
+(`nixosModules.default`, providing `services.conary.*`), and dev-shell wrapper
+(`nix develop`, `nix build`, `nix flake check`). Beside `.github/workflows/cargo.yml`,
 `.github/workflows/house.yml` holds each PR to the house rules a machine can
 read, its title and body included.
 

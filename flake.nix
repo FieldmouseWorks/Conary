@@ -231,6 +231,9 @@
             inherit pkgs;
             package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
           };
+          nixos-module = import ./checks/nixos-module.nix {
+            inherit self nixpkgs pkgs;
+          };
           secrets = secretsCheck pkgs;
         };
     in
@@ -238,6 +241,12 @@
       packages = forAll (pkgs: {
         default = packageFor pkgs;
       });
+
+      lib = {
+        mkPackage = packageFor;
+      };
+
+      nixosModules.default = import ./nix/module.nix self;
 
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {

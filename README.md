@@ -90,6 +90,7 @@ account's id is `gh api users/LOGIN --jq .id` (an App's bot is
     cn backfill FieldmouseWorks/burrow
     cn ingest FieldmouseWorks/burrow 61
     cn sync FieldmouseWorks/burrow owner/repo    # a line per repository; `cn sync --help`
+    cn sync --init-if-missing --owner FieldmouseWorks    # discover and sync an owner's repos
     cn log --human
     cn why -C ~/src/burrow flake.nix:1 --human
     cn at 1762300800000 log --human    # as the ledger stood then (ms since the epoch)
@@ -171,24 +172,23 @@ SQLite, for the cache of GitHub's answers, is compiled in by the default
 `bundled-sqlite` feature (a C compiler is all it needs); build with
 `--no-default-features` to link the system's `libsqlite3` instead.
 
-CI runs the full workspace suite on `main`, and formatting and clippy on
-every PR.
+CI runs formatting, clippy, workspace tests, release builds, and release tarball
+smoke tests on every PR and push to `main`.
 
 For standalone Linux installation from release tarballs or plain Cargo, the
 sample non-NixOS systemd unit
 ([`packaging/systemd/conaryd.service`](packaging/systemd/conaryd.service)),
-and the audited GitHub App permissions table, see
-[docs/standalone.md](docs/standalone.md).
+the optional NixOS module (`nixosModules.default`), and the audited GitHub App
+permissions table, see [docs/standalone.md](docs/standalone.md).
 
-`flake.nix` is an optional standalone Nix packaging and dev-shell wrapper with
-no `FieldmouseWorks/burrow` dependency. It builds the same binaries wrapped
-with `git` and runs the workspace checks in a sandbox (also used by the
-existing attested gate in
-[`.github/workflows/flake.yml`](.github/workflows/flake.yml)):
+`flake.nix` is an optional standalone Nix packaging, NixOS module, and dev-shell
+wrapper with no `FieldmouseWorks/burrow` dependency. It builds the same binaries
+wrapped with `git`, exports `nixosModules.default` (`services.conary.*`), and
+runs workspace and module checks in a sandbox:
 
     nix develop        # a shell with the pinned toolchain and git
     nix build          # build cn, conaryd and conary-mcp wrapped with git
-    nix flake check    # rustfmt, clippy, workspace tests, package-git and secrets
+    nix flake check    # rustfmt, clippy, workspace tests, package-git, nixos-module and secrets
 
 ## License
 

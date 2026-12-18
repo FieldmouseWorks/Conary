@@ -1,38 +1,20 @@
-# Plain-Cargo Linux CI: builds, lints and tests Conary on stock ubuntu-latest
-# with no Nix and no FieldmouseWorks/burrow dependency, using the toolchain
-# pinned in rust-toolchain.toml via the runner's stock rustup.
-#
-# Pushes to main run `cargo`: the tests, the release build and the release
-# archive, on the plain-Cargo path a standalone install takes. Its formatting
-# and clippy run in the flake gate (flake.yml, its `rust-fmt` and
-# `rust-clippy`), which checks the same tree with the same toolchain, so they
-# don't run twice on main. A PR gets `lint` alone (formatting and clippy),
-# giving fast feedback within a minute or two of a push while the full flake
-# gate runs via flake.yml.
-#
-# Each job caches its build. A run reads only its own ref's caches and the
-# default branch's, so `cargo` saves from main alone and `lint` saves its
-# PR's, so the PR's later pushes start warm; its first starts cold, as
-# nothing on main runs clippy.
+# Plain-Cargo Linux CI: formats, lints, tests, builds, and smoke-tests Conary
+# release archives on stock ubuntu-latest with no Nix and no burrow dependency,
+# using the toolchain pinned in rust-toolchain.toml via stock rustup.
 name: cargo
 on:
   pull_request:
-    # `edited` for a retarget: the PR's merge ref changes with its base. A title
-    # or body edit runs nothing (the job's `if`).
     types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
-# A PR's new run (a push, a reopen or a retarget) cancels its previous
-# in-progress run; push runs, and title or body edits, are independent and
-# never cancel another run.
 concurrency:
   group: ${{ format('{0} {1}', github.workflow, (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id)) }}
   cancel-in-progress: true
 permissions:
   contents: read
 jobs:
-  lint:
-    if: github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)
+  cargo:
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -43,28 +25,14 @@ jobs:
           persist-credentials: false
       - name: Verify toolchain from rust-toolchain.toml
         run: rustup show active-toolchain
-      - name: Cache this PR's build
+      - name: Cache Cargo build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-  cargo:
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Verify toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain
-      - name: Cache the build, saved from main
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run tests
         run: cargo test --workspace --locked
       - name: Build release binaries

@@ -11,7 +11,7 @@ use serde_json::json;
 use conary_core::Store;
 use conary_core::log::{self, Lock, Manifest};
 
-use crate::{Cli, Result};
+use crate::{Cli, Result, ledger_access};
 
 #[derive(Subcommand)]
 pub enum LedgerCommand {
@@ -22,6 +22,12 @@ pub enum LedgerCommand {
     /// The sealed segments, oldest first, each with the checkpoint that
     /// seals it, and the active log after them.
     Segments,
+    /// Normalize ownership, modes, and POSIX ACLs on the ledger directory for
+    /// USER (intended to run as root before syncing or starting `conaryd`).
+    Access {
+        /// Local Unix user name that owns the ledger directory.
+        user: String,
+    },
 }
 
 pub fn run(cli: &Cli, command: &LedgerCommand) -> Result<()> {
@@ -92,6 +98,30 @@ pub fn run(cli: &Cli, command: &LedgerCommand) -> Result<()> {
                     "{}",
                     json!({"segments": listed,
                            "active": {"file": "ops.jsonl", "bytes": active, "after": sealed}})
+                );
+            }
+        }
+        LedgerCommand::Access { user } => {
+            let passwd =
+                fs::read_to_string("/etc/passwd").map_err(|e| format!("/etc/passwd: {e}"))?;
+            let owner =
+                ledger_access::uid_of(&passwd, user).ok_or_else(|| format!("no user {user}"))?;
+            let failed =
+                ledger_access::set(&ledger, &ledger_access::Access { owner }, &mut |line| {
+                    eprintln!("{line}")
+                });
+            if failed {
+                return Err(format!("failed to normalize access on {}", ledger.display()).into());
+            }
+            if cli.human {
+                println!(
+                    "{}: normalized access for {user} (uid {owner})",
+                    ledger.display()
+                );
+            } else {
+                println!(
+                    "{}",
+                    json!({"dir": ledger.display().to_string(), "user": user, "uid": owner})
                 );
             }
         }

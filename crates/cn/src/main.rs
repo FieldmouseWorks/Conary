@@ -27,6 +27,7 @@ mod attest;
 mod cache_cmd;
 mod exit;
 mod index_cmd;
+mod ledger_access;
 mod ledger_cmd;
 mod reuse;
 mod search_cmd;
@@ -174,9 +175,17 @@ enum Command {
     /// is unavailable, and 1 otherwise. One that stops before it tries any
     /// repository, on its arguments or its token, prints no lines.
     Sync {
-        /// The repositories, as owner/name.
-        #[arg(required = true)]
+        /// Repositories to sync, as owner/name.
+        #[arg(required_unless_present = "owners")]
         repos: Vec<Repo>,
+        /// GitHub users or organizations whose non-archived, non-fork
+        /// repositories should be discovered and synced in this pass.
+        #[arg(long = "owner", env = "CONARY_OWNERS", value_delimiter = ',')]
+        owners: Vec<String>,
+        /// Initialize and anchor the ledger if `anchor` does not exist yet
+        /// before syncing.
+        #[arg(long)]
+        init_if_missing: bool,
         /// Reconcile `Outside` + `Closed` direct GitHub merges whose earliest
         /// `Outside` op is at or after this Unix-epoch millisecond timestamp
         /// by appending `Reopen` + `Land` (stewardless mode only).
@@ -370,9 +379,18 @@ fn run(cli: &Cli) -> Result<()> {
         }
         Command::Sync {
             repos,
+            owners,
+            init_if_missing,
             reconcile_outside_since,
             github,
-        } => sync::run(cli, repos, github, *reconcile_outside_since)?,
+        } => sync::run(
+            cli,
+            repos,
+            owners,
+            *init_if_missing,
+            github,
+            *reconcile_outside_since,
+        )?,
         Command::Backfill {
             repo,
             reconcile_outside_since,

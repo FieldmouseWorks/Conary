@@ -188,3 +188,38 @@ fn stewardless_env_syncs_and_invalid_steward_config_fails_fast() {
         String::from_utf8_lossy(&out.stdout)
     );
 }
+
+#[test]
+fn init_if_missing_initializes_fresh_ledger_and_ledger_access_normalizes_it() {
+    let r = "o/r";
+    let url = hub::github(&[(r, Pulls::Empty)]);
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!dir.path().join("anchor").exists());
+
+    let out = cn(dir.path(), &url, &["sync", "--init-if-missing", r]);
+    assert!(
+        out.status.success(),
+        "sync --init-if-missing failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dir.path().join("anchor").exists());
+    assert!(dir.path().join("key.pub").exists());
+
+    // Running `cn ledger access` for our own user succeeds on the initialized ledger.
+    let uid = std::fs::metadata(dir.path()).unwrap();
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap();
+    let my_uid = std::os::unix::fs::MetadataExt::uid(&uid).to_string();
+    if let Some(user) = passwd.lines().find_map(|l| {
+        let mut f = l.split(':');
+        let name = f.next()?;
+        let _pw = f.next()?;
+        (f.next()? == my_uid).then_some(name)
+    }) {
+        let out = cn(dir.path(), &url, &["ledger", "access", user]);
+        assert!(
+            out.status.success(),
+            "cn ledger access failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
