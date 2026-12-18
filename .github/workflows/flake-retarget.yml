@@ -20,12 +20,14 @@ permissions:
 jobs:
   check:
     if: github.event.changes.base
-    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@678b62e308335599eb317d41f74309da6e28e1dc # main
+    uses: FieldmouseWorks/burrow/.github/workflows/flake-check.yml@0f0a7ce1787791ea4369fa98ef616e6b24c4b623 # main
     # What the shared workflow needs to attest its result.
     permissions:
       contents: read
       id-token: write
       attestations: write
     with:
+      docs-paths: README.md AGENTS.md CLAUDE.md docs/**
+      docs-checks: secrets
       gate-reuse: true
       gate-reuse-lookup: https://remi.fieldmouseworks.com/conary/gate-reuse
