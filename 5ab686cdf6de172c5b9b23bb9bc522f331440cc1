@@ -1,0 +1,200 @@
+{
+  "conary": "note v1",
+  "change": "6c1x6w89n8dgk9s996sab38s2m",
+  "repo": {
+    "owner": "fieldmouseworks",
+    "name": "conary"
+  },
+  "pr": 808,
+  "url": "https://github.com/fieldmouseworks/conary/pull/808",
+  "summary": "core: use conary_plugin::Kind::as_str in Degraded::Display and cmd plugin",
+  "task": "fieldmouseworks/conary#765",
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "class": "R0",
+  "landing": {
+    "revision": "5e81f6ec74cf1c71ee6b406bbeb28617b8f618c17a1d95a0e662b69ce71978af",
+    "before": "0e2cf90eef8c02d26c07bf46167f926a7bf0a9f8",
+    "after": "5ab686cdf6de172c5b9b23bb9bc522f331440cc1",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797471890000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "check / lane into main",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497378408/job/148983038765"
+    },
+    {
+      "kind": "ci",
+      "check": "check / commits",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497378408/job/148983038461"
+    },
+    {
+      "kind": "ci",
+      "check": "codeql / pick",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497378616/job/148982904169"
+    },
+    {
+      "kind": "ci",
+      "check": "lint",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497378131/job/148982902614"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#808)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497377889"
+    },
+    {
+      "kind": "ci",
+      "check": "house/rust-first (#808)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497377889"
+    },
+    {
+      "kind": "ci",
+      "check": "house/timers (#808)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497377889"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#808)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497396153"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#808)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497377889"
+    },
+    {
+      "kind": "ci",
+      "check": "house/rust-first (#808)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497396153"
+    },
+    {
+      "kind": "ci",
+      "check": "house/guide-size (#808)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497377889"
+    },
+    {
+      "kind": "ci",
+      "check": "house/timers (#808)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497396153"
+    },
+    {
+      "kind": "ci",
+      "check": "house/model-names (#808)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497377889"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#808)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497396153"
+    },
+    {
+      "kind": "ci",
+      "check": "house/guide-size (#808)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497396153"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#808)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497377889"
+    },
+    {
+      "kind": "ci",
+      "check": "house/model-names (#808)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497396153"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#808)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497377889"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#808)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497396153"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#808)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497396153"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497396153/job/148982962785"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497377889/job/148982901805"
+    },
+    {
+      "kind": "ci",
+      "check": "check / negative",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497378408/job/148983038788"
+    },
+    {
+      "kind": "ci",
+      "check": "codeql / analyze (rust)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497378616/job/148983142287"
+    },
+    {
+      "kind": "review",
+      "check": "conary",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/pull/808#issuecomment-7579136006 at 2026-12-10T07:50:02Z"
+    },
+    {
+      "kind": "ci",
+      "check": "conary/judgment",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/runs/148989478506"
+    },
+    {
+      "kind": "negative",
+      "check": "check / negative",
+      "result": "none",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48497378408/job/148983038788"
+    },
+    {
+      "kind": "ci",
+      "check": "review-settled",
+      "result": "pass",
+      "source": "status review-settled"
+    }
+  ]
+}

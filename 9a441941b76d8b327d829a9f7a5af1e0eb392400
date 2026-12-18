@@ -1,0 +1,140 @@
+{
+  "conary": "note v1",
+  "change": "04atqzr27q0bcp0mj34gtwdh8b",
+  "repo": {
+    "owner": "fieldmouseworks",
+    "name": "conary"
+  },
+  "pr": 809,
+  "url": "https://github.com/fieldmouseworks/conary/pull/809",
+  "summary": "flow: delegate cn flow kick to running conaryd via flow.db and nudge",
+  "task": null,
+  "author": {
+    "kind": "bot",
+    "login": "fieldmouseworks-workers[bot]",
+    "id": 349565860,
+    "session": null
+  },
+  "class": "R0",
+  "landing": {
+    "revision": "71963054942a522d4e1d6c8dca81d8dd0b3d7aee6ff0981a2fd88612522e4b9a",
+    "before": "7bd13119c2e35b9d9edf3760c082707afea689ca",
+    "after": "9a441941b76d8b327d829a9f7a5af1e0eb392400",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797471875000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "check / lane into main",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48504759862/job/149007707701"
+    },
+    {
+      "kind": "ci",
+      "check": "check / commits",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48504759862/job/149007706909"
+    },
+    {
+      "kind": "ci",
+      "check": "codeql / pick",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48504759885/job/149007706173"
+    },
+    {
+      "kind": "ci",
+      "check": "lint",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48504759633/job/149007705921"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48504759614/job/149007704916"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#809)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48504759614"
+    },
+    {
+      "kind": "ci",
+      "check": "house/rust-first (#809)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48504759614"
+    },
+    {
+      "kind": "ci",
+      "check": "house/timers (#809)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48504759614"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#809)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48504759614"
+    },
+    {
+      "kind": "ci",
+      "check": "house/guide-size (#809)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48504759614"
+    },
+    {
+      "kind": "ci",
+      "check": "house/model-names (#809)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48504759614"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#809)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48504759614"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#809)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48504759614"
+    },
+    {
+      "kind": "ci",
+      "check": "codeql / analyze (rust)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48504759885/job/149007984737"
+    },
+    {
+      "kind": "ci",
+      "check": "check / negative",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48504759862/job/149007707188"
+    },
+    {
+      "kind": "ci",
+      "check": "conary/judgment",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/runs/149014816340"
+    },
+    {
+      "kind": "negative",
+      "check": "check / negative",
+      "result": "fail",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/48504759862/job/149007707188"
+    },
+    {
+      "kind": "ci",
+      "check": "review-settled",
+      "result": "pass",
+      "source": "status review-settled"
+    }
+  ]
+}
