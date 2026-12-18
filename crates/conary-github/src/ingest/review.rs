@@ -160,6 +160,7 @@ mod tests {
             updated_at: Some("2026-10-27T11:00:00Z".into()),
             merged: None,
             merged_at: None,
+            merged_by: None,
             merge_commit_sha: None,
             auto_merge: None,
             base: Ref {
@@ -229,6 +230,7 @@ mod tests {
                 receipt_marker: "acme-review-receipt:v1".into(),
             }),
             own_contexts: vec!["review-settled".into()],
+            reconcile_outside_since: None,
         };
         let bodies = reviewer(&cfg, &pr(), change, revision, &reviews, &comments, None).unwrap();
         let got: Vec<_> = bodies

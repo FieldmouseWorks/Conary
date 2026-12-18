@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use conary_core::policy::Paths;
 
 use super::*;
-use crate::api::{Comment, History};
+use crate::api::{Comment, Commit, History};
 
 /// GitHub through `hub`, noting each of a PR's own reads (its timeline,
 /// check runs, statuses and reviews) made while another holds the ledger's

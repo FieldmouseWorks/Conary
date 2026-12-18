@@ -21,6 +21,7 @@ fn config() -> Config {
         review_authors: Default::default(),
         review_adapter: Default::default(),
         own_contexts: vec!["review-settled".into()],
+        reconcile_outside_since: None,
     }
 }
 

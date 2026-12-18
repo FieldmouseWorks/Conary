@@ -44,6 +44,25 @@ fn an_account_is_recorded_with_its_id() {
     let json = serde_json::to_string(&by).unwrap();
     assert_eq!(json, r#"{"kind":"status","login":"steward[bot]","id":42}"#);
     assert_eq!(serde_json::from_str::<Authority>(&json).unwrap(), by);
+
+    let merge = Authority::Merge {
+        login: Some("TusanHomichi".into()),
+        id: Some(41281403),
+    };
+    let json = serde_json::to_string(&merge).unwrap();
+    assert_eq!(
+        json,
+        r#"{"kind":"merge","login":"TusanHomichi","id":41281403}"#
+    );
+    assert_eq!(serde_json::from_str::<Authority>(&json).unwrap(), merge);
+
+    let anon = Authority::Merge {
+        login: None,
+        id: None,
+    };
+    let json = serde_json::to_string(&anon).unwrap();
+    assert_eq!(json, r#"{"kind":"merge"}"#);
+    assert_eq!(serde_json::from_str::<Authority>(&json).unwrap(), anon);
 }
 
 /// A repository hashes, compares and sorts as its one spelling without making

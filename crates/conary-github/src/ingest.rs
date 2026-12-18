@@ -17,8 +17,7 @@ use conary_core::{ChangeId, CommitId, RevisionId, Store};
 
 use crate::account::Accounts;
 use crate::api::{
-    ApiError, CheckRun, Comment, Commit, Event, PullRequest, Pulls, Review, Source,
-    Status as CommitStatus,
+    ApiError, CheckRun, Comment, Event, PullRequest, Pulls, Review, Source, Status as CommitStatus,
 };
 use crate::undo::Marker as Undo;
 
@@ -26,15 +25,17 @@ use crate::undo::Marker as Undo;
 /// and steward settlement detection.
 pub const TRAIN_CONTEXT: &str = "conary/train";
 
-/// What ingest trusts, from the machine's configuration. Both are needed:
-/// without them no merge could be told from a bypass.
+/// What ingest trusts, from the machine's configuration. When `own_contexts`
+/// names a non-train status context, steward settlement via `reviewers` is
+/// enforced; when `own_contexts` is empty, direct GitHub PR merges onto trunk
+/// land with `Authority::Merge`.
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     /// The steward's accounts: its GitHub App's bot, `SLUG[bot]`, by its id
     /// ([`crate::account`]). The review markers it put on the reviews it
     /// posted, before the reviewer posted its own, are recorded as reviews,
     /// and only its own statuses are its word. Anyone else's marker is text
-    /// in a comment.
+    /// in a comment. Required when `own_contexts` configures a steward gate.
     pub reviewers: Accounts,
     /// The reviewer's accounts, by id: what they say of a head is recorded
     /// as a review, never attested (burrow's `docs/CANON.md`). None records
@@ -44,14 +45,29 @@ pub struct Config {
     /// and name their review check in the ledger.
     pub review_adapter: crate::reviews::ReviewAdapter,
     /// The steward's own status contexts. Its "settled" status is its landing
-    /// decision, not evidence about the change, and a merge into trunk is a
-    /// landing only on a head it settled. Historical train statuses are
-    /// neither, whether listed or not: [`Config::settles`] and
-    /// [`Config::is_check`] each leave them out.
+    /// decision, not evidence about the change, and when non-empty (excluding
+    /// [`TRAIN_CONTEXT`]), a merge into trunk is a landing only on a head it
+    /// settled. When empty, direct GitHub merges onto trunk land without a
+    /// steward status. Historical train statuses are neither, whether listed
+    /// or not: [`Config::settles`] and [`Config::is_check`] each leave them out.
     pub own_contexts: Vec<String>,
+    /// When set (stewardless mode only), reconcile already-recorded
+    /// `Outside` and `Closed` PRs whose earliest `Outside` op for
+    /// `(repo, merge_commit_sha)` was recorded at or after this Unix-epoch
+    /// millisecond timestamp by appending `Reopen` and `Land`. Never set during
+    /// routine syncs.
+    pub reconcile_outside_since: Option<i64>,
 }
 
 impl Config {
+    /// Whether this configuration enforces a steward status gate
+    /// (`own_contexts` names at least one non-train status context).
+    pub fn steward_gated(&self) -> bool {
+        self.own_contexts
+            .iter()
+            .any(|c| !c.trim().is_empty() && c != TRAIN_CONTEXT)
+    }
+
     /// Whether a status in `context` is a check's result about its commit:
     /// neither the steward's word nor the train's own status.
     pub(crate) fn is_check(&self, context: &str) -> bool {
@@ -68,14 +84,21 @@ impl Config {
             && self.reviewers.has(status.creator.as_ref())
     }
 
-    pub(crate) fn check(&self) -> Result<(), IngestError> {
-        if self.reviewers.is_empty() {
-            return Err(IngestError::Config("no reviewer accounts: the steward's"));
+    pub fn check(&self) -> Result<(), IngestError> {
+        if self.own_contexts.iter().any(|c| c.trim().is_empty()) {
+            return Err(IngestError::Config("blank own status context"));
         }
-        if !(self.own_contexts.iter()).any(|c| c != TRAIN_CONTEXT) {
-            return Err(IngestError::Config(
-                "no own status contexts: the steward's settled status",
-            ));
+        if self.steward_gated() {
+            if self.reviewers.is_empty() {
+                return Err(IngestError::Config(
+                    "no reviewer accounts configured for own status contexts",
+                ));
+            }
+            if self.reconcile_outside_since.is_some() {
+                return Err(IngestError::Config(
+                    "reconciling outside merges isn't allowed in steward-gated mode",
+                ));
+            }
         }
         Ok(())
     }
@@ -113,7 +136,7 @@ impl std::fmt::Display for IngestError {
             Self::Store(e) => e.fmt(f),
             Self::Malformed(what) => write!(f, "GitHub sent {what}"),
             Self::Random(e) => write!(f, "no randomness for a change id: {e}"),
-            Self::Config(what) => write!(f, "{what} isn't configured"),
+            Self::Config(what) => f.write_str(what),
             Self::Undo(Refusal::Marker(what)) => write!(f, "an undo's marker: {what}"),
             Self::Undo(Refusal::Reason) => f.write_str("an undo with no reason"),
         }
@@ -621,7 +644,9 @@ pub(crate) fn record(
         .expect("observed above");
     let is_settled = settled.is_some();
     if pr.is_merged() {
-        merged(&mut w, source, repo, pr, change, revision, status, settled)?;
+        merged(
+            &mut w, source, repo, pr, &timeline, change, revision, status, settled,
+        )?;
     } else {
         match (pr.state.as_str(), status) {
             ("closed", Status::Open) => w.record(Body::Close { change })?,
@@ -659,145 +684,8 @@ fn bound_elsewhere(c: &Change, revision: RevisionId, head: &CommitId, body: &Bod
     })
 }
 
-/// A merged PR landed only if the steward settled its head and the trunk
-/// commit is this PR's own merge: the ruleset holds every merge into trunk to
-/// the steward's status, and a merge, squash or rebase always makes a commit
-/// of its own. A merge commit is one when its second parent is the PR's
-/// head and GitHub made and signed it: a local merge of the same head,
-/// pushed, has the same shape. A squash or rebase is one when GitHub links
-/// it to the PR, which it doesn't for commits made locally. (GitHub doesn't
-/// sign a rebase's commits as itself, so a signature can't be asked of all
-/// three.) GitHub shows a PR merged a moment before it links the squash or
-/// rebase to it, and only its own merge leaves a PR merged at a commit of
-/// one parent that isn't its head (a push that merges it is its head), so
-/// until that commit is linked to some PR nothing is recorded: the next read
-/// records it. Merged into another branch, it closed without
-/// landing on trunk; its commits land with that branch. Brought onto trunk
-/// by another PR's merge, it closed, and that PR records the movement. Anything
-/// else that put it on trunk, an admin's bypass or a push straight to trunk,
-/// moved trunk outside a landing: that's recorded as a violation, from a
-/// trunk before GitHub doesn't say, and the change closes. So is the merge
-/// of an undo with another undo of what it reverts in its way
-/// ([`Writer::make_way`]). None of it depends on which PR is read first.
-#[allow(clippy::too_many_arguments)]
-fn merged(
-    w: &mut Writer,
-    source: &dyn Source,
-    repo: &Repo,
-    pr: &PullRequest,
-    change: ChangeId,
-    revision: RevisionId,
-    status: Status,
-    settled: Option<Authority>,
-) -> Result<(), IngestError> {
-    if matches!(status, Status::Landed | Status::Reverted) {
-        if w.store
-            .ledger()
-            .change(change)
-            .and_then(|c| c.landing.as_ref())
-            .is_some_and(|l| l.landed_at.is_none())
-            && let Some(at) = pr.merged_at.as_deref()
-        {
-            w.record(Body::LandedAt {
-                change,
-                at: parse_merge_time(at)?,
-            })?;
-        }
-        return Ok(());
-    }
-    let close = |w: &mut Writer| match status {
-        Status::Open => w.record(Body::Close { change }),
-        _ => Ok(()),
-    };
-    if !pr.targets_trunk() {
-        return close(w);
-    }
-    let full = repo.to_string();
-    let sha = pr
-        .merge_commit_sha
-        .as_deref()
-        .ok_or_else(|| IngestError::Malformed("a merged PR with no merge commit".into()))?;
-    let after = commit(sha)?;
-    // Recorded as trunk moving outside Conary, it stays that: nothing that
-    // happens since (another undo closing, the PR's text changing) makes it
-    // a landing.
-    let seen = w
-        .store
-        .ledger()
-        .outside()
-        .iter()
-        .any(|o| &o.repo == repo && o.after == after);
-    if seen {
-        return close(w);
-    }
-    let landed = source.commit(&full, sha)?;
-    let linked = source.commit_pulls(&full, sha)?;
-    if sha != pr.head.sha && landed.parents.len() == 1 && linked.is_empty() {
-        return Ok(());
-    }
-    let own = sha != pr.head.sha
-        && match landed.parents.as_slice() {
-            [_, merged] => merged.sha == pr.head.sha && landed.made_by_github(),
-            [_] => linked.contains(&pr.number),
-            _ => false,
-        };
-    if !own && linked.iter().any(|&n| n != pr.number) {
-        return close(w);
-    }
-    if let (Some(by), true) = (settled, own) {
-        let before = trunk_before(source, &full, pr.number, &landed)?;
-        let at = pr
-            .merged_at
-            .as_deref()
-            .ok_or_else(|| IngestError::Malformed("a merged PR with no merge time".into()))?;
-        let landed_at = parse_merge_time(at)?;
-        if w.make_way(change, Some(at))? {
-            return w.record(Body::Land {
-                change,
-                revision,
-                before,
-                after,
-                by,
-                landed_at: Some(landed_at),
-            });
-        }
-    }
-    w.record(Body::Outside {
-        repo: repo.clone(),
-        before: None,
-        after,
-    })?;
-    close(w)
-}
-
-/// GitHub merges at most 250 commits; a walk longer than this isn't a landing.
-const MAX_LANDED: usize = 300;
-
-/// Trunk just before the commits a landing made, `landed` on top. A merge commit's first
-/// parent is. A squash or rebase lays the PR's commits on trunk in a line,
-/// each linked to the PR, so trunk before is the first commit back that
-/// isn't; counting the PR's own commits would miss the empty ones a rebase
-/// drops.
-fn trunk_before(
-    source: &dyn Source,
-    repo: &str,
-    number: u64,
-    landed: &Commit,
-) -> Result<CommitId, IngestError> {
-    let mut at = landed.clone();
-    for _ in 0..MAX_LANDED {
-        let parent = at.parents.first().ok_or_else(|| {
-            IngestError::Malformed(format!("trunk commit {} with no parent", at.sha))
-        })?;
-        if landed.parents.len() > 1 || !source.commit_pulls(repo, &parent.sha)?.contains(&number) {
-            return commit(&parent.sha);
-        }
-        at = source.commit(repo, &parent.sha)?;
-    }
-    Err(IngestError::Malformed(format!(
-        "#{number} landing more than {MAX_LANDED} commits"
-    )))
-}
+mod land;
+use land::merged;
 
 /// Whether the PR's head is a branch of `repo` itself, not a fork's.
 pub(crate) fn own_head(pr: &PullRequest, repo: &Repo) -> bool {

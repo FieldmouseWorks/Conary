@@ -87,17 +87,19 @@ account's id is `gh api users/LOGIN --jq .id` (an App's bot is
 `users/SLUG%5Bbot%5D`, whose id is the App's `accountId`, not its App id).
 
     cn init
-    cn backfill FieldmouseWorks/burrow --reviewer <landing-app>[bot]:<id> \
-      --review-author chatgpt-codex-connector[bot]:199175422
-    cn ingest FieldmouseWorks/burrow 61 --reviewer <landing-app>[bot]:<id> \
-      --review-author chatgpt-codex-connector[bot]:199175422
-    cn sync FieldmouseWorks/burrow owner/repo --reviewer <landing-app>[bot]:<id> \
-      --review-author chatgpt-codex-connector[bot]:199175422    # a line per repository; `cn sync --help`
+    cn backfill FieldmouseWorks/burrow
+    cn ingest FieldmouseWorks/burrow 61
+    cn sync FieldmouseWorks/burrow owner/repo    # a line per repository; `cn sync --help`
     cn log --human
     cn why -C ~/src/burrow flake.nix:1 --human
     cn at 1762300800000 log --human    # as the ledger stood then (ms since the epoch)
     cn verify    # the log against the anchor on GitHub; --full, all of its history
     cn ledger segments --human    # the log's sealed segments (docs/standalone.md)
+
+By default, direct GitHub PR merges onto trunk land without a steward status
+gate; passing `--own-context` and `--reviewer` enforces steward settlement on
+those contexts and keeps unsettled merges outside. `--review-author` and
+`--review-adapter` record external reviewer posts (unattested).
 
 Each write also brings the repository's notes up to date, and `cn why` in a
 clone with no ledger beside it answers from them.

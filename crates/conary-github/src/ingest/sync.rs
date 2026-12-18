@@ -5,12 +5,12 @@
 //! records from what was gathered, reading a PR's timeline again when the
 //! PR changed since, and everything again when its revision did.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime};
 
 use conary_core::ledger::{Change, Ledger, Status};
 use conary_core::op::Repo;
-use conary_core::{RevisionId, Store};
+use conary_core::{CommitId, RevisionId, Store};
 
 use super::{Config, IngestError, Ingested, Read, Refusal, Results, commit, record};
 use crate::api::{Event, PullRequest, Pulls, Source};
@@ -192,7 +192,9 @@ pub fn sync(
     config.check()?;
     let full = repo.to_string();
     let mut got = Synced::default();
+    let mut visited_prs = HashSet::new();
     for pr in source.pulls(&full, Pulls::Open)? {
+        visited_prs.insert(pr.number);
         let base = commit(&bases.get(source, &repo, &pr.base.sha, &pr.head.sha)?)?;
         let revision = RevisionId::new(&base, &commit(&pr.head.sha)?);
         let read = match open.remove(&pr.number) {
@@ -211,18 +213,52 @@ pub fn sync(
         )?;
     }
     for pr in source.pulls(&full, Pulls::RecentlyClosed)?.iter().rev() {
+        visited_prs.insert(pr.number);
         let base = commit(&bases.get(source, &repo, &pr.base.sha, &pr.head.sha)?)?;
         let revision = RevisionId::new(&base, &commit(&pr.head.sha)?);
         let ledger = store.ledger();
         let settled = ledger
             .by_pr(&repo, pr.number)
-            .is_some_and(|c| settled(ledger, c, pr, revision));
+            .is_some_and(|c| settled(ledger, c, pr, revision, config.reconcile_outside_since));
         if !settled {
             let read = Read::of(source, &full, pr)?;
             got.take(
                 pr.number,
                 record(store, source, &config, &repo, pr, base, read),
             )?;
+        }
+    }
+    if let Some(since) = config.reconcile_outside_since {
+        let mut earliest_outside: HashMap<CommitId, i64> = HashMap::new();
+        for o in store.ledger().outside() {
+            if o.repo == repo {
+                earliest_outside
+                    .entry(o.after.clone())
+                    .and_modify(|at| *at = (*at).min(o.at))
+                    .or_insert(o.at);
+            }
+        }
+        let mut candidates: Vec<(i64, CommitId)> = earliest_outside
+            .into_iter()
+            .filter(|(after, first_at)| {
+                *first_at >= since && store.ledger().landed_as(&repo, after).is_none()
+            })
+            .map(|(after, first_at)| (first_at, after))
+            .collect();
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, after) in candidates {
+            for number in source.commit_pulls(&full, after.as_str())? {
+                if !visited_prs.insert(number) {
+                    continue;
+                }
+                let pr = source.pull(&full, number)?;
+                let base = commit(&bases.get(source, &repo, &pr.base.sha, &pr.head.sha)?)?;
+                let read = Read::of(source, &full, &pr)?;
+                got.take(
+                    number,
+                    record(store, source, &config, &repo, &pr, base, read),
+                )?;
+            }
         }
     }
     Ok(got)
@@ -232,7 +268,13 @@ pub fn sync(
 /// finished, the revision it's at and its intent. A PR reopened, retargeted or
 /// pushed to (back to an older head or base too) and closed again, or
 /// reopened and merged, between two syncs is read again.
-fn settled(ledger: &Ledger, c: &Change, pr: &PullRequest, revision: RevisionId) -> bool {
+fn settled(
+    ledger: &Ledger,
+    c: &Change,
+    pr: &PullRequest,
+    revision: RevisionId,
+    reconcile_outside_since: Option<i64>,
+) -> bool {
     let finished = match c.status() {
         Status::Open => false,
         Status::Landed | Status::Reverted => pr.is_merged(),
@@ -242,10 +284,14 @@ fn settled(ledger: &Ledger, c: &Change, pr: &PullRequest, revision: RevisionId) 
             !pr.is_merged()
                 || !pr.targets_trunk()
                 || pr.merge_commit_sha.as_deref().is_some_and(|sha| {
-                    ledger
+                    let first_outside = ledger
                         .outside()
                         .iter()
-                        .any(|o| o.repo == c.repo && o.after.as_str() == sha)
+                        .filter(|o| o.repo == c.repo && o.after.as_str() == sha)
+                        .map(|o| o.at)
+                        .min();
+                    first_outside
+                        .is_some_and(|at| reconcile_outside_since.is_none_or(|since| at < since))
                 })
         }
     };

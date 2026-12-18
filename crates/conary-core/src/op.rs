@@ -186,6 +186,17 @@ pub enum Authority {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<u64>,
     },
+    /// A pull request merged directly onto trunk on GitHub (squash, rebase,
+    /// or GitHub-signed merge commit) with no steward status gate configured.
+    /// `login` and `id` name the account GitHub reports as having merged it
+    /// (`None` if GitHub omitted or deleted the actor). Unattested: GitHub's
+    /// word that the PR merged, not a signed gate attestation.
+    Merge {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+    },
 }
 
 /// One change in a train candidate, at the revision it joined at.
