@@ -7,12 +7,7 @@ use super::*;
 
 /// Asserts that every RPC query, candidate lookup, and train query on `index`
 /// produces the exact same result as on the in-memory `ledger`.
-pub(super) fn assert_equivalent(
-    ledger: &Ledger,
-    index: &LedgerIndex,
-    repos: &[&str],
-    trees: &[&str],
-) {
+pub(super) fn assert_equivalent(ledger: &Ledger, index: &LedgerIndex, repos: &[&str]) {
     // 1. change.list across all filter combinations.
     let list_queries = [
         json!({}),
@@ -98,7 +93,7 @@ pub(super) fn assert_equivalent(
         .unwrap(),
     );
 
-    // 3. landings, candidate_commits_for_tree, train, red_alone.
+    // 3. landings, train, red_alone.
     for r in repos {
         let parsed = repo(r);
         let params = json!({"repo": r.to_uppercase()});
@@ -112,13 +107,6 @@ pub(super) fn assert_equivalent(
             notes::landed(ledger, &parsed, Links::Left).collect::<Vec<_>>(),
             "landings Links::Left mismatch for {r}"
         );
-        for t in trees {
-            assert_eq!(
-                CandidateLookup::candidate_commits_for_tree(index, &parsed, t).unwrap(),
-                CandidateLookup::candidate_commits_for_tree(ledger, &parsed, t).unwrap(),
-                "candidate_commits_for_tree mismatch for {r} {t}"
-            );
-        }
         assert_eq!(
             index.train(&parsed).unwrap(),
             ledger.train(&parsed).cloned(),

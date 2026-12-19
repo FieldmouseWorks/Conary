@@ -18,9 +18,9 @@ use sha2::{Digest, Sha256};
 
 use conary_core::op::{Attest, Outcome, Repo};
 
-use crate::api::{ApiError, CheckRun, Source};
+use crate::api::{ApiCause, ApiError, CheckRun, Source};
 
-/// GitHub reads needed to verify CI attestations and gate reuse.
+/// GitHub reads needed to verify CI attestations.
 pub trait Verify: crate::branches::Branches + Actions {}
 
 impl<T: crate::branches::Branches + Actions + ?Sized> Verify for T {}
@@ -38,13 +38,14 @@ pub const FILE: &str = "conary-attestation";
 /// isn't one, and isn't read whole.
 const MOST: u64 = 64 * 1024;
 
-/// What the machine trusts to attest a result: the CI workflow that signs
+/// What the machine trusts to attest a result: the CI workflows that sign
 /// and the runners it counts from, and the services' producer keys. Its
 /// own configuration, never a repository's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trust {
-    /// The workflow whose jobs' attestations count.
-    pub signer: Signer,
+    /// The workflows whose jobs' attestations count. An empty list fails
+    /// closed for CI attestations while still allowing [`Self::producers`].
+    pub signers: Vec<Signer>,
     /// What the name of each self-hosted runner started fresh for one job
     /// starts with, which only the launcher of such runners gives one. With
     /// none, a CI attestation counts only from GitHub's own runners.
@@ -55,13 +56,13 @@ pub struct Trust {
 
 impl Trust {
     /// Whether an attestation the ledger kept counts now: a CI one while
-    /// its token names the signer the machine names now, a service one
+    /// its token names one of the signers the machine names now, a service one
     /// while the machine still trusts its key for its producer and check.
     /// Evidence a signer the machine no longer trusts attested counts for
     /// nothing more.
     pub fn holds(&self, attest: &Attest) -> bool {
         match attest {
-            Attest::GithubToken { token, .. } => signed_by(token, &self.signer),
+            Attest::GithubToken { token, .. } => signed_by(token, &self.signers),
             Attest::Service {
                 statement,
                 key,
@@ -71,9 +72,9 @@ impl Trust {
     }
 }
 
-/// The one workflow whose jobs' attestations count, at a commit on its
-/// repo's default branch (`docs/ci-attestation.md`, rule 2): the shared CI
-/// the machine running the train trusts to sign, which it names as
+/// A workflow whose jobs' attestations count, at a commit on its
+/// repo's default branch (`docs/ci-attestation.md`, rule 2): a CI workflow
+/// the machine trusts to sign, which it names as
 /// `owner/repo/.github/workflows/file.yml`, as GitHub's `job_workflow_ref`
 /// starts. A branch's copy of it, or a PR's run of the copy it changes,
 /// could sign anything.
@@ -197,12 +198,14 @@ pub enum Subject<'a> {
         tree: &'a str,
         dispatch_id: &'a str,
     },
-    /// A gate passing on exactly `tree`, by a check run on `commit`, to be
-    /// counted for another commit of that tree ([`crate::reuse`]): a push
-    /// of `commit` (`conary commit v1`), or a PR revision whose head is
-    /// `commit` (`conary revision v1`), which ran on its merge's tree. Only
-    /// CI's own attestation says it, never a service's.
-    Gate { commit: &'a str, tree: &'a str },
+    /// A PR revision's gate passing on exactly `tree`, for `head` on its
+    /// merge base `base` (`conary revision v1`). Only CI's own attestation
+    /// says it, never a service's.
+    Revision {
+        base: &'a str,
+        head: &'a str,
+        tree: &'a str,
+    },
 }
 
 /// An attestation that holds, as it was checked, and the result it attests.
@@ -270,7 +273,10 @@ pub fn attested(
             "the machine defines this check by {definition}, which only a service's statement can attest"
         )));
     }
-    let (signer, fresh) = (&trust.signer, trust.fresh.as_deref());
+    if trust.signers.is_empty() {
+        return Ok(Err("no trusted signer workflows configured".into()));
+    }
+    let (signers, fresh) = (trust.signers.as_slice(), trust.fresh.as_deref());
     let full = repo.to_string();
     let Some(job) = forge.job(&full, run.id)? else {
         return Ok(Err("it isn't a GitHub Actions job".into()));
@@ -289,7 +295,7 @@ pub fn attested(
     let mut why = Vec::new();
     for a in kept {
         let checked = match unzip(&forge.artifact(&full, a.id)?) {
-            Ok(file) => check(&file, keys.for_file(&file)?, repo, subject, run, signer),
+            Ok(file) => check(&file, keys.for_file(&file)?, repo, subject, run, signers),
             Err(e) => Err(e),
         };
         match checked {
@@ -297,7 +303,7 @@ pub fn attested(
                 match placed(
                     forge,
                     source,
-                    signer,
+                    claimed.signer,
                     fresh,
                     claimed.hosted,
                     runner,
@@ -391,16 +397,21 @@ fn check_run_id(claims: &Map<String, Value>) -> Option<u64> {
     }
 }
 
-/// Whether a kept token was asked for by `signer`'s jobs, as its
-/// `job_workflow_ref` says: the claim [`check`] held to the signer the
-/// machine named when it was recorded, under GitHub's signature, and which
-/// the ledger keeps as it was.
-fn signed_by(token: &str, signer: &Signer) -> bool {
+/// Whether a kept token was asked for by one of `signers`' jobs, as its
+/// `job_workflow_ref` says: the claim [`check`] held to a trusted signer when
+/// it was recorded, under GitHub's signature, and which the ledger keeps as it
+/// was.
+fn signed_by(token: &str, signers: &[Signer]) -> bool {
     kept_claims(token)
         .as_ref()
         .and_then(|c| c.get("job_workflow_ref"))
         .and_then(Value::as_str)
-        .is_some_and(|workflow| asked_by(workflow, signer))
+        .is_some_and(|workflow| matching_signer(workflow, signers).is_some())
+}
+
+/// The trusted signer matching a token's `job_workflow_ref`, at some ref.
+fn matching_signer<'a>(workflow: &str, signers: &'a [Signer]) -> Option<&'a Signer> {
+    signers.iter().find(|signer| asked_by(workflow, signer))
 }
 
 /// Whether a token's `job_workflow_ref` is `signer`'s, at some ref.
@@ -425,7 +436,14 @@ fn on_main(
     let Some(tip) = forge.branch(&repo, &trunk)? else {
         return Ok(false);
     };
-    Ok(tip == sha || source.merge_base(&repo, sha, &tip)? == sha)
+    if tip == sha {
+        return Ok(true);
+    }
+    match source.merge_base(&repo, sha, &tip) {
+        Ok(base) => Ok(base == sha),
+        Err(e) if e.cause() == Some(&ApiCause::HttpStatus(404)) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// The one file of an attestation's artifact.
@@ -448,14 +466,15 @@ fn unzip(zip: &[u8]) -> Result<Vec<u8>, String> {
 /// An attestation that holds but for where its signer workflow is and
 /// which runner ran its job.
 #[derive(Debug)]
-struct Claimed {
+struct Claimed<'s> {
     attested: Attested,
+    signer: &'s Signer,
     workflow_sha: String,
     /// GitHub says its job ran on one of its own runners, a VM for each job.
     hosted: bool,
 }
 
-/// A push's statement, in its predicate's line.
+/// A push's or revision's statement, in its predicate's line.
 #[derive(Debug, Deserialize)]
 struct Predicate {
     result: String,
@@ -467,17 +486,6 @@ struct Predicate {
     /// Why a gate broke when `result` is `error`.
     #[serde(default)]
     error: Option<String>,
-    /// Which gate ran, as its workflow says (burrow's `gate-reuse`):
-    /// [`crate::reuse`] matches a request's against it.
-    #[serde(default)]
-    gate: Option<Value>,
-    /// Every check the gate evaluated, whether built, found cached or
-    /// skipped, as burrow's gate writes them (burrow#1691): kept as written,
-    /// so only [`crate::reuse`]'s `covers`, the one reader that needs it, can
-    /// find it malformed, and every other reader counts the predicate as it
-    /// did before the field.
-    #[serde(default)]
-    checks: Option<Value>,
 }
 
 /// A predicate's log, by its hash.
@@ -502,15 +510,19 @@ struct Revision {
     head: String,
 }
 
-/// The signer workflow's commit a token's claims name, once they say what
-/// they can alone of `docs/ci-attestation.md`'s rules: GitHub's issuer
-/// (rule 1), `audience` and no other (rules 4 and 6), and `signer`'s
-/// workflow at a commit (rule 2, but for where that commit is).
-fn issued<'c>(
+/// The matched signer workflow and the commit its token names, once the
+/// token's claims say what they can alone of `docs/ci-attestation.md`'s
+/// rules: GitHub's issuer (rule 1), `audience` and no other (rules 4 and 6),
+/// and one of `signers`' workflows at a commit (rule 2, but for where that
+/// commit is).
+fn issued<'c, 's>(
     claims: &'c Map<String, Value>,
     audience: &str,
-    signer: &Signer,
-) -> Result<&'c str, String> {
+    signers: &'s [Signer],
+) -> Result<(&'s Signer, &'c str), String> {
+    if signers.is_empty() {
+        return Err("no trusted signer workflows configured".into());
+    }
     let said = |name: &str| claims.get(name).and_then(Value::as_str).unwrap_or_default();
     if said("iss") != ISSUER {
         return Err(format!("its token's issuer is {:?}", said("iss")));
@@ -524,16 +536,15 @@ fn issued<'c>(
         return Err(format!("its token's audience isn't {audience}"));
     }
     let workflow = said("job_workflow_ref");
-    if !asked_by(workflow, signer) {
-        return Err(format!("its token was asked for by {workflow:?}"));
-    }
+    let signer = matching_signer(workflow, signers)
+        .ok_or_else(|| format!("its token was asked for by {workflow:?}"))?;
     let workflow_sha = said("job_workflow_sha");
     if !is_commit(workflow_sha) {
         return Err(format!(
             "its token names no signer commit ({workflow_sha:?})"
         ));
     }
-    Ok(workflow_sha)
+    Ok((signer, workflow_sha))
 }
 
 /// An attestation's file as its statement, its last line kept, and then
@@ -548,23 +559,23 @@ pub(crate) fn parts(file: &[u8]) -> Result<(String, &str), String> {
 }
 
 /// Checks an attestation's file, the statement then its token, as one of
-/// `run` on `subject`, by `signer`: every rule of `docs/ci-attestation.md` but the
-/// signer's commit being on its default branch and a self-hosted runner's
-/// name, which take asking GitHub.
-fn check(
+/// `run` on `subject`, by one of `signers`: every rule of
+/// `docs/ci-attestation.md` but the matched signer's commit being on its
+/// default branch and a self-hosted runner's name, which take asking GitHub.
+fn check<'s>(
     file: &[u8],
     keys: &[Key],
     repo: &Repo,
     subject: Subject,
     run: &CheckRun,
-    signer: &Signer,
-) -> Result<Claimed, String> {
+    signers: &'s [Signer],
+) -> Result<Claimed<'s>, String> {
     let (statement, token) = parts(file)?;
     let claims = verified(token, keys)?;
     let said = |name: &str| claims.get(name).and_then(Value::as_str).unwrap_or_default();
 
     let audience = format!("{AUDIENCE}{}", hex(&Sha256::digest(&statement)));
-    let workflow_sha = issued(&claims, &audience, signer)?;
+    let (signer, workflow_sha) = issued(&claims, &audience, signers)?;
     if !said("repository").eq_ignore_ascii_case(&repo.to_string()) {
         return Err(format!("its token is {}'s", said("repository")));
     }
@@ -589,18 +600,11 @@ fn check(
             let (result, error) = negative(&statement, base, head, run)?;
             (result, None, error)
         }
-        Subject::Gate { commit, tree } => {
-            let (result, log) = if statement.starts_with("conary commit v1\n") {
-                if said("sha") != commit {
-                    return Err(format!("its token is for {}, not {commit}", said("sha")));
-                }
-                pushed(&statement, commit, tree, run)?
-            } else {
-                // A PR's run checks GitHub's merge, which its token names
-                // and nothing checks: what counts is the tree it says it
-                // ran on, under the signer's signature.
-                revised(&statement, commit, tree, run)?
-            };
+        Subject::Revision { base, head, tree } => {
+            // A PR's run checks GitHub's merge, which its token names and
+            // nothing checks: the statement binds base, head, and tree under
+            // the signer's signature.
+            let (result, log) = revised(&statement, base, head, tree, run)?;
             (result, log, None)
         }
         Subject::Deferred {
@@ -628,6 +632,7 @@ fn check(
             log,
             error,
         },
+        signer,
         workflow_sha: workflow_sha.to_owned(),
         hosted: hosted(&claims),
     })
@@ -655,31 +660,38 @@ fn pushed(
     Ok((result, predicate.log.and_then(|l| l.sha256)))
 }
 
-/// A PR revision's gate statement, as one whose head is `head`, that ran
-/// on `tree`, passing as its check run did, and the log hash it signed.
-fn revised(
-    statement: &str,
-    head: &str,
-    tree: &str,
-    run: &CheckRun,
-) -> Result<(Outcome, Option<String>), String> {
+/// A PR revision's statement, as its base, its head, and its predicate.
+fn revision_statement(statement: &str) -> Result<(&str, &str, Predicate), String> {
     let mut lines = statement.lines();
-    let (Some("conary revision v1"), Some(base), Some(of), Some(predicate), None) = (
+    let (Some("conary revision v1"), Some(base), Some(head), Some(predicate), None) = (
         lines.next(),
         lines.next(),
         lines.next(),
         lines.next(),
         lines.next(),
     ) else {
-        return Err("its statement isn't a push's or a revision's subject and a predicate".into());
+        return Err("its statement isn't a revision's subject and a predicate".into());
     };
-    if of != head || !is_commit(base) {
+    let predicate =
+        serde_json::from_str(predicate).map_err(|e| format!("its predicate doesn't read: {e}"))?;
+    Ok((base, head, predicate))
+}
+
+/// A PR revision's gate statement, as one for `head` on `base`, that ran
+/// on `tree`, passing as its check run did, and the log hash it signed.
+fn revised(
+    statement: &str,
+    base: &str,
+    head: &str,
+    tree: &str,
+    run: &CheckRun,
+) -> Result<(Outcome, Option<String>), String> {
+    let (on, of, predicate) = revision_statement(statement)?;
+    if (on, of) != (base, head) || !is_commit(on) {
         return Err(format!(
-            "its statement is about {of} on {base}, not a revision of {head}"
+            "its statement is about {of} on {on}, not {head} on {base}"
         ));
     }
-    let predicate: Predicate =
-        serde_json::from_str(predicate).map_err(|e| format!("its predicate doesn't read: {e}"))?;
     if predicate.revision != Some(serde_json::json!({"base": base, "head": head})) {
         return Err("its predicate's revision isn't its subject's".into());
     }
@@ -688,48 +700,6 @@ fn revised(
     }
     let result = pass_result(&predicate.result, run)?;
     Ok((result, predicate.log.and_then(|l| l.sha256)))
-}
-
-/// What a gate's attested pass says of the gate itself: its identity, the
-/// predicate's `gate` (`None` when its workflow named none), the checks it
-/// skipped, the checks it evaluated as the predicate writes them (`None`
-/// when it doesn't say), and the signer workflow's commit its token names.
-/// `checks` is no part of the gate's identity.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Gated {
-    pub gate: Option<Value>,
-    pub skipped: Vec<String>,
-    pub checks: Option<Value>,
-    pub workflow_sha: String,
-}
-
-/// What `attest`, a CI attestation of a push's or a revision's gate that
-/// [`attested`] checked, says of its gate. A service's says nothing of one.
-pub fn gated(attest: &Attest) -> Result<Gated, String> {
-    let Attest::GithubToken { statement, token } = attest else {
-        return Err("a service's statement names no gate".into());
-    };
-    let predicate = match statement.lines().next() {
-        Some("conary commit v1") => commit_statement(statement)?.1,
-        Some("conary revision v1") => statement
-            .lines()
-            .nth(3)
-            .ok_or("its statement has no predicate")
-            .and_then(|p| serde_json::from_str(p).map_err(|_| "its predicate doesn't read"))?,
-        _ => return Err("its statement isn't a gate's".into()),
-    };
-    let workflow_sha = kept_claims(token)
-        .as_ref()
-        .and_then(|c| c.get("job_workflow_sha"))
-        .and_then(Value::as_str)
-        .ok_or("its token names no signer commit")?
-        .to_owned();
-    Ok(Gated {
-        gate: predicate.gate,
-        skipped: predicate.skipped,
-        checks: predicate.checks,
-        workflow_sha,
-    })
 }
 
 /// A commit's statement, as its subject and its predicate.
@@ -745,18 +715,19 @@ fn commit_statement(statement: &str) -> Result<(&str, Predicate), String> {
     Ok((subject, predicate))
 }
 
-/// The checks a commit's attested result says it skipped, so says nothing
-/// about: those its CI statement's predicate names, and none for a
-/// service's, which reports its one check whole. [`attested`] counts such
-/// a result for the checks it ran; whether anything covers the rest is the
-/// counting policy's call. The flow counts nothing for them, the train only
-/// a required machine proof of the same candidate (burrow's `docs/CANON.md`).
+/// The checks a commit's or revision's attested result says it skipped, so
+/// says nothing about: those its CI statement's predicate names, and none for
+/// a service's, which reports its one check whole. [`attested`] counts such a
+/// result for the checks it ran; whether anything covers the rest is the
+/// counting policy's call.
 pub fn skipped(attest: &Attest) -> Result<Vec<String>, String> {
     match attest {
         Attest::Service { .. } => Ok(Vec::new()),
-        Attest::GithubToken { statement, .. } => {
-            commit_statement(statement).map(|(_, p)| p.skipped)
-        }
+        Attest::GithubToken { statement, .. } => match statement.lines().next() {
+            Some("conary commit v1") => commit_statement(statement).map(|(_, p)| p.skipped),
+            Some("conary revision v1") => revision_statement(statement).map(|(_, _, p)| p.skipped),
+            _ => Err("its statement isn't a commit's or revision's subject and a predicate".into()),
+        },
     }
 }
 

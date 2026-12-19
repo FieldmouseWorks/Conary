@@ -173,12 +173,6 @@ impl Hub {
         kept.push((name, testing::zipped(FILE, file.as_bytes())));
     }
 
-    /// Job `run`'s artifacts are past their retention: GitHub still lists
-    /// them, as expired, and serves none.
-    pub(crate) fn expire_artifacts(&self, run: u64) {
-        self.world.borrow_mut().expired.insert(run);
-    }
-
     /// Job `run` ran on `runner`, not a fresh one of its own.
     pub(crate) fn ran_on(&self, run: u64, runner: &str) {
         self.world.borrow_mut().runners.insert(run, runner.into());

@@ -3,8 +3,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 
 use super::testing::{
-    KID, SIGNER, SIGNER_SHA, claims, file, key, negative_statement, signer, statement, token,
-    token_with, zipped,
+    KID, SIGNER, SIGNER_SHA, claims, file, key, negative_statement, revision_statement, signer,
+    statement, token, token_with, zipped,
 };
 use super::*;
 use crate::api::CheckSuite;
@@ -47,20 +47,21 @@ fn honest() -> (String, Value) {
 }
 
 /// Checks a file as the candidate's passing check run's attestation.
-fn checked(file: &str) -> Result<Claimed, String> {
+fn checked(file: &str) -> Result<Claimed<'static>, String> {
+    static SIGNERS: std::sync::LazyLock<Vec<Signer>> = std::sync::LazyLock::new(|| vec![signer()]);
     check(
         file.as_bytes(),
         &[key()],
         &repo(),
         PUSH,
         &run("success"),
-        &signer(),
+        &SIGNERS,
     )
 }
 
 /// The honest attestation, with `change` made to its claims first: the
 /// reason it's refused, if it is.
-fn with_claims(change: impl FnOnce(&mut Value)) -> Result<Claimed, String> {
+fn with_claims(change: impl FnOnce(&mut Value)) -> Result<Claimed<'static>, String> {
     let (s, mut c) = honest();
     change(&mut c);
     checked(&file(&s, &token(&c)))
@@ -140,7 +141,7 @@ fn a_token_github_didnt_sign_doesnt_count() {
             &repo(),
             PUSH,
             &run("success"),
-            &signer(),
+            &[signer()],
         )
         .unwrap_err();
         assert!(why.contains("isn't one GitHub publishes"), "{why}");
@@ -221,8 +222,9 @@ fn a_statement_counts_only_for_a_pass_on_the_candidates_tree_and_names_what_it_s
             &repo(),
             PUSH,
             &run,
-            &signer(),
+            &[signer()],
         )
+        .map(|claimed| claimed.attested)
     };
     let honest = statement(COMMIT, TREE, "pass");
     says(honest.clone(), run("success")).unwrap();
@@ -239,12 +241,9 @@ fn a_statement_counts_only_for_a_pass_on_the_candidates_tree_and_names_what_it_s
     let skipped = honest.replace(r#""skipped":[]"#, r#""skipped":["agents"]"#);
     assert_ne!(skipped, honest);
     let claimed = says(skipped, run("success")).unwrap();
-    assert_eq!(
-        super::skipped(&claimed.attested.attest).unwrap(),
-        ["agents"]
-    );
+    assert_eq!(super::skipped(&claimed.attest).unwrap(), ["agents"]);
     let whole = says(honest.clone(), run("success")).unwrap();
-    assert!(super::skipped(&whole.attested.attest).unwrap().is_empty());
+    assert!(super::skipped(&whole.attest).unwrap().is_empty());
     let pr = honest.replace(
         r#""revision":null"#,
         r#""revision":{"base":"b","head":"h"}"#,
@@ -266,10 +265,9 @@ fn a_statement_counts_only_for_a_pass_on_the_candidates_tree_and_names_what_it_s
 
 #[test]
 fn a_gate_that_broke_never_counts_as_a_pass() {
-    // As burrow's flake-check signs one: why after the log, then the gate.
     let signed = |subject: &str, revision: &str| {
         format!(
-            r#"{subject}{{"result":"error","revision":{revision},"tree":"{TREE}","skipped":[],"log":{{"sha256":"{}","artifact":"flake-log-1"}},"error":"couldn't write its log: No space left on device (os error 28)","gate":{{"workflow":"w"}}}}
+            r#"{subject}{{"result":"error","revision":{revision},"tree":"{TREE}","skipped":[],"log":{{"sha256":"{}","artifact":"gate-log-1"}},"error":"couldn't write its log: No space left on device (os error 28)"}}
 "#,
             "0".repeat(64)
         )
@@ -279,11 +277,13 @@ fn a_gate_that_broke_never_counts_as_a_pass() {
         &format!("conary revision v1\n{BASE}\n{COMMIT}\n"),
         &format!(r#"{{"base":"{BASE}","head":"{COMMIT}"}}"#),
     );
-    let gate = Subject::Gate {
-        commit: COMMIT,
+    let rev_subject = Subject::Revision {
+        base: BASE,
+        head: COMMIT,
         tree: TREE,
     };
-    for (broke, subject) in [(&push, PUSH), (&push, gate), (&revision, gate)] {
+    let signers = [signer()];
+    for (broke, subject) in [(&push, PUSH), (&revision, rev_subject)] {
         let counted = |s: &str, conclusion: &str| {
             let c = claims("FieldmouseWorks/remi", COMMIT, RUN, s);
             check(
@@ -292,7 +292,7 @@ fn a_gate_that_broke_never_counts_as_a_pass() {
                 &repo(),
                 subject,
                 &run(conclusion),
-                &signer(),
+                &signers,
             )
         };
         // Refused for what it says, whatever its check run concluded.
@@ -311,6 +311,66 @@ fn a_gate_that_broke_never_counts_as_a_pass() {
 }
 
 #[test]
+fn a_revision_subject_binds_base_head_and_tree_and_reports_skipped() {
+    let signers = [signer()];
+    let subject = Subject::Revision {
+        base: BASE,
+        head: HEAD,
+        tree: TREE,
+    };
+    let check_stmt = |s: &str| {
+        let mut c = claims("FieldmouseWorks/remi", &"3".repeat(40), RUN, s);
+        c["event_name"] = json!("pull_request");
+        check(
+            file(s, &token(&c)).as_bytes(),
+            &[key()],
+            &repo(),
+            subject,
+            &run("success"),
+            &signers,
+        )
+    };
+    let ok = revision_statement(BASE, HEAD, TREE, "pass");
+    let claimed = check_stmt(&ok).unwrap();
+    assert_eq!(claimed.attested.result, Outcome::Pass);
+    assert!(super::skipped(&claimed.attested.attest).unwrap().is_empty());
+
+    let with_skip = ok.replace(r#""skipped":[]"#, r#""skipped":["vm"]"#);
+    let skipped_claimed = check_stmt(&with_skip).unwrap();
+    assert_eq!(
+        super::skipped(&skipped_claimed.attested.attest).unwrap(),
+        ["vm"]
+    );
+
+    let other = "f".repeat(40);
+    assert!(
+        check_stmt(&revision_statement(&other, HEAD, TREE, "pass"))
+            .unwrap_err()
+            .contains("not")
+    );
+    assert!(
+        check_stmt(&revision_statement(BASE, &other, TREE, "pass"))
+            .unwrap_err()
+            .contains("not")
+    );
+    assert!(
+        check_stmt(&revision_statement(BASE, HEAD, &other, "pass"))
+            .unwrap_err()
+            .contains("tree")
+    );
+    // Older predicates carrying extra fields (such as `gate` or `checks`)
+    // continue to parse cleanly.
+    let legacy_extra = ok.replace(
+        r#""skipped":[]"#,
+        r#""skipped":[],"gate":{"workflow":"w"},"checks":[]"#,
+    );
+    assert_eq!(
+        check_stmt(&legacy_extra).unwrap().attested.result,
+        Outcome::Pass
+    );
+}
+
+#[test]
 fn a_file_is_its_statement_and_then_its_token() {
     let (s, c) = honest();
     let t = token(&c);
@@ -325,7 +385,7 @@ fn a_file_is_its_statement_and_then_its_token() {
             &repo(),
             PUSH,
             &run("success"),
-            &signer()
+            &[signer()]
         )
         .is_err()
     );
@@ -351,7 +411,8 @@ const PR: Subject = Subject::Negative {
 
 /// A negative run's statement, signed for as its job's token would be on a
 /// PR (whose `sha` is GitHub's merge, not the head), checked as `run`'s.
-fn negative_says(s: &str, run: &CheckRun) -> Result<Claimed, String> {
+fn negative_says(s: &str, run: &CheckRun) -> Result<Claimed<'static>, String> {
+    static SIGNERS: std::sync::LazyLock<Vec<Signer>> = std::sync::LazyLock::new(|| vec![signer()]);
     let mut c = claims("FieldmouseWorks/remi", &"3".repeat(40), RUN, s);
     c["event_name"] = json!("pull_request");
     check(
@@ -360,7 +421,7 @@ fn negative_says(s: &str, run: &CheckRun) -> Result<Claimed, String> {
         &repo(),
         PR,
         run,
-        &signer(),
+        &SIGNERS,
     )
 }
 
@@ -452,7 +513,7 @@ fn a_negative_counts_only_for_its_own_revision_and_never_as_a_push() {
         &repo(),
         PUSH,
         &run("success"),
-        &signer(),
+        &[signer()],
     )
     .unwrap_err();
     assert!(as_push.contains("commit's subject"), "{as_push}");
@@ -465,7 +526,7 @@ fn a_negative_counts_only_for_its_own_revision_and_never_as_a_push() {
         &repo(),
         PR,
         &run("success"),
-        &signer(),
+        &[signer()],
     )
     .unwrap_err();
     assert!(wrong_run.contains("check run"), "{wrong_run}");
@@ -500,8 +561,9 @@ fn a_signer_is_a_workflow_of_a_repo_and_counts_only_where_the_machine_names_it()
             &repo(),
             PUSH,
             &run("success"),
-            &signer.parse().unwrap(),
+            &[signer.parse().unwrap()],
         )
+        .map(|claimed| claimed.attested)
     };
     under(SIGNER).unwrap();
     for other in [
@@ -560,7 +622,7 @@ fn a_ci_attestation_cannot_attest_a_check_the_machine_defines() {
     // Nothing on GitHub is asked: CI's statement names no recipe.
     let hub = crate::sim::Hub::new("FieldmouseWorks/remi", COMMIT);
     let trust = Trust {
-        signer: signer(),
+        signers: vec![signer()],
         fresh: None,
         producers: service::Producers::default(),
     };
@@ -578,5 +640,184 @@ fn a_ci_attestation_cannot_attest_a_check_the_machine_defines() {
     );
     for call in [Call::Job, Call::Artifacts, Call::Artifact, Call::Keys] {
         assert_eq!(hub.count(call), 0, "{call:?}");
+    }
+}
+
+#[test]
+fn multi_signer_trust_checks_matched_signers_default_branch_and_fails_closed_when_empty() {
+    use crate::sim::Call;
+    let second_sha = "5252525252525252525252525252525252525252";
+    let second_repo = "FieldmouseWorks/Conary";
+    let second_ref = format!("{second_repo}/.github/workflows/cargo.yml");
+    let second: Signer = second_ref.parse().unwrap();
+
+    let s = statement(COMMIT, TREE, "pass");
+    let hub2 = crate::sim::Hub::new("FieldmouseWorks/remi", COMMIT);
+    hub2.add_repo(
+        second_repo,
+        "main",
+        "5250000000000000000000000000000000000000",
+    );
+    hub2.set_signer_repo(second_repo, &[second_sha]);
+    let run_id = hub2.check_run(COMMIT, "cargo", "success", None);
+    let run2 = hub2
+        .checks_on(COMMIT)
+        .into_iter()
+        .find(|r| r.id == run_id)
+        .unwrap();
+    let mut c2 = claims("FieldmouseWorks/remi", COMMIT, run_id, &s);
+    c2["job_workflow_ref"] = json!(format!("{second_ref}@refs/heads/main"));
+    c2["job_workflow_sha"] = json!(second_sha);
+    c2["runner_environment"] = json!("github-hosted");
+    hub2.attest(run_id, &file(&s, &token(&c2)));
+
+    let both = Trust {
+        signers: vec![signer(), second.clone()],
+        fresh: None,
+        producers: service::Producers::default(),
+    };
+    let ok = attested(&hub2, &hub2, &repo(), PUSH, &run2, &both)
+        .unwrap()
+        .unwrap();
+    assert!(both.holds(&ok.attest));
+
+    // Removing the matched signer stops kept attestations from holding.
+    let first_only = Trust {
+        signers: vec![signer()],
+        ..both.clone()
+    };
+    assert!(!first_only.holds(&ok.attest));
+
+    // A token claiming signer #2 with a commit that only exists on signer #1's
+    // default branch MUST be rejected (matched-signer on_main binding).
+    let hub_cross = crate::sim::Hub::new("FieldmouseWorks/remi", COMMIT);
+    hub_cross.add_repo(
+        second_repo,
+        "main",
+        "5250000000000000000000000000000000000000",
+    );
+    hub_cross.set_signer_repo(second_repo, &[second_sha]);
+    let cross_id = hub_cross.check_run(COMMIT, "cargo", "success", None);
+    let cross_run = hub_cross
+        .checks_on(COMMIT)
+        .into_iter()
+        .find(|r| r.id == cross_id)
+        .unwrap();
+    let mut c_cross = claims("FieldmouseWorks/remi", COMMIT, cross_id, &s);
+    c_cross["job_workflow_ref"] = json!(format!("{second_ref}@refs/heads/main"));
+    c_cross["job_workflow_sha"] = json!(SIGNER_SHA);
+    c_cross["runner_environment"] = json!("github-hosted");
+    hub_cross.attest(cross_id, &file(&s, &token(&c_cross)));
+    let why = attested(&hub_cross, &hub_cross, &repo(), PUSH, &cross_run, &both)
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        why.contains(&format!("isn't on {second_repo}'s default branch")),
+        "{why}"
+    );
+
+    // Empty signers fails closed with zero GitHub Actions API calls.
+    let empty = Trust {
+        signers: Vec::new(),
+        fresh: None,
+        producers: service::Producers::default(),
+    };
+    let hub_empty = crate::sim::Hub::new("FieldmouseWorks/remi", COMMIT);
+    let why_empty = attested(&hub_empty, &hub_empty, &repo(), PUSH, &run2, &empty)
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        why_empty.contains("no trusted signer workflows"),
+        "{why_empty}"
+    );
+    for call in [Call::Job, Call::Artifacts, Call::Artifact, Call::Keys] {
+        assert_eq!(hub_empty.count(call), 0, "{call:?}");
+    }
+}
+
+#[test]
+fn gate_error_respects_multiple_signers_and_empty_signers() {
+    use crate::sim::Call;
+    let second_sha = "5252525252525252525252525252525252525252";
+    let second_repo = "FieldmouseWorks/Conary";
+    let second_ref = format!("{second_repo}/.github/workflows/cargo.yml");
+    let second: Signer = second_ref.parse().unwrap();
+    let err_stmt = format!(
+        "conary commit v1\n{COMMIT}\n{}\n",
+        json!({
+            "result": "error",
+            "revision": null,
+            "tree": TREE,
+            "skipped": [],
+            "log": {"sha256": "0".repeat(64), "artifact": "gate-log-1"},
+            "error": "runner disk full",
+        })
+    );
+    let hub = crate::sim::Hub::new("FieldmouseWorks/remi", COMMIT);
+    hub.add_repo(
+        second_repo,
+        "main",
+        "5250000000000000000000000000000000000000",
+    );
+    hub.set_signer_repo(second_repo, &[second_sha]);
+    let id = hub.check_run(COMMIT, "cargo", "failure", None);
+    let failed = hub
+        .checks_on(COMMIT)
+        .into_iter()
+        .find(|r| r.id == id)
+        .unwrap();
+    let mut c = claims("FieldmouseWorks/remi", COMMIT, id, &err_stmt);
+    c["job_workflow_ref"] = json!(format!("{second_ref}@refs/heads/main"));
+    c["job_workflow_sha"] = json!(second_sha);
+    c["runner_environment"] = json!("github-hosted");
+    hub.attest(id, &file(&err_stmt, &token(&c)));
+
+    let both = Trust {
+        signers: vec![signer(), second],
+        fresh: None,
+        producers: service::Producers::default(),
+    };
+    assert_eq!(
+        gate_error(&hub, &hub, &repo(), COMMIT, &failed, &both).unwrap(),
+        Some("runner disk full".into())
+    );
+
+    // Cross-repo commit mismatch is rejected.
+    let hub_cross = crate::sim::Hub::new("FieldmouseWorks/remi", COMMIT);
+    hub_cross.add_repo(
+        second_repo,
+        "main",
+        "5250000000000000000000000000000000000000",
+    );
+    hub_cross.set_signer_repo(second_repo, &[second_sha]);
+    let id_c = hub_cross.check_run(COMMIT, "cargo", "failure", None);
+    let failed_c = hub_cross
+        .checks_on(COMMIT)
+        .into_iter()
+        .find(|r| r.id == id_c)
+        .unwrap();
+    let mut c_cross = claims("FieldmouseWorks/remi", COMMIT, id_c, &err_stmt);
+    c_cross["job_workflow_ref"] = json!(format!("{second_ref}@refs/heads/main"));
+    c_cross["job_workflow_sha"] = json!(SIGNER_SHA);
+    c_cross["runner_environment"] = json!("github-hosted");
+    hub_cross.attest(id_c, &file(&err_stmt, &token(&c_cross)));
+    assert_eq!(
+        gate_error(&hub_cross, &hub_cross, &repo(), COMMIT, &failed_c, &both).unwrap(),
+        None
+    );
+
+    // Empty signers returns Ok(None) with zero API calls.
+    let empty = Trust {
+        signers: Vec::new(),
+        fresh: None,
+        producers: service::Producers::default(),
+    };
+    let hub_empty = crate::sim::Hub::new("FieldmouseWorks/remi", COMMIT);
+    assert_eq!(
+        gate_error(&hub_empty, &hub_empty, &repo(), COMMIT, &failed, &empty).unwrap(),
+        None
+    );
+    for call in [Call::Job, Call::Artifacts, Call::Artifact, Call::Keys] {
+        assert_eq!(hub_empty.count(call), 0, "{call:?}");
     }
 }

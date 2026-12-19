@@ -73,41 +73,13 @@ pub(crate) fn statement(commit: &str, tree: &str, result: &str) -> String {
     format!("conary commit v1\n{commit}\n{predicate}\n")
 }
 
-/// The statement of a gate on `tree` naming `gate` and skipping
-/// `skipped`: a push's of `commit` with no `base`, or a PR revision's,
-/// `commit` on its merge base `base`.
-pub(crate) fn gate_statement(
-    base: Option<&str>,
-    commit: &str,
-    tree: &str,
-    gate: &Value,
-    skipped: &[&str],
-) -> String {
-    gate_statement_checking(base, commit, tree, gate, skipped, None)
-}
-
-/// The same, its predicate naming `checks` as the checks the gate
-/// evaluated (burrow#1691), or, with `None`, not saying.
-pub(crate) fn gate_statement_checking(
-    base: Option<&str>,
-    commit: &str,
-    tree: &str,
-    gate: &Value,
-    skipped: &[&str],
-    checks: Option<&Value>,
-) -> String {
-    let revision = base.map(|b| json!({"base": b, "head": commit}));
-    let mut predicate = json!({"result": "pass", "revision": revision, "tree": tree,
-                               "skipped": skipped,
-                               "log": {"sha256": "0".repeat(64), "artifact": "flake-log-1"},
-                               "gate": gate});
-    if let Some(checks) = checks {
-        predicate["checks"] = checks.clone();
-    }
-    match base {
-        None => format!("conary commit v1\n{commit}\n{predicate}\n"),
-        Some(b) => format!("conary revision v1\n{b}\n{commit}\n{predicate}\n"),
-    }
+/// The statement of a PR revision's gate on `head` over `base`, whose tree
+/// is `tree`.
+pub(crate) fn revision_statement(base: &str, head: &str, tree: &str, result: &str) -> String {
+    let predicate = json!({"result": result, "revision": {"base": base, "head": head},
+                           "tree": tree, "skipped": [],
+                           "log": {"sha256": "0".repeat(64), "artifact": "gate-log-1"}});
+    format!("conary revision v1\n{base}\n{head}\n{predicate}\n")
 }
 
 /// The statement of a PR's negative run on `head`, whose merge base is

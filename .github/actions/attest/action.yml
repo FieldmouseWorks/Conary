@@ -1,0 +1,179 @@
+name: Attest native CI result
+description: Sign a gate or negative-run result using a verified Conary release cn binary, git objects alone, and GitHub Actions OIDC (no Nix, no burrow).
+inputs:
+  jobs:
+    description: "toJSON(needs) from caller jobs; all must succeed for a passing gate"
+    required: true
+  negative-result:
+    description: "Optional negative-run outcome (none, fail, or pass); leave empty for a gate attestation"
+    required: false
+    default: ""
+  negative-check:
+    description: "Caller command reported by a negative-run attestation (required when negative-result is fail or pass)"
+    required: false
+    default: ""
+  cn-version:
+    description: "Conary release tag to download (e.g. v0.1.0)"
+    required: false
+    default: "v0.1.0"
+  cn-sha256:
+    description: "Expected SHA-256 hex digest of conary-<cn-version>-x86_64-unknown-linux-gnu.tar.gz"
+    required: false
+    default: "9bba340d08eee81fa04e85f96d9b7cb6868b198b89c8753ef0216f5ff40a3856"
+  publish-sigstore:
+    description: "Publish a Sigstore bundle via actions/attest: auto (public repos only), true, or false"
+    required: false
+    default: "auto"
+outputs:
+  subject:
+    description: "Path to the generated subject file"
+    value: ${{ steps.statement.outputs.subject }}
+  predicate:
+    description: "Path to the generated predicate.json file"
+    value: ${{ steps.statement.outputs.predicate }}
+  predicate-type:
+    description: "Predicate type URI for the attestation"
+    value: ${{ steps.statement.outputs.predicate_type }}
+  attestation:
+    description: "Path to the signed conary-attestation file"
+    value: ${{ steps.statement.outputs.attestation }}
+  artifact-name:
+    description: "Name of the uploaded attestation artifact"
+    value: ${{ steps.identity.outputs.artifact_name }}
+runs:
+  using: composite
+  steps:
+    - name: Install verified cn binary outside candidate checkout
+      id: tool
+      shell: bash
+      env:
+        CN_VERSION: ${{ inputs.cn-version }}
+        CN_SHA256: ${{ inputs.cn-sha256 }}
+      run: |
+        set -euo pipefail
+        if [[ ! "$CN_VERSION" =~ ^v[A-Za-z0-9._+-]+$ ]] || [[ "$CN_VERSION" == *".."* ]]; then
+          echo "invalid cn-version: $CN_VERSION" >&2
+          exit 1
+        fi
+        if [[ ! "$CN_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+          echo "invalid cn-sha256: expected 64 lowercase hex characters" >&2
+          exit 1
+        fi
+        arch="$(uname -m)"
+        if [ "$arch" != "x86_64" ]; then
+          echo "unsupported architecture: $arch (only x86_64 Linux releases are published)" >&2
+          exit 1
+        fi
+        stem="conary-${CN_VERSION}-x86_64-unknown-linux-gnu"
+        archive="${stem}.tar.gz"
+        url="https://github.com/FieldmouseWorks/Conary/releases/download/${CN_VERSION}/${archive}"
+        work="$RUNNER_TEMP/conary-attest-tool"
+        rm -rf "$work"
+        mkdir -p "$work"
+        curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+          -o "$work/$archive" "$url"
+        printf '%s  %s\n' "$CN_SHA256" "$work/$archive" | sha256sum -c -
+        tar -xzf "$work/$archive" -C "$work" "$stem/bin/cn"
+        install -m 0755 "$work/$stem/bin/cn" "$work/cn"
+        rm -f "$work/$archive"
+        echo "cn=$work/cn" >> "$GITHUB_OUTPUT"
+    - name: Read candidate git objects
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        path: .conary-candidate
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Name this evidence
+      id: identity
+      shell: bash
+      env:
+        NEGATIVE_RESULT: ${{ inputs.negative-result }}
+      run: |
+        set -euo pipefail
+        uuid="$(uuidgen)"
+        if [ -n "$NEGATIVE_RESULT" ]; then
+          log_artifact="negative-log-${uuid}"
+        else
+          log_artifact="gate-log-${uuid}"
+        fi
+        echo "uuid=${uuid}" >> "$GITHUB_OUTPUT"
+        echo "artifact_name=conary-attestation-${uuid}" >> "$GITHUB_OUTPUT"
+        echo "log_artifact=${log_artifact}" >> "$GITHUB_OUTPUT"
+    - name: Make and sign attestation statement
+      id: statement
+      shell: bash
+      env:
+        CN_BIN: ${{ steps.tool.outputs.cn }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        COMMIT: ${{ github.sha }}
+        BASE: ${{ github.event.pull_request.base.sha }}
+        HEAD: ${{ github.event.pull_request.head.sha }}
+        JOBS: ${{ inputs.jobs }}
+        NEGATIVE_RESULT: ${{ inputs.negative-result }}
+        NEGATIVE_CHECK: ${{ inputs.negative-check }}
+        LOG_ARTIFACT: ${{ steps.identity.outputs.log_artifact }}
+      run: |
+        set -euo pipefail
+        out_dir="$RUNNER_TEMP/conary-attest-out"
+        rm -rf "$out_dir"
+        mkdir -p "$out_dir"
+        summary="$out_dir/summary.json"
+        signed="$out_dir/signed"
+        args=(
+          --repo .conary-candidate
+          --commit "$COMMIT"
+          --jobs "$JOBS"
+          --repository "$GITHUB_REPOSITORY"
+          --workflow-ref "$GITHUB_WORKFLOW_REF"
+          --default-branch "$DEFAULT_BRANCH"
+        )
+        if [ -n "$HEAD" ]; then
+          args+=(--base "$BASE" --head "$HEAD")
+        fi
+        if [ -n "$NEGATIVE_RESULT" ]; then
+          args+=(--negative-result "$NEGATIVE_RESULT")
+          if [ -n "$NEGATIVE_CHECK" ]; then
+            args+=(--negative-check "$NEGATIVE_CHECK")
+          fi
+        fi
+        "$CN_BIN" attest ci "${args[@]}" \
+          --log "$summary" \
+          --log-artifact "$LOG_ARTIFACT" \
+          --out "$signed" \
+          --sign > "$out_dir/made.json"
+        {
+          echo "summary=$summary"
+          echo "signed=$signed"
+          jq -r '"subject=\(.subject)\npredicate=\(.predicate)\npredicate_type=\(.predicate_type)\nattestation=\(.attestation)"' "$out_dir/made.json"
+        } >> "$GITHUB_OUTPUT"
+    - name: Publish public Sigstore bundle
+      if: inputs.publish-sigstore == 'true' || (inputs.publish-sigstore == 'auto' && github.event.repository.visibility == 'public')
+      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+      with:
+        subject-path: ${{ steps.statement.outputs.subject }}
+        predicate-type: ${{ steps.statement.outputs.predicate_type }}
+        predicate-path: ${{ steps.statement.outputs.predicate }}
+    - name: Upload attestation artifact
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: ${{ steps.identity.outputs.artifact_name }}
+        path: ${{ steps.statement.outputs.attestation }}
+        if-no-files-found: error
+    - name: Upload hashed log artifact
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: ${{ steps.identity.outputs.log_artifact }}
+        path: ${{ steps.statement.outputs.summary }}
+        if-no-files-found: error
+    - name: Conclude as the attested result
+      shell: bash
+      env:
+        JOBS: ${{ inputs.jobs }}
+        NEGATIVE_RESULT: ${{ inputs.negative-result }}
+      run: |
+        set -euo pipefail
+        if [ -n "$NEGATIVE_RESULT" ]; then
+          test "$NEGATIVE_RESULT" = fail || test "$NEGATIVE_RESULT" = none
+        else
+          jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$JOBS"
+        fi

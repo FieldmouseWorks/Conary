@@ -111,24 +111,6 @@ standard Linux paths managed by systemd:
    sudo systemctl status conaryd.service
    ```
 
-4. Optional gate-reuse listener (`--gate-reuse-config`):
-
-   The sample unit serves the read-only ledger Unix socket at
-   `/run/conary/conaryd.sock`. A conaryd given `--gate-reuse-config` serves
-   [gate-reuse lookups](gate-reuse.md) instead of the socket, so it runs in a
-   unit of its own beside it:
-
-   - Place your machine-owned JSON config in `/etc/conary/gate-reuse.json`
-     owned by `conary:conary` with restrictive permissions.
-   - Copy the sample unit (to `conary-gate-reuse.service`, say) and give the
-     copy `CONARY_GATE_REUSE_CONFIG=/etc/conary/gate-reuse.json`, or override
-     its `ExecStart` as shown in
-     [`packaging/systemd/conaryd.service`](../packaging/systemd/conaryd.service).
-     Whatever stops its listener stops `conaryd`, for its unit to start again.
-   - If a token helper requires a JIT runtime (such as Node.js), relax
-     `MemoryDenyWriteExecute=no` in a drop-in override.
-   - Terminate TLS in front of the HTTP listener.
-
 ## NixOS module (`nixosModules.default`)
 
 On NixOS, Conary exports a standalone module (`inputs.conary.nixosModules.default`)
@@ -159,11 +141,7 @@ configuring `services.conary.*` with no external module dependencies:
 `cn` keeps GitHub's answers, each with its ETag, and the
 merge bases GitHub worked out in one SQLite database, `cache.db`, so a read
 that finds nothing new costs none of the primary rate limit; a comparison's
-diff is kept apart from its JSON, under the URL with `#diff` after it. What
-a commit, or a comparison of two, named by full SHAs says is fixed by them,
-so the gate-reuse lookup, while its configuration stays,
-also keeps those answers in memory, up to 16 MiB, and asks GitHub for each
-only once.
+diff is kept apart from its JSON, under the URL with `#diff` after it.
 It's only a cache: losing it costs API calls, never a decision.
 
 - **Where:** `--cache-dir` / `CONARY_CACHE_DIR` on `cn`, or by
@@ -271,7 +249,7 @@ adds no op, so `refs/conary/anchor` doesn't move.
 
 ## The ledger index
 
-`conaryd` (both socket and gate-reuse modes) and `cn` keep a private,
+`conaryd` and `cn` keep a private,
 rebuildable SQLite WAL index (`ledger-index.db`) over the op log, with FTS5
 intent search (`cn search`). The op log remains the sole cryptographic
 source of truth: every cold build streams and verifies every sealed segment,
@@ -301,13 +279,13 @@ Every GitHub API call Conary makes lives in
 [`crates/conary-github/src/api/`](../crates/conary-github/src/api/). Grant
 only the permissions needed for the modes you run:
 
-| GitHub App repository permission | Anchor repo (`CONARY_ANCHOR_REPO`) | Ledger + git notes (`cn init`/`sync`/`ingest`/`backfill`/`class`) | Gate reuse (`conaryd --gate-reuse-config`) | `cn undo` |
+| GitHub App repository permission | Anchor repo (`CONARY_ANCHOR_REPO`) | Ledger + git notes (`cn init`/`sync`/`ingest`/`backfill`/`class`) | CI attestation verification (`cn attest job` / verifier) | `cn undo` |
 | --- | --- | --- | --- | --- |
 | **Metadata** | Read | Read | Read | Read |
 | **Contents** | Read & write *(Read only for `cn verify`)* | Read & write *(writes `refs/notes/conary`; Read only if not writing notes)* | Read | Read & write |
-| **Pull requests** | — | Read | Read | Read & write |
+| **Pull requests** | — | Read | — | Read & write |
 | **Issues** | — | Read | — | Read |
-| **Checks** | — | Read | Read | Read |
+| **Checks** | — | Read | — | Read |
 | **Commit statuses** | — | Read | — | Read |
 | **Actions** | — | — | Read | — |
 | **Workflows** | — | — | — | Read & write *(only if reverting `.github/workflows/*`)* |
@@ -365,9 +343,8 @@ in `crates/conary-github/src/api/`:
   - **Checks: Read** — `GET /repos/{repo}/commits/{sha}/check-runs`,
     `GET /repos/{repo}/check-runs/{run}/annotations`
   - **Commit statuses: Read** — `GET /repos/{repo}/commits/{sha}/statuses`
-- **CI attestation verification and gate reuse**
-  ([`api/actions.rs`](../crates/conary-github/src/api/actions.rs), `Actions`;
-  plus `Source` and `Branches::tree` in [`reuse.rs`](../crates/conary-github/src/reuse.rs)):
+- **CI attestation verification**
+  ([`api/actions.rs`](../crates/conary-github/src/api/actions.rs), `Actions`):
   - **Actions: Read** — `GET /repos/{repo}/actions/jobs/{job}`,
     `GET /repos/{repo}/actions/runs/{run}/artifacts`,
     `GET /repos/{repo}/actions/artifacts/{id}/zip`

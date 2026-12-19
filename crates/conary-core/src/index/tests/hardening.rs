@@ -251,7 +251,7 @@ fn concurrent_first_time_open_rebuild_and_clear_serialize_cleanly() {
     }
 
     let final_idx = LedgerIndex::open(&ledger_dir, &index_dir, public).unwrap();
-    assert_equivalent(store.ledger(), &final_idx, &["o/r"], &[&"f".repeat(40)]);
+    assert_equivalent(store.ledger(), &final_idx, &["o/r"]);
 }
 
 #[test]

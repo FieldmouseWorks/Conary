@@ -258,11 +258,8 @@ pub(super) fn check(
             }
             result
         }
-        Subject::Gate { .. } => {
-            return Err(
-                "a gate's pass on a tree counts for another commit only by CI's own attestation"
-                    .into(),
-            );
+        Subject::Revision { .. } => {
+            return Err("a PR revision's gate counts only by CI's own attestation".into());
         }
         Subject::Deferred { .. } => {
             return Err(

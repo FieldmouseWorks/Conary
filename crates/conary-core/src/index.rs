@@ -23,7 +23,7 @@ use rustix::fs::Access;
 use serde_json::Value;
 
 use crate::id::{CandidateId, ChangeId, RevisionId};
-use crate::ledger::{Candidate, CandidateLookup, Change, Evidence, Status, Train};
+use crate::ledger::{Candidate, Change, Evidence, Status, Train};
 use crate::log::{self, LogError};
 use crate::notes::{Links, Note};
 use crate::op::Repo;
@@ -356,15 +356,6 @@ impl LedgerIndex {
         self.read(|conn| query::query_landings(conn, repo, onto, links))
     }
 
-    /// Candidate commits in `repo` whose tree matches `tree`, newest first.
-    pub fn candidate_commits_for_tree(
-        &self,
-        repo: &Repo,
-        tree: &str,
-    ) -> Result<Vec<String>, IndexError> {
-        self.read(|conn| query::candidate_commits_for_tree(conn, repo, tree))
-    }
-
     /// Full-text search over change intents (`summary`, `body`, `task`).
     pub fn search(
         &self,
@@ -447,12 +438,6 @@ impl LedgerIndex {
         }
         *db = build_fresh_db_locked(&self.ledger_dir, &self.index_dir, &self.key)?;
         Ok(())
-    }
-}
-
-impl CandidateLookup for LedgerIndex {
-    fn candidate_commits_for_tree(&self, repo: &Repo, tree: &str) -> Result<Vec<String>, String> {
-        LedgerIndex::candidate_commits_for_tree(self, repo, tree).map_err(|e| e.to_string())
     }
 }
 

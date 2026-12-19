@@ -40,13 +40,13 @@ static REPOS: LazyLock<Vec<Repo>> = LazyLock::new(|| {
         .map(|r| r.parse().unwrap())
         .to_vec()
 });
-static SIGNED_BY: LazyLock<Signer> = LazyLock::new(signer);
+static SIGNED_BY: LazyLock<Vec<Signer>> = LazyLock::new(|| vec![signer()]);
 
 fn door<'a>(audience: &'a str, fresh: Option<&'a str>) -> Door<'a> {
     Door {
         audience,
         repos: &REPOS,
-        signer: &SIGNED_BY,
+        signers: &SIGNED_BY,
         fresh,
     }
 }
@@ -91,6 +91,7 @@ fn a_default_branch_push_on_a_hosted_runner_is_admitted_without_asking_for_its_j
             event: "push".into(),
             git_ref: "refs/heads/main".into(),
             sha: PUSHED.into(),
+            workflow: SIGNER.into(),
             workflow_sha: SIGNER_SHA.into(),
             runner: None,
         }
@@ -279,4 +280,75 @@ fn a_run_of_a_repo_the_door_doesnt_list_is_refused() {
     assert_eq!(hub.count(Call::Job), 0);
     // GitHub's spelling of a listed repo isn't the only one.
     checked(|c| c["repository"] = json!("fieldmouseworks/BURROW")).unwrap();
+}
+
+#[test]
+fn door_supports_multiple_signers_and_fails_closed_when_empty() {
+    let second_sha = "5252525252525252525252525252525252525252";
+    let second_repo = "FieldmouseWorks/Conary";
+    let second_ref = format!("{second_repo}/.github/workflows/cargo.yml");
+    let second: Signer = second_ref.parse().unwrap();
+    let signers = vec![signer(), second];
+
+    let hub = hub();
+    hub.add_repo(
+        second_repo,
+        "main",
+        "5250000000000000000000000000000000000000",
+    );
+    hub.set_signer_repo(second_repo, &[second_sha]);
+    let multi_door = Door {
+        audience: AUDIENCE_ASKED,
+        repos: &REPOS,
+        signers: &signers,
+        fresh: Some(FRESH),
+    };
+
+    let mut c = claims();
+    c["job_workflow_ref"] = json!(format!("{second_ref}@refs/heads/main"));
+    c["job_workflow_sha"] = json!(second_sha);
+    let got = admitted(&hub, &hub, &token(&c), &multi_door, NOW)
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.workflow, second_ref);
+    assert_eq!(got.workflow_sha, second_sha);
+
+    // Cross-repo default-branch mismatch is refused.
+    c["job_workflow_sha"] = json!(SIGNER_SHA);
+    let why = admitted(&hub, &hub, &token(&c), &multi_door, NOW)
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        why.contains(&format!("isn't on {second_repo}'s default branch")),
+        "{why}"
+    );
+
+    // A non-404 / unavailable merge_base error still propagates as ApiError.
+    let hub_err = self::hub();
+    hub_err.add_repo(
+        second_repo,
+        "main",
+        "5250000000000000000000000000000000000000",
+    );
+    hub_err.set_signer_repo(second_repo, &[second_sha]);
+    hub_err.fail(Call::MergeBase);
+    let err = admitted(&hub_err, &hub_err, &token(&c), &multi_door, NOW).unwrap_err();
+    assert!(err.unavailable, "{err}");
+
+    // Empty signers fails closed with zero JWKS calls.
+    let hub_empty = self::hub();
+    let empty_door = Door {
+        audience: AUDIENCE_ASKED,
+        repos: &REPOS,
+        signers: &[],
+        fresh: Some(FRESH),
+    };
+    let why_empty = admitted(&hub_empty, &hub_empty, &token(&claims()), &empty_door, NOW)
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        why_empty.contains("no trusted signer workflows"),
+        "{why_empty}"
+    );
+    assert_eq!(hub_empty.count(Call::Keys), 0);
 }

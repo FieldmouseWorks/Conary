@@ -175,5 +175,5 @@ fn changes_come_out_whole_in_five_statements_however_many_there_are() {
     let one: Onto = made[7..8].iter().cloned().collect();
     let (_, notes) = statements(&index, || index.landings(&r, Some(&one), Links::Kept));
     assert_eq!(notes.unwrap()[0].landing.after.as_str(), made[7]);
-    assert_equivalent(store.ledger(), &index, &["FieldmouseWorks/Conary"], &[]);
+    assert_equivalent(store.ledger(), &index, &["FieldmouseWorks/Conary"]);
 }

@@ -17,7 +17,7 @@ fn observe(pr: u64) -> Body {
 }
 
 fn assert_indexes(index: &LedgerIndex, store: &Store, case: &str) {
-    assert_equivalent(store.ledger(), index, &["o/r"], &["1"]);
+    assert_equivalent(store.ledger(), index, &["o/r"]);
     let status = admin::status(
         index.index_dir(),
         index.ledger_dir(),
@@ -256,9 +256,9 @@ fn the_index_catches_up_across_rotations_without_a_rebuild() {
     store.crash_rotation_at(log::RotationStep::Committed);
     assert!(store.rotate().is_err());
     let uncut = LedgerIndex::open(&ledger_dir, &dir.path().join("uncut"), public).unwrap();
-    assert_equivalent(store.ledger(), &uncut, &["o/r"], &["1"]);
+    assert_equivalent(store.ledger(), &uncut, &["o/r"]);
     index.refresh().unwrap();
-    assert_equivalent(store.ledger(), &index, &["o/r"], &["1"]);
+    assert_equivalent(store.ledger(), &index, &["o/r"]);
     // The next writer cuts it: both catch up again.
     let mut again = Store::open(Lock::take(&ledger_dir).unwrap(), key(), None).unwrap();
     pr += 1;
@@ -302,5 +302,5 @@ fn an_index_whose_head_isnt_sealed_is_rebuilt() {
     let before = rebuilds();
     index.refresh().unwrap();
     assert_eq!(rebuilds(), before + 1);
-    assert_equivalent(elsewhere.ledger(), &index, &["o/r"], &["1"]);
+    assert_equivalent(elsewhere.ledger(), &index, &["o/r"]);
 }

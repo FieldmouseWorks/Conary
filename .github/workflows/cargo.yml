@@ -82,3 +82,23 @@ jobs:
         with:
           version: dev-${{ github.sha }}
           out-dir: dist
+
+  attest:
+    needs: [changes, cargo]
+    if: always() && github.event_name == 'push' && needs.changes.outputs.cargo == 'true' && needs.cargo.result != 'cancelled'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout attest action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: .github/actions/attest
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Attest cargo gate result
+        uses: ./.github/actions/attest
+        with:
+          jobs: ${{ toJSON(needs) }}

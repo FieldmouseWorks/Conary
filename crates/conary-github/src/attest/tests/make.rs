@@ -53,7 +53,7 @@ fn made(claim: &Claim, subject: Subject, conclusion: &str) -> Result<Attested, S
         &repo(),
         subject,
         &run(conclusion),
-        &signer(),
+        &[signer()],
     )
     .map(|claimed| claimed.attested)
 }
@@ -309,13 +309,23 @@ fn a_gate_that_broke_is_made_with_why_on_one_line_and_never_counts() {
         skipped: Vec::new(),
         log: log(),
     };
-    let subject = Subject::Gate {
-        commit: COMMIT,
+    let rev_subject = Subject::Revision {
+        base: BASE,
+        head: COMMIT,
         tree: TREE,
     };
-    for claim in [commit(why), revision(why)] {
+    for (claim, subject) in [
+        (
+            commit(why),
+            Subject::Commit {
+                commit: COMMIT,
+                tree: TREE,
+                definition: None,
+            },
+        ),
+        (revision(why), rev_subject),
+    ] {
         let made = statement(&claim).unwrap().predicate;
-        // burrow's bytes: `error` is after the log.
         assert!(
             made.ends_with(&format!(r#""artifact":"gate-log-1"}},"error":"{why}"}}"#)),
             "{made}"

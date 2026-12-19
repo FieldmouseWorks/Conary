@@ -9,7 +9,6 @@ use std::process::{Command, Stdio};
 mod attest;
 mod attest_ci;
 mod cache;
-mod gate_reuse;
 mod hub;
 mod index;
 mod ledger;

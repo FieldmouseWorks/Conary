@@ -239,11 +239,10 @@ fn a_socket_is_taken_over_only_from_a_daemon_thats_gone() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
 }
 
-/// One ledger for the socket and the gate-reuse lookup: unopened, it reads
-/// nothing until the first call, and then both read the one reader it
-/// opened.
+/// Two handles on one unopened ledger: nothing is read until the first call,
+/// and then both read the one reader it opened.
 #[test]
-fn the_socket_and_the_lookup_share_one_reader_opened_at_the_first_call() {
+fn shared_handles_open_one_reader_at_the_first_call() {
     let dir = tempfile::tempdir().unwrap();
     let key = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
     let lock = log::Lock::take(dir.path()).unwrap();

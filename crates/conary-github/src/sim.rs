@@ -93,8 +93,6 @@ pub(crate) struct World {
     /// Each check run's job's artifacts, by the job's check run id: name
     /// and GitHub's zip of it.
     artifacts: HashMap<u64, Vec<(String, Vec<u8>)>>,
-    /// The jobs, by check run id, whose artifacts GitHub lists as expired.
-    expired: BTreeSet<u64>,
     /// The runner each job ran on, when it isn't a fresh one of its own.
     runners: HashMap<u64, String>,
     /// Pairs of patches that change the same lines.
@@ -338,11 +336,9 @@ impl Hub {
         self.world.borrow().made.clone()
     }
 
-    /// The signer's repo's default branch: these commits, oldest first, on
-    /// its root.
-    pub(crate) fn set_signer(&self, chain: &[&str]) {
-        let signer = testing::signer().repo.to_string();
-        let mut at = self.world.borrow().repos[signer.as_str()].branches["main"].clone();
+    /// A signer repo's default branch: these commits, oldest first, on its root.
+    pub(crate) fn set_signer_repo(&self, repo: &str, chain: &[&str]) {
+        let mut at = self.world.borrow().repos[repo].branches["main"].clone();
         // Back to its root, then the chain on it.
         while let Some(p) = self.parents(&at).first().cloned() {
             at = p;
@@ -351,7 +347,14 @@ impl Hub {
             self.commit_as(c, &[at.clone()], BTreeSet::new());
             at = (*c).into();
         }
-        self.set_branch(&signer, "main", &at);
+        self.set_branch(repo, "main", &at);
+    }
+
+    /// The default test signer's repo's default branch: these commits, oldest
+    /// first, on its root.
+    pub(crate) fn set_signer(&self, chain: &[&str]) {
+        let signer = testing::signer().repo.to_string();
+        self.set_signer_repo(&signer, chain);
     }
 
     // The log.

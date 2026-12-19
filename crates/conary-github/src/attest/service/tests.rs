@@ -393,7 +393,7 @@ fn the_shared_verifier_counts_a_service_statement_by_itself_and_keeps_it_while_t
     let hub = Hub::new(REPO, COMMIT);
     let text = sign(&honest(), &producer_key());
     let trust = Trust {
-        signer: SIGNER.parse().unwrap(),
+        signers: vec![SIGNER.parse().unwrap()],
         fresh: None,
         producers: producers(&["conary/review/*"]),
     };
@@ -411,6 +411,12 @@ fn the_shared_verifier_counts_a_service_statement_by_itself_and_keeps_it_while_t
     let actions = || [Call::Job, Call::Artifacts, Call::Artifact, Call::Keys].map(|c| hub.count(c));
     assert_eq!(actions(), [0; 4]);
     assert!(trust.holds(&counted.attest));
+    // A service attestation still counts when Trust.signers is empty.
+    let no_ci_signers = Trust {
+        signers: Vec::new(),
+        ..trust.clone()
+    };
+    assert!(no_ci_signers.holds(&counted.attest));
     // Kept, it counts while the machine trusts its key for it, and no more.
     let rotated = Trust {
         producers: producers(&["conary/proof/*"]),

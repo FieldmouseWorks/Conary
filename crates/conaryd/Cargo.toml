@@ -11,12 +11,11 @@ publish = false
 default = ["bundled-sqlite"]
 # The cache's SQLite built from source; `--no-default-features` links the
 # system's libsqlite3 instead.
-bundled-sqlite = ["conary-core/bundled-sqlite", "conary-github/bundled-sqlite"]
+bundled-sqlite = ["conary-core/bundled-sqlite"]
 
 [dependencies]
 clap = { version = "4.6.7", features = ["derive", "env"] }
 conary-core = { path = "../conary-core", default-features = false }
-conary-github = { path = "../conary-github", default-features = false }
 ed25519-dalek = "3.0.0"
 # poll(2), safely: an accept loop waits on its listener and the stop at once.
 rustix = { version = "1.1.6", features = ["event"] }
@@ -26,8 +25,7 @@ serde_json = "1.0.154"
 signal-hook = { version = "0.4.6", default-features = false, features = ["iterator"] }
 
 [dev-dependencies]
-# Signals sent to the conaryd a test runs; sockets bound without listening,
-# for a port held for a conaryd and a socket nothing answers on.
+# Signals sent to the conaryd a test runs; Unix socket bound without listening.
 rustix = { version = "1.1.6", features = ["net", "process"] }
 tempfile = "3.27.0"
 

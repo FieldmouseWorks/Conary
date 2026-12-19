@@ -887,26 +887,3 @@ impl Ledger {
         }
     }
 }
-
-/// Looks up train candidate commits for a repository and tree without
-/// requiring an in-memory [`Ledger`].
-pub trait CandidateLookup {
-    /// Candidate commits in `repo` whose tree equals `tree`, newest first.
-    fn candidate_commits_for_tree(&self, repo: &Repo, tree: &str) -> Result<Vec<String>, String>;
-}
-
-impl CandidateLookup for Ledger {
-    fn candidate_commits_for_tree(&self, repo: &Repo, tree: &str) -> Result<Vec<String>, String> {
-        let Some(train) = self.train(repo) else {
-            return Ok(Vec::new());
-        };
-        Ok(train
-            .candidates()
-            .iter()
-            .rev()
-            .filter_map(|id| self.candidate(*id))
-            .filter(|c| c.tree.as_str() == tree)
-            .map(|c| c.commit.as_str().to_owned())
-            .collect())
-    }
-}
