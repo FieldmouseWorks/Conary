@@ -337,7 +337,7 @@ pub fn verify(index_dir: &Path, ledger_dir: &Path, key: &VerifyingKey) -> IndexV
         op,
     });
     let anchor_ok = match log::load_anchor(ledger_dir) {
-        Ok(anchor) => match check_anchor_in_db(&conn, ledger_dir, key, base, anchor) {
+        Ok(anchor) => match check_anchor_in_db(&conn, ledger_dir, key, base, None, anchor) {
             Ok(()) => true,
             Err(e) => {
                 details.push(format!("anchor check failed: {e}"));

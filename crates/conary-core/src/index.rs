@@ -37,6 +37,7 @@ mod catch_up;
 mod changes;
 mod query;
 mod schema;
+mod seed;
 #[cfg(test)]
 mod tests;
 

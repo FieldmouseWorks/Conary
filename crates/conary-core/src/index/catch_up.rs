@@ -1,6 +1,7 @@
-//! Bringing `ledger-index.db` up to the log: a full rebuild, every sealed
-//! segment then the active log streamed through [`ScratchLedger`], or an
-//! incremental catch-up from where the index stopped.
+//! Bringing `ledger-index.db` up to the log: a full rebuild, seeded from the
+//! newest signed checkpoint when one exists then streaming the active log
+//! through [`ScratchLedger`], or an incremental catch-up from where the index
+//! stopped.
 //!
 //! The index records where it stopped as the active log's base (the last
 //! op sealed when it read it), the bytes of the active log it read and
@@ -25,12 +26,13 @@ use crate::id::OpId;
 use crate::ledger::Invalid;
 use crate::log::active::{self, Active};
 use crate::log::stream::{self, prefix_hasher};
-use crate::log::{self, Anchor, LogError, Mark, Tail};
+use crate::log::{self, Anchor, LogError, Manifest, Mark, Tail};
 use crate::op::Op;
 
 use super::IndexError;
 use super::apply::{ScratchLedger, check_anchor_in_db};
 use super::schema::{self, Meta, Stamp, clear_tables, verifying_key_hex, write_meta};
+use super::seed::seed_from_checkpoint;
 
 /// Ops as they're indexed in one transaction: each applied, and inserted
 /// into `ops` when it's after the base.
@@ -93,11 +95,12 @@ impl<'t> Indexer<'t> {
         key: &VerifyingKey,
         stamp: Stamp,
         anchor: Option<Anchor>,
+        manifest: Option<&Manifest>,
         active: Option<(&stream::Streamed, blake3::Hasher)>,
     ) -> Result<Result<(), IndexError>, IndexError> {
         self.scratch.flush_dirty(self.tx)?;
         let base = self.base;
-        if let Err(e) = check_anchor_in_db(self.tx, ledger_dir, key, base, anchor) {
+        if let Err(e) = check_anchor_in_db(self.tx, ledger_dir, key, base, manifest, anchor) {
             return Ok(Err(e));
         }
         if let Some((id, e)) = self.invalid {
@@ -134,10 +137,11 @@ impl<'t> Indexer<'t> {
     }
 }
 
-/// Rebuilds the entire index from the log inside a single `IMMEDIATE`
-/// transaction: every sealed segment, each held to the hash its checkpoint
-/// signed, then the active log, honoring its `Mark`. A rotation under the
-/// read reads it again.
+/// Rebuilds the entire index inside a single `IMMEDIATE` transaction: seeded
+/// from the newest signed checkpoint when anything is sealed (never replaying
+/// sealed segments on a corrupt or missing checkpoint), then streaming the
+/// active log while honoring its `Mark`. A rotation under the read reads it
+/// again.
 pub(crate) fn rebuild_full(
     conn: &mut Connection,
     ledger_dir: &Path,
@@ -162,20 +166,17 @@ fn rebuild_once(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     clear_tables(&tx)?;
     let base = active.start.base;
-    let mut indexer = Indexer::new(&tx, base, None)?;
-    active::sealed_after(
-        ledger_dir,
-        key,
-        active.manifest.as_ref(),
-        None,
-        |seq, op| indexer.take(seq, op),
-    )?;
+    if let Some(sealed) = active.manifest.as_ref().and_then(|m| m.checkpoints.last()) {
+        seed_from_checkpoint(&tx, ledger_dir, sealed, key)?;
+    }
+    let mut indexer = Indexer::new(&tx, base, base)?;
     let (streamed, hasher) = indexer.take_active(&mut active, key, mark.as_ref())?;
     indexer.finish(
         ledger_dir,
         key,
         stamp,
         anchor,
+        active.manifest.as_ref(),
         streamed.as_ref().map(|s| (s, hasher)),
     )??;
     tx.commit()?;
@@ -223,7 +224,7 @@ pub(crate) fn try_incremental(
                 return Ok(Incremental::NeedsRebuild);
             }
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            check_anchor_in_db(&tx, ledger_dir, key, base, anchor)?;
+            check_anchor_in_db(&tx, ledger_dir, key, base, None, anchor)?;
             let updated = Meta {
                 stamp: now_stamp,
                 anchor_seq: anchor.map(|a| a.seq as u64),
@@ -295,7 +296,7 @@ pub(crate) fn try_incremental(
 
     scratch.flush_dirty(&tx)?;
     // A rotation since the stamp was taken may have cut what was read.
-    if check_anchor_in_db(&tx, ledger_dir, key, base, anchor).is_err()
+    if check_anchor_in_db(&tx, ledger_dir, key, base, None, anchor).is_err()
         || invalid.is_some()
         || schema::stamp(ledger_dir).manifest != now_stamp.manifest
     {
@@ -371,6 +372,7 @@ fn sealed_since(
             key,
             now_stamp,
             anchor,
+            None,
             streamed.as_ref().map(|s| (s, hasher)),
         )??;
         tx.commit()?;

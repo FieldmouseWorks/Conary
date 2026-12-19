@@ -7,7 +7,11 @@
 //! `last`, a landing's `landed_at`) and keep their maps in no order, so the
 //! stored form here sits beside them rather than changing them.
 
-use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::marker::PhantomData;
+
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::id::{CandidateId, ChangeId, CommitId, OpId, RevisionId};
 use crate::op::{Actor, Authority, Repo};
@@ -205,6 +209,227 @@ impl Ledger {
     /// The ledger's state as a checkpoint writes it: its snapshot's JSON.
     pub(crate) fn state_json(&self) -> String {
         serde_json::to_string(&self.snapshot()).expect("a ledger serializes")
+    }
+}
+
+/// Receives a checkpoint's snapshot one piece at a time while it streams, so
+/// a caller writing it straight out never holds the whole ledger in memory.
+pub(crate) trait SnapshotSink {
+    type Error;
+
+    fn on_head(&mut self, head: Option<OpId>) -> Result<(), Self::Error>;
+    fn on_seen(&mut self, seen: Vec<ChangeId>) -> Result<(), Self::Error>;
+    fn on_change(&mut self, change: Change) -> Result<(), Self::Error>;
+    fn on_outside(&mut self, outside: Outside) -> Result<(), Self::Error>;
+    fn on_train(&mut self, repo: Repo, train: Train) -> Result<(), Self::Error>;
+    fn on_candidate(&mut self, candidate: Candidate) -> Result<(), Self::Error>;
+}
+
+/// [`DeserializeSeed`] that streams a [`Snapshot`]'s JSON object straight
+/// into a [`SnapshotSink`], deserializing one [`StoredChange`], [`Outside`],
+/// `(Repo, Train)`, or [`Candidate`] at a time and dropping it immediately.
+/// `by_pr` and `by_trunk` are skipped with [`IgnoredAny`]. Duplicate or
+/// missing snapshot fields are rejected.
+pub(crate) struct SnapshotSeed<'a, S: SnapshotSink> {
+    pub sink: &'a mut S,
+    pub err: &'a mut Option<S::Error>,
+}
+
+fn record_sink<E, D: de::Error>(slot: &mut Option<E>, res: Result<(), E>) -> Result<(), D> {
+    if let Err(e) = res {
+        *slot = Some(e);
+        return Err(de::Error::custom("snapshot sink failed"));
+    }
+    Ok(())
+}
+
+struct SeqSeed<'a, T, E, F> {
+    err: &'a mut Option<E>,
+    on_item: F,
+    _marker: PhantomData<T>,
+}
+
+impl<'de, T, E, F> DeserializeSeed<'de> for SeqSeed<'_, T, E, F>
+where
+    T: Deserialize<'de>,
+    F: FnMut(T) -> Result<(), E>,
+{
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de, T, E, F> Visitor<'de> for SeqSeed<'_, T, E, F>
+where
+    T: Deserialize<'de>,
+    F: FnMut(T) -> Result<(), E>,
+{
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a sequence")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<(), A::Error> {
+        while let Some(item) = seq.next_element::<T>()? {
+            record_sink(self.err, (self.on_item)(item))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum SnapshotField {
+    Head,
+    Seen,
+    Changes,
+    ByPr,
+    ByTrunk,
+    Outside,
+    Trains,
+    Candidates,
+    #[serde(other)]
+    Other,
+}
+
+impl<'de, S: SnapshotSink> DeserializeSeed<'de> for SnapshotSeed<'_, S> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        const FIELDS: &[&str] = &[
+            "head",
+            "seen",
+            "changes",
+            "by_pr",
+            "by_trunk",
+            "outside",
+            "trains",
+            "candidates",
+        ];
+        deserializer.deserialize_struct("Snapshot", FIELDS, self)
+    }
+}
+
+impl<'de, S: SnapshotSink> Visitor<'de> for SnapshotSeed<'_, S> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a ledger snapshot object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut head = false;
+        let mut seen = false;
+        let mut changes = false;
+        let mut by_pr = false;
+        let mut by_trunk = false;
+        let mut outside = false;
+        let mut trains = false;
+        let mut candidates = false;
+
+        let sink = self.sink;
+        let err = self.err;
+
+        while let Some(key) = map.next_key::<SnapshotField>()? {
+            match key {
+                SnapshotField::Head => {
+                    if head {
+                        return Err(de::Error::duplicate_field("head"));
+                    }
+                    head = true;
+                    let value: Option<OpId> = map.next_value()?;
+                    record_sink(err, sink.on_head(value))?;
+                }
+                SnapshotField::Seen => {
+                    if seen {
+                        return Err(de::Error::duplicate_field("seen"));
+                    }
+                    seen = true;
+                    let value: Vec<ChangeId> = map.next_value()?;
+                    record_sink(err, sink.on_seen(value))?;
+                }
+                SnapshotField::Changes => {
+                    if changes {
+                        return Err(de::Error::duplicate_field("changes"));
+                    }
+                    changes = true;
+                    map.next_value_seed(SeqSeed::<StoredChange, _, _> {
+                        err,
+                        on_item: |c| sink.on_change(Change::from(c)),
+                        _marker: PhantomData,
+                    })?;
+                }
+                SnapshotField::ByPr => {
+                    if by_pr {
+                        return Err(de::Error::duplicate_field("by_pr"));
+                    }
+                    by_pr = true;
+                    let _: IgnoredAny = map.next_value()?;
+                }
+                SnapshotField::ByTrunk => {
+                    if by_trunk {
+                        return Err(de::Error::duplicate_field("by_trunk"));
+                    }
+                    by_trunk = true;
+                    let _: IgnoredAny = map.next_value()?;
+                }
+                SnapshotField::Outside => {
+                    if outside {
+                        return Err(de::Error::duplicate_field("outside"));
+                    }
+                    outside = true;
+                    map.next_value_seed(SeqSeed::<Outside, _, _> {
+                        err,
+                        on_item: |o| sink.on_outside(o),
+                        _marker: PhantomData,
+                    })?;
+                }
+                SnapshotField::Trains => {
+                    if trains {
+                        return Err(de::Error::duplicate_field("trains"));
+                    }
+                    trains = true;
+                    map.next_value_seed(SeqSeed::<(Repo, Train), _, _> {
+                        err,
+                        on_item: |(repo, train)| sink.on_train(repo, train),
+                        _marker: PhantomData,
+                    })?;
+                }
+                SnapshotField::Candidates => {
+                    if candidates {
+                        return Err(de::Error::duplicate_field("candidates"));
+                    }
+                    candidates = true;
+                    map.next_value_seed(SeqSeed::<Candidate, _, _> {
+                        err,
+                        on_item: |c| sink.on_candidate(c),
+                        _marker: PhantomData,
+                    })?;
+                }
+                SnapshotField::Other => {
+                    let _: IgnoredAny = map.next_value()?;
+                }
+            }
+        }
+
+        for (present, name) in [
+            (head, "head"),
+            (seen, "seen"),
+            (changes, "changes"),
+            (by_pr, "by_pr"),
+            (by_trunk, "by_trunk"),
+            (outside, "outside"),
+            (trains, "trains"),
+            (candidates, "candidates"),
+        ] {
+            if !present {
+                return Err(de::Error::missing_field(name));
+            }
+        }
+        Ok(())
     }
 }
 

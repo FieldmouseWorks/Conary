@@ -333,6 +333,19 @@ pub(crate) fn check_anchors(
     ids: &[OpId],
     anchors: &[Anchor],
 ) -> Result<(), LogError> {
+    check_anchors_with(dir, key, base, None, ids, anchors)
+}
+
+/// Like [`check_anchors`], reusing `manifest` when the caller already loaded
+/// and verified it instead of reading `manifest.json` again.
+pub(crate) fn check_anchors_with(
+    dir: &Path,
+    key: &VerifyingKey,
+    base: Option<Anchor>,
+    manifest: Option<&Manifest>,
+    ids: &[OpId],
+    anchors: &[Anchor],
+) -> Result<(), LogError> {
     let sealed = base.map_or(0, |b| b.seq);
     let mut below = Vec::new();
     for &a in anchors {
@@ -347,9 +360,12 @@ pub(crate) fn check_anchors(
     if below.is_empty() {
         return Ok(());
     }
-    match Manifest::load(dir, key)? {
-        Some(manifest) => segment::check_anchors(dir, key, &manifest, &below),
-        None => Err(LogError::Unanchored(below[0])),
+    match manifest {
+        Some(m) => segment::check_anchors(dir, key, m, &below),
+        None => match Manifest::load(dir, key)? {
+            Some(m) => segment::check_anchors(dir, key, &m, &below),
+            None => Err(LogError::Unanchored(below[0])),
+        },
     }
 }
 

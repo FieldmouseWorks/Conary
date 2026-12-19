@@ -23,7 +23,7 @@ use crate::id::OpId;
 use crate::op::{Op, Unsigned};
 
 pub(crate) mod active;
-mod checkpoint;
+pub(crate) mod checkpoint;
 mod follow;
 mod lock;
 mod manifest;

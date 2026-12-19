@@ -15,10 +15,11 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
+use std::marker::PhantomData;
 use std::path::Path;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, DeserializeSeed};
 use serde::{Deserialize, Serialize};
 
 use crate::id::OpId;
@@ -215,6 +216,36 @@ fn matches(sealed: &Sealed, state: &blake3::Hash) -> Result<(), LogError> {
     }
 }
 
+/// Streams the state the checkpoint `sealed` names through `seed`, hashing
+/// every byte of it to the end whatever stops `seed`, so bytes that don't
+/// hash as signed fail first. A deserialization error (or one `seed` raised
+/// through serde) is returned inside the outer `Ok` only once the state's
+/// hash held.
+pub(crate) fn load_with<T, S>(
+    dir: &Path,
+    sealed: &Sealed,
+    key: &VerifyingKey,
+    seed: S,
+) -> Result<Result<T, serde_json::Error>, LogError>
+where
+    S: for<'de> DeserializeSeed<'de, Value = T>,
+{
+    let mut hashing = BufReader::new(Hashing::new(open(dir, sealed, key)?));
+    let parsed = {
+        let mut de = serde_json::Deserializer::from_reader(&mut hashing);
+        seed.deserialize(&mut de)
+            .and_then(|value| de.end().map(|()| value))
+    };
+    let drained = io::copy(&mut hashing, &mut io::sink());
+    let mut hashing = hashing.into_inner();
+    if let Some(e) = hashing.failed.take() {
+        return Err(LogError::Io(e));
+    }
+    drained?;
+    matches(sealed, &hashing.hasher.finalize())?;
+    Ok(parsed)
+}
+
 /// The state the checkpoint `sealed` names holds, read as it streams and
 /// kept only once all of it hashes as signed.
 pub(crate) fn load<T: DeserializeOwned>(
@@ -222,12 +253,8 @@ pub(crate) fn load<T: DeserializeOwned>(
     sealed: &Sealed,
     key: &VerifyingKey,
 ) -> Result<T, LogError> {
-    let mut hashing = BufReader::new(Hashing::new(open(dir, sealed, key)?));
-    let state: T = serde_json::from_reader(&mut hashing).map_err(|e| LogError::Sealed {
+    load_with(dir, sealed, key, PhantomData::<T>)?.map_err(|e| LogError::Sealed {
         what: sealed.file.clone(),
         reason: format!("its state doesn't read: {e}"),
-    })?;
-    io::copy(&mut hashing, &mut io::sink())?;
-    matches(sealed, &hashing.into_inner().hasher.finalize())?;
-    Ok(state)
+    })
 }
