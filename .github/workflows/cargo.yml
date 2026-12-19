@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       cargo: ${{ steps.filter.outputs.cargo }}
+      ci: ${{ steps.filter.outputs.ci }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: github.event_name == 'pull_request'
@@ -29,16 +30,24 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "cargo=true" >> "$GITHUB_OUTPUT"
+            echo "ci=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if ! git rev-parse --verify -q HEAD^2 >/dev/null || ! files=$(git diff --name-only --no-renames HEAD^1 HEAD) || [ -z "$files" ]; then
             echo "Could not determine changed files; running cargo job."
             echo "cargo=true" >> "$GITHUB_OUTPUT"
+            echo "ci=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           cargo=false
+          ci=false
           while IFS= read -r f; do
             [ -z "$f" ] && continue
+            case "$f" in
+              .github/*)
+                ci=true
+                ;;
+            esac
             case "$f" in
               *.md|docs/*|.github/workflows/house.yml|LICENSE*)
                 ;;
@@ -48,9 +57,10 @@ jobs:
             esac
           done <<< "$files"
           echo "cargo=$cargo" >> "$GITHUB_OUTPUT"
+          echo "ci=$ci" >> "$GITHUB_OUTPUT"
           echo "Changed files:"
           echo "$files"
-          echo "Selected: cargo=$cargo"
+          echo "Selected: cargo=$cargo ci=$ci"
 
   cargo:
     needs: changes
@@ -85,20 +95,11 @@ jobs:
 
   attest:
     needs: [changes, cargo]
-    if: always() && github.event_name == 'push' && needs.changes.outputs.cargo == 'true' && needs.cargo.result != 'cancelled'
-    runs-on: ubuntu-latest
+    if: always() && needs.cargo.result == 'success' && (github.event_name == 'push' || needs.changes.outputs.ci != 'true')
     permissions:
       contents: read
       id-token: write
       attestations: write
-    steps:
-      - name: Checkout attest action
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          sparse-checkout: .github/actions/attest
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-      - name: Attest cargo gate result
-        uses: ./.github/actions/attest
-        with:
-          jobs: ${{ toJSON(needs) }}
+    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@9d14f651927c06f7cbe202e33fa6f46725e78e09
+    with:
+      jobs: ${{ toJSON(needs) }}
