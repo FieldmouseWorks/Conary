@@ -1,4 +1,4 @@
-//! conaryd (burrow's `docs/CANON.md`): the ledger's calls ([`conary_core::rpc`])
+//! conaryd (`docs/CANON.md`): the ledger's calls ([`conary_core::rpc`])
 //! over a Unix socket, one JSON-RPC request per line, each connection on its
 //! own thread. Socket calls only read the ledger, refreshing it when it moves,
 //! and accept no executable paths.

@@ -111,9 +111,11 @@ fn sync_reads_open_prs_before_the_lock_and_records_them_under_it() {
 
     let gathered = gather(
         &watch,
+        &f,
         &config(),
         &repo(),
         Some(&crate::cache::Cache::beside(dir.path())),
+        None,
     )
     .unwrap();
     let mut store = open_in(dir.path());
@@ -121,7 +123,7 @@ fn sync_reads_open_prs_before_the_lock_and_records_them_under_it() {
     watch.timeline(REPO, 9).unwrap();
     assert_eq!(watch.locked(), ["timeline 9"]);
 
-    let got = sync(&mut store, &watch, gathered).unwrap();
+    let got = sync(&mut store, &watch, &f, gathered).unwrap();
     assert_eq!(watch.locked(), Vec::<String>::new());
     // Recorded from what was gathered: 9's evidence as reading it now gets.
     assert_eq!(got.ingested.len(), 2);
@@ -143,9 +145,11 @@ fn sync_reads_again_under_the_lock_what_changed_since_it_gathered() {
     let watch = Watch::new(&f, dir.path());
     let gathered = gather(
         &watch,
+        &f,
         &config(),
         &repo(),
         Some(&crate::cache::Cache::beside(dir.path())),
+        None,
     )
     .unwrap();
 
@@ -159,10 +163,10 @@ fn sync_reads_again_under_the_lock_what_changed_since_it_gathered() {
         ],
     );
     let mut store = open_in(dir.path());
-    pull(&mut store, &f, &config(), &repo(), 9).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 9).unwrap();
     watch.locked();
 
-    let got = sync(&mut store, &watch, gathered).unwrap();
+    let got = sync(&mut store, &watch, &f, gathered).unwrap();
     assert_eq!(got.ingested.len(), 3);
     let c = store.ledger().by_pr(&repo(), 9).unwrap();
     let heads: Vec<_> = c.revisions.iter().map(|r| r.head.as_str()).collect();
@@ -220,9 +224,11 @@ fn sync_leaves_out_gathered_results_from_before_a_retarget_since() {
     let watch = Watch::new(&f, dir.path());
     let gathered = gather(
         &watch,
+        &f,
         &config(),
         &repo(),
         Some(&crate::cache::Cache::beside(dir.path())),
+        None,
     )
     .unwrap();
 
@@ -230,13 +236,13 @@ fn sync_leaves_out_gathered_results_from_before_a_retarget_since() {
     f.put_event(REPO, 9, "base_ref_changed", "2026-10-27T13:00:00Z");
     f.edit_pull(REPO, 9, |p| p["updated_at"] = json!("2026-10-27T13:00:00Z"));
     let mut store = open_in(dir.path());
-    sync(&mut store, &watch, gathered).unwrap();
+    sync(&mut store, &watch, &f, gathered).unwrap();
     assert_eq!(watch.locked(), ["timeline 9"]);
     let revision = RevisionId::new(&sha(FORK), &sha(HEAD));
     assert_eq!(checks_on(&store, revision), ["after"]);
 
     let (_fresh_dir, mut fresh) = super::open();
-    pull(&mut fresh, &f, &config(), &repo(), 9).unwrap();
+    pull(&mut fresh, &f, &f, &config(), &repo(), 9).unwrap();
     assert_eq!(checks_on(&fresh, revision), ["after"]);
 }
 
@@ -262,9 +268,11 @@ fn sync_reads_again_a_pr_whose_merge_base_changed_since_it_gathered() {
         let watch = Watch::new(&f, dir.path());
         let gathered = gather(
             &watch,
+            &f,
             &config(),
             &repo(),
             Some(&crate::cache::Cache::beside(dir.path())),
+            None,
         )
         .unwrap();
 
@@ -280,7 +288,7 @@ fn sync_reads_again_a_pr_whose_merge_base_changed_since_it_gathered() {
             ]),
         );
         let mut store = open_in(dir.path());
-        sync(&mut store, &watch, gathered).unwrap();
+        sync(&mut store, &watch, &f, gathered).unwrap();
 
         let c = store.ledger().by_pr(&repo(), 9).unwrap();
         let revision = RevisionId::new(&sha(fork), &sha(TIP));
@@ -315,13 +323,15 @@ fn sync_reads_again_the_timeline_of_a_pr_changed_just_before_it_gathered() {
     let watch = Watch::new(&f, dir.path());
     let gathered = gather(
         &watch,
+        &f,
         &config(),
         &repo(),
         Some(&crate::cache::Cache::beside(dir.path())),
+        None,
     )
     .unwrap();
     let mut store = open_in(dir.path());
-    sync(&mut store, &watch, gathered).unwrap();
+    sync(&mut store, &watch, &f, gathered).unwrap();
     assert_eq!(watch.locked(), ["timeline 9"]);
 
     // Listed with no `updated_at` at all, the same.
@@ -332,12 +342,14 @@ fn sync_reads_again_the_timeline_of_a_pr_changed_just_before_it_gathered() {
     let watch = Watch::new(&f, dir.path());
     let gathered = gather(
         &watch,
+        &f,
         &config(),
         &repo(),
         Some(&crate::cache::Cache::beside(dir.path())),
+        None,
     )
     .unwrap();
     let mut store = open_in(dir.path());
-    sync(&mut store, &watch, gathered).unwrap();
+    sync(&mut store, &watch, &f, gathered).unwrap();
     assert_eq!(watch.locked(), ["timeline 9"]);
 }

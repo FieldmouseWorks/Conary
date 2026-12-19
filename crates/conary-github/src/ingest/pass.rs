@@ -13,14 +13,15 @@
 
 use std::path::Path;
 
-use conary_core::log;
 use conary_core::notes::Links;
 use conary_core::op::Repo;
 use conary_core::store::StoreError;
+use conary_core::{log, reader};
 
 use super::{Config, IngestError, Synced, gather, sync};
 use crate::anchor::{self, AnchorError, Anchored, Anchors};
 use crate::api::{Source, unavailable};
+use crate::attest::Verify;
 use crate::cache::Cache;
 use crate::notes::{self, Notes};
 
@@ -87,7 +88,7 @@ impl std::error::Error for Stopped {
 /// sync recorded is anchored and noted as ever. A failure to load its key or open the
 /// ledger, take its lock again, check or move its anchor, or of its log
 /// during a sync, stops the pass: [`Stopped`] names the repos not synced.
-pub fn sync_all<G: Source + Anchors + Notes>(
+pub fn sync_all<G: Source + Verify + Anchors + Notes>(
     dir: &Path,
     cache: Option<&Cache>,
     anchor_repo: &str,
@@ -97,12 +98,23 @@ pub fn sync_all<G: Source + Anchors + Notes>(
     mut done: impl FnMut(&Repo, Ended),
 ) -> Result<(), Stopped> {
     let mut anchored: Option<Anchored> = None;
+    let initial_snapshot = if config.trust.as_ref().is_some_and(|t| !t.signers.is_empty()) {
+        log::load_public_key(&log::public_path(&log::key_path(dir)))
+            .ok()
+            .and_then(|key| reader::read(dir, &key).ok())
+    } else {
+        None
+    };
     for (i, Target { repo, links }) in targets.iter().enumerate() {
         let stop = |error: AnchorError| Stopped {
             error,
             unsynced: targets[i..].iter().map(|t| t.repo.clone()).collect(),
         };
-        let gathered = match gather(github, config, repo, cache) {
+        let existing = anchored
+            .as_ref()
+            .map(|a| a.store.ledger())
+            .or(initial_snapshot.as_ref());
+        let gathered = match gather(github, github, config, repo, cache, existing) {
             Ok(gathered) => gathered,
             Err(e) => {
                 done(repo, Ended::of(&e));
@@ -117,7 +129,7 @@ pub fn sync_all<G: Source + Anchors + Notes>(
             }
         };
         a.hold(github).map_err(stop)?;
-        let got = sync(&mut a.store, github, gathered);
+        let got = sync(&mut a.store, github, github, gathered);
         // What it recorded before a failure is anchored all the same.
         let published = a.publish(github);
         let got = match got {

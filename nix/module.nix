@@ -36,6 +36,25 @@ let
   stewardContexts = lib.filter (
     c: c != "conary/train" && builtins.match "[[:space:]]*" c == null
   ) cfg.ownContexts;
+  badSignerWorkflows = lib.filter (
+    s: builtins.match "[^/@]+/[^/@]+/\\.github/workflows/[^/@]+" s == null
+  ) cfg.signerWorkflows;
+  producerSubmodule = types.submodule {
+    options = {
+      name = mkOption {
+        type = types.str;
+        description = "Producer identity matching `producer` in signed service statements.";
+      };
+      key = mkOption {
+        type = types.str;
+        description = "32-byte Ed25519 public key encoded as unpadded base64url.";
+      };
+      checks = mkOption {
+        type = types.listOf types.str;
+        description = "Non-empty list of exact check names or prefixes ending in `*`.";
+      };
+    };
+  };
 
   socket = "/run/conary/conaryd.sock";
   syncCache = "${cfg.cacheDir}/sync";
@@ -264,6 +283,48 @@ in
       '';
     };
 
+    signerWorkflows = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      example = [ "FieldmouseWorks/Conary/.github/workflows/attest.yml" ];
+      description = ''
+        Trusted CI signer workflows (`owner/repo/.github/workflows/FILE`)
+        exported via `CONARY_SIGNER_WORKFLOWS` when non-empty.
+      '';
+    };
+
+    freshRunners = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "conary-ephemeral-";
+      description = ''
+        Prefix for single-use self-hosted runner names exported via
+        `CONARY_FRESH_RUNNERS`. When null, only GitHub-hosted runners count for
+        CI attestations.
+      '';
+    };
+
+    producers = mkOption {
+      type = types.listOf producerSubmodule;
+      default = [ ];
+      description = ''
+        Inline trusted Ed25519 service producer entries rendered to a JSON file
+        and exported via `CONARY_PRODUCER_KEYS`. Mutually exclusive with
+        `producersFile`.
+      '';
+    };
+
+    producersFile = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "/etc/conary/producers.json";
+      description = ''
+        Path to an existing JSON file of trusted Ed25519 service producer keys,
+        exported via `CONARY_PRODUCER_KEYS`. Mutually exclusive with
+        `producers`.
+      '';
+    };
+
     env = mkOption {
       type = types.attrsOf types.str;
       readOnly = true;
@@ -293,6 +354,18 @@ in
             cp "$policyPath" "$out"
           ''
         }";
+      }
+      // lib.optionalAttrs (cfg.signerWorkflows != [ ]) {
+        CONARY_SIGNER_WORKFLOWS = lib.concatStringsSep "," cfg.signerWorkflows;
+      }
+      // lib.optionalAttrs (cfg.freshRunners != null) {
+        CONARY_FRESH_RUNNERS = cfg.freshRunners;
+      }
+      // lib.optionalAttrs (cfg.producersFile != null) {
+        CONARY_PRODUCER_KEYS = cfg.producersFile;
+      }
+      // lib.optionalAttrs (cfg.producers != [ ]) {
+        CONARY_PRODUCER_KEYS = "${pkgs.writeText "conary-producers.json" (builtins.toJSON cfg.producers)}";
       };
       defaultText = lib.literalExpression "{ CONARY_LEDGER = dir; CONARY_ANCHOR_REPO = anchorRepo; ... }";
       description = "Environment variables passed to ledger writers (`cn`).";
@@ -349,6 +422,18 @@ in
       {
         assertion = notBots == [ ];
         message = "services.conary: ${lib.concatStringsSep ", " notBots} in reviewers or reviewAuthors is not a GitHub App bot (SLUG[bot]).";
+      }
+      {
+        assertion = badSignerWorkflows == [ ];
+        message = "services.conary.signerWorkflows: invalid entries (${lib.concatStringsSep ", " badSignerWorkflows}); expected owner/repo/.github/workflows/FILE.";
+      }
+      {
+        assertion = cfg.freshRunners == null || builtins.match "[[:space:]]*" cfg.freshRunners == null;
+        message = "services.conary.freshRunners must be null or a non-blank runner name prefix.";
+      }
+      {
+        assertion = !(cfg.producers != [ ] && cfg.producersFile != null);
+        message = "services.conary.producers and services.conary.producersFile are mutually exclusive.";
       }
     ];
 

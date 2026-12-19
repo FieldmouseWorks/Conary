@@ -1,4 +1,4 @@
-//! Attested evidence (burrow's `docs/CANON.md`): the verifier for CI and
+//! Attested evidence (`docs/CANON.md`): the verifier for CI and
 //! service producer attestations.
 //!
 //! - CI (`docs/ci-attestation.md`): a private repo's gate result, or a PR's

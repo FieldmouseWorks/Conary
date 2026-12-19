@@ -1,7 +1,8 @@
-//! A change's class, and the evidence it needs (burrow's `docs/CANON.md`):
+//! A change's class, and the evidence it needs (`docs/CANON.md`):
 //! what the machine's policy says of the files a PR's revision
 //! touches, recorded in the ledger as a `classify` op.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use conary_core::ledger::{Change, Classed, Ledger};
@@ -12,8 +13,9 @@ use conary_core::store::StoreError;
 use conary_core::{ChangeId, CommitId, OpId, RevisionId, Store};
 
 use crate::api::{ApiError, PullRequest, Source};
+use crate::attest::Verify;
 use crate::cache::{Cache, MergeBases};
-use crate::ingest::{self, Config, IngestError};
+use crate::ingest::{self, CheckAttest, Config, IngestError};
 
 #[derive(Debug)]
 pub enum ClassError {
@@ -135,6 +137,7 @@ pub struct Read {
     pr: PullRequest,
     base: CommitId,
     read: ingest::Read,
+    attested: HashMap<u64, CheckAttest>,
     /// The PR's revision as read, and the files it changes from its merge
     /// base, unless the ledger already held its class under this policy.
     revision: RevisionId,
@@ -158,6 +161,7 @@ pub struct Read {
 pub fn ask(
     ledger: &mut dyn Unlocked,
     source: &dyn Source,
+    forge: &dyn Verify,
     config: &Config,
     policy: &Policy,
     repo: &Repo,
@@ -170,9 +174,14 @@ pub fn ask(
     let before = ledger.before();
     let held = before.by_pr(repo, pr);
     let pr = source.pull(&full, pr)?;
-    let base =
-        ingest::commit(&MergeBases::new(cache).get(source, repo, &pr.base.sha, &pr.head.sha)?)?;
-    let revision = RevisionId::new(&base, &ingest::commit(&pr.head.sha)?);
+    let pr_head = ingest::commit(&pr.head.sha)?;
+    let base = ingest::commit(&MergeBases::new(cache).get(
+        source,
+        repo,
+        &pr.base.sha,
+        pr_head.as_str(),
+    )?)?;
+    let revision = RevisionId::new(&base, &pr_head);
     let moved = pr.head.sha != head;
     let classed = held.and_then(|c| answer(c, revision, policy, pr.raises()));
     let current = |c: &Change| c.current == Some(revision);
@@ -193,6 +202,19 @@ pub fn ask(
         Some(source.files(&full, base.as_str(), &pr.head.sha)?)
     };
     let read = ingest::Read::of(source, &full, &pr)?;
+    let attested = ingest::verify_runs(
+        source,
+        forge,
+        config,
+        repo,
+        &pr,
+        &base,
+        &pr_head,
+        revision,
+        &read.results.check_runs,
+        ingest::retargeted(&read.timeline).as_deref(),
+        held,
+    )?;
     Ok(Asked::Read(Box::new(Read {
         config: config.clone(),
         repo: repo.clone(),
@@ -200,6 +222,7 @@ pub fn ask(
         pr,
         base,
         read,
+        attested,
         revision,
         paths,
         last: held.and_then(Change::last),
@@ -217,6 +240,7 @@ pub fn ask(
 pub fn class(
     store: &mut Store,
     source: &dyn Source,
+    forge: &dyn Verify,
     policy: &Policy,
     read: Read,
 ) -> Result<Classes, ClassError> {
@@ -227,6 +251,7 @@ pub fn class(
         pr,
         base,
         read,
+        attested,
         revision,
         paths,
         last,
@@ -234,10 +259,12 @@ pub fn class(
     store.holding(|store| {
         let number = pr.number;
         let (got, pr) = if store.ledger().by_pr(&repo, number).and_then(Change::last) == last {
-            let got = ingest::record(store, source, &config, &repo, &pr, base, read)?;
+            let got = ingest::record(
+                store, source, forge, &config, &repo, &pr, base, read, &attested,
+            )?;
             (got, pr)
         } else {
-            ingest::pulled(store, source, &config, &repo, number)?
+            ingest::pulled(store, source, forge, &config, &repo, number)?
         };
         // The files a revision changes never change.
         let paths = paths.filter(|_| got.revision == revision);
@@ -271,6 +298,7 @@ pub fn class(
 pub(crate) fn at_once(
     store: &mut Store,
     source: &dyn Source,
+    forge: &dyn Verify,
     config: &Config,
     policy: &Policy,
     repo: &Repo,
@@ -286,6 +314,7 @@ pub(crate) fn at_once(
     match ask(
         &mut given,
         source,
+        forge,
         config,
         policy,
         repo,
@@ -294,7 +323,7 @@ pub(crate) fn at_once(
         cache.as_ref(),
     )? {
         Asked::Held(got) => Ok(got),
-        Asked::Read(read) => class(store, source, policy, *read),
+        Asked::Read(read) => class(store, source, forge, policy, *read),
     }
 }
 

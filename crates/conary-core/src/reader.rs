@@ -75,7 +75,7 @@ pub fn read(dir: &Path, key: &VerifyingKey) -> Result<Ledger, ReadError> {
 }
 
 /// The same, as it stood at `at`, in milliseconds since the Unix epoch
-/// (`at` in burrow's docs/CANON.md): replayed from the newest checkpoint no
+/// (`at` in docs/CANON.md): replayed from the newest checkpoint no
 /// op up to which was recorded past `at`, and only what the log held then
 /// after it. What it reads is verified as ever: that checkpoint, the
 /// segments it replays, each held to the hash its own checkpoint signed,

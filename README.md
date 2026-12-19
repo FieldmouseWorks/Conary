@@ -49,7 +49,7 @@ builds or tests: CI and other runners produce evidence, and Conary records
 it.
 
 The design, the platform it runs in and what's parked and why live in
-[the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md).
+[the Canon](docs/CANON.md).
 
 ## Where it stands
 
@@ -106,7 +106,7 @@ clone with no ledger beside it answers from them.
 
 `cn class` says what a PR's class is at a head, and whether it's
 documentation only, so needs green CI and no review round
-([class](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)). The policy is a JSON file
+([class](docs/CANON.md#5-class-policy)). The policy is a JSON file
 (`CONARY_POLICY`) the machine gives it. The PR's labels can only raise
 it: `r2` makes it R2, and `review` asks for a review round, and a raise
 stays once it's recorded. The class is recorded once per revision,
@@ -119,7 +119,7 @@ a key it doesn't know, so a machine that checks its file when it builds it
 can't pair a newer policy with an older cn.
 
 `cn undo` opens the PR that reverts a landed change and records it as the
-change's undo ([undo](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)); by session or time, one PR
+change's undo ([undo](docs/CANON.md#8-undo)); by session or time, one PR
 per repo reverts each change, newest first. A revert that conflicts with
 what came after it opens all the same, for its conflict to be resolved.
 Every request needs `--reason`: a nonblank operational explanation, kept
@@ -148,7 +148,7 @@ included.
 
 `conaryd` serves the same ledger over a Unix socket, as JSON-RPC, for
 anything on the box, and `conary-mcp` offers it to agents as MCP tools.
-Their calls and configuration are in [the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md).
+Their calls and configuration are in [the Canon](docs/CANON.md#9-read-path).
 
 ## Building
 

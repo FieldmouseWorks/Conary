@@ -1,4 +1,4 @@
-//! Each repo's train in the ledger (burrow's `docs/CANON.md`): the
+//! Each repo's train in the ledger (`docs/CANON.md`): the
 //! changes waiting in it, its candidates and how each ended, and the
 //! candidate it builds next. Only the train's own ops and a change's new
 //! head, close or landing move it, so the ledger, replayed, says where every
@@ -386,7 +386,7 @@ impl Ledger {
         Ok(())
     }
 
-    /// A new join is at its revision's class, the policy's (burrow's `docs/CANON.md`),
+    /// A new join is at its revision's class, the policy's (`docs/CANON.md`),
     /// which a join may raise but never lower: an R2 one rides
     /// alone. A log may hold joins from before this held, which replay
     /// still applies, and a revision classed after it joined: the train
@@ -428,7 +428,7 @@ impl Ledger {
     }
 
     /// The changes in `repo`'s train raised by a label recorded since they
-    /// joined (burrow's `docs/CANON.md`): the steward settled them
+    /// joined (`docs/CANON.md`): the steward settled them
     /// without it, so each leaves before it lands, never reseated, to be
     /// settled again with it. Below their class too, they're here rather
     /// than in [`Ledger::below_class`]: an `r2` label asks for a person,

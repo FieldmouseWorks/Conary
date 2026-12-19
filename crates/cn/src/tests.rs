@@ -421,3 +421,80 @@ fn authority_line_formats_status_and_merge_authorities() {
         "merged on GitHub (unattested)"
     );
 }
+
+#[test]
+fn writer_subcommands_accept_trust_flags_and_fail_closed_on_bad_producer_keys() {
+    let cli = Cli::try_parse_from([
+        "cn",
+        "sync",
+        "--anchor-repo",
+        "o/l",
+        "--signer-workflow",
+        "FieldmouseWorks/Conary/.github/workflows/attest.yml,acme/ci/.github/workflows/gate.yaml",
+        "--fresh-runners",
+        "conary-ephemeral-",
+        "o/r",
+    ])
+    .unwrap();
+    let Command::Sync { github, .. } = cli.command else {
+        panic!("expected sync");
+    };
+    let built = trust::build_trust(&github.trust).unwrap().unwrap();
+    assert_eq!(built.signers.len(), 2);
+    assert_eq!(built.fresh.as_deref(), Some("conary-ephemeral-"));
+
+    // Blank signer or fresh-runners fails parsing.
+    assert!(
+        Cli::try_parse_from([
+            "cn",
+            "sync",
+            "--anchor-repo",
+            "o/l",
+            "--signer-workflow",
+            "",
+            "o/r",
+        ])
+        .is_err()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "cn",
+            "sync",
+            "--anchor-repo",
+            "o/l",
+            "--fresh-runners",
+            "",
+            "o/r",
+        ])
+        .is_err()
+    );
+
+    // Invalid or missing --producer-keys fails closed.
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.json");
+    assert!(
+        trust::build_trust(&trust::TrustArgs {
+            signers: vec![],
+            fresh: None,
+            producer_keys: Some(missing),
+        })
+        .is_err()
+    );
+    let bad = dir.path().join("bad.json");
+    std::fs::write(&bad, "not-json").unwrap();
+    assert!(
+        trust::build_trust(&trust::TrustArgs {
+            signers: vec![],
+            fresh: None,
+            producer_keys: Some(bad),
+        })
+        .is_err()
+    );
+
+    // Empty trust returns None.
+    assert!(
+        trust::build_trust(&trust::TrustArgs::default())
+            .unwrap()
+            .is_none()
+    );
+}

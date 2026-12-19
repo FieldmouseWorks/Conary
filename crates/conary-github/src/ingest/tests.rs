@@ -28,6 +28,7 @@ fn config() -> Config {
         review_adapter: crate::reviews::ReviewAdapter::Codex,
         own_contexts: vec!["review-settled".into()],
         reconcile_outside_since: None,
+        trust: None,
     }
 }
 
@@ -125,21 +126,24 @@ fn open() -> (tempfile::TempDir, Store) {
 /// A sync as `cn sync` runs one, gathered, then recorded, that refused
 /// nothing: what it recorded.
 fn synced(store: &mut Store, f: &Hub) -> Result<Vec<Ingested>, IngestError> {
-    synced_with(store, f, &config())
+    synced_with(store, f, f, &config())
 }
 
 fn synced_with(
     store: &mut Store,
     f: &dyn Source,
+    forge: &dyn Verify,
     cfg: &Config,
 ) -> Result<Vec<Ingested>, IngestError> {
     let gathered = gather(
         f,
+        forge,
         cfg,
         &repo(),
         Some(&crate::cache::Cache::beside(store.dir())),
+        Some(store.ledger()),
     )?;
-    let got = sync(store, f, gathered)?;
+    let got = sync(store, f, forge, gathered)?;
     assert_eq!(got.refused, []);
     Ok(got.ingested)
 }
@@ -151,7 +155,7 @@ fn sha(s: &str) -> CommitId {
 #[test]
 fn an_open_pr_is_recorded_with_its_intent_revision_and_evidence() {
     let (_dir, mut store) = open();
-    let got = pull(&mut store, &fake(), &config(), &repo(), 9).unwrap();
+    let got = pull(&mut store, &fake(), &fake(), &config(), &repo(), 9).unwrap();
     let c = store.ledger().change(got.change).unwrap();
 
     assert_eq!(c.pr, 9);
@@ -201,8 +205,8 @@ fn an_open_pr_is_recorded_with_its_intent_revision_and_evidence() {
 fn ingesting_again_records_nothing_new() {
     let (_dir, mut store) = open();
     let f = fake();
-    let first = pull(&mut store, &f, &config(), &repo(), 9).unwrap();
-    let again = pull(&mut store, &f, &config(), &repo(), 9).unwrap();
+    let first = pull(&mut store, &f, &f, &config(), &repo(), 9).unwrap();
+    let again = pull(&mut store, &f, &f, &config(), &repo(), 9).unwrap();
     assert_eq!(
         again,
         Ingested {
@@ -216,9 +220,11 @@ fn ingesting_again_records_nothing_new() {
 fn a_new_head_is_a_new_revision_and_the_old_evidence_stays_on_the_old_one() {
     let (_dir, mut store) = open();
     let f = fake();
-    let change = pull(&mut store, &f, &config(), &repo(), 9).unwrap().change;
+    let change = pull(&mut store, &f, &f, &config(), &repo(), 9)
+        .unwrap()
+        .change;
     f.put_pulls(REPO, [pr(9, HEAD2, "open", false)]);
-    let got = pull(&mut store, &f, &config(), &repo(), 9).unwrap();
+    let got = pull(&mut store, &f, &f, &config(), &repo(), 9).unwrap();
     assert_eq!(got.change, change);
     // The new revision only: the old head's markers don't name this one.
     assert_eq!(got.recorded, 1);
@@ -232,13 +238,15 @@ fn a_new_head_is_a_new_revision_and_the_old_evidence_stays_on_the_old_one() {
 fn a_head_pushed_back_to_an_older_one_is_that_revision_again_and_current() {
     let (_dir, mut store) = open();
     let f = fake();
-    let change = pull(&mut store, &f, &config(), &repo(), 9).unwrap().change;
+    let change = pull(&mut store, &f, &f, &config(), &repo(), 9)
+        .unwrap()
+        .change;
     let old = RevisionId::new(&sha(FORK), &sha(HEAD));
     f.put_pulls(REPO, [pr(9, HEAD2, "open", false)]);
-    pull(&mut store, &f, &config(), &repo(), 9).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 9).unwrap();
     f.put_pulls(REPO, [pr(9, HEAD, "open", false)]);
     assert_eq!(
-        pull(&mut store, &f, &config(), &repo(), 9)
+        pull(&mut store, &f, &f, &config(), &repo(), 9)
             .unwrap()
             .recorded,
         1
@@ -247,7 +255,7 @@ fn a_head_pushed_back_to_an_older_one_is_that_revision_again_and_current() {
     assert_eq!(c.revisions.len(), 2);
     assert_eq!(c.current, Some(old));
     assert_eq!(
-        pull(&mut store, &f, &config(), &repo(), 9)
+        pull(&mut store, &f, &f, &config(), &repo(), 9)
             .unwrap()
             .recorded,
         0
@@ -259,7 +267,9 @@ fn a_merged_pr_lands_on_the_commit_it_made() {
     let (_dir, mut store) = open();
     let f = fake();
     f.put_pulls(REPO, [pr(9, HEAD, "closed", true)]);
-    let change = pull(&mut store, &f, &config(), &repo(), 9).unwrap().change;
+    let change = pull(&mut store, &f, &f, &config(), &repo(), 9)
+        .unwrap()
+        .change;
     let c = store.ledger().landed_as(&repo(), &sha(MERGE)).unwrap();
     assert_eq!(c.id, change);
     let landing = c.landing.as_ref().unwrap();
@@ -274,7 +284,7 @@ fn a_merged_pr_lands_on_the_commit_it_made() {
         }
     );
     assert_eq!(
-        pull(&mut store, &f, &config(), &repo(), 9)
+        pull(&mut store, &f, &f, &config(), &repo(), 9)
             .unwrap()
             .recorded,
         0
@@ -285,22 +295,24 @@ fn a_merged_pr_lands_on_the_commit_it_made() {
 fn closing_and_reopening_are_recorded_and_a_reopened_pr_can_land() {
     let (_dir, mut store) = open();
     let f = fake();
-    let change = pull(&mut store, &f, &config(), &repo(), 9).unwrap().change;
+    let change = pull(&mut store, &f, &f, &config(), &repo(), 9)
+        .unwrap()
+        .change;
     let status = |s: &Store| s.ledger().change(change).unwrap().status();
 
     f.put_pulls(REPO, [pr(9, HEAD, "closed", false)]);
-    pull(&mut store, &f, &config(), &repo(), 9).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 9).unwrap();
     assert_eq!(status(&store), Status::Closed);
     f.put_pulls(REPO, [pr(9, HEAD, "open", false)]);
-    pull(&mut store, &f, &config(), &repo(), 9).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 9).unwrap();
     assert_eq!(status(&store), Status::Open);
 
     // Closed, then reopened and merged between two looks: both are recorded.
     f.put_pulls(REPO, [pr(9, HEAD, "closed", false)]);
-    pull(&mut store, &f, &config(), &repo(), 9).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 9).unwrap();
     f.put_pulls(REPO, [pr(9, HEAD, "closed", true)]);
     assert_eq!(
-        pull(&mut store, &f, &config(), &repo(), 9)
+        pull(&mut store, &f, &f, &config(), &repo(), 9)
             .unwrap()
             .recorded,
         2
@@ -320,7 +332,7 @@ fn backfill_takes_every_pr_and_who_made_it() {
     f.put_pull(REPO, bot);
     f.put_pull(REPO, person);
 
-    let got = backfill(&mut store, &f, &config(), &repo()).unwrap();
+    let got = backfill(&mut store, &f, &f, &config(), &repo()).unwrap();
     assert_eq!(got.ingested.len(), 3);
     let kind = |n| store.ledger().by_pr(&repo(), n).unwrap().author.kind;
     assert_eq!(
@@ -412,7 +424,9 @@ fn a_squash_github_hasnt_linked_to_its_pr_yet_is_recorded_once_it_has() {
     let f = fake();
     f.put_pulls(REPO, [pr(9, HEAD, "closed", true)]);
     f.link(REPO, MERGE, &[]);
-    let change = pull(&mut store, &f, &config(), &repo(), 9).unwrap().change;
+    let change = pull(&mut store, &f, &f, &config(), &repo(), 9)
+        .unwrap()
+        .change;
     let ledger = store.ledger();
     assert_eq!(ledger.change(change).unwrap().status(), Status::Open);
     assert!(ledger.outside().is_empty());
@@ -434,7 +448,7 @@ fn a_rebase_lands_from_trunk_before_its_first_commit() {
     f.put_commit(MERGE, &[REBASED], false);
     f.put_commit(REBASED, &[BASE], false);
     f.link(REPO, REBASED, &[9]);
-    pull(&mut store, &f, &config(), &repo(), 9).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 9).unwrap();
     let landing = store.ledger().by_pr(&repo(), 9).unwrap().landing.clone();
     assert_eq!(landing.unwrap().before, sha(BASE));
 }
@@ -447,7 +461,7 @@ fn a_merge_commit_lands_from_its_first_parent() {
     // Linked to 9 or not, a merge's first parent is trunk before it.
     f.put_commit(MERGE, &[BASE, HEAD], true);
     f.link(REPO, BASE, &[9]);
-    pull(&mut store, &f, &config(), &repo(), 9).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 9).unwrap();
     let landing = store.ledger().by_pr(&repo(), 9).unwrap().landing.clone();
     assert_eq!(landing.unwrap().before, sha(BASE));
 }
@@ -536,7 +550,9 @@ fn a_merge_the_steward_didnt_settle_is_outside_not_a_landing() {
             .as_str()
             .unwrap()
             .to_owned();
-        let change = pull(&mut store, &f, &config(), &repo(), 9).unwrap().change;
+        let change = pull(&mut store, &f, &f, &config(), &repo(), 9)
+            .unwrap()
+            .change;
         let ledger = store.ledger();
         assert_eq!(
             ledger.change(change).unwrap().status(),
@@ -552,7 +568,7 @@ fn a_merge_the_steward_didnt_settle_is_outside_not_a_landing() {
             (None, &sha(&after))
         );
         assert_eq!(
-            pull(&mut store, &f, &config(), &repo(), 9)
+            pull(&mut store, &f, &f, &config(), &repo(), 9)
                 .unwrap()
                 .recorded,
             0
@@ -574,7 +590,7 @@ fn a_pr_merged_in_another_prs_landing_closes_without_a_second_one() {
             [pr(9, HEAD, "closed", true), pr(10, HEAD, "closed", true)],
         );
         for n in order {
-            pull(&mut store, &f, &config(), &repo(), n).unwrap();
+            pull(&mut store, &f, &f, &config(), &repo(), n).unwrap();
         }
         let ledger = store.ledger();
         assert_eq!(ledger.landed_as(&repo(), &sha(MERGE)).unwrap().pr, 9);
@@ -623,20 +639,22 @@ fn ingest_validates_steward_gated_and_stewardless_configs() {
         },
     ] {
         assert!(matches!(
-            pull(&mut store, &f, &invalid, &repo(), 9),
+            pull(&mut store, &f, &f, &invalid, &repo(), 9),
             Err(IngestError::Config(_))
         ));
         assert!(matches!(
             gather(
                 &f,
+                &f,
                 &invalid,
                 &repo(),
-                Some(&crate::cache::Cache::beside(store.dir()))
+                Some(&crate::cache::Cache::beside(store.dir())),
+                None,
             ),
             Err(IngestError::Config(_))
         ));
         assert!(matches!(
-            backfill(&mut store, &f, &invalid, &repo()),
+            backfill(&mut store, &f, &f, &invalid, &repo()),
             Err(IngestError::Config(_))
         ));
     }
@@ -650,7 +668,9 @@ fn a_pr_merged_into_another_branch_closes_without_landing() {
     let mut into_dev = pr(9, HEAD, "closed", true);
     into_dev["base"] = json!({"sha": DEV, "ref": "dev", "repo": {"default_branch": "main"}});
     f.put_pulls(REPO, [into_dev]);
-    let change = pull(&mut store, &f, &config(), &repo(), 9).unwrap().change;
+    let change = pull(&mut store, &f, &f, &config(), &repo(), 9)
+        .unwrap()
+        .change;
     let ledger = store.ledger();
     assert_eq!(ledger.change(change).unwrap().status(), Status::Closed);
     assert!(ledger.landed_as(&repo(), &sha(MERGE)).is_none() && ledger.outside().is_empty());
@@ -668,7 +688,9 @@ fn retarget(f: &Hub) {
 fn results_from_before_a_retarget_stay_on_the_old_revision() {
     let (_dir, mut store) = open();
     let f = fake();
-    let change = pull(&mut store, &f, &config(), &repo(), 9).unwrap().change;
+    let change = pull(&mut store, &f, &f, &config(), &repo(), 9)
+        .unwrap()
+        .change;
     let old = RevisionId::new(&sha(FORK), &sha(HEAD));
     let new = RevisionId::new(&sha(DEV_FORK), &sha(HEAD));
 
@@ -677,7 +699,7 @@ fn results_from_before_a_retarget_stay_on_the_old_revision() {
     // revision's own.
     retarget(&f);
     assert_eq!(
-        pull(&mut store, &f, &config(), &repo(), 9)
+        pull(&mut store, &f, &f, &config(), &repo(), 9)
             .unwrap()
             .recorded,
         2
@@ -709,11 +731,12 @@ fn results_from_before_a_retarget_stay_on_the_old_revision() {
              "started_at": "2026-10-27T13:00:01Z"},
         ]),
     );
-    pull(&mut store, &f, &config(), &repo(), 9).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 9).unwrap();
     let c = store.ledger().change(change).unwrap();
     assert_eq!(on(c, new), ["codex", "after"]);
 }
 
+mod attest;
 mod pass;
 mod reread;
 mod spelling;
@@ -808,7 +831,7 @@ fn the_reviewers_word_on_the_head_is_recorded_as_a_review_never_attested() {
             summary(4, CONNECTOR, HEAD, "running", None, "2026-10-27T11:23:00Z"),
         ]),
     );
-    let got = pull(&mut store, &f, &config(), &repo(), 9).unwrap();
+    let got = pull(&mut store, &f, &f, &config(), &repo(), 9).unwrap();
     let c = store.ledger().change(got.change).unwrap();
     let reviews: Vec<_> = c
         .evidence
@@ -850,7 +873,7 @@ fn the_reviewers_word_on_the_head_is_recorded_as_a_review_never_attested() {
         review_authors: Default::default(),
         ..config()
     };
-    let got = pull(&mut store, &f, &none, &repo(), 9).unwrap();
+    let got = pull(&mut store, &f, &f, &none, &repo(), 9).unwrap();
     let c = store.ledger().change(got.change).unwrap();
     assert!(!c.evidence.iter().any(|e| e.kind == CheckKind::Review));
 }
@@ -886,7 +909,7 @@ fn the_reviewers_word_from_before_a_retarget_is_not_the_new_revisions() {
             ),
         ]),
     );
-    let got = pull(&mut store, &f, &config(), &repo(), 9).unwrap();
+    let got = pull(&mut store, &f, &f, &config(), &repo(), 9).unwrap();
     let c = store.ledger().change(got.change).unwrap();
     let reviews: Vec<_> = c
         .evidence
@@ -923,7 +946,9 @@ fn each_rewrite_of_the_reviewers_summary_is_a_word_of_its_own() {
     // again: the connector rewrites the one summary each time.
     let clean = |at| json!([summary(1, CONNECTOR, HEAD, "completed", Some(false), at)]);
     f.put_comments(REPO, 9, clean("2026-10-27T11:20:00Z"));
-    let change = pull(&mut store, &f, &config(), &repo(), 9).unwrap().change;
+    let change = pull(&mut store, &f, &f, &config(), &repo(), 9)
+        .unwrap()
+        .change;
     f.put_comments(
         REPO,
         9,
@@ -936,9 +961,9 @@ fn each_rewrite_of_the_reviewers_summary_is_a_word_of_its_own() {
             "2026-10-27T11:30:00Z"
         )]),
     );
-    pull(&mut store, &f, &config(), &repo(), 9).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 9).unwrap();
     f.put_comments(REPO, 9, clean("2026-10-27T11:40:00Z"));
-    pull(&mut store, &f, &config(), &repo(), 9).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 9).unwrap();
     // The ledger's last word is the reviewer's last word.
     assert_eq!(
         words(&store, change),
@@ -946,7 +971,7 @@ fn each_rewrite_of_the_reviewers_summary_is_a_word_of_its_own() {
     );
     // Read again unchanged, it's the same word, recorded once.
     assert_eq!(
-        pull(&mut store, &f, &config(), &repo(), 9)
+        pull(&mut store, &f, &f, &config(), &repo(), 9)
             .unwrap()
             .recorded,
         0

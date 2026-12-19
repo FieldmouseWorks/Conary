@@ -1,4 +1,4 @@
-//! Undo on GitHub (burrow's `docs/CANON.md`): the PR that reverts a
+//! Undo on GitHub (`docs/CANON.md`): the PR that reverts a
 //! landed change, opened and recorded in the ledger as its undo. The revert
 //! is built the way the train builds a candidate, through GitHub's API
 //! ([`Branches`]): a commit of the tree trunk had before the change landed,
@@ -25,11 +25,12 @@ use conary_core::{ChangeId, Store};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{ApiError, Pulls, Source};
-use crate::branches::{BRANCHES, Branches, Merged};
+use crate::attest::Verify;
+use crate::branches::{BRANCHES, Merged};
 use crate::ingest::{self, Config, IngestError};
 
 /// The writes undo needs beyond a repo's [`Branches`].
-pub trait Reverts: Branches {
+pub trait Reverts: Verify {
     /// Makes a commit of `tree` on `parent`, as the token's own: its sha.
     fn make_commit(
         &self,
@@ -404,8 +405,8 @@ pub fn undo_if<E: std::fmt::Display>(
     if let Err(e) = check(&repo) {
         return Err(UndoError::Refused(e.to_string()).into());
     }
-    let (stray_ops, merged_at_by_pr) = strays(store, source, config, &repo)?;
-    let recorded = stray_ops + refresh(store, source, config, change)?;
+    let (stray_ops, merged_at_by_pr) = strays(store, source, forge, config, &repo)?;
+    let recorded = stray_ops + refresh(store, source, forge, config, change)?;
     let ledger = store.ledger();
     let x = ledger.change(change).expect("in the ledger");
     if x.landing.is_none() {
@@ -568,17 +569,17 @@ fn group(
     reason: &str,
     check: &mut dyn FnMut(&Repo) -> Result<(), String>,
 ) -> Result<Undid, Stopped> {
-    let (mut recorded, merged_at_by_pr) = strays(store, source, config, repo)?;
+    let (mut recorded, merged_at_by_pr) = strays(store, source, forge, config, repo)?;
     let initial_times = order::landing_times(store.ledger(), repo, &merged_at_by_pr);
     let (roots, unlanded_undos) =
         order::refresh_targets(store.ledger(), repo, asked, &initial_times);
     let mut seen = BTreeSet::new();
     for (id, pr) in unlanded_undos {
-        recorded += ingest::pull(store, source, config, repo, pr)?.recorded;
-        recorded += refresh_tree(store, source, config, repo, id, &mut seen)?;
+        recorded += ingest::pull(store, source, forge, config, repo, pr)?.recorded;
+        recorded += refresh_tree(store, source, forge, config, repo, id, &mut seen)?;
     }
     for id in roots {
-        recorded += refresh_tree(store, source, config, repo, id, &mut seen)?;
+        recorded += refresh_tree(store, source, forge, config, repo, id, &mut seen)?;
     }
     let times = order::landing_times(store.ledger(), repo, &merged_at_by_pr);
     let picked = order::select_newest_first(store.ledger(), source, repo, asked, &times)?;
@@ -793,14 +794,23 @@ fn open(
         return Err(UndoError::Refused(msg).into());
     }
     let pr = forge.open_pull(&full, &branch, &trunk_name, &title, &body)?;
-    let (undo, recorded) = record(store, source, config, repo, pr, &marker, merged_at_by_pr)
-        .map_err(|error| Stopped {
-            unrecorded: Some(Unrecorded {
-                repo: repo.clone(),
-                pr,
-            }),
-            ..error.into()
-        })?;
+    let (undo, recorded) = record(
+        store,
+        source,
+        forge,
+        config,
+        repo,
+        pr,
+        &marker,
+        merged_at_by_pr,
+    )
+    .map_err(|error| Stopped {
+        unrecorded: Some(Unrecorded {
+            repo: repo.clone(),
+            pr,
+        }),
+        ..error.into()
+    })?;
     Ok(Some(Undone {
         change: undo,
         pr,
@@ -837,6 +847,7 @@ fn afresh(forge: &dyn Reverts, full: &str, branch: &str) -> Result<(), UndoError
 fn refresh(
     store: &mut Store,
     source: &dyn Source,
+    forge: &dyn Verify,
     config: &Config,
     change: ChangeId,
 ) -> Result<usize, UndoError> {
@@ -846,12 +857,21 @@ fn refresh(
         .ok_or(UndoError::Unknown(change))?
         .repo
         .clone();
-    refresh_tree(store, source, config, &repo, change, &mut BTreeSet::new())
+    refresh_tree(
+        store,
+        source,
+        forge,
+        config,
+        &repo,
+        change,
+        &mut BTreeSet::new(),
+    )
 }
 
 fn refresh_tree(
     store: &mut Store,
     source: &dyn Source,
+    forge: &dyn Verify,
     config: &Config,
     repo: &Repo,
     change: ChangeId,
@@ -873,7 +893,7 @@ fn refresh_tree(
             .map(|u| ledger.change(*u).expect("in the ledger").pr)
             .collect();
         for pr in held {
-            recorded += ingest::pull(store, source, config, repo, pr)?.recorded;
+            recorded += ingest::pull(store, source, forge, config, repo, pr)?.recorded;
         }
         todo.extend(
             store
@@ -897,6 +917,7 @@ fn refresh_tree(
 fn strays(
     store: &mut Store,
     source: &dyn Source,
+    forge: &dyn Verify,
     config: &Config,
     repo: &Repo,
 ) -> Result<(usize, HashMap<u64, i64>), UndoError> {
@@ -917,16 +938,18 @@ fn strays(
         if held || !ingest::own_head(&pr, repo) || attempt_of(&pr.head.name).is_none() {
             continue;
         }
-        recorded += ingest::pull(store, source, config, repo, pr.number)?.recorded;
+        recorded += ingest::pull(store, source, forge, config, repo, pr.number)?.recorded;
     }
     Ok((recorded, merged_at_by_pr))
 }
 
 /// Ingests the undo's PR, whose marker says what it reverts, and makes
 /// sure it's recorded as their undo: its change, and the ops written.
+#[allow(clippy::too_many_arguments)]
 fn record(
     store: &mut Store,
     source: &dyn Source,
+    forge: &dyn Verify,
     config: &Config,
     repo: &Repo,
     pr: u64,
@@ -938,7 +961,7 @@ fn record(
     } else {
         0
     };
-    let got = ingest::pull(store, source, config, repo, pr)?;
+    let got = ingest::pull(store, source, forge, config, repo, pr)?;
     recorded += got.recorded;
     match store.record(Body::Undo {
         change: got.change,

@@ -4,14 +4,15 @@
 //! records nothing the second time.
 //!
 //! It only ever reads GitHub. Evidence is recorded as GitHub reports it and is
-//! never counted for landing here (burrow's `docs/CANON.md`).
+//! never counted for landing here (`docs/CANON.md`).
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
 use conary_core::ledger::{Change, Invalid, Status};
-use conary_core::op::{Actor, ActorKind, Authority, Body, CheckKind, Outcome, Repo};
+use conary_core::op::{Actor, ActorKind, Attest, Authority, Body, CheckKind, Outcome, Repo};
 use conary_core::store::StoreError;
 use conary_core::{ChangeId, CommitId, RevisionId, Store};
 
@@ -19,6 +20,7 @@ use crate::account::Accounts;
 use crate::api::{
     ApiError, CheckRun, Comment, Event, PullRequest, Pulls, Review, Source, Status as CommitStatus,
 };
+use crate::attest::Verify;
 use crate::undo::Marker as Undo;
 
 /// Historical merge-train status context excluded from external CI evidence
@@ -38,7 +40,7 @@ pub struct Config {
     /// in a comment. Required when `own_contexts` configures a steward gate.
     pub reviewers: Accounts,
     /// The reviewer's accounts, by id: what they say of a head is recorded
-    /// as a review, never attested (burrow's `docs/CANON.md`). None records
+    /// as a review, never attested (`docs/CANON.md`). None records
     /// no reviewer's word.
     pub review_authors: Accounts,
     /// The reviewer protocol adapter used to parse `review_authors`'s posts
@@ -57,6 +59,10 @@ pub struct Config {
     /// millisecond timestamp by appending `Reopen` and `Land`. Never set during
     /// routine syncs.
     pub reconcile_outside_since: Option<i64>,
+    /// Machine-configured trust for verifying CI and service producer
+    /// attestations on check runs during ingest. `None` records check runs
+    /// unattested.
+    pub trust: Option<crate::attest::Trust>,
 }
 
 impl Config {
@@ -183,17 +189,19 @@ pub struct Ingested {
 pub fn pull(
     store: &mut Store,
     source: &dyn Source,
+    forge: &dyn Verify,
     config: &Config,
     repo: &Repo,
     number: u64,
 ) -> Result<Ingested, IngestError> {
-    pulled(store, source, config, repo, number).map(|(got, _)| got)
+    pulled(store, source, forge, config, repo, number).map(|(got, _)| got)
 }
 
 /// [`pull`], and the PR as GitHub showed it.
 pub(crate) fn pulled(
     store: &mut Store,
     source: &dyn Source,
+    forge: &dyn Verify,
     config: &Config,
     repo: &Repo,
     number: u64,
@@ -202,8 +210,29 @@ pub(crate) fn pulled(
     let full = repo.to_string();
     let pr = source.pull(&full, number)?;
     let base = base(source, repo, &pr)?;
+    let head = commit(&pr.head.sha)?;
+    let revision = RevisionId::new(&base, &head);
     let read = Read::of(source, &full, &pr)?;
-    Ok((record(store, source, config, repo, &pr, base, read)?, pr))
+    let since = retargeted(&read.timeline);
+    let attested = verify_runs(
+        source,
+        forge,
+        config,
+        repo,
+        &pr,
+        &base,
+        &head,
+        revision,
+        &read.results.check_runs,
+        since.as_deref(),
+        store.ledger().by_pr(repo, pr.number),
+    )?;
+    Ok((
+        record(
+            store, source, forge, config, repo, &pr, base, read, &attested,
+        )?,
+        pr,
+    ))
 }
 
 /// Where the head branched from the base branch: the tree the PR's diff and
@@ -217,21 +246,44 @@ fn base(source: &dyn Source, repo: &Repo, pr: &PullRequest) -> Result<CommitId, 
 pub fn backfill(
     store: &mut Store,
     source: &dyn Source,
+    forge: &dyn Verify,
     config: &Config,
     repo: &Repo,
 ) -> Result<Synced, IngestError> {
     config.check()?;
+    let full = repo.to_string();
     let mut got = Synced::default();
-    for pr in source.pulls(&repo.to_string(), Pulls::All)? {
+    for pr in source.pulls(&full, Pulls::All)? {
         let base = base(source, repo, &pr)?;
-        let read = Read::of(source, &repo.to_string(), &pr)?;
+        let head = commit(&pr.head.sha)?;
+        let revision = RevisionId::new(&base, &head);
+        let read = Read::of(source, &full, &pr)?;
+        let since = retargeted(&read.timeline);
+        let attested = verify_runs(
+            source,
+            forge,
+            config,
+            repo,
+            &pr,
+            &base,
+            &head,
+            revision,
+            &read.results.check_runs,
+            since.as_deref(),
+            store.ledger().by_pr(repo, pr.number),
+        )?;
         got.take(
             pr.number,
-            record(store, source, config, repo, &pr, base, read),
+            record(
+                store, source, forge, config, repo, &pr, base, read, &attested,
+            ),
         )?;
     }
     Ok(got)
 }
+
+mod attest;
+pub(crate) use attest::{CheckAttest, verify_runs};
 
 mod sync;
 pub use sync::{Gathered, Refused, Synced, gather, sync};
@@ -257,6 +309,7 @@ struct Writer<'a> {
     recorded: usize,
     /// Where the PR came from, so a competing undo can be read again.
     source: &'a dyn Source,
+    forge: &'a dyn Verify,
     config: &'a Config,
     repo: &'a Repo,
 }
@@ -377,8 +430,9 @@ impl Writer<'_> {
                 // been refused.
                 self.record(Body::Close { change: rival })?;
             } else {
-                let (source, config, repo) = (self.source, self.config, self.repo);
-                self.recorded += pull(self.store, source, config, repo, number)?.recorded;
+                let (source, forge, config, repo) =
+                    (self.source, self.forge, self.config, self.repo);
+                self.recorded += pull(self.store, source, forge, config, repo, number)?.recorded;
             }
         }
         match self.record(Body::Reopen { change }) {
@@ -391,7 +445,7 @@ impl Writer<'_> {
 }
 
 /// When the PR's base branch was last changed, if it ever was.
-fn retargeted(timeline: &[Event]) -> Option<String> {
+pub(crate) fn retargeted(timeline: &[Event]) -> Option<String> {
     timeline
         .iter()
         .filter(|e| e.event.as_deref() == Some("base_ref_changed"))
@@ -428,15 +482,15 @@ fn open_at(pr: &PullRequest, timeline: &[Event], at: &str) -> bool {
 /// and its timeline, read after them so that every retarget before any of
 /// them is in it.
 pub(crate) struct Read {
-    timeline: Vec<Event>,
-    results: Results,
+    pub(crate) timeline: Vec<Event>,
+    pub(crate) results: Results,
 }
 
 /// A PR's check runs, statuses and reviews, read by its number and its
 /// head: right before it's recorded, or by a sync before it takes the
 /// ledger's lock ([`gather`]).
-struct Results {
-    check_runs: Vec<CheckRun>,
+pub(crate) struct Results {
+    pub(crate) check_runs: Vec<CheckRun>,
     statuses: Vec<CommitStatus>,
     reviews: Vec<Review>,
     comments: Vec<Comment>,
@@ -479,14 +533,17 @@ impl Read {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record(
     store: &mut Store,
     source: &dyn Source,
+    forge: &dyn Verify,
     config: &Config,
     repo: &Repo,
     pr: &PullRequest,
     base: CommitId,
     read: Read,
+    attested: &HashMap<u64, CheckAttest>,
 ) -> Result<Ingested, IngestError> {
     let Read {
         timeline,
@@ -502,6 +559,7 @@ pub(crate) fn record(
         store,
         recorded: 0,
         source,
+        forge,
         config,
         repo,
     };
@@ -586,8 +644,16 @@ pub(crate) fn record(
     let mut evidence = Vec::new();
     for run in check_runs {
         // Started after the retarget, so it can't have run on the old base.
-        if current(run.started_at.as_deref()) {
-            evidence.extend(run_result(&run).map(|f| f.evidence(change, revision)));
+        if current(run.started_at.as_deref())
+            && let Some(found) = run_result(&run)
+        {
+            match attested.get(&run.id) {
+                Some(CheckAttest::SkipAlreadyAttested) => {}
+                Some(CheckAttest::Verified(a)) => {
+                    evidence.push(found.evidence_with(change, revision, Some(a.clone())));
+                }
+                None => evidence.push(found.evidence(change, revision)),
+            }
         }
     }
     // Newest first from GitHub; recorded in the order they happened.
@@ -749,6 +815,10 @@ pub(crate) struct Found {
 
 impl Found {
     fn evidence(self, change: ChangeId, revision: RevisionId) -> Body {
+        self.evidence_with(change, revision, None)
+    }
+
+    fn evidence_with(self, change: ChangeId, revision: RevisionId, attest: Option<Attest>) -> Body {
         Body::Evidence {
             change,
             revision,
@@ -756,7 +826,7 @@ impl Found {
             check: self.check,
             result: self.result,
             source: self.source,
-            attest: None,
+            attest,
         }
     }
 }

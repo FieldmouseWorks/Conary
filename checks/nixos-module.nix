@@ -51,6 +51,44 @@ let
     (eval {
       environment.variables.CONARY_POLICY = "/tmp/handwritten.json";
     }).config;
+  withTrust =
+    (eval {
+      services.conary = {
+        signerWorkflows = [
+          "FieldmouseWorks/Conary/.github/workflows/attest.yml"
+          "acme/ci/.github/workflows/gate.yaml"
+        ];
+        freshRunners = "conary-fresh-";
+        producers = [
+          {
+            name = "judge";
+            key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+            checks = [ "conary/judgment" ];
+          }
+        ];
+      };
+    }).config;
+  bothProducers =
+    (eval {
+      services.conary = {
+        producers = [
+          {
+            name = "judge";
+            key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+            checks = [ "conary/judgment" ];
+          }
+        ];
+        producersFile = "/etc/conary/producers.json";
+      };
+    }).config;
+  badSigner =
+    (eval {
+      services.conary.signerWorkflows = [ "not-a-workflow" ];
+    }).config;
+  blankFresh =
+    (eval {
+      services.conary.freshRunners = "   ";
+    }).config;
 
   failedAssertions = cfg: map (a: a.message) (builtins.filter (a: !a.assertion) cfg.assertions);
 
@@ -99,6 +137,37 @@ let
     {
       ok = failedAssertions handWrittenPolicy != [ ];
       why = "hand-written CONARY_POLICY must fail assertions";
+    }
+    {
+      ok =
+        !(ok.services.conary.env ? CONARY_SIGNER_WORKFLOWS)
+        && !(ok.services.conary.env ? CONARY_FRESH_RUNNERS)
+        && !(ok.services.conary.env ? CONARY_PRODUCER_KEYS);
+      why = "default config must omit empty trust env vars";
+    }
+    {
+      ok = failedAssertions withTrust == [ ];
+      why = "populated trust config must pass assertions: ${builtins.toJSON (failedAssertions withTrust)}";
+    }
+    {
+      ok =
+        withTrust.services.conary.env.CONARY_SIGNER_WORKFLOWS
+        == "FieldmouseWorks/Conary/.github/workflows/attest.yml,acme/ci/.github/workflows/gate.yaml"
+        && withTrust.services.conary.env.CONARY_FRESH_RUNNERS == "conary-fresh-"
+        && withTrust.services.conary.env ? CONARY_PRODUCER_KEYS;
+      why = "populated trust config must export CONARY_SIGNER_WORKFLOWS, CONARY_FRESH_RUNNERS, and CONARY_PRODUCER_KEYS";
+    }
+    {
+      ok = failedAssertions bothProducers != [ ];
+      why = "producers and producersFile together must fail assertions";
+    }
+    {
+      ok = failedAssertions badSigner != [ ];
+      why = "malformed signerWorkflows must fail assertions";
+    }
+    {
+      ok = failedAssertions blankFresh != [ ];
+      why = "blank freshRunners must fail assertions";
     }
   ];
 

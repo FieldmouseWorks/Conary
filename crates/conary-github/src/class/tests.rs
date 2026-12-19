@@ -50,6 +50,7 @@ fn config() -> Config {
         review_adapter: Default::default(),
         own_contexts: vec!["review-settled".into()],
         reconcile_outside_since: None,
+        trust: None,
     }
 }
 
@@ -67,7 +68,7 @@ fn class(
     pr: u64,
     head: &str,
 ) -> Result<Classes, ClassError> {
-    at_once(store, hub, config, policy, repo, pr, head)
+    at_once(store, hub, hub, config, policy, repo, pr, head)
 }
 
 fn asked(
@@ -87,6 +88,7 @@ fn asked(
     };
     ask(
         &mut given,
+        hub,
         hub,
         config,
         policy,
@@ -113,6 +115,7 @@ fn asked_since(
     };
     ask(
         &mut given,
+        hub,
         hub,
         &config(),
         policy,
@@ -340,7 +343,7 @@ fn under_the_lock_it_only_records() {
     };
     let before = reads(&hub);
     assert!(before.contains(&Call::Files), "{before:?}");
-    let got = super::class(&mut store, &hub, &p, *read).unwrap();
+    let got = super::class(&mut store, &hub, &hub, &p, *read).unwrap();
     assert_eq!(reads(&hub), before, "read GitHub under the lock");
     assert!(got.recorded);
     assert_eq!(got.class(), Class::R2);
@@ -383,9 +386,9 @@ fn a_pr_recorded_since_it_was_read_is_read_again() {
         panic!("the ledger held nothing")
     };
     hub.edit_pull(REPO, 7, |pr| pr["title"] = "renamed".into());
-    crate::ingest::pull(&mut store, &hub, &config(), &repo(), 7).unwrap();
+    crate::ingest::pull(&mut store, &hub, &hub, &config(), &repo(), 7).unwrap();
     let pulls = hub.count(Call::Pull);
-    let got = super::class(&mut store, &hub, &p, *read).unwrap();
+    let got = super::class(&mut store, &hub, &hub, &p, *read).unwrap();
     let c = store.ledger().change(got.change).unwrap();
     assert_eq!(c.intent.as_ref().unwrap().summary, "renamed");
     assert_eq!(hub.count(Call::Pull), pulls + 1, "not read again");
@@ -418,7 +421,7 @@ fn a_raise_recorded_while_it_reads_stays() {
 }
 
 fn pull(store: &mut Store, hub: &Hub) {
-    crate::ingest::pull(store, hub, &config(), &repo(), 7).unwrap();
+    crate::ingest::pull(store, hub, hub, &config(), &repo(), 7).unwrap();
 }
 
 /// The PR recorded by another writer after it was read is read again under
@@ -449,7 +452,7 @@ fn a_title_put_back_since_it_was_read_is_read_again() {
     hub.edit_pull(REPO, 7, |pr| pr["title"] = title.clone().into());
     pull(&mut store, &hub);
     let pulls = hub.count(Call::Pull);
-    let got = super::class(&mut store, &hub, &p, *read).unwrap();
+    let got = super::class(&mut store, &hub, &hub, &p, *read).unwrap();
     let c = store.ledger().change(got.change).unwrap();
     assert_eq!(c.intent.as_ref().unwrap().summary, title);
     assert_eq!(hub.count(Call::Pull), pulls + 1, "not read again");
@@ -471,7 +474,7 @@ fn a_pr_closed_and_reopened_since_it_was_read_is_read_again() {
     pull(&mut store, &hub);
     hub.reopen(REPO, 7);
     pull(&mut store, &hub);
-    let got = super::class(&mut store, &hub, &p, *read).unwrap();
+    let got = super::class(&mut store, &hub, &hub, &p, *read).unwrap();
     let c = store.ledger().change(got.change).unwrap();
     assert_eq!(c.status(), Status::Open);
 }
@@ -498,7 +501,7 @@ fn a_pr_pushed_away_and_back_since_it_was_read_is_read_again() {
     pull(&mut store, &hub);
     hub.push(REPO, 7, HEAD);
     pull(&mut store, &hub);
-    match super::class(&mut store, &hub, &p, *read) {
+    match super::class(&mut store, &hub, &hub, &p, *read) {
         Err(ClassError::Moved { head, .. }) => assert_eq!(head, HEAD),
         other => panic!("{other:?}"),
     }

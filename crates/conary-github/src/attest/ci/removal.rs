@@ -1,9 +1,7 @@
 //! Whether a failure on the negative tree is the new tests', or the tree's
 //! own, made by taking away a test file the old code names (#569). The
 //! negative tree is what's signed and stays as it is; the trees here are
-//! only to judge a failure on it by, by the rule burrow's flake workflow
-//! keeps (its `crates/burrow-flake-check/README.md`, "A failure the
-//! negative tree made"), so the two signers judge a move alike.
+//! only to judge a failure on it by, so a move is judged consistently.
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, Stdio};

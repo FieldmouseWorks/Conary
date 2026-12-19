@@ -31,6 +31,7 @@ mod ledger_access;
 mod ledger_cmd;
 mod search_cmd;
 mod sync;
+mod trust;
 mod undo_cmd;
 
 use undo_cmd::{noted, print_gone, print_undone, print_unrecorded};
@@ -128,6 +129,8 @@ struct GithubArgs {
         value_delimiter = ','
     )]
     session_links: Vec<Repo>,
+    #[command(flatten)]
+    trust: trust::TrustArgs,
 }
 
 #[derive(Subcommand)]
@@ -271,13 +274,13 @@ enum Command {
         /// The head to class.
         #[arg(long)]
         head: String,
-        /// The class policy, a JSON file (burrow's docs/CANON.md).
+        /// The class policy, a JSON file (`docs/CANON.md`).
         #[arg(long, env = "CONARY_POLICY")]
         policy: PathBuf,
         #[command(flatten)]
         github: GithubArgs,
     },
-    /// Check a class policy file (burrow's docs/CANON.md): read as `cn
+    /// Check a class policy file (`docs/CANON.md`): read as `cn
     /// class` reads it, a key this cn doesn't know, a bad pattern or a repo
     /// named twice refused. Says the digest a `classify` op names it by. A
     /// machine checks its file when it builds it, so a cn too old for it
@@ -365,7 +368,7 @@ fn run(cli: &Cli) -> Result<()> {
             github,
         } => {
             let (mut a, api, config) = write(cli, github, *reconcile_outside_since)?;
-            let got = ingest::pull(&mut a.store, &api, &config, repo, *pr);
+            let got = ingest::pull(&mut a.store, &api, &api, &config, repo, *pr);
             // What was recorded before a failure is anchored all the same.
             a.publish(&api)?;
             write_notes(&api, &a, github, repo)?;
@@ -392,7 +395,7 @@ fn run(cli: &Cli) -> Result<()> {
         } => {
             let (api, config) = writer(cli, github, *reconcile_outside_since)?;
             let mut a = open(cli, github, &api)?;
-            let got = ingest::backfill(&mut a.store, &api, &config, repo);
+            let got = ingest::backfill(&mut a.store, &api, &api, &config, repo);
             a.publish(&api)?;
             write_notes(&api, &a, github, repo)?;
             let (got, store) = (got?, &a.store);
@@ -426,6 +429,7 @@ fn run(cli: &Cli) -> Result<()> {
             let asked = class::ask(
                 &mut ledger,
                 &api,
+                &api,
                 &config,
                 &policy,
                 repo,
@@ -438,7 +442,7 @@ fn run(cli: &Cli) -> Result<()> {
                 class::Asked::Held(got) => got,
                 class::Asked::Read(read) => {
                     let mut a = open_unlocked(cli, github, &api)?;
-                    let got = class::class(&mut a.store, &api, &policy, *read);
+                    let got = class::class(&mut a.store, &api, &api, &policy, *read);
                     a.publish(&api)?;
                     write_notes(&api, &a, github, repo)?;
                     got?
@@ -749,6 +753,7 @@ fn writer(
             .map(str::to_owned)
             .collect(),
         reconcile_outside_since,
+        trust: trust::build_trust(&github.trust)?,
     };
     config.check()?;
     Ok((api, config))

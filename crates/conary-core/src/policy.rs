@@ -1,4 +1,4 @@
-//! Class policy (burrow's `docs/CANON.md`): what a change's class is, and
+//! Class policy (`docs/CANON.md`): what a change's class is, and
 //! whether it's documentation only, from the repo and the paths it touches.
 //! The policy is configuration the machine gives Conary, never something a
 //! change's author sets: an author can only raise a class.
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::op::Repo;
 
 crate::names::named! {
-    /// How much landing a change risks (burrow's `docs/CANON.md`).
+    /// How much landing a change risks (`docs/CANON.md`).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
     pub enum Class {
         /// Landing changes nothing outside the repo. A revert undoes it fully.
@@ -58,7 +58,7 @@ pub struct Classified {
     pub raised: Vec<String>,
 }
 
-/// The labels that raise a change (burrow's `docs/CANON.md`): `r2`
+/// The labels that raise a change (`docs/CANON.md`): `r2`
 /// makes it R2, and `review` asks for a review round. A label can only
 /// raise, so it doesn't matter who put it there, and a raise stays with
 /// the change once it's recorded ([`Change::raised`](crate::ledger::Change::raised)).
@@ -82,7 +82,7 @@ pub fn raises<'a>(labels: impl IntoIterator<Item = &'a str>) -> Vec<String> {
 impl Classified {
     /// Whether it needs a review round before it lands. Documentation needs
     /// green CI and nothing more, unless it's R2 or its PR asks for review
-    /// (burrow's `docs/CANON.md`).
+    /// (`docs/CANON.md`).
     pub fn review(&self) -> bool {
         self.class == Class::R2 || !self.docs || self.raised.iter().any(|l| l == REVIEW_LABEL)
     }
