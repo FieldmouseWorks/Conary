@@ -7,7 +7,6 @@ use std::io::Write;
 
 use crate::Store;
 use crate::id::{CandidateId, ChangeId, RevisionId};
-use crate::ledger::CandidateLookup;
 use crate::log::{self, LogError};
 use crate::op::{Body, CheckKind, Member, Outcome, Repo, Verdict};
 
@@ -111,7 +110,7 @@ fn candidate_cache_eviction_bounds_cold_rebuild_and_incremental_catch_up() {
         store.record_at(body, 100 + i as i64).unwrap();
     }
 
-    let mut all_commits = append_red_release_cycles(&mut store, &r, c1, rev1, 1, 35, 1_000);
+    append_red_release_cycles(&mut store, &r, c1, rev1, 1, 35, 1_000);
     let head1 = store.head();
     log::save_anchor(store.writer().unwrap().lock(), head1, "a1").unwrap();
 
@@ -132,13 +131,12 @@ fn candidate_cache_eviction_bounds_cold_rebuild_and_incremental_catch_up() {
         );
         idx
     });
-    assert_equivalent(store.ledger(), &index, &["o/r"], &[&"d".repeat(40)]);
+    assert_equivalent(store.ledger(), &index, &["o/r"]);
 
     // 2. Append 30 more candidate cycles (150 ops) and catch up incrementally
     //    with cap=8 -> verifies incremental path ran, evicted repeatedly, kept
     //    peak <= 8, and matches in-memory Ledger identically.
-    let more = append_red_release_cycles(&mut store, &r, c1, rev1, 36, 30, 10_000);
-    all_commits.extend(more);
+    append_red_release_cycles(&mut store, &r, c1, rev1, 36, 30, 10_000);
     let head2 = store.head();
     log::save_anchor(store.writer().unwrap().lock(), head2, "a2").unwrap();
 
@@ -162,22 +160,12 @@ fn candidate_cache_eviction_bounds_cold_rebuild_and_incremental_catch_up() {
         );
     });
 
-    // Verify newest-first candidate ordering across all 65 candidates.
-    let mut expected_rev = all_commits.clone();
-    expected_rev.reverse();
-    assert_eq!(
-        CandidateLookup::candidate_commits_for_tree(&index, &r, &"d".repeat(40)).unwrap(),
-        expected_rev
-    );
-    assert_equivalent(store.ledger(), &index, &["o/r"], &[&"d".repeat(40)]);
+    // Verify all 65 candidates match the in-memory ledger.
+    assert_eq!(index.train(&r).unwrap().unwrap().candidates().len(), 65);
+    assert_equivalent(store.ledger(), &index, &["o/r"]);
 
     // 3. Atomicity check: mid-batch eviction inside incremental catch-up rolls
     //    back completely if a trailing appended line is corrupt.
-    let before_count = CandidateLookup::candidate_commits_for_tree(&index, &r, &"d".repeat(40))
-        .unwrap()
-        .len();
-    assert_eq!(before_count, 65);
-
     append_red_release_cycles(&mut store, &r, c1, rev1, 66, 20, 20_000);
     let log_file = log::log_path(&ledger_dir);
     let mut f = fs::File::options().append(true).open(&log_file).unwrap();
@@ -198,12 +186,7 @@ fn candidate_cache_eviction_bounds_cold_rebuild_and_incremental_catch_up() {
         "expected Corrupt, got {err:?}"
     );
     // Transaction rolled back cleanly: none of the 20 uncommitted candidates leaked.
-    assert_eq!(
-        CandidateLookup::candidate_commits_for_tree(&index, &r, &"d".repeat(40))
-            .unwrap()
-            .len(),
-        65
-    );
+    assert_eq!(index.train(&r).unwrap().unwrap().candidates().len(), 65);
 }
 
 #[test]
@@ -305,12 +288,7 @@ fn release_buried_behind_many_candidates_stays_bounded_without_retaining_scan() 
         );
         idx
     });
-    assert_equivalent(
-        store.ledger(),
-        &index,
-        &["o/r"],
-        &[&"d".repeat(40), &"e".repeat(40)],
-    );
+    assert_equivalent(store.ledger(), &index, &["o/r"]);
 
     // Repeat via incremental catch-up: put c1 red alone again, bury it behind
     // 25 more candidates (flushed/evicted), then release it in a fresh refresh.
@@ -416,12 +394,7 @@ fn release_buried_behind_many_candidates_stays_bounded_without_retaining_scan() 
             peak_candidates()
         );
     });
-    assert_equivalent(
-        store.ledger(),
-        &index,
-        &["o/r"],
-        &[&"d".repeat(40), &"e".repeat(40)],
-    );
+    assert_equivalent(store.ledger(), &index, &["o/r"]);
 }
 
 #[test]
@@ -485,7 +458,7 @@ fn rebuild_at_rebuilds_missing_corrupt_and_existing_in_single_pass() {
     assert_eq!(st.ops, Some(expected_ops));
 
     let opened = LedgerIndex::open(&ledger_dir, &index_dir, public).unwrap();
-    assert_equivalent(store.ledger(), &opened, &["o/r"], &[&"d".repeat(40)]);
+    assert_equivalent(store.ledger(), &opened, &["o/r"]);
 }
 
 #[test]
@@ -754,7 +727,7 @@ fn red_alone_uses_partial_index_without_deserializing_candidate_history() {
     let expected = store.ledger().red_alone(&r);
     assert_eq!(expected, vec![cand1_latest]);
     assert_eq!(index.red_alone(&r).unwrap(), expected);
-    assert_equivalent(store.ledger(), &index, &["o/r"], &[&"d".repeat(40)]);
+    assert_equivalent(store.ledger(), &index, &["o/r"]);
     drop(index);
 
     // Inspect SQLite directly to verify:

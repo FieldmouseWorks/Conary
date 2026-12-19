@@ -25,6 +25,6 @@ pub mod why;
 pub use id::{CandidateId, ChangeId, CommitId, OpId, ParseIdError, RevisionId, TreeId};
 pub use index::LedgerIndex;
 pub use kept::Kept;
-pub use ledger::{CandidateLookup, Ledger};
+pub use ledger::Ledger;
 pub use policy::{Class, Policy};
 pub use store::Store;

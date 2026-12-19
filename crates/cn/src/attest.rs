@@ -126,14 +126,16 @@ pub struct JobArgs {
     /// the signer workflow.
     #[arg(long = "repo", value_name = "OWNER/NAME", required = true)]
     repos: Vec<conary_core::op::Repo>,
-    /// The workflow whose jobs may, as `owner/repo/.github/workflows/FILE`:
-    /// the machine's, as the train takes it.
+    /// Workflows whose jobs may sign, as `owner/repo/.github/workflows/FILE`.
+    /// Repeat `--signer-workflow` or pass a comma-separated list.
     #[arg(
         long = "signer-workflow",
-        env = "CONARY_SIGNER_WORKFLOW",
-        value_name = "OWNER/REPO/PATH"
+        env = "CONARY_SIGNER_WORKFLOWS",
+        value_name = "OWNER/REPO/PATH",
+        value_delimiter = ',',
+        required = true
     )]
-    signer: Signer,
+    signers: Vec<Signer>,
     /// What the name of each self-hosted runner started fresh for one job
     /// starts with, as the train takes it. With none, only GitHub's
     /// own runners count.
@@ -358,6 +360,9 @@ fn job(cli: &Cli, args: &JobArgs) -> Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
+    if args.signers.is_empty() {
+        return Err("at least one --signer-workflow is required".into());
+    }
     let got = job::admitted(
         &api,
         &api,
@@ -365,7 +370,7 @@ fn job(cli: &Cli, args: &JobArgs) -> Result<()> {
         &job::Door {
             audience: &args.audience,
             repos: &args.repos,
-            signer: &args.signer,
+            signers: &args.signers,
             fresh: args.fresh.as_deref(),
         },
         i64::try_from(now)?,

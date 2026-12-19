@@ -143,7 +143,7 @@ fn the_fresh_runners_are_a_machine_setting() {
             .unwrap_or_else(|| panic!("cn {group} {name}"));
         for (long, env) in [
             ("fresh-runners", "CONARY_FRESH_RUNNERS"),
-            ("signer-workflow", "CONARY_SIGNER_WORKFLOW"),
+            ("signer-workflow", "CONARY_SIGNER_WORKFLOWS"),
         ] {
             let arg = command
                 .get_arguments()
@@ -162,6 +162,48 @@ fn the_fresh_runners_are_a_machine_setting() {
         .find(|a| a.get_id() == "token_command")
         .expect("cn attest job --token-command");
     assert!(token_command.is_hide_env_values_set());
+}
+
+#[test]
+fn attest_job_parses_multiple_signer_workflows_and_rejects_blank_entries() {
+    let a = "org/a/.github/workflows/ci.yml";
+    let b = "org/b/.github/workflows/cargo.yml";
+    let parse_with = |extra: &[&str]| {
+        let mut args = vec![
+            "cn",
+            "attest",
+            "job",
+            "--audience",
+            "aud",
+            "--repo",
+            "org/r",
+        ];
+        args.extend_from_slice(extra);
+        Cli::try_parse_from(args)
+    };
+    // Repeatable flag.
+    assert!(parse_with(&["--signer-workflow", a, "--signer-workflow", b]).is_ok());
+    // Comma-separated flag.
+    assert!(parse_with(&["--signer-workflow", &format!("{a},{b}")]).is_ok());
+    // Missing signer workflow fails.
+    assert!(parse_with(&[]).is_err());
+    // Blank entries fail.
+    for bad in ["", &format!("{a},,{b}"), &format!("{a},"), &format!(",{b}")] {
+        assert!(parse_with(&["--signer-workflow", bad]).is_err(), "{bad:?}");
+    }
+    // Env parsing via clap Arg::env matches comma-separated and rejects blank entries.
+    use clap::CommandFactory;
+    let cmd = Cli::command();
+    let job = cmd
+        .find_subcommand("attest")
+        .and_then(|t| t.find_subcommand("job"))
+        .unwrap();
+    let arg = job
+        .get_arguments()
+        .find(|a| a.get_long() == Some("signer-workflow"))
+        .unwrap();
+    assert_eq!(arg.get_value_delimiter(), Some(','));
+    assert!(arg.is_required_set());
 }
 
 #[test]

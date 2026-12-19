@@ -30,10 +30,11 @@ pub fn gate_error(
     if run.status != "completed"
         || run.conclusion.as_deref() != Some("failure")
         || service::carried(run).is_some()
+        || trust.signers.is_empty()
     {
         return Ok(None);
     }
-    let (signer, fresh) = (&trust.signer, trust.fresh.as_deref());
+    let (signers, fresh) = (trust.signers.as_slice(), trust.fresh.as_deref());
     let full = repo.to_string();
     let Some(job) = forge.job(&full, run.id)? else {
         return Ok(None);
@@ -51,8 +52,8 @@ pub fn gate_error(
         let Ok(file) = unzip(&forge.artifact(&full, a.id)?) else {
             continue;
         };
-        let Ok((why, workflow_sha, is_hosted)) =
-            check_gate_error(&file, keys.for_file(&file)?, repo, head, run, signer)
+        let Ok((why, signer, workflow_sha, is_hosted)) =
+            check_gate_error(&file, keys.for_file(&file)?, repo, head, run, signers)
         else {
             continue;
         };
@@ -73,19 +74,19 @@ pub fn gate_error(
     Ok(None)
 }
 
-fn check_gate_error(
+fn check_gate_error<'s>(
     file: &[u8],
     keys: &[Key],
     repo: &Repo,
     head: &str,
     run: &CheckRun,
-    signer: &Signer,
-) -> Result<(String, String, bool), String> {
+    signers: &'s [Signer],
+) -> Result<(String, &'s Signer, String, bool), String> {
     let (statement, token) = parts(file)?;
     let claims = verified(token, keys)?;
     let said = |name: &str| claims.get(name).and_then(Value::as_str).unwrap_or_default();
     let audience = format!("{AUDIENCE}{}", hex(&Sha256::digest(&statement)));
-    let workflow_sha = issued(&claims, &audience, signer)?;
+    let (signer, workflow_sha) = issued(&claims, &audience, signers)?;
     if !said("repository").eq_ignore_ascii_case(&repo.to_string())
         || check_run_id(&claims) != Some(run.id)
     {
@@ -127,5 +128,5 @@ fn check_gate_error(
         .error
         .filter(|w| !w.trim().is_empty() && !w.contains(['\n', '\r']))
         .ok_or("missing error reason")?;
-    Ok((why, workflow_sha.to_owned(), hosted(&claims)))
+    Ok((why, signer, workflow_sha.to_owned(), hosted(&claims)))
 }

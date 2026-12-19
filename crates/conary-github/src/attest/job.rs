@@ -28,6 +28,8 @@ pub struct Admitted {
     #[serde(rename = "ref")]
     pub git_ref: String,
     pub sha: String,
+    /// The trusted signer workflow matched by the token.
+    pub workflow: String,
     /// The signer workflow's commit, on its repo's default branch.
     pub workflow_sha: String,
     /// The runner that took the job, when it wasn't one of GitHub's own.
@@ -35,24 +37,24 @@ pub struct Admitted {
 }
 
 /// What a door asks of a job's token, by the machine's trust: the
-/// [`Trust`](super::Trust)'s signer and fresh runners, and its own audience
+/// [`Trust`](super::Trust)'s signers and fresh runners, and its own audience
 /// and repos.
 #[derive(Debug, Clone, Copy)]
 pub struct Door<'a> {
     pub audience: &'a str,
     pub repos: &'a [Repo],
-    pub signer: &'a Signer,
+    pub signers: &'a [Signer],
     pub fresh: Option<&'a str>,
 }
 
 /// Whether `token`, a GitHub Actions job's own OIDC token, counts for
 /// `audience` at `now` (seconds since the Unix epoch): GitHub signed it for
 /// that audience alone, it hasn't expired, its run is one of `repos`' (rule
-/// 2's "the token's repo is the change's": anyone's repo can call the
-/// signer workflow), its job is `signer`'s at a commit
-/// on its default branch, and it ran on a runner GitHub hosts or one named
-/// as `fresh` names the machine's fresh ones. What it says, or why it
-/// doesn't count. Only GitHub not answering is an error.
+/// 2's "the token's repo is the change's": anyone's repo can call a
+/// signer workflow), its job is one of `signers`' at a commit on that
+/// matched signer's default branch, and it ran on a runner GitHub hosts or
+/// one named as `fresh` names the machine's fresh ones. What it says, or
+/// why it doesn't count. Only GitHub not answering is an error.
 ///
 /// An attestation's audience is refused: its token counts only with its
 /// statement, which a bare token isn't checked against.
@@ -66,7 +68,7 @@ pub fn admitted(
     let Door {
         audience,
         repos,
-        signer,
+        signers,
         fresh,
     } = *door;
     if audience.starts_with(AUDIENCE) {
@@ -74,15 +76,18 @@ pub fn admitted(
             "{audience} is an attestation's audience, whose token counts only with its statement"
         )));
     }
+    if signers.is_empty() {
+        return Ok(Err("no trusted signer workflows configured".into()));
+    }
     let claims = match verified(token, Keyring::new(forge).for_token(token)?) {
         Ok(claims) => claims,
         Err(e) => return Ok(Err(e)),
     };
-    let workflow_sha = match issued(&claims, audience, signer).and_then(|sha| {
+    let (signer, workflow_sha) = match issued(&claims, audience, signers).and_then(|matched| {
         live(&claims, now)?;
-        Ok(sha)
+        Ok(matched)
     }) {
-        Ok(sha) => sha,
+        Ok(matched) => matched,
         Err(e) => return Ok(Err(e)),
     };
     let said = |name: &str| {
@@ -130,6 +135,7 @@ pub fn admitted(
         event: said("event_name"),
         git_ref: said("ref"),
         sha: said("sha"),
+        workflow: signer.to_string(),
         workflow_sha: workflow_sha.to_owned(),
         repository,
         runner,

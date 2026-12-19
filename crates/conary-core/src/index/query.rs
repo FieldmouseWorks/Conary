@@ -257,24 +257,6 @@ pub(crate) fn changes_in(
         .collect())
 }
 
-/// Returns candidate commits in `repo` whose tree equals `tree`, newest first,
-/// via the `(repo COLLATE NOCASE, tree, seq DESC)` covering index.
-pub(crate) fn candidate_commits_for_tree(
-    conn: &Connection,
-    repo: &Repo,
-    tree: &str,
-) -> Result<Vec<String>, IndexError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT commit_id FROM candidates
-         WHERE repo = ?1 COLLATE NOCASE AND tree = ?2
-         ORDER BY seq DESC",
-    )?;
-    let rows = stmt
-        .query_map(params![repo.to_string(), tree], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<String>>>()?;
-    Ok(rows)
-}
-
 pub(crate) fn load_train(conn: &Connection, repo: &Repo) -> Result<Option<Train>, IndexError> {
     let json: Option<String> = conn
         .query_row(

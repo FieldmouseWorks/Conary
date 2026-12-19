@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, PipeReader, PipeWriter, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::Shutdown;
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -122,15 +122,6 @@ pub trait Listener: AsFd {
     fn take(&self) -> io::Result<Self::Stream>;
 }
 
-impl Listener for TcpListener {
-    type Stream = TcpStream;
-    fn take(&self) -> io::Result<TcpStream> {
-        let (stream, _) = self.accept()?;
-        stream.set_nonblocking(false)?;
-        Ok(stream)
-    }
-}
-
 impl Listener for UnixListener {
     type Stream = UnixStream;
     fn take(&self) -> io::Result<UnixStream> {
@@ -229,9 +220,10 @@ mod tests {
     #[test]
     fn a_stop_ends_an_accept_and_runs_its_hooks_once() {
         let stop = Stop::new().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stop.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let ran = tx.clone();
         stop.on_ask(move || ran.send("hook").unwrap());
@@ -247,7 +239,10 @@ mod tests {
             }
             taken
         });
-        TcpStream::connect(addr).unwrap().write_all(b"x").unwrap();
+        UnixStream::connect(&socket)
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("taken"));
         assert!(!stop.asked());
         stop.ask();

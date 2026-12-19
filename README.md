@@ -55,8 +55,7 @@ The design, the platform it runs in and what's parked and why live in
 
 Conary provides the signed ledger (`cn init`/`sync`/`ingest`/`backfill`/`verify`),
 `cn why` (including from `refs/notes/conary` in a fresh clone), `cn search`,
-`cn class`, `cn policy`, `cn undo`, `cn attest`, and gate reuse
-(`conaryd --gate-reuse-config`, `cn gate-reuse covers`).
+`cn class`, `cn policy`, `cn undo`, and `cn attest`.
 
 Details of standalone Linux setup live in [docs/standalone.md](docs/standalone.md).
 
@@ -148,9 +147,7 @@ token, on stdin, may hand the machine something
 included.
 
 `conaryd` serves the same ledger over a Unix socket, as JSON-RPC, for
-anything on the box, and `conary-mcp` offers it to agents as MCP tools. A
-conaryd of its own can tell a gate whether CI already attested a pass on the
-same tree (`--gate-reuse-config`); it serves no socket.
+anything on the box, and `conary-mcp` offers it to agents as MCP tools.
 Their calls and configuration are in [the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md).
 
 ## Building

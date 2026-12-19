@@ -12,8 +12,6 @@ the architecture. Where the rest lives:
 - [docs/ci-attestation.md](docs/ci-attestation.md): how CI and services
   attest evidence, and the negative runs. Its path is the attestations'
   predicate type (`#v1`, `#negative-v1`): never move it.
-- [docs/gate-reuse.md](docs/gate-reuse.md): the gate-reuse lookup's side of
-  `burrow-gate-reuse/v1`, `cn gate-reuse covers`, and running it.
 
 <!-- house:rules v1 begin. Copied from FieldmouseWorks/burrow house/rules.md, verbatim. Change it there, not here. -->
 ## House rules
@@ -52,7 +50,7 @@ Plain Cargo is the primary standalone build and check path, using the toolchain
 read, its title and body included.
 
 All logic lives in the libraries, `conary-core` and `conary-github` (ingest,
-gate reuse, undo, attestation, and its GitHub REST client); `conaryd`, the MCP
+undo, attestation, and its GitHub REST client); `conaryd`, the MCP
 server and the `cn` CLI stay thin layers over them.
 
 Nix is never something the code needs. Paths, the socket, keys and the service

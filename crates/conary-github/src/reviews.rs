@@ -44,21 +44,17 @@ pub(crate) trait ReviewerAdapter<'a> {
 }
 
 /// Configuration for a custom marker-based GitHub reviewer adapter.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CustomReviewAdapter {
     /// Check name recorded in the ledger for this reviewer's verdicts.
-    #[schemars(extend("x-spender" = false))]
     pub check_name: String,
     /// Optional PR comment body associated with trigger comments; `null` disables it.
-    #[schemars(extend("x-spender" = false))]
     #[serde(default)]
     pub ask_comment: Option<String>,
     /// HTML comment marker name for summary state payloads (`<!-- <state_marker> {...} -->`).
-    #[schemars(extend("x-spender" = false))]
     pub state_marker: String,
     /// HTML comment marker name for review receipt payloads (`<!-- <receipt_marker> {...} -->`).
-    #[schemars(extend("x-spender" = false))]
     pub receipt_marker: String,
 }
 
@@ -66,7 +62,7 @@ pub struct CustomReviewAdapter {
 /// The default (`conary`) is vendor-neutral; `codex` selects the built-in
 /// ChatGPT Codex Connector adapter; `custom` configures arbitrary HTML comment
 /// markers.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewAdapter {
     /// Conary's vendor-neutral marker protocol (`conary-review-state:v1`,

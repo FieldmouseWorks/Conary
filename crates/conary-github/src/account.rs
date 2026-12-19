@@ -13,19 +13,15 @@ use crate::api::User;
 /// One account the configuration names: its login, for people to read, and
 /// its id, which is what matches. Neither half is optional: a login alone is
 /// text anyone can take.
-#[derive(
-    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema,
-)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Account {
     /// The account's login, as REST spells it (an App's bot is `SLUG[bot]`):
     /// a label for people, never matched.
-    #[schemars(extend("x-spender" = false))]
     pub login: String,
     /// The account's numeric id: REST's `user.id`, GraphQL's `databaseId`
     /// (an App's bot's is the App's `accountId`, not its App id). What
     /// matches.
-    #[schemars(extend("x-spender" = false))]
     pub id: NonZeroU64,
 }
 
@@ -64,7 +60,7 @@ impl std::str::FromStr for Account {
 }
 
 /// The accounts one setting names, matched by id alone.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Accounts(BTreeSet<Account>);
 

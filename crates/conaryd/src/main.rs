@@ -22,13 +22,7 @@ struct Cli {
     /// The ledger's directory.
     #[arg(long, env = "CONARY_LEDGER", default_value_os_t = log::default_dir())]
     ledger: PathBuf,
-    /// Answer gate-reuse lookups over HTTP, using this machine-owned JSON
-    /// configuration (docs/gate-reuse.md), instead of serving the
-    /// socket.
-    #[arg(long, env = "CONARY_GATE_REUSE_CONFIG")]
-    gate_reuse_config: Option<PathBuf>,
-    /// The socket to listen on, when conaryd does not serve gate-reuse
-    /// lookups; ignored when it does.
+    /// The socket to listen on.
     #[arg(long, env = "CONARY_SOCKET", default_value_os_t = conaryd::default_socket())]
     socket: PathBuf,
     /// Dedicated directory for `ledger-index.db`, the rebuildable SQLite WAL
@@ -78,17 +72,10 @@ fn open_shared_at(
     }
 }
 
-/// One role a conaryd runs: the ledger's socket or the gate-reuse lookup,
-/// until `stop` is asked.
+/// Serves the ledger's Unix socket until `stop` is asked.
 fn run(cli: &Cli, stop: &Stop) -> Result<(), Box<dyn std::error::Error>> {
     let key = public_key(cli)?;
     let ledger = Arc::new(open_shared(cli, key, false)?);
-    if let Some(path) = &cli.gate_reuse_config {
-        return match gate_reuse(path, ledger, stop)?.join() {
-            Ok(reused) => reused.map_err(Into::into),
-            Err(_) => Err("the gate-reuse listener panicked".into()),
-        };
-    }
     let bound = conaryd::bind(&cli.socket)
         .map_err(|e| format!("listening at {}: {e}", cli.socket.display()))?;
     eprintln!(
@@ -105,39 +92,6 @@ fn run(cli: &Cli, stop: &Stop) -> Result<(), Box<dyn std::error::Error>> {
 fn public_key(cli: &Cli) -> Result<ed25519_dalek::VerifyingKey, Box<dyn std::error::Error>> {
     log::load_public_key(&log::public_path(&log::key_path(&cli.ledger)))
         .map_err(|e| format!("{e} (has `cn init` set up {}?)", cli.ledger.display()).into())
-}
-
-/// Starts the gate-reuse lookup's listener, reading the ledger with
-/// `ledger`. The configuration is read again at each lookup, but for the
-/// address it binds here. Its listener's thread ends once `stop` is asked
-/// and the lookups it took are answered, or as it fails, which asks `stop`.
-fn gate_reuse(
-    path: &std::path::Path,
-    ledger: Arc<Shared>,
-    stop: &Stop,
-) -> Result<std::thread::JoinHandle<Result<(), String>>, Box<dyn std::error::Error>> {
-    let lookup = conary_github::reuse::Lookup::open(path)?;
-    let listener = std::net::TcpListener::bind(lookup.started().listen)?;
-    let stop = stop.clone();
-    Ok(std::thread::Builder::new().spawn(move || {
-        let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            conaryd::reuse::serve(listener, &stop, move |authorization, body| {
-                let candidates = ledger.candidates();
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-                let candidates = candidates.as_ref().map_err(Clone::clone);
-                lookup.answer(candidates, now, authorization, body)
-            })
-        }));
-        let stopped = match served {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err(e)) => format!("the gate-reuse listener stopped: {e}"),
-            Err(_) => "the gate-reuse listener panicked".to_owned(),
-        };
-        stop.ask();
-        Err(stopped)
-    })?)
 }
 
 fn main() -> ExitCode {
@@ -164,7 +118,6 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use conary_core::CandidateLookup;
     use conary_core::Store;
     use conary_core::id::{CandidateId, ChangeId, CommitId, RevisionId, TreeId};
     use conary_core::op::{Actor, ActorKind, Body, Member};
@@ -236,7 +189,6 @@ mod tests {
     fn test_cli(ledger: PathBuf, index_dir: Option<PathBuf>) -> Cli {
         Cli {
             ledger,
-            gate_reuse_config: None,
             socket: PathBuf::from("/tmp/unused.sock"),
             index_dir,
         }
@@ -250,27 +202,28 @@ mod tests {
         let blocker = dir.path().join("not-a-dir");
         std::fs::write(&blocker, b"file").unwrap();
         let unwritable = blocker.join("ledger-index");
-        let repo: conary_core::op::Repo = "example/project".parse().unwrap();
 
-        // Lazy default path (e.g., --gate-reuse-config without --index-dir):
-        // defers opening, then falls back cleanly to in-memory Reader on first lookup.
+        // Lazy default path: defers opening, then falls back cleanly to
+        // in-memory Reader on the first RPC call when storage is unavailable.
         let cli_default = test_cli(ledger_dir.clone(), None);
         let shared = open_shared_at(&cli_default, &unwritable, public, true).unwrap();
         assert!(!shared.is_open());
-        let view = shared.candidates().unwrap();
+        let changes = shared
+            .answer_rpc(None, "change.list", &serde_json::json!({}))
+            .unwrap();
         assert!(shared.is_open());
         assert!(!shared.is_indexed());
-        assert_eq!(
-            view.candidate_commits_for_tree(&repo, &"7".repeat(40))
-                .unwrap(),
-            vec!["c".repeat(40)]
-        );
+        assert_eq!(changes.as_array().unwrap().len(), 1);
 
         // Lazy explicit --index-dir: must return the storage error rather than falling back.
         let cli_explicit = test_cli(ledger_dir, Some(unwritable.clone()));
         let explicit = open_shared_at(&cli_explicit, &unwritable, public, true).unwrap();
         assert!(!explicit.is_open());
-        assert!(explicit.candidates().is_err());
+        assert!(
+            explicit
+                .answer_rpc(None, "change.list", &serde_json::json!({}))
+                .is_err()
+        );
         assert!(!explicit.is_open());
     }
 }

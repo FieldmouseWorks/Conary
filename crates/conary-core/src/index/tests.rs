@@ -6,7 +6,7 @@ use rusqlite::Connection;
 use serde_json::json;
 
 use crate::id::{CandidateId, ChangeId, CommitId, RevisionId, TreeId};
-use crate::ledger::{CandidateLookup, Ledger, Status};
+use crate::ledger::{Ledger, Status};
 use crate::log::{self, Lock, LogError};
 use crate::notes::{self, Links};
 use crate::op::{
@@ -294,7 +294,6 @@ fn differential_all_op_types_cold_and_incremental() {
         store.ledger(),
         &index,
         &["FieldmouseWorks/Conary", "other/repo"],
-        &[&"d".repeat(40), &"f".repeat(40), &"9".repeat(40)],
     );
 
     // Zero bytes read on unchanged stamp.
@@ -485,23 +484,10 @@ fn differential_all_op_types_cold_and_incremental() {
         "incremental refresh should parse only newly appended ops"
     );
 
-    // Check candidate_commits_for_tree newest-first order (cand5 -> cand4 -> cand3 -> cand1).
-    let commits = CandidateLookup::candidate_commits_for_tree(&index, &r, &"d".repeat(40)).unwrap();
-    assert_eq!(
-        commits,
-        vec![
-            "f".repeat(40),
-            "a".repeat(40),
-            "0".repeat(40),
-            "c".repeat(40),
-        ]
-    );
-
     assert_equivalent(
         store.ledger(),
         &index,
         &["FieldmouseWorks/Conary", "other/repo"],
-        &[&"d".repeat(40), &"f".repeat(40), &"9".repeat(40)],
     );
 
     // Also verify a fresh cold rebuild matches the incrementally-updated index.
@@ -510,7 +496,6 @@ fn differential_all_op_types_cold_and_incremental() {
         store.ledger(),
         &index,
         &["FieldmouseWorks/Conary", "other/repo"],
-        &[&"d".repeat(40), &"f".repeat(40), &"9".repeat(40)],
     );
 
     // Sealed into a segment: the ledger read back from its signed
@@ -523,12 +508,7 @@ fn differential_all_op_types_cold_and_incremental() {
     let cold =
         LedgerIndex::open(&ledger_dir, &dir.path().join("cold"), key().verifying_key()).unwrap();
     for index in [&index, &cold] {
-        assert_equivalent(
-            &restored,
-            index,
-            &["FieldmouseWorks/Conary", "other/repo"],
-            &[&"d".repeat(40), &"f".repeat(40), &"9".repeat(40)],
-        );
+        assert_equivalent(&restored, index, &["FieldmouseWorks/Conary", "other/repo"]);
     }
 }
 
@@ -951,7 +931,7 @@ fn outside_close_reopen_and_merge_land_roundtrips_across_index_and_snapshot() {
     log::save_anchor(store.writer().unwrap().lock(), head, "a1").unwrap();
 
     let index = LedgerIndex::open(&ledger_dir, &index_dir, key().verifying_key()).unwrap();
-    assert_equivalent(store.ledger(), &index, &["FieldmouseWorks/remi"], &[]);
+    assert_equivalent(store.ledger(), &index, &["FieldmouseWorks/remi"]);
 
     for body in [
         Body::Reopen { change: c1 },
@@ -985,7 +965,7 @@ fn outside_close_reopen_and_merge_land_roundtrips_across_index_and_snapshot() {
     log::save_anchor(store.writer().unwrap().lock(), head, "a2").unwrap();
 
     index.refresh().unwrap();
-    assert_equivalent(store.ledger(), &index, &["FieldmouseWorks/remi"], &[]);
+    assert_equivalent(store.ledger(), &index, &["FieldmouseWorks/remi"]);
 
     let snap = store.ledger().state_json();
     let restored = Ledger::from_snapshot(serde_json::from_str(&snap).unwrap());
@@ -996,5 +976,5 @@ fn outside_close_reopen_and_merge_land_roundtrips_across_index_and_snapshot() {
     assert_eq!(restored.landed_as(&r, &commit("b")).unwrap().id, c2);
 
     index.rebuild().unwrap();
-    assert_equivalent(store.ledger(), &index, &["FieldmouseWorks/remi"], &[]);
+    assert_equivalent(store.ledger(), &index, &["FieldmouseWorks/remi"]);
 }

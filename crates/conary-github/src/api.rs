@@ -1,5 +1,5 @@
 //! GitHub's REST API over HTTP ([`Api`], [`Tokens`]) and the REST answer
-//! shapes and read traits shared with ingest, attestation, and gate reuse.
+//! shapes and read traits shared with ingest and attestation.
 
 use std::time::Duration;
 

@@ -29,7 +29,6 @@ mod exit;
 mod index_cmd;
 mod ledger_access;
 mod ledger_cmd;
-mod reuse;
 mod search_cmd;
 mod sync;
 mod undo_cmd;
@@ -293,11 +292,6 @@ enum Command {
     Attest {
         #[command(subcommand)]
         command: attest::AttestCommand,
-    },
-    /// Gate reuse asked on the machine itself (docs/gate-reuse.md).
-    GateReuse {
-        #[command(subcommand)]
-        command: reuse::GateReuseCommand,
     },
     /// The cache of GitHub's answers and merge bases: look into it, prune
     /// or repair it by hand, each change audited with its reason.
@@ -596,7 +590,6 @@ fn run(cli: &Cli) -> Result<()> {
             notes?;
         }
         Command::Attest { command } => attest::run(cli, command)?,
-        Command::GateReuse { command } => reuse::run(cli, command)?,
         Command::Cache(args) => cache_cmd::run(cli, args)?,
         Command::Search(args) => search_cmd::run(cli, args)?,
         Command::Index(args) => index_cmd::run(cli, args)?,
