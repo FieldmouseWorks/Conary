@@ -1,4 +1,4 @@
-//! What the op log records (burrow's `docs/CANON.md`): one operation per
+//! What the op log records (`docs/CANON.md`): one operation per
 //! write to the ledger, each naming the one before it.
 
 use serde::{Deserialize, Serialize};
@@ -222,7 +222,7 @@ pub enum Left {
     Empty,
     /// GitHub refused its merge.
     Refused,
-    /// It's in below its revision's class (burrow's `docs/CANON.md`),
+    /// It's in below its revision's class (`docs/CANON.md`),
     /// classed R2 after it joined: it's back in at once, alone, at the back,
     /// at the same revision.
     Below,
@@ -248,7 +248,7 @@ pub enum Attest {
     },
 }
 
-/// How a candidate's gate ended (burrow's `docs/CANON.md`).
+/// How a candidate's gate ended (`docs/CANON.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
@@ -261,7 +261,7 @@ pub enum Verdict {
     Dropped,
 }
 
-/// What asked for an undo (burrow's `docs/CANON.md`), which is what its
+/// What asked for an undo (`docs/CANON.md`), which is what its
 /// revert reverts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "by", rename_all = "snake_case")]
@@ -275,7 +275,7 @@ pub enum Asked {
     Since { since: i64 },
 }
 
-/// What half-worked (burrow's `docs/CANON.md`): a path that went on
+/// What half-worked (`docs/CANON.md`): a path that went on
 /// without the answer it was for. Whatever came through it counts as its
 /// check's failure until a later [`Body::Restored`] says it works again.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -332,8 +332,7 @@ impl JobKind {
 }
 
 /// Which mark a [`Degraded::Mark`] names: a closed set, one per mark the
-/// flow's decision reads from the PR's comments (burrow's `docs/CANON.md`, "Degraded
-/// paths").
+/// flow's decision reads from the PR's comments (`docs/CANON.md`, section 10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mark {
@@ -356,7 +355,7 @@ impl std::fmt::Display for Mark {
 }
 
 /// Which read a [`Degraded::Read`] names: a closed set, one per read the
-/// flow's decision takes (burrow's `docs/CANON.md`, "Degraded paths").
+/// flow's decision takes (`docs/CANON.md`, section 10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reading {

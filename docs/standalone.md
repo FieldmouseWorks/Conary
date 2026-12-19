@@ -82,7 +82,7 @@ standard Linux paths managed by systemd:
 
    Add any local users who should query `/run/conary/conaryd.sock` (for
    example via `conary-mcp`) to the `conary` group. Anyone who can open the
-   socket can read the full ledger ([the Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md)).
+   socket can read the full ledger ([the Canon](CANON.md)).
 
 2. Prepare `/var/lib/conary` and initialize the ledger as the `conary` user
    (`conaryd` refuses to start until `cn init` has initialized and anchored

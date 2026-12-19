@@ -1,6 +1,7 @@
 use ed25519_dalek::SigningKey;
 
 use super::*;
+use crate::branches::Branches;
 use crate::sim::{Call, Hub, REMI};
 use conary_core::ledger::Status as Kept;
 use conary_core::op::{Actor, ActorKind, Authority};
@@ -22,6 +23,7 @@ fn config() -> Config {
         review_adapter: Default::default(),
         own_contexts: vec!["review-settled".into()],
         reconcile_outside_since: None,
+        trust: None,
     }
 }
 
@@ -367,7 +369,7 @@ fn a_stopped_run_s_pr_is_its_undo_whatever_became_of_it() {
     let z = landed(&mut store, Some("tools: a plain sentence"));
     let pr = stopped(&hub, z);
     hub.steward_lands(REMI, pr);
-    let u = ingest::pull(&mut store, &hub, &config(), &repo(), pr)
+    let u = ingest::pull(&mut store, &hub, &hub, &config(), &repo(), pr)
         .unwrap()
         .change;
     let w = undo_of(&mut store, &hub, u).unwrap();
@@ -463,7 +465,7 @@ fn an_undo_reopened_on_github_is_found_not_made_again() {
     let x = landed(&mut store, Some("tools: a plain sentence"));
     let first = undo_of(&mut store, &hub, x).unwrap();
     let read = |store: &mut Store| {
-        ingest::pull(store, &hub, &config(), &repo(), first.pr).unwrap();
+        ingest::pull(store, &hub, &hub, &config(), &repo(), first.pr).unwrap();
     };
     hub.close(REMI, first.pr);
     read(&mut store);
@@ -491,7 +493,7 @@ fn an_undo_s_own_undo_is_read_down_the_tree() {
     let x = landed(&mut store, Some("tools: a plain sentence"));
     let u = undo_of(&mut store, &hub, x).unwrap();
     hub.steward_lands(REMI, u.pr);
-    ingest::pull(&mut store, &hub, &config(), &repo(), u.pr).unwrap();
+    ingest::pull(&mut store, &hub, &hub, &config(), &repo(), u.pr).unwrap();
     // The undo of the undo, from a run that stopped before recording it,
     // landed: nothing has read either.
     let pr = stopped(&hub, u.change);
@@ -514,7 +516,7 @@ fn a_stopped_run_closed_is_recorded_beside_the_undo_that_reopened() {
     let x = landed(&mut store, Some("tools: a plain sentence"));
     let first = undo_of(&mut store, &hub, x).unwrap();
     hub.close(REMI, first.pr);
-    ingest::pull(&mut store, &hub, &config(), &repo(), first.pr).unwrap();
+    ingest::pull(&mut store, &hub, &hub, &config(), &repo(), first.pr).unwrap();
     // The next attempt's run stopped before recording its PR, which closed,
     // and then the first reopened.
     let second = stopped_at(&hub, x, 2);
@@ -548,7 +550,7 @@ fn a_stopped_run_that_merged_after_its_rival_landed_is_trunk_moving_outside() {
         let x = landed(&mut store, Some("tools: a plain sentence"));
         let first = undo_of(&mut store, &hub, x).unwrap();
         hub.close(REMI, first.pr);
-        ingest::pull(&mut store, &hub, &config(), &repo(), first.pr).unwrap();
+        ingest::pull(&mut store, &hub, &hub, &config(), &repo(), first.pr).unwrap();
         let second = stopped_at(&hub, x, 2);
         hub.close(REMI, second);
         hub.reopen(REMI, first.pr);
@@ -560,14 +562,18 @@ fn a_stopped_run_that_merged_after_its_rival_landed_is_trunk_moving_outside() {
                 let dir = store.dir().to_owned();
                 let gathered = ingest::gather(
                     &hub,
+                    &hub,
                     &config(),
                     &repo(),
                     Some(&crate::cache::Cache::beside(&dir)),
+                    Some(store.ledger()),
                 )
                 .unwrap();
-                _ = ingest::sync(&mut store, &hub, gathered).unwrap();
+                _ = ingest::sync(&mut store, &hub, &hub, gathered).unwrap();
             }
-            Some(false) => _ = ingest::pull(&mut store, &hub, &config(), &repo(), second).unwrap(),
+            Some(false) => {
+                _ = ingest::pull(&mut store, &hub, &hub, &config(), &repo(), second).unwrap()
+            }
             None => {}
         }
         let err = *undo_of(&mut store, &hub, x).unwrap_err().error;

@@ -59,10 +59,48 @@ jobs:
   directly.
 - **Pull requests:** GitHub sets a PR workflow's `job_workflow_sha` to the
   synthetic PR merge commit, which is not on the default branch. To attest PR
-  revisions or negative runs under rule 2, call a trusted reusable workflow
-  pinned on its own repository's default branch (so `job_workflow_sha` stays
-  on that repo's default branch) and keep candidate commands in an unprivileged
-  job without `id-token: write`.
+  revisions or negative runs under rule 2, call Conary's reusable workflow
+  [`.github/workflows/attest.yml`](../.github/workflows/attest.yml) pinned on
+  Conary's default branch (so `job_workflow_sha` stays on
+  `FieldmouseWorks/Conary`'s default branch and external callers do not need
+  `./.github/actions/attest` in their checkout), and keep candidate commands in
+  an unprivileged job without `id-token: write`.
+
+### Reusable workflow (`.github/workflows/attest.yml`)
+
+External repositories can call the reusable workflow for both pushes and pull
+requests, pinning it to a commit SHA on `FieldmouseWorks/Conary`'s default
+branch:
+
+```yaml
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@<pinned-sha>
+      - run: cargo test --workspace --locked
+
+  attest:
+    needs: [test]
+    if: always() && needs.test.result != 'cancelled'
+    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@<pinned-sha>
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    with:
+      jobs: ${{ toJSON(needs) }}
+```
+
+Because `cn attest ci` calls `trusted_caller()` to ensure the candidate's
+`.github` tree matches `origin/<default_branch>:.github`, pull requests that
+modify `.github/` should skip the `attest` job (otherwise `attest` refuses to
+sign untrusted CI wiring). Configure `CONARY_SIGNER_WORKFLOWS` with
+`FieldmouseWorks/Conary/.github/workflows/attest.yml` so verifiers trust tokens
+issued by the reusable workflow.
 
 ## v1
 

@@ -81,7 +81,7 @@ fn a_request_keeps_the_red_run_reason_in_the_body_and_signed_operation() {
         .line()
         .into();
     });
-    ingest::pull(&mut store, &hub, &config(), &repo(), got.pr).unwrap();
+    ingest::pull(&mut store, &hub, &hub, &config(), &repo(), got.pr).unwrap();
     drop(store);
     let ops = conary_core::log::read(
         dir.path(),
@@ -230,7 +230,7 @@ fn reasonless_markers_are_refused_before_recording_instead_of_becoming_ordinary_
             p["body"] = format!("<!-- conary-undo: {marker} -->").into()
         });
         let head = store.head();
-        let err = ingest::pull(&mut store, &hub, &config(), &repo(), pr).unwrap_err();
+        let err = ingest::pull(&mut store, &hub, &hub, &config(), &repo(), pr).unwrap_err();
         assert!(matches!(err, IngestError::Undo(Refusal::Reason)));
         assert_eq!(store.head(), head);
         assert!(store.ledger().by_pr(&repo(), pr).is_none());
@@ -273,11 +273,11 @@ fn malformed_reasons_are_refused_before_recording_instead_of_becoming_ordinary_p
                     && matches!(&got.refused[..], [r] if r.pr == pr && matches!(r.why, Refusal::Marker(_)))
             };
             let refused = match how {
-                "pull" => ingest::pull(&mut store, &hub, &config(), &repo(), pr)
+                "pull" => ingest::pull(&mut store, &hub, &hub, &config(), &repo(), pr)
                     .is_err_and(|e| malformed(&e)),
                 "sync" => alone(synced(&mut store, &hub)),
                 "backfill" => {
-                    alone(ingest::backfill(&mut store, &hub, &config(), &repo()).unwrap())
+                    alone(ingest::backfill(&mut store, &hub, &hub, &config(), &repo()).unwrap())
                 }
                 // A new request takes up the stray it finds, and refuses it.
                 _ => undo(&mut store, &hub, &hub, &config(), x, REASON)
@@ -299,12 +299,14 @@ fn synced(store: &mut Store, hub: &Hub) -> Synced {
     let dir = store.dir().to_owned();
     let gathered = ingest::gather(
         hub,
+        hub,
         &config(),
         &repo(),
         Some(&crate::cache::Cache::beside(&dir)),
+        Some(store.ledger()),
     )
     .unwrap();
-    ingest::sync(store, hub, gathered).unwrap()
+    ingest::sync(store, hub, hub, gathered).unwrap()
 }
 
 #[test]
@@ -333,7 +335,7 @@ fn a_sync_refuses_an_unreadable_undo_alone_and_records_the_repo_s_other_prs() {
                 }
                 let got = match how {
                     "sync" => synced(&mut store, &hub),
-                    _ => ingest::backfill(&mut store, &hub, &config(), &repo()).unwrap(),
+                    _ => ingest::backfill(&mut store, &hub, &hub, &config(), &repo()).unwrap(),
                 };
                 assert_eq!(got.refused.len(), 1, "{case}: {:?}", got.refused);
                 assert_eq!(got.refused[0].pr, undo, "{case}");
@@ -379,7 +381,7 @@ fn a_recorded_undo_keeps_its_rules_when_its_marker_lacks_a_reason_or_is_malforme
         let marker = marker_line(x, reason);
         hub.edit_pull(REMI, got.pr, |p| p["body"] = marker.clone().into());
         hub.steward_lands(REMI, got.pr);
-        ingest::pull(&mut store, &hub, &config(), &repo(), got.pr).unwrap();
+        ingest::pull(&mut store, &hub, &hub, &config(), &repo(), got.pr).unwrap();
         assert_eq!(
             store.ledger().change(x).unwrap().status(),
             Kept::Reverted,
@@ -441,7 +443,7 @@ fn a_reason_naming_a_session_or_issue_makes_it_neither_the_undo_s_author_nor_its
                 // revert the undo and bring back what it took out.
                 let undo_change = got[0].change;
                 hub.steward_lands(REMI, got[0].pr);
-                ingest::pull(&mut store, &hub, &config(), &repo(), got[0].pr).unwrap();
+                ingest::pull(&mut store, &hub, &hub, &config(), &repo(), got[0].pr).unwrap();
                 assert_eq!(
                     store.ledger().change(ids[0]).unwrap().status(),
                     Kept::Reverted,

@@ -2,7 +2,7 @@
 
 Conary is the signed provenance ledger for code that agents write, on top of
 git and GitHub: every change carries its intent and evidence, lands in trunk,
-and can always be undone. [The Canon](https://github.com/FieldmouseWorks/burrow/blob/main/docs/CANON.md) documents
+and can always be undone. [The Canon](docs/CANON.md) documents
 the architecture. Where the rest lives:
 
 - [README](README.md): what it does today, and building it with plain cargo.

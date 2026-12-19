@@ -1,5 +1,5 @@
 //! The reviewer's word on a PR's head, recorded as `review` results that
-//! nothing attests (burrow's `docs/CANON.md`): what the configured
+//! nothing attests (`docs/CANON.md`): what the configured
 //! [`crate::reviews::ReviewAdapter`] reads from `review_authors`'s posts,
 //! and the markers the steward put on the reviews it posted before.
 use std::sync::LazyLock;
@@ -73,7 +73,7 @@ pub(super) fn review_marker(
 /// What the reviewer said of this head, as read through the configured
 /// [`crate::reviews::ReviewAdapter`]: each finished verdict, a pass for
 /// clean and a fail for findings, recorded unattested, since nothing
-/// attests a reviewer's word (burrow's `docs/CANON.md`). Its posts name the
+/// attests a reviewer's word (`docs/CANON.md`). Its posts name the
 /// commit and not the base, so only those dated at or after the last
 /// retarget (`since`) are about this revision.
 pub(super) fn reviewer(
@@ -231,6 +231,7 @@ mod tests {
             }),
             own_contexts: vec!["review-settled".into()],
             reconcile_outside_since: None,
+            trust: None,
         };
         let bodies = reviewer(&cfg, &pr(), change, revision, &reviews, &comments, None).unwrap();
         let got: Vec<_> = bodies

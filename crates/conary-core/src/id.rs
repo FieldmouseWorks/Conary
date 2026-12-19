@@ -1,5 +1,5 @@
-//! The ids that name things in the ledger (burrow's `docs/CANON.md`,
-//! 4.2, 4.6 and 4.7). Change and candidate ids are random and assigned by
+//! The ids that name things in the ledger (`docs/CANON.md`,
+//! section 4). Change and candidate ids are random and assigned by
 //! Conary; revision and op ids are hashes of what they name, so they can't
 //! drift from it.
 
@@ -57,7 +57,7 @@ const BASE32_DIGITS: [u8; 256] = {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ChangeId(u128);
 
-/// A train candidate's id (burrow's `docs/CANON.md`), random like a
+/// A train candidate's id (`docs/CANON.md`), random like a
 /// change's: Conary makes one before it builds the candidate, since the
 /// candidate's branches are named by it, and records it once the candidate
 /// is whole.

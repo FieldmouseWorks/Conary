@@ -123,10 +123,10 @@ fn repeating_since_after_rollback_lands_opens_nothing() {
 
         merge_pr(&hub, 10, None, "2026-10-29T12:00:10Z");
         merge_pr(&hub, 11, None, "2026-10-29T12:00:20Z");
-        let a = ingest::pull(&mut store, &hub, &config(), &repo(), 10)
+        let a = ingest::pull(&mut store, &hub, &hub, &config(), &repo(), 10)
             .unwrap()
             .change;
-        let b = ingest::pull(&mut store, &hub, &config(), &repo(), 11)
+        let b = ingest::pull(&mut store, &hub, &hub, &config(), &repo(), 11)
             .unwrap()
             .change;
 
@@ -137,7 +137,15 @@ fn repeating_since_after_rollback_lands_opens_nothing() {
         // The rollback PR lands after the cutoff.
         land_pr_at(&hub, first.undos[0].pr, "2026-10-29T12:00:30Z");
         if ingest_rollback_first {
-            ingest::pull(&mut store, &hub, &config(), &repo(), first.undos[0].pr).unwrap();
+            ingest::pull(
+                &mut store,
+                &hub,
+                &hub,
+                &config(),
+                &repo(),
+                first.undos[0].pr,
+            )
+            .unwrap();
         }
         let prs_before = hub.pull_numbers(REMI).len();
 
@@ -153,14 +161,22 @@ fn repeating_since_after_rollback_lands_opens_nothing() {
 
         // A new change landing after the rollback IS reverted, without touching the rollback.
         merge_pr(&hub, 12, None, "2026-10-29T12:00:40Z");
-        let c = ingest::pull(&mut store, &hub, &config(), &repo(), 12)
+        let c = ingest::pull(&mut store, &hub, &hub, &config(), &repo(), 12)
             .unwrap()
             .change;
         let second = since(&mut store, &hub, cutoff).unwrap();
         assert_eq!(second.undos.len(), 1);
         assert_eq!(second.undos[0].reverts, [c]);
         land_pr_at(&hub, second.undos[0].pr, "2026-10-29T12:00:50Z");
-        ingest::pull(&mut store, &hub, &config(), &repo(), second.undos[0].pr).unwrap();
+        ingest::pull(
+            &mut store,
+            &hub,
+            &hub,
+            &config(),
+            &repo(),
+            second.undos[0].pr,
+        )
+        .unwrap();
         let err = since(&mut store, &hub, cutoff).unwrap_err();
         assert!(
             matches!(*err.error, UndoError::NoneLanded(Asked::Since { since }) if since == cutoff),
@@ -180,12 +196,12 @@ fn since_handles_undo_chains_and_post_cutoff_undo_of_pre_cutoff_change() {
         let cutoff = ts_ms("2026-10-29T12:00:15Z");
 
         merge_pr(&hub, 10, None, "2026-10-29T12:00:10Z");
-        let p = ingest::pull(&mut store, &hub, &config(), &repo(), 10)
+        let p = ingest::pull(&mut store, &hub, &hub, &config(), &repo(), 10)
             .unwrap()
             .change;
         let u = undo(&mut store, &hub, &hub, &config(), p, REASON).unwrap();
         land_pr_at(&hub, u.pr, "2026-10-29T12:00:20Z");
-        ingest::pull(&mut store, &hub, &config(), &repo(), u.pr).unwrap();
+        ingest::pull(&mut store, &hub, &hub, &config(), &repo(), u.pr).unwrap();
         assert_eq!(store.ledger().change(p).unwrap().status(), Kept::Reverted);
 
         let w = since(&mut store, &hub, cutoff).unwrap();
@@ -193,7 +209,7 @@ fn since_handles_undo_chains_and_post_cutoff_undo_of_pre_cutoff_change() {
         assert_eq!(w.undos[0].reverts, [u.change]);
 
         land_pr_at(&hub, w.undos[0].pr, "2026-10-29T12:00:30Z");
-        ingest::pull(&mut store, &hub, &config(), &repo(), w.undos[0].pr).unwrap();
+        ingest::pull(&mut store, &hub, &hub, &config(), &repo(), w.undos[0].pr).unwrap();
         assert_eq!(store.ledger().change(p).unwrap().status(), Kept::Landed);
 
         let prs_before = hub.pull_numbers(REMI).len();
@@ -212,12 +228,12 @@ fn since_handles_undo_chains_and_post_cutoff_undo_of_pre_cutoff_change() {
         let cutoff = ts_ms("2026-10-29T12:00:05Z");
 
         merge_pr(&hub, 10, None, "2026-10-29T12:00:10Z");
-        let a = ingest::pull(&mut store, &hub, &config(), &repo(), 10)
+        let a = ingest::pull(&mut store, &hub, &hub, &config(), &repo(), 10)
             .unwrap()
             .change;
         let u = since(&mut store, &hub, cutoff).unwrap().undos.remove(0);
         land_pr_at(&hub, u.pr, "2026-10-29T12:00:20Z");
-        ingest::pull(&mut store, &hub, &config(), &repo(), u.pr).unwrap();
+        ingest::pull(&mut store, &hub, &hub, &config(), &repo(), u.pr).unwrap();
 
         let w = undo(&mut store, &hub, &hub, &config(), u.change, REASON).unwrap();
         // Land W on GitHub without ingesting it first: `undo_since` must refresh U's undo tree.
@@ -227,7 +243,7 @@ fn since_handles_undo_chains_and_post_cutoff_undo_of_pre_cutoff_change() {
         assert_eq!(x.undos.len(), 1);
         assert_eq!(x.undos[0].reverts, [w.change]);
         land_pr_at(&hub, x.undos[0].pr, "2026-10-29T12:00:40Z");
-        ingest::pull(&mut store, &hub, &config(), &repo(), x.undos[0].pr).unwrap();
+        ingest::pull(&mut store, &hub, &hub, &config(), &repo(), x.undos[0].pr).unwrap();
         assert_eq!(store.ledger().change(a).unwrap().status(), Kept::Reverted);
 
         let prs_before = hub.pull_numbers(REMI).len();
@@ -245,12 +261,12 @@ fn since_handles_undo_chains_and_post_cutoff_undo_of_pre_cutoff_change() {
         let cutoff = ts_ms("2026-10-29T12:00:25Z");
 
         merge_pr(&hub, 10, None, "2026-10-29T12:00:10Z");
-        let p = ingest::pull(&mut store, &hub, &config(), &repo(), 10)
+        let p = ingest::pull(&mut store, &hub, &hub, &config(), &repo(), 10)
             .unwrap()
             .change;
         let u = undo(&mut store, &hub, &hub, &config(), p, REASON).unwrap();
         land_pr_at(&hub, u.pr, "2026-10-29T12:00:20Z");
-        ingest::pull(&mut store, &hub, &config(), &repo(), u.pr).unwrap();
+        ingest::pull(&mut store, &hub, &hub, &config(), &repo(), u.pr).unwrap();
 
         let w = undo(&mut store, &hub, &hub, &config(), u.change, REASON).unwrap();
         // Land W after T without ingesting it first.
@@ -260,7 +276,7 @@ fn since_handles_undo_chains_and_post_cutoff_undo_of_pre_cutoff_change() {
         assert_eq!(x.undos.len(), 1);
         assert_eq!(x.undos[0].reverts, [w.change]);
         land_pr_at(&hub, x.undos[0].pr, "2026-10-29T12:00:40Z");
-        ingest::pull(&mut store, &hub, &config(), &repo(), x.undos[0].pr).unwrap();
+        ingest::pull(&mut store, &hub, &hub, &config(), &repo(), x.undos[0].pr).unwrap();
         assert_eq!(store.ledger().change(p).unwrap().status(), Kept::Reverted);
 
         let err = since(&mut store, &hub, cutoff).unwrap_err();
@@ -277,7 +293,7 @@ fn actor_selection_works_out_net_effect_of_self_and_external_undo_chains() {
         let mut store = store(&dir);
         let hub = github();
         merge_pr(&hub, 10, Some(SESSION), "2026-10-29T12:00:10Z");
-        let a = ingest::pull(&mut store, &hub, &config(), &repo(), 10)
+        let a = ingest::pull(&mut store, &hub, &hub, &config(), &repo(), 10)
             .unwrap()
             .change;
         let revert = hub
@@ -300,7 +316,7 @@ fn actor_selection_works_out_net_effect_of_self_and_external_undo_chains() {
             .open_pull(REMI, &branch, "main", "undo: #10", &body)
             .unwrap();
         land_pr_at(&hub, u_pr, "2026-10-29T12:00:20Z");
-        let u = ingest::pull(&mut store, &hub, &config(), &repo(), u_pr)
+        let u = ingest::pull(&mut store, &hub, &hub, &config(), &repo(), u_pr)
             .unwrap()
             .change;
         assert_eq!(
@@ -325,7 +341,7 @@ fn actor_selection_works_out_net_effect_of_self_and_external_undo_chains() {
         let mut store = store(&dir);
         let hub = github();
         merge_pr(&hub, 10, Some("other-session"), "2026-10-29T12:00:10Z");
-        let b = ingest::pull(&mut store, &hub, &config(), &repo(), 10)
+        let b = ingest::pull(&mut store, &hub, &hub, &config(), &repo(), 10)
             .unwrap()
             .change;
         let revert = hub
@@ -348,7 +364,7 @@ fn actor_selection_works_out_net_effect_of_self_and_external_undo_chains() {
             .open_pull(REMI, &branch, "main", "undo: #10", &body)
             .unwrap();
         land_pr_at(&hub, u_pr, "2026-10-29T12:00:20Z");
-        let u = ingest::pull(&mut store, &hub, &config(), &repo(), u_pr)
+        let u = ingest::pull(&mut store, &hub, &hub, &config(), &repo(), u_pr)
             .unwrap()
             .change;
         assert_eq!(
@@ -361,7 +377,7 @@ fn actor_selection_works_out_net_effect_of_self_and_external_undo_chains() {
         assert_eq!(w.undos[0].reverts, [u]);
 
         land_pr_at(&hub, w.undos[0].pr, "2026-10-29T12:00:30Z");
-        ingest::pull(&mut store, &hub, &config(), &repo(), w.undos[0].pr).unwrap();
+        ingest::pull(&mut store, &hub, &hub, &config(), &repo(), w.undos[0].pr).unwrap();
         assert_eq!(store.ledger().change(b).unwrap().status(), Kept::Landed);
         let err = actor(&mut store, &hub, SESSION).unwrap_err();
         assert!(
@@ -377,12 +393,12 @@ fn actor_selection_works_out_net_effect_of_self_and_external_undo_chains() {
         let mut store = store(&dir);
         let hub = github();
         merge_pr(&hub, 10, Some(SESSION), "2026-10-29T12:00:10Z");
-        let a = ingest::pull(&mut store, &hub, &config(), &repo(), 10)
+        let a = ingest::pull(&mut store, &hub, &hub, &config(), &repo(), 10)
             .unwrap()
             .change;
         let u = undo(&mut store, &hub, &hub, &config(), a, REASON).unwrap();
         let u_after = land_pr_at(&hub, u.pr, "2026-10-29T12:00:20Z");
-        ingest::pull(&mut store, &hub, &config(), &repo(), u.pr).unwrap();
+        ingest::pull(&mut store, &hub, &hub, &config(), &repo(), u.pr).unwrap();
 
         let u_before = store
             .ledger()
@@ -408,7 +424,7 @@ fn actor_selection_works_out_net_effect_of_self_and_external_undo_chains() {
             .open_pull(REMI, &branch, "main", "undo: revert undo", &body)
             .unwrap();
         land_pr_at(&hub, w_pr, "2026-10-29T12:00:30Z");
-        let w = ingest::pull(&mut store, &hub, &config(), &repo(), w_pr)
+        let w = ingest::pull(&mut store, &hub, &hub, &config(), &repo(), w_pr)
             .unwrap()
             .change;
         assert_eq!(store.ledger().change(a).unwrap().status(), Kept::Landed);
@@ -417,7 +433,7 @@ fn actor_selection_works_out_net_effect_of_self_and_external_undo_chains() {
         assert_eq!(x.undos.len(), 1);
         assert_eq!(x.undos[0].reverts, [w]);
         land_pr_at(&hub, x.undos[0].pr, "2026-10-29T12:00:40Z");
-        ingest::pull(&mut store, &hub, &config(), &repo(), x.undos[0].pr).unwrap();
+        ingest::pull(&mut store, &hub, &hub, &config(), &repo(), x.undos[0].pr).unwrap();
         assert_eq!(store.ledger().change(a).unwrap().status(), Kept::Reverted);
         let err = actor(&mut store, &hub, SESSION).unwrap_err();
         assert!(
@@ -444,22 +460,24 @@ fn delayed_sync_and_backfill_use_real_merge_time_and_order() {
 
         match mode {
             "backfill" => {
-                ingest::backfill(&mut store, &hub, &config(), &repo()).unwrap();
+                ingest::backfill(&mut store, &hub, &hub, &config(), &repo()).unwrap();
             }
             "delayed-sync" => {
                 let d = store.dir().to_owned();
                 let gathered = ingest::gather(
                     &hub,
+                    &hub,
                     &config(),
                     &repo(),
                     Some(&crate::cache::Cache::beside(&d)),
+                    Some(store.ledger()),
                 )
                 .unwrap();
-                ingest::sync(&mut store, &hub, gathered).unwrap();
+                ingest::sync(&mut store, &hub, &hub, gathered).unwrap();
             }
             _ => {
                 for pr in [11, 10, 12] {
-                    ingest::pull(&mut store, &hub, &config(), &repo(), pr).unwrap();
+                    ingest::pull(&mut store, &hub, &hub, &config(), &repo(), pr).unwrap();
                 }
             }
         }
@@ -598,10 +616,10 @@ fn landings_sharing_a_timestamp_order_by_trunk_commit_order() {
         hub.clash("#10", "#20");
 
         // Ingest #10 first so ingestion order is backwards too.
-        let c10 = ingest::pull(&mut store, &hub, &config(), &repo(), 10)
+        let c10 = ingest::pull(&mut store, &hub, &hub, &config(), &repo(), 10)
             .unwrap()
             .change;
-        let c20 = ingest::pull(&mut store, &hub, &config(), &repo(), 20)
+        let c20 = ingest::pull(&mut store, &hub, &hub, &config(), &repo(), 20)
             .unwrap()
             .change;
 
@@ -635,10 +653,10 @@ fn landings_sharing_a_timestamp_order_by_trunk_commit_order() {
         merge_pr(&hub, 10, Some(SESSION), same_second);
         hub.clash("#10", "#20");
 
-        let c10 = ingest::pull(&mut store, &hub, &config(), &repo(), 10)
+        let c10 = ingest::pull(&mut store, &hub, &hub, &config(), &repo(), 10)
             .unwrap()
             .change;
-        let c20 = ingest::pull(&mut store, &hub, &config(), &repo(), 20)
+        let c20 = ingest::pull(&mut store, &hub, &hub, &config(), &repo(), 20)
             .unwrap()
             .change;
 

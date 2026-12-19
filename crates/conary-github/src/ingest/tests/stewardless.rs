@@ -27,7 +27,7 @@ fn stewardless_squash_rebase_and_merge_commit_land_with_merge_authority() {
     let mut p = pr(9, HEAD, "closed", true);
     p["merged_by"] = actor_json("TusanHomichi");
     f.put_pulls(REPO, [p]);
-    let got = pull(&mut store, &f, &stewardless(), &repo(), 9).unwrap();
+    let got = pull(&mut store, &f, &f, &stewardless(), &repo(), 9).unwrap();
     assert!(!got.settled);
     let c = store.ledger().change(got.change).unwrap();
     assert_eq!(c.status(), Status::Landed);
@@ -62,7 +62,7 @@ fn stewardless_squash_rebase_and_merge_commit_land_with_merge_authority() {
             "actor": actor_json("alice"),
         }]),
     );
-    synced_with(&mut store, &f, &stewardless()).unwrap();
+    synced_with(&mut store, &f, &f, &stewardless()).unwrap();
     let c = store.ledger().by_pr(&repo(), 9).unwrap();
     assert_eq!(c.status(), Status::Landed);
     let landing = c.landing.as_ref().unwrap();
@@ -81,7 +81,7 @@ fn stewardless_squash_rebase_and_merge_commit_land_with_merge_authority() {
     f.put_statuses(HEAD, json!([]));
     f.put_pulls(REPO, [pr(9, HEAD, "closed", true)]);
     f.put_commit(MERGE, &[BASE, HEAD], true);
-    pull(&mut store, &f, &stewardless(), &repo(), 9).unwrap();
+    pull(&mut store, &f, &f, &stewardless(), &repo(), 9).unwrap();
     let c = store.ledger().by_pr(&repo(), 9).unwrap();
     assert_eq!(c.status(), Status::Landed);
     let landing = c.landing.as_ref().unwrap();
@@ -119,7 +119,7 @@ fn stewardless_timeline_matches_merged_event_by_commit_id() {
             },
         ]),
     );
-    pull(&mut store, &f, &stewardless(), &repo(), 9).unwrap();
+    pull(&mut store, &f, &f, &stewardless(), &repo(), 9).unwrap();
     let landing = store
         .ledger()
         .by_pr(&repo(), 9)
@@ -170,7 +170,7 @@ fn stewardless_direct_pushes_and_local_merges_stay_outside() {
             .as_str()
             .unwrap()
             .to_owned();
-        let change = pull(&mut store, &f, &stewardless(), &repo(), 9)
+        let change = pull(&mut store, &f, &f, &stewardless(), &repo(), 9)
             .unwrap()
             .change;
         let ledger = store.ledger();
@@ -192,7 +192,7 @@ fn stewardless_non_trunk_and_piggybacked_merges_close_without_landing_or_outside
     let mut non_trunk = pr(9, HEAD, "closed", true);
     non_trunk["base"] = json!({"sha": DEV, "ref": "dev", "repo": {"default_branch": "main"}});
     f.put_pulls(REPO, [non_trunk]);
-    pull(&mut store, &f, &stewardless(), &repo(), 9).unwrap();
+    pull(&mut store, &f, &f, &stewardless(), &repo(), 9).unwrap();
     let ledger = store.ledger();
     assert_eq!(ledger.by_pr(&repo(), 9).unwrap().status(), Status::Closed);
     assert!(ledger.outside().is_empty());
@@ -205,8 +205,8 @@ fn stewardless_non_trunk_and_piggybacked_merges_close_without_landing_or_outside
         REPO,
         [pr(9, HEAD, "closed", true), pr(10, HEAD, "closed", true)],
     );
-    pull(&mut store, &f, &stewardless(), &repo(), 10).unwrap();
-    pull(&mut store, &f, &stewardless(), &repo(), 9).unwrap();
+    pull(&mut store, &f, &f, &stewardless(), &repo(), 10).unwrap();
+    pull(&mut store, &f, &f, &stewardless(), &repo(), 9).unwrap();
     let ledger = store.ledger();
     assert_eq!(ledger.landed_as(&repo(), &sha(MERGE)).unwrap().pr, 9);
     assert_eq!(ledger.by_pr(&repo(), 10).unwrap().status(), Status::Closed);
@@ -237,15 +237,15 @@ fn reconciling_outside_merges_reopens_and_lands_only_since_cutoff() {
     f.put_pulls(REPO, [pr8, pr9, pr10]);
 
     // Step 1: Under old steward-gated config, pr8 is recorded as Outside at t=1000 (< cutoff=2000).
-    pull(&mut store, &f, &config(), &repo(), 8).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 8).unwrap();
     // Simulate pr9 and pr10 recorded as Outside at t=2500 (>= cutoff=2000).
     // (Use a store wrapper or record_at? `pull` uses now(), so seed via `synced_with` or direct record_at;
     // since `pull` uses wall clock, set cutoff between t_old and t_new!)
     let t_after_pr8 = conary_core::store::now() + 10;
     std::thread::sleep(std::time::Duration::from_millis(20));
 
-    pull(&mut store, &f, &config(), &repo(), 9).unwrap();
-    pull(&mut store, &f, &config(), &repo(), 10).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 9).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 10).unwrap();
 
     for n in [8, 9, 10] {
         assert_eq!(
@@ -257,7 +257,7 @@ fn reconciling_outside_merges_reopens_and_lands_only_since_cutoff() {
 
     // Step 2: Routine stewardless sync (reconcile_outside_since = None) leaves all 3 Closed.
     assert!(
-        synced_with(&mut store, &f, &stewardless())
+        synced_with(&mut store, &f, &f, &stewardless())
             .unwrap()
             .is_empty()
     );
@@ -276,7 +276,7 @@ fn reconciling_outside_merges_reopens_and_lands_only_since_cutoff() {
         reconcile_outside_since: Some(t_after_pr8),
         ..stewardless()
     };
-    let got = synced_with(&mut store, &f, &reconcile).unwrap();
+    let got = synced_with(&mut store, &f, &f, &reconcile).unwrap();
     assert!(got.iter().any(|g| g.pr == 9 && g.recorded > 0), "{got:?}");
 
     let ledger = store.ledger();
@@ -295,7 +295,7 @@ fn reconciling_outside_merges_reopens_and_lands_only_since_cutoff() {
     assert_eq!(ledger.outside().len(), 3);
 
     // Step 4: Running reconciliation again records 0 new ops.
-    let again = synced_with(&mut store, &f, &reconcile).unwrap();
+    let again = synced_with(&mut store, &f, &f, &reconcile).unwrap();
     assert!(
         again.iter().all(|g| g.recorded == 0),
         "expected no new ops on second reconcile: {again:?}"
@@ -312,13 +312,13 @@ fn stewardless_competing_undo_stays_outside_and_is_not_reconciled() {
 
     // PR 9 lands cleanly in stewardless mode.
     f.put_pulls(REPO, [pr(9, HEAD, "closed", true)]);
-    let x = pull(&mut store, &f, &stewardless(), &repo(), 9)
+    let x = pull(&mut store, &f, &f, &stewardless(), &repo(), 9)
         .unwrap()
         .change;
 
     // Open undo PR 10 for x.
     f.put_pull(REPO, pr(10, HEAD2, "open", false));
-    let u10 = pull(&mut store, &f, &stewardless(), &repo(), 10)
+    let u10 = pull(&mut store, &f, &f, &stewardless(), &repo(), 10)
         .unwrap()
         .change;
     store
@@ -347,7 +347,7 @@ fn stewardless_competing_undo_stays_outside_and_is_not_reconciled() {
     f.link(REPO, REBASED, &[11]);
 
     // Stewardless ingest sees PR 10 is in the way -> Outside + Closed.
-    let u11 = pull(&mut store, &f, &stewardless(), &repo(), 11)
+    let u11 = pull(&mut store, &f, &f, &stewardless(), &repo(), 11)
         .unwrap()
         .change;
     assert_eq!(store.ledger().change(u11).unwrap().status(), Status::Closed);
@@ -359,7 +359,7 @@ fn stewardless_competing_undo_stays_outside_and_is_not_reconciled() {
         reconcile_outside_since: Some(0),
         ..stewardless()
     };
-    let got = synced_with(&mut store, &f, &reconcile).unwrap();
+    let got = synced_with(&mut store, &f, &f, &reconcile).unwrap();
     assert!(got.iter().all(|g| g.recorded == 0), "{got:?}");
     assert_eq!(store.ledger().change(u11).unwrap().status(), Status::Closed);
     assert_eq!(store.ledger().change(x).unwrap().status(), Status::Landed);
@@ -436,8 +436,8 @@ fn reconciling_sync_also_recovers_outside_prs_missing_from_recently_closed() {
 
     // Both recorded as Closed before stewardless fix (piggybacked PR #10 and
     // owning PR #9 sharing merge_commit_sha = MERGE).
-    pull(&mut store, &f, &config(), &repo(), 9).unwrap();
-    pull(&mut store, &f, &config(), &repo(), 10).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 9).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 10).unwrap();
     assert_eq!(
         store.ledger().by_pr(&repo(), 9).unwrap().status(),
         Status::Closed
@@ -455,7 +455,7 @@ fn reconciling_sync_also_recovers_outside_prs_missing_from_recently_closed() {
         reconcile_outside_since: Some(0),
         ..stewardless()
     };
-    let got = synced_with(&mut store, &masked, &reconcile).unwrap();
+    let got = synced_with(&mut store, &masked, &f, &reconcile).unwrap();
     assert!(got.iter().any(|g| g.pr == 9 && g.recorded > 0), "{got:?}");
     let c9 = store.ledger().by_pr(&repo(), 9).unwrap();
     assert_eq!(c9.status(), Status::Landed);

@@ -12,8 +12,12 @@ use conary_core::ledger::{Change, Ledger, Status};
 use conary_core::op::Repo;
 use conary_core::{CommitId, RevisionId, Store};
 
-use super::{Config, IngestError, Ingested, Read, Refusal, Results, commit, record};
+use super::{
+    CheckAttest, Config, IngestError, Ingested, Read, Refusal, Results, commit, record, retargeted,
+    verify_runs,
+};
 use crate::api::{Event, PullRequest, Pulls, Source};
+use crate::attest::Verify;
 use crate::cache::{Cache, MergeBases};
 
 /// What a [`sync`] or [`backfill`](super::backfill) of a repo did.
@@ -70,6 +74,7 @@ struct Held {
     revision: RevisionId,
     results: Results,
     timeline: Option<Timeline>,
+    attested: HashMap<u64, CheckAttest>,
 }
 
 /// A PR's timeline, read after its results, and the PR's `updated_at` as
@@ -99,16 +104,18 @@ const SETTLED_FOR: Duration = Duration::from_secs(60);
 /// asked of GitHub and kept there when it doesn't.
 pub fn gather(
     source: &dyn Source,
+    forge: &dyn Verify,
     config: &Config,
     repo: &Repo,
     cache: Option<&Cache>,
+    existing: Option<&Ledger>,
 ) -> Result<Gathered, IngestError> {
     config.check()?;
     let full = repo.to_string();
     let mut bases = MergeBases::new(cache);
     let mut open = HashMap::new();
     for pr in source.pulls(&full, Pulls::Open)? {
-        let Ok(held) = held(source, &mut bases, repo, &pr) else {
+        let Ok(held) = held(source, forge, config, &mut bases, repo, &pr, existing) else {
             break;
         };
         open.insert(pr.number, held);
@@ -123,25 +130,44 @@ pub fn gather(
 
 fn held(
     source: &dyn Source,
+    forge: &dyn Verify,
+    config: &Config,
     bases: &mut MergeBases,
     repo: &Repo,
     pr: &PullRequest,
+    existing: Option<&Ledger>,
 ) -> Result<Held, IngestError> {
     let full = repo.to_string();
     let head = commit(&pr.head.sha)?;
     let base = commit(&bases.get(source, repo, &pr.base.sha, head.as_str())?)?;
+    let revision = RevisionId::new(&base, &head);
     let results = Results::of(source, &full, pr)?;
     let asked = SystemTime::now();
     let events = source.timeline(&full, pr.number)?;
+    let since = retargeted(&events);
+    let attested = verify_runs(
+        source,
+        forge,
+        config,
+        repo,
+        pr,
+        &base,
+        &head,
+        revision,
+        &results.check_runs,
+        since.as_deref(),
+        existing.and_then(|l| l.by_pr(repo, pr.number)),
+    )?;
     let timeline = pr
         .updated_at
         .clone()
         .filter(|at| settled_by(at, asked))
         .map(|updated_at| Timeline { updated_at, events });
     Ok(Held {
-        revision: RevisionId::new(&base, &head),
+        revision,
         results,
         timeline,
+        attested,
     })
 }
 
@@ -181,6 +207,7 @@ fn settled_by(at: &str, asked: SystemTime) -> bool {
 pub fn sync(
     store: &mut Store,
     source: &dyn Source,
+    forge: &dyn Verify,
     gathered: Gathered,
 ) -> Result<Synced, IngestError> {
     let Gathered {
@@ -195,36 +222,76 @@ pub fn sync(
     let mut visited_prs = HashSet::new();
     for pr in source.pulls(&full, Pulls::Open)? {
         visited_prs.insert(pr.number);
-        let base = commit(&bases.get(source, &repo, &pr.base.sha, &pr.head.sha)?)?;
-        let revision = RevisionId::new(&base, &commit(&pr.head.sha)?);
-        let read = match open.remove(&pr.number) {
-            Some(h) if h.revision == revision => match h.timeline {
-                Some(t) if pr.updated_at.as_ref() == Some(&t.updated_at) => Read {
-                    timeline: t.events,
-                    results: h.results,
-                },
-                _ => Read::after(source, &full, &pr, h.results)?,
-            },
-            _ => Read::of(source, &full, &pr)?,
+        let head = commit(&pr.head.sha)?;
+        let base = commit(&bases.get(source, &repo, &pr.base.sha, head.as_str())?)?;
+        let revision = RevisionId::new(&base, &head);
+        let (read, attested) = match open.remove(&pr.number) {
+            Some(h) if h.revision == revision => {
+                let read = match h.timeline {
+                    Some(t) if pr.updated_at.as_ref() == Some(&t.updated_at) => Read {
+                        timeline: t.events,
+                        results: h.results,
+                    },
+                    _ => Read::after(source, &full, &pr, h.results)?,
+                };
+                (read, h.attested)
+            }
+            _ => {
+                let read = Read::of(source, &full, &pr)?;
+                let since = retargeted(&read.timeline);
+                let attested = verify_runs(
+                    source,
+                    forge,
+                    &config,
+                    &repo,
+                    &pr,
+                    &base,
+                    &head,
+                    revision,
+                    &read.results.check_runs,
+                    since.as_deref(),
+                    store.ledger().by_pr(&repo, pr.number),
+                )?;
+                (read, attested)
+            }
         };
         got.take(
             pr.number,
-            record(store, source, &config, &repo, &pr, base, read),
+            record(
+                store, source, forge, &config, &repo, &pr, base, read, &attested,
+            ),
         )?;
     }
     for pr in source.pulls(&full, Pulls::RecentlyClosed)?.iter().rev() {
         visited_prs.insert(pr.number);
-        let base = commit(&bases.get(source, &repo, &pr.base.sha, &pr.head.sha)?)?;
-        let revision = RevisionId::new(&base, &commit(&pr.head.sha)?);
+        let head = commit(&pr.head.sha)?;
+        let base = commit(&bases.get(source, &repo, &pr.base.sha, head.as_str())?)?;
+        let revision = RevisionId::new(&base, &head);
         let ledger = store.ledger();
         let settled = ledger
             .by_pr(&repo, pr.number)
             .is_some_and(|c| settled(ledger, c, pr, revision, config.reconcile_outside_since));
         if !settled {
             let read = Read::of(source, &full, pr)?;
+            let since = retargeted(&read.timeline);
+            let attested = verify_runs(
+                source,
+                forge,
+                &config,
+                &repo,
+                pr,
+                &base,
+                &head,
+                revision,
+                &read.results.check_runs,
+                since.as_deref(),
+                store.ledger().by_pr(&repo, pr.number),
+            )?;
             got.take(
                 pr.number,
-                record(store, source, &config, &repo, pr, base, read),
+                record(
+                    store, source, forge, &config, &repo, pr, base, read, &attested,
+                ),
             )?;
         }
     }
@@ -252,11 +319,29 @@ pub fn sync(
                     continue;
                 }
                 let pr = source.pull(&full, number)?;
-                let base = commit(&bases.get(source, &repo, &pr.base.sha, &pr.head.sha)?)?;
+                let head = commit(&pr.head.sha)?;
+                let base = commit(&bases.get(source, &repo, &pr.base.sha, head.as_str())?)?;
+                let revision = RevisionId::new(&base, &head);
                 let read = Read::of(source, &full, &pr)?;
+                let retarget = retargeted(&read.timeline);
+                let attested = verify_runs(
+                    source,
+                    forge,
+                    &config,
+                    &repo,
+                    &pr,
+                    &base,
+                    &head,
+                    revision,
+                    &read.results.check_runs,
+                    retarget.as_deref(),
+                    store.ledger().by_pr(&repo, pr.number),
+                )?;
                 got.take(
                     number,
-                    record(store, source, &config, &repo, &pr, base, read),
+                    record(
+                        store, source, forge, &config, &repo, &pr, base, read, &attested,
+                    ),
                 )?;
             }
         }

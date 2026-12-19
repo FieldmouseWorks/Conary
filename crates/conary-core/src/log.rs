@@ -1,4 +1,4 @@
-//! The op log (burrow's `docs/CANON.md`): append-only, one operation per
+//! The op log (`docs/CANON.md`): append-only, one operation per
 //! line, each hash-chained to the one before it and signed by the ledger's
 //! key. It's the ledger's source of truth; everything else is rebuilt by
 //! replaying it. Its older ops are sealed in compressed segments, each with
@@ -318,7 +318,7 @@ fn create_key(path: &Path) -> Result<SigningKey, LogError> {
 /// A point in the log that its caller knows was written: the `seq`th op
 /// (from 1) is `op`. Hash chains can't show that whole lines were cut from
 /// the end, so the caller keeps an anchor somewhere the log's own writer
-/// can't rewrite (the GitHub notes, burrow's `docs/CANON.md`), and a
+/// can't rewrite (the GitHub notes, `docs/CANON.md`), and a
 /// log that doesn't hold it is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Anchor {

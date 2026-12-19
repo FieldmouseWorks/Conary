@@ -6,12 +6,12 @@ use super::*;
 /// head is HEAD2: open, or merged as REBASED on top.
 fn with_undo(store: &mut Store, f: &Hub, undo: u64) -> (ChangeId, ChangeId) {
     f.put_pulls(REPO, [pr(9, HEAD, "closed", true)]);
-    let x = pull(store, f, &config(), &repo(), 9).unwrap().change;
+    let x = pull(store, f, f, &config(), &repo(), 9).unwrap().change;
     f.put_pull(REPO, pr(undo, HEAD2, "open", false));
     f.put_statuses(HEAD2, f.statuses_json(HEAD));
     f.put_commit(REBASED, &[MERGE], false);
     f.link(REPO, REBASED, &[undo]);
-    let u = pull(store, f, &config(), &repo(), undo).unwrap().change;
+    let u = pull(store, f, f, &config(), &repo(), undo).unwrap().change;
     store
         .record(Body::Undo {
             reason: Some("The landed change broke the health check".into()),
@@ -37,7 +37,7 @@ fn a_reverted_pr_read_again_is_landed_still() {
     let f = fake();
     let (x, u) = with_undo(&mut store, &f, 10);
     merged_as(&f, 10, REBASED);
-    pull(&mut store, &f, &config(), &repo(), 10).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 10).unwrap();
     let status = |s: &Store| s.ledger().change(x).unwrap().status();
     assert_eq!(status(&store), Status::Reverted);
     // Its title changed since, so it's read again: no second landing, and
@@ -45,7 +45,7 @@ fn a_reverted_pr_read_again_is_landed_still() {
     f.edit_pull(REPO, 9, |p| {
         p["title"] = json!("autoland: merge only what was checked")
     });
-    let got = pull(&mut store, &f, &config(), &repo(), 9).unwrap();
+    let got = pull(&mut store, &f, &f, &config(), &repo(), 9).unwrap();
     assert_eq!(got.recorded, 1);
     assert_eq!(status(&store), Status::Reverted);
     assert!(store.ledger().outside().is_empty());
@@ -58,9 +58,9 @@ fn a_reverted_pr_read_again_is_landed_still() {
 fn two_undos(store: &mut Store, f: &Hub) -> [ChangeId; 3] {
     let (x, first) = with_undo(store, f, 10);
     f.edit_pull(REPO, 10, |p| p["state"] = json!("closed"));
-    pull(store, f, &config(), &repo(), 10).unwrap();
+    pull(store, f, f, &config(), &repo(), 10).unwrap();
     f.put_pull(REPO, pr(11, DEV, "open", false));
-    let second = pull(store, f, &config(), &repo(), 11).unwrap().change;
+    let second = pull(store, f, f, &config(), &repo(), 11).unwrap().change;
     store
         .record(Body::Undo {
             reason: Some("The landed change broke the health check".into()),
@@ -77,13 +77,13 @@ fn two_undos(store: &mut Store, f: &Hub) -> [ChangeId; 3] {
 /// ledger, with 9's change, the first undo and the second.
 fn read_every_way(then: impl Fn(&Hub)) -> Vec<((tempfile::TempDir, Store), [ChangeId; 3])> {
     fn one(s: &mut Store, f: &Hub, n: u64) {
-        pull(s, f, &config(), &repo(), n).unwrap();
+        pull(s, f, f, &config(), &repo(), n).unwrap();
     }
     let ways: [fn(&mut Store, &Hub); 4] = [
         |s, f| [10, 11].into_iter().for_each(|n| one(s, f, n)),
         |s, f| [11, 10].into_iter().for_each(|n| one(s, f, n)),
         |s, f| _ = synced(s, f).unwrap(),
-        |s, f| _ = backfill(s, f, &config(), &repo()).unwrap(),
+        |s, f| _ = backfill(s, f, f, &config(), &repo()).unwrap(),
     ];
     ways.iter()
         .map(|read| {
@@ -105,12 +105,12 @@ fn an_undo_reopened_beside_another_stays_closed_and_its_merge_is_outside() {
     let status = |s: &Store, c| s.ledger().change(c).unwrap().status();
     // The first reopened on GitHub stays closed here.
     f.edit_pull(REPO, 10, |p| p["state"] = json!("open"));
-    pull(&mut store, &f, &config(), &repo(), 10).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 10).unwrap();
     assert_eq!(status(&store, first), Status::Closed);
     assert_eq!(store.ledger().undo_of(x), Some(second));
     // Merged anyway, it's trunk moving outside Conary.
     merged_as(&f, 10, REBASED);
-    pull(&mut store, &f, &config(), &repo(), 10).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 10).unwrap();
     assert_eq!(status(&store, first), Status::Closed);
     assert_eq!(status(&store, x), Status::Landed);
     let outside = store.ledger().outside();
@@ -118,9 +118,9 @@ fn an_undo_reopened_beside_another_stays_closed_and_its_merge_is_outside() {
     assert_eq!(outside[0].after, sha(REBASED));
     // And it stays outside once the other undo closes, read again any way.
     f.edit_pull(REPO, 11, |p| p["state"] = json!("closed"));
-    pull(&mut store, &f, &config(), &repo(), 11).unwrap();
-    pull(&mut store, &f, &config(), &repo(), 10).unwrap();
-    backfill(&mut store, &f, &config(), &repo()).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 11).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 10).unwrap();
+    backfill(&mut store, &f, &f, &config(), &repo()).unwrap();
     assert_eq!(status(&store, first), Status::Closed);
     assert_eq!(status(&store, x), Status::Landed);
     assert_eq!(store.ledger().outside().len(), 1);
@@ -281,7 +281,7 @@ fn marked(x: ChangeId) -> String {
 /// `head_repo`, merged as REBASED and settled, with no undo recorded.
 fn from_undo_branch(f: &Hub, store: &mut Store, number: u64, head_repo: &str) -> ChangeId {
     f.put_pulls(REPO, [pr(9, HEAD, "closed", true)]);
-    let x = pull(store, f, &config(), &repo(), 9).unwrap().change;
+    let x = pull(store, f, f, &config(), &repo(), 9).unwrap().change;
     let mut p = pr(number, HEAD2, "closed", true);
     p["merge_commit_sha"] = json!(REBASED);
     p["head"]["ref"] = json!(crate::undo::undo_branch(x, 1));
@@ -297,9 +297,9 @@ fn from_undo_branch(f: &Hub, store: &mut Store, number: u64, head_repo: &str) ->
 #[test]
 fn a_pr_from_an_undo_branch_is_its_undo_whatever_reads_it() {
     let reads: [fn(&mut Store, &Hub); 3] = [
-        |s, f| _ = pull(s, f, &config(), &repo(), 10).unwrap(),
+        |s, f| _ = pull(s, f, f, &config(), &repo(), 10).unwrap(),
         |s, f| _ = synced(s, f).unwrap(),
-        |s, f| _ = backfill(s, f, &config(), &repo()).unwrap(),
+        |s, f| _ = backfill(s, f, f, &config(), &repo()).unwrap(),
     ];
     for read in reads {
         let (_dir, mut store) = open();
@@ -315,7 +315,7 @@ fn a_pr_from_an_undo_branch_is_its_undo_whatever_reads_it() {
     let (_dir, mut store) = open();
     let f = fake();
     let x = from_undo_branch(&f, &mut store, 10, "someone/burrow");
-    pull(&mut store, &f, &config(), &repo(), 10).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 10).unwrap();
     assert!(store.ledger().by_pr(&repo(), 10).unwrap().undo.is_none());
     assert_eq!(store.ledger().change(x).unwrap().status(), Status::Landed);
 }
@@ -326,7 +326,7 @@ fn a_pr_from_an_undo_branch_beside_a_landed_undo_is_recorded_closed_and_its_merg
     let f = fake();
     let (x, first) = with_undo(&mut store, &f, 10);
     merged_as(&f, 10, REBASED);
-    pull(&mut store, &f, &config(), &repo(), 10).unwrap();
+    pull(&mut store, &f, &f, &config(), &repo(), 10).unwrap();
     // A run that stopped before recording its PR, merged since.
     let mut p = pr(11, DEV, "closed", true);
     p["merge_commit_sha"] = json!(LATER);

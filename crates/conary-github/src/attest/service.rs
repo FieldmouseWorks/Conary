@@ -1,4 +1,4 @@
-//! Service-key evidence (burrow's `docs/CANON.md`; `docs/ci-attestation.md`,
+//! Service-key evidence (`docs/CANON.md`; `docs/ci-attestation.md`,
 //! service producer attestations): a result a service on the machine
 //! produced (a reviewer, a proof, judge or negative job), signed with that
 //! service's own Ed25519 key, which no authoring session or sandbox can
