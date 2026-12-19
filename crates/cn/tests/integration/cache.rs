@@ -126,8 +126,9 @@ fn cn_cache_looks_and_changes_by_hand_with_an_audit() {
     let run = |args: &[&str]| cn(ledger_dir, &url, &[], &[&["cache"], args].concat());
 
     let stats = json(&run(&["stats"]))["result"].clone();
-    assert_eq!(stats["schema"], 1);
+    assert_eq!(stats["schema"], conary_github::cache::SCHEMA);
     assert_eq!(stats["merge_bases"], 1);
+    assert_eq!(stats["attest_misses"], 0);
     assert_eq!(stats["audit"], 0);
     let kept = stats["etags"]["entries"].as_u64().unwrap();
     assert!(kept > 0, "{stats}");
@@ -185,6 +186,7 @@ fn cn_cache_looks_and_changes_by_hand_with_an_audit() {
     let cleared = json(&run(&["clear", "etags", "--reason", "start over"]))["result"].clone();
     assert_eq!(cleared["etags"], kept - 1);
     assert_eq!(cleared["merge_bases"], 0);
+    assert_eq!(cleared["attest_misses"], 0);
 
     let audit = json(&run(&["audit"]))["result"].clone();
     let rows: Vec<(String, String)> = audit

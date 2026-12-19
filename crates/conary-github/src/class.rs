@@ -214,6 +214,7 @@ pub fn ask(
         &read.results.check_runs,
         ingest::retargeted(&read.timeline).as_deref(),
         held,
+        cache,
     )?;
     Ok(Asked::Read(Box::new(Read {
         config: config.clone(),

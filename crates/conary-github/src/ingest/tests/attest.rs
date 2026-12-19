@@ -240,4 +240,173 @@ fn service_producer_statement_verifies_and_tampered_service_fails_closed_without
         0,
         "service-statement check run must not fall back to CI artifact downloads"
     );
+    assert_eq!(
+        crate::cache::Cache::beside(store2.dir())
+            .stats()
+            .unwrap()
+            .attest_misses,
+        0,
+        "service statements must never be cached as attestation misses"
+    );
+}
+
+#[test]
+fn unattested_pr_check_run_caches_miss_and_repeat_sync_skips_job_and_artifacts() {
+    let (f, _run_id, _merge_tree) = setup_revision_hub();
+    let cfg = ci_config(Some(trust_with_signer(service::Producers::default())));
+    let (_dir, mut store) = open();
+    let cache = crate::cache::Cache::beside(store.dir());
+
+    // First sync checks job/artifacts and caches the clean refusal.
+    let got = synced_with(&mut store, &f, &f, &cfg).unwrap();
+    assert_eq!(got.len(), 1);
+    let ev = ci_evidence(&store, got[0].change);
+    assert_eq!(ev.len(), 1);
+    assert!(ev[0].attest.is_none());
+    let jobs_after_first = f.count(Call::Job);
+    let artifacts_after_first = f.count(Call::Artifacts);
+    assert!(jobs_after_first > 0);
+    assert!(artifacts_after_first > 0);
+    assert_eq!(cache.stats().unwrap().attest_misses, 1);
+
+    // Second sync hits attest_misses: zero job and artifacts calls.
+    let got2 = synced_with(&mut store, &f, &f, &cfg).unwrap();
+    assert_eq!(got2[0].recorded, 0);
+    assert_eq!(f.count(Call::Job), jobs_after_first);
+    assert_eq!(f.count(Call::Artifacts), artifacts_after_first);
+}
+
+#[test]
+fn changing_trust_signers_or_fresh_invalidates_attest_miss_and_upgrades() {
+    let (f, run_id, merge_tree) = setup_revision_hub();
+    attest_revision(&f, run_id, FORK, HEAD, &merge_tree, |_| {});
+    let other_signer: crate::attest::Signer =
+        "Other/repo/.github/workflows/ci.yml".parse().unwrap();
+    let untrusted_cfg = ci_config(Some(Trust {
+        signers: vec![other_signer],
+        fresh: Some(crate::sim::FRESH.into()),
+        producers: service::Producers::default(),
+    }));
+    let (_dir, mut store) = open();
+    let cache = crate::cache::Cache::beside(store.dir());
+
+    // First sync under another signer cleanly fails and caches miss.
+    let got = synced_with(&mut store, &f, &f, &untrusted_cfg).unwrap();
+    let change = got[0].change;
+    assert!(ci_evidence(&store, change)[0].attest.is_none());
+    assert_eq!(cache.stats().unwrap().attest_misses, 1);
+
+    // Changing trust.signers invalidates miss hash and upgrades attestation.
+    let trusted_cfg = ci_config(Some(trust_with_signer(service::Producers::default())));
+    let got2 = synced_with(&mut store, &f, &f, &trusted_cfg).unwrap();
+    assert_eq!(got2[0].recorded, 1);
+    let ev = ci_evidence(&store, change);
+    assert_eq!(ev.len(), 2);
+    assert!(matches!(ev[1].attest, Some(Attest::GithubToken { .. })));
+
+    // Changing trust.fresh also invalidates miss hash and re-checks.
+    let (f2, run_id2, merge_tree2) = setup_revision_hub();
+    let statement = testing::revision_statement(FORK, HEAD, &merge_tree2, "pass");
+    let mut claims = testing::claims(REPO, MERGE, run_id2, &statement);
+    claims["event_name"] = json!("pull_request");
+    claims["runner_environment"] = json!("self-hosted");
+    f2.attest(
+        run_id2,
+        &testing::file(&statement, &testing::token(&claims)),
+    );
+    let (_dir2, mut store2) = open();
+    let cache2 = crate::cache::Cache::beside(store2.dir());
+
+    let no_fresh = ci_config(Some(Trust {
+        signers: vec![testing::signer()],
+        fresh: None,
+        producers: service::Producers::default(),
+    }));
+    let got3 = synced_with(&mut store2, &f2, &f2, &no_fresh).unwrap();
+    let change2 = got3[0].change;
+    assert!(ci_evidence(&store2, change2)[0].attest.is_none());
+    assert_eq!(cache2.stats().unwrap().attest_misses, 1);
+
+    let got4 = synced_with(&mut store2, &f2, &f2, &trusted_cfg).unwrap();
+    assert_eq!(got4[0].recorded, 1);
+    let ev2 = ci_evidence(&store2, change2);
+    assert_eq!(ev2.len(), 2);
+    assert!(matches!(ev2[1].attest, Some(Attest::GithubToken { .. })));
+}
+
+#[test]
+fn changing_merge_commit_tree_invalidates_attest_miss() {
+    let (f, _run_id, _merge_tree) = setup_revision_hub();
+    let cfg = ci_config(Some(trust_with_signer(service::Producers::default())));
+    let (_dir, mut store) = open();
+    let cache = crate::cache::Cache::beside(store.dir());
+
+    synced_with(&mut store, &f, &f, &cfg).unwrap();
+    let jobs_after_first = f.count(Call::Job);
+    assert_eq!(cache.stats().unwrap().attest_misses, 1);
+
+    // Update PR's merge_commit_sha to a commit with a different tree.
+    let merge2 = "d".repeat(40);
+    f.put_commit(&merge2, &[BASE, HEAD], true);
+    f.put_pulls(REPO, [pr_with_merge(HEAD, &merge2)]);
+
+    synced_with(&mut store, &f, &f, &cfg).unwrap();
+    assert!(
+        f.count(Call::Job) > jobs_after_first,
+        "new merge commit tree must re-verify instead of hitting old miss"
+    );
+    assert_eq!(cache.stats().unwrap().attest_misses, 2);
+}
+
+#[test]
+fn transient_api_error_never_caches_attest_miss() {
+    let (f, run_id, merge_tree) = setup_revision_hub();
+    attest_revision(&f, run_id, FORK, HEAD, &merge_tree, |_| {});
+    let cfg = ci_config(Some(trust_with_signer(service::Producers::default())));
+    let (_dir, mut store) = open();
+    let cache = crate::cache::Cache::beside(store.dir());
+
+    f.fail(Call::Job);
+    let err = synced_with(&mut store, &f, &f, &cfg).unwrap_err();
+    assert!(
+        matches!(err, IngestError::Api(_)),
+        "expected Api error, got {err}"
+    );
+    assert_eq!(cache.stats().unwrap().attest_misses, 0);
+
+    f.heal(Call::Job);
+    let got = synced_with(&mut store, &f, &f, &cfg).unwrap();
+    let ev = ci_evidence(&store, got[0].change);
+    assert_eq!(ev.len(), 1);
+    assert!(matches!(ev[0].attest, Some(Attest::GithubToken { .. })));
+    assert_eq!(cache.stats().unwrap().attest_misses, 0);
+}
+
+#[test]
+fn service_statement_refusal_via_sync_never_caches_attest_miss() {
+    let f = fake();
+    f.set_signer(&[testing::SIGNER_SHA]);
+    f.put_commit(MERGE, &[BASE, HEAD], true);
+    let head_tree = f.tree_at(HEAD);
+    let log = "a".repeat(64);
+    let stmt = testing::service_statement(REPO, HEAD, &head_tree, "cargo", &log);
+    let signed = service::sign(&stmt, &testing::producer_key());
+    let tampered = signed.replace(&log, &"b".repeat(64));
+    f.put_pulls(REPO, [pr_with_merge(HEAD, MERGE)]);
+    f.put_checks(HEAD, json!([actions_check(77, "cargo", Some(&tampered))]));
+    f.put_statuses(HEAD, json!([]));
+    f.put_reviews(REPO, 9, json!([]));
+    f.put_comments(REPO, 9, json!([]));
+
+    let cfg = ci_config(Some(trust_with_signer(testing::producers(&["cargo"]))));
+    let (_dir, mut store) = open();
+    let got = synced_with(&mut store, &f, &f, &cfg).unwrap();
+    assert!(ci_evidence(&store, got[0].change)[0].attest.is_none());
+    assert_eq!(
+        crate::cache::Cache::beside(store.dir())
+            .stats()
+            .unwrap()
+            .attest_misses,
+        0
+    );
 }

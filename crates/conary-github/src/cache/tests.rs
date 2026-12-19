@@ -441,12 +441,18 @@ fn a_database_of_another_schema_is_made_again() {
 /// made again.
 #[test]
 fn a_database_missing_a_table_is_made_again() {
-    let dir = tempfile::tempdir().unwrap();
-    open(dir.path())
-        .run(|c| c.execute_batch("DROP TABLE merge_bases"))
-        .unwrap();
-    let cache = open(dir.path());
-    assert_eq!(sql::<i64>(&cache, "SELECT count(*) FROM merge_bases"), 0);
+    for table in ["merge_bases", "attest_misses"] {
+        let dir = tempfile::tempdir().unwrap();
+        open(dir.path())
+            .run(|c| c.execute_batch(&format!("DROP TABLE {table}")))
+            .unwrap();
+        let cache = open(dir.path());
+        assert_eq!(
+            sql::<i64>(&cache, &format!("SELECT count(*) FROM {table}")),
+            0,
+            "{table}"
+        );
+    }
 }
 
 /// A cache kept open, as conaryd's is, whose file is damaged under it, or
@@ -599,7 +605,8 @@ fn changes_by_hand_are_audited_and_the_audit_is_kept() {
         cache.clear(Table::All, &audit()).unwrap(),
         Cleared {
             etags: 1,
-            merge_bases: 0
+            merge_bases: 0,
+            attest_misses: 0,
         }
     );
 
@@ -613,8 +620,8 @@ fn changes_by_hand_are_audited_and_the_audit_is_kept() {
         [
             (
                 "clear",
-                "etags merge_bases",
-                "1 etag entries and 0 merge bases deleted"
+                "etags merge_bases attest_misses",
+                "1 etag entries, 0 merge bases and 0 attest misses deleted"
             ),
             (
                 "prune",
@@ -692,6 +699,7 @@ fn stats_say_what_s_kept_and_where() {
     let stats = cache.stats().unwrap();
     assert_eq!(stats.path, dir.path().join(DB).display().to_string());
     assert_eq!(stats.schema, SCHEMA);
+    assert_eq!(stats.attest_misses, 0);
     assert_eq!(
         (stats.etags.entries, stats.etags.ledger, stats.etags.flow),
         (2, 1, 1)
@@ -738,6 +746,48 @@ fn what_s_dropped_is_given_back_to_the_file_system() {
     }
     assert_eq!(cache.prune_at(t).unwrap().expired, 200);
     assert_eq!(cache.stats().unwrap().free_bytes, 0);
+}
+
+#[test]
+fn clear_handles_attest_misses_table_and_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path());
+    let tree = "a".repeat(40);
+    let hash = "b".repeat(64);
+    let audit = || Audit::new("operator", "clear misses").unwrap();
+    let now = now_ms();
+
+    assert!(cache.keep_attest_miss(&repo("o/r"), 1, &tree, &hash, now));
+    assert_eq!(cache.stats().unwrap().attest_misses, 1);
+    assert_eq!(
+        cache.clear(Table::Etags, &audit()).unwrap(),
+        Cleared {
+            etags: 0,
+            merge_bases: 0,
+            attest_misses: 0,
+        }
+    );
+    assert_eq!(cache.stats().unwrap().attest_misses, 1);
+    assert_eq!(
+        cache.clear(Table::AttestMisses, &audit()).unwrap(),
+        Cleared {
+            etags: 0,
+            merge_bases: 0,
+            attest_misses: 1,
+        }
+    );
+    assert_eq!(cache.stats().unwrap().attest_misses, 0);
+
+    assert!(cache.keep_attest_miss(&repo("o/r"), 2, &tree, &hash, now));
+    assert_eq!(
+        cache.clear(Table::All, &audit()).unwrap(),
+        Cleared {
+            etags: 0,
+            merge_bases: 0,
+            attest_misses: 1,
+        }
+    );
+    assert_eq!(cache.stats().unwrap().attest_misses, 0);
 }
 
 /// Processes opening the cache at once, on an empty directory or on a

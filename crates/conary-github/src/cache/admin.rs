@@ -101,7 +101,8 @@ impl Audit {
 pub enum Table {
     Etags,
     MergeBases,
-    /// Both of them; never the audit.
+    AttestMisses,
+    /// All of them; never the audit.
     All,
 }
 
@@ -114,6 +115,7 @@ pub struct Stats {
     pub cap_bytes: u64,
     pub etags: EtagStats,
     pub merge_bases: u64,
+    pub attest_misses: u64,
     pub audit: u64,
     /// The database's pages, used and free, in bytes.
     pub file_bytes: u64,
@@ -174,6 +176,7 @@ pub struct Pruned {
 pub struct Cleared {
     pub etags: usize,
     pub merge_bases: usize,
+    pub attest_misses: usize,
 }
 
 fn count(conn: &Connection, sql: &str) -> rusqlite::Result<u64> {
@@ -270,6 +273,7 @@ impl Cache {
                     newest_use,
                 },
                 merge_bases: count(conn, "SELECT count(*) FROM merge_bases")?,
+                attest_misses: count(conn, "SELECT count(*) FROM attest_misses")?,
                 audit: count(conn, "SELECT count(*) FROM cache_audit")?,
                 file_bytes: page * pages,
                 free_bytes: page * free,
@@ -423,28 +427,40 @@ impl Cache {
         Ok(pruned)
     }
 
-    /// Empties `table`, or both: never the audit, which records it.
+    /// Empties `table`, or all of them: never the audit, which records it.
     pub fn clear(&self, table: Table, audit: &Audit) -> Result<Cleared, CacheError> {
         let target = match table {
             Table::Etags => "etags",
             Table::MergeBases => "merge_bases",
-            Table::All => "etags merge_bases",
+            Table::AttestMisses => "attest_misses",
+            Table::All => "etags merge_bases attest_misses",
         };
         let cleared = self.run(|conn| {
             audited(conn, audit, "clear", target, |tx, _| {
-                let etags = if table == Table::MergeBases {
-                    0
-                } else {
+                let etags = if matches!(table, Table::Etags | Table::All) {
                     tx.execute("DELETE FROM etags", [])?
-                };
-                let merge_bases = if table == Table::Etags {
-                    0
                 } else {
+                    0
+                };
+                let merge_bases = if matches!(table, Table::MergeBases | Table::All) {
                     tx.execute("DELETE FROM merge_bases", [])?
+                } else {
+                    0
+                };
+                let attest_misses = if matches!(table, Table::AttestMisses | Table::All) {
+                    tx.execute("DELETE FROM attest_misses", [])?
+                } else {
+                    0
                 };
                 Ok((
-                    Cleared { etags, merge_bases },
-                    format!("{etags} etag entries and {merge_bases} merge bases deleted"),
+                    Cleared {
+                        etags,
+                        merge_bases,
+                        attest_misses,
+                    },
+                    format!(
+                        "{etags} etag entries, {merge_bases} merge bases and {attest_misses} attest misses deleted"
+                    ),
                 ))
             })
         })?;

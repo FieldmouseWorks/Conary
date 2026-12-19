@@ -37,6 +37,11 @@ impl MergeBases {
         }
     }
 
+    /// The underlying cache, if any.
+    pub(crate) fn cache(&self) -> Option<&Cache> {
+        self.cache.as_ref()
+    }
+
     /// The merge base of `base` and `head` in `repo`, from GitHub the first
     /// time. A cache that fails is only a miss.
     pub fn get(
