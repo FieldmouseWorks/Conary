@@ -226,6 +226,7 @@ pub(crate) fn pulled(
         &read.results.check_runs,
         since.as_deref(),
         store.ledger().by_pr(repo, pr.number),
+        None,
     )?;
     Ok((
         record(
@@ -271,6 +272,7 @@ pub fn backfill(
             &read.results.check_runs,
             since.as_deref(),
             store.ledger().by_pr(repo, pr.number),
+            None,
         )?;
         got.take(
             pr.number,

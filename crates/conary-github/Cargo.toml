@@ -15,6 +15,7 @@ bundled-sqlite = ["conary-core/bundled-sqlite", "rusqlite/bundled"]
 
 [dependencies]
 base64 = "0.23.1"
+blake3 = "1.8.7"
 conary-core = { path = "../conary-core", default-features = false }
 ed25519-dalek = "3.0.0"
 jiff = { version = "1.0.1", default-features = false, features = ["std"] }

@@ -15,6 +15,7 @@ use conary_core::{CommitId, RevisionId};
 use super::{Config, IngestError, run_result};
 use crate::api::{CheckRun, PullRequest, Source};
 use crate::attest::{self, Subject, Verify, service};
+use crate::cache::{Cache, now_ms, trust_fingerprint};
 
 /// Verification outcome for a completed check run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +32,11 @@ pub(crate) enum CheckAttest {
 /// Verifies attestations for completed check runs on `pr` at `revision`.
 ///
 /// Only GitHub API errors ([`IngestError::Api`]) propagate; verification
-/// refusals leave the run unattested (fail closed).
+/// refusals leave the run unattested (fail closed). When `cache` is provided,
+/// clean verification refusals on completed successful GitHub Actions check
+/// runs are cached by `(repo, check_run_id, tree, trust_hash)` until tree,
+/// trust configuration, or TTL changes; service statements and API errors are
+/// never cached.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_runs(
     source: &dyn Source,
@@ -45,11 +50,15 @@ pub(crate) fn verify_runs(
     check_runs: &[CheckRun],
     since: Option<&str>,
     existing: Option<&Change>,
+    cache: Option<&Cache>,
 ) -> Result<HashMap<u64, CheckAttest>, IngestError> {
     let Some(trust) = config.trust.as_ref() else {
         return Ok(HashMap::new());
     };
     let full = repo.to_string();
+    let trust_hash = cache
+        .filter(|_| !trust.signers.is_empty())
+        .map(|_| trust_fingerprint(trust));
     let mut head_tree: Option<String> = None;
     let mut merge_tree: Option<String> = None;
     let mut out = HashMap::new();
@@ -106,13 +115,25 @@ pub(crate) fn verify_runs(
                     Some(t) => t,
                     None => merge_tree.insert(forge.tree(&full, merge_sha)?),
                 };
+                if let (Some(c), Some(hash)) = (cache, trust_hash.as_deref())
+                    && c.has_attest_miss(repo, run.id, tree, hash)
+                {
+                    continue;
+                }
                 let subject = Subject::Revision {
                     base: base.as_str(),
                     head: head.as_str(),
                     tree,
                 };
-                if let Ok(a) = attest::attested(forge, source, repo, subject, run, trust)? {
-                    out.insert(run.id, CheckAttest::Verified(a.attest));
+                match attest::attested(forge, source, repo, subject, run, trust)? {
+                    Ok(a) => {
+                        out.insert(run.id, CheckAttest::Verified(a.attest));
+                    }
+                    Err(_) => {
+                        if let (Some(c), Some(hash)) = (cache, trust_hash.as_deref()) {
+                            c.keep_attest_miss(repo, run.id, tree, hash, now_ms());
+                        }
+                    }
                 }
             }
         }

@@ -10,6 +10,10 @@
 //! - **merge_bases**: the merge base of two commits, which never changes
 //!   ([`MergeBases`]). The repository is keyed without case, as GitHub names
 //!   it.
+//! - **attest_misses**: completed successful GitHub Actions check runs that
+//!   cleanly failed CI attestation verification under a given tree and trust
+//!   configuration, kept until [`Limits::ttl`] passes so repeat syncs skip
+//!   repeating `job` and `artifacts` calls.
 //! - **cache_audit**: what an operator changed by hand (`cn cache`), who,
 //!   when and why. It's append-only: the database refuses to change or
 //!   delete a row of it.
@@ -45,6 +49,7 @@ use conary_core::private;
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 
 mod admin;
+mod attest;
 mod bases;
 mod etags;
 #[cfg(test)]
@@ -54,6 +59,7 @@ pub use admin::{
     Audit, AuditEntry, CacheError, Cleared, EtagEntry, EtagStats, MergeBaseEntry, Pruned, Stats,
     Table,
 };
+pub(crate) use attest::trust_fingerprint;
 pub use bases::MergeBases;
 pub use etags::{Etags, Scope};
 
@@ -69,7 +75,7 @@ pub const DIR: &str = conary_core::layout::CACHE_DIR;
 
 /// The schema this build reads and writes, kept as the database's
 /// `user_version`. Any other is made again, empty.
-pub const SCHEMA: i64 = 1;
+pub const SCHEMA: i64 = 2;
 
 /// How long a writer waits for another before its change is given up: a
 /// read's is then a miss, an operator's an error.
@@ -505,7 +511,13 @@ fn prepare(path: &Path) -> Result<Connection, ConnectError> {
 }
 
 /// The tables this schema has.
-const TABLES: [&str; 4] = ["etags", "etags_total", "merge_bases", "cache_audit"];
+const TABLES: [&str; 5] = [
+    "etags",
+    "etags_total",
+    "merge_bases",
+    "attest_misses",
+    "cache_audit",
+];
 
 /// Whether the database is this schema's, every table of it there.
 fn current(conn: &Connection) -> rusqlite::Result<bool> {
@@ -514,11 +526,11 @@ fn current(conn: &Connection) -> rusqlite::Result<bool> {
         return Ok(false);
     }
     let tables: i64 = conn.query_row(
-        "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN (?1, ?2, ?3, ?4)",
+        "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN (?1, ?2, ?3, ?4, ?5)",
         TABLES,
         |r| r.get(0),
     )?;
-    Ok(tables == 4)
+    Ok(tables == 5)
 }
 
 /// Makes the database this schema's, empty, unless another process did
@@ -568,11 +580,13 @@ fn prune(conn: &mut Connection, now: i64, limits: Limits) -> rusqlite::Result<Pr
     Ok(pruned)
 }
 
-/// Whether any etag entry is past the TTL or the total exceeds the cap.
+/// Whether any etag or attest_miss entry is past the TTL or the total exceeds the cap.
 fn needs_prune(conn: &Connection, now: i64, limits: Limits) -> rusqlite::Result<bool> {
+    let since = now.saturating_sub(limits.ttl_ms());
     let expired: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM etags WHERE last_used_at < ?1)",
-        [now.saturating_sub(limits.ttl_ms())],
+        "SELECT EXISTS(SELECT 1 FROM etags WHERE last_used_at < ?1)
+             OR EXISTS(SELECT 1 FROM attest_misses WHERE checked_at < ?1)",
+        [since],
         |r| r.get(0),
     )?;
     if expired {
@@ -593,10 +607,9 @@ pub(crate) fn give_back(conn: &Connection) -> rusqlite::Result<()> {
 
 /// [`prune`]'s deletes, in a transaction already begun.
 fn prune_in(conn: &Connection, now: i64, limits: Limits) -> rusqlite::Result<Pruned> {
-    let expired = conn.execute(
-        "DELETE FROM etags WHERE last_used_at < ?1",
-        [now.saturating_sub(limits.ttl_ms())],
-    )?;
+    let since = now.saturating_sub(limits.ttl_ms());
+    let expired = conn.execute("DELETE FROM etags WHERE last_used_at < ?1", [since])?
+        + conn.execute("DELETE FROM attest_misses WHERE checked_at < ?1", [since])?;
     let evicted = evict(conn, limits)?;
     Ok(Pruned { expired, evicted })
 }
@@ -674,6 +687,17 @@ const SCHEMA_SQL: &str = concat!(
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (repo, head, base)
     ) WITHOUT ROWID;
+    CREATE TABLE attest_misses (
+        repo TEXT NOT NULL COLLATE NOCASE,
+        check_run_id INTEGER NOT NULL,
+        tree TEXT NOT NULL ",
+    sha!("tree"),
+    ",
+        trust_hash TEXT NOT NULL,
+        checked_at INTEGER NOT NULL,
+        PRIMARY KEY (repo, check_run_id, tree, trust_hash)
+    ) WITHOUT ROWID;
+    CREATE INDEX attest_misses_checked ON attest_misses (checked_at);
     CREATE TABLE cache_audit (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         at INTEGER NOT NULL,

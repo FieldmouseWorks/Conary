@@ -157,6 +157,7 @@ fn held(
         &results.check_runs,
         since.as_deref(),
         existing.and_then(|l| l.by_pr(repo, pr.number)),
+        bases.cache(),
     )?;
     let timeline = pr
         .updated_at
@@ -251,6 +252,7 @@ pub fn sync(
                     &read.results.check_runs,
                     since.as_deref(),
                     store.ledger().by_pr(&repo, pr.number),
+                    bases.cache(),
                 )?;
                 (read, attested)
             }
@@ -286,6 +288,7 @@ pub fn sync(
                 &read.results.check_runs,
                 since.as_deref(),
                 store.ledger().by_pr(&repo, pr.number),
+                bases.cache(),
             )?;
             got.take(
                 pr.number,
@@ -336,6 +339,7 @@ pub fn sync(
                     &read.results.check_runs,
                     retarget.as_deref(),
                     store.ledger().by_pr(&repo, pr.number),
+                    bases.cache(),
                 )?;
                 got.take(
                     number,

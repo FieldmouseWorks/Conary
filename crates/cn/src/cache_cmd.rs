@@ -54,7 +54,8 @@ pub enum CacheCommand {
         #[command(flatten)]
         why: Why,
     },
-    /// Empty the etags, the merge bases, or both. The audit stays.
+    /// Empty the etags, the merge bases, or all tables (including attestation
+    /// misses). The audit stays.
     Clear {
         #[arg(value_enum, default_value_t = Which::All)]
         table: Which,
