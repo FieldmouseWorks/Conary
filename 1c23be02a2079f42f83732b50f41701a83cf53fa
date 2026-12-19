@@ -1,0 +1,73 @@
+{
+  "conary": "note v1",
+  "change": "3cwpaswcjp3kfppecyx3q7r54n",
+  "repo": {
+    "owner": "FieldmouseWorks",
+    "name": "Conary"
+  },
+  "pr": 836,
+  "url": "https://github.com/FieldmouseWorks/Conary/pull/836",
+  "summary": "attest: add native CI action, multi-signer trust, and retire gate-reuse",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "ff5c5e63f4f33c62de3dfc03ed27e2b5b4464fa9a4fd0517b2522c2da4a2ba31",
+    "before": "cf33a702c4b4c40be7667e9cca140c7476ecefa1",
+    "after": "1c23be02a2079f42f83732b50f41701a83cf53fa",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797643002000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "cargo",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50423529181/job/155579482979"
+    },
+    {
+      "kind": "ci",
+      "check": "changes",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50423529181/job/155579397596"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50423529240/job/155579394619"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#836)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50423529240"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#836)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50423529240"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#836)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50423529240"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#836)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50423529240"
+    }
+  ]
+}
