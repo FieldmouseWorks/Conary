@@ -19,6 +19,7 @@ use crate::{Store, rpc};
 use super::*;
 
 mod changes;
+mod checkpoint;
 mod equivalent;
 mod eviction;
 mod hardening;

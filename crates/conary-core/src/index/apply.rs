@@ -14,8 +14,8 @@ use ed25519_dalek::VerifyingKey;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::id::{CandidateId, ChangeId, OpId};
-use crate::ledger::{Invalid, Ledger};
-use crate::log::{Anchor, active};
+use crate::ledger::{Candidate, Change, Invalid, Ledger, Outside, Train};
+use crate::log::{Anchor, Manifest, active};
 use crate::op::{Body, Op, Repo};
 
 use super::IndexError;
@@ -448,264 +448,321 @@ impl ScratchLedger {
     }
 
     pub(super) fn flush_dirty(&mut self, conn: &Connection) -> Result<(), IndexError> {
-        let mut upsert_change = conn.prepare_cached(
-            "INSERT INTO changes (
-                id, seq_order, repo, pr, author_json, author_session, seen,
-                status, closed, current_rev, last_op_id,
-                intent_summary, intent_body, intent_task,
-                landing_json, landing_after, undo_json, reverted_by, undone_by_json
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                ?15, ?16, ?17, ?18, ?19
-            ) ON CONFLICT(id) DO UPDATE SET
-                status = excluded.status,
-                closed = excluded.closed,
-                current_rev = excluded.current_rev,
-                last_op_id = excluded.last_op_id,
-                intent_summary = excluded.intent_summary,
-                intent_body = excluded.intent_body,
-                intent_task = excluded.intent_task,
-                landing_json = excluded.landing_json,
-                landing_after = excluded.landing_after,
-                undo_json = excluded.undo_json,
-                reverted_by = excluded.reverted_by,
-                undone_by_json = excluded.undone_by_json",
-        )?;
-        let mut insert_rev = conn.prepare_cached(
-            "INSERT INTO revisions (change_id, ord, id, base, head, at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )?;
-        let mut insert_ev = conn.prepare_cached(
-            "INSERT INTO evidence (change_id, ord, revision, kind, check_name, result, source, attest_json, at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        )?;
-        let mut insert_class = conn.prepare_cached(
-            "INSERT INTO classes (change_id, ord, revision, class, because, docs, policy, raised_json, at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        )?;
-        let mut del_deg = conn.prepare_cached("DELETE FROM degradations WHERE change_id = ?1")?;
-        let mut insert_deg = conn.prepare_cached(
-            "INSERT INTO degradations (change_id, ord, revision, what_json, why, at, restored)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )?;
-        let mut del_fts = conn.prepare_cached("DELETE FROM intent_fts WHERE rowid = ?1")?;
-        let mut insert_fts = conn.prepare_cached(
-            "INSERT INTO intent_fts (rowid, change_id, summary, body, task)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )?;
-
         let dirty_ids: Vec<ChangeId> = self.dirty_changes.drain().collect();
         for id in dirty_ids {
             let Some(c) = self.ledger.change(id) else {
                 continue;
             };
             let slot = self.changes.get_mut(&id).expect("dirty change has a slot");
-            let id_str = id.to_string();
-            let author_json = serde_json::to_string(&c.author).expect("actor serializes");
-            let landing_json = c.landing.as_ref().map(|l| {
-                serde_json::to_string(&StoredLanding::from(l)).expect("landing serializes")
-            });
-            let landing_after = c.landing.as_ref().map(|l| l.after.as_str().to_owned());
-            let undo_json = c
-                .undo
-                .as_ref()
-                .map(|u| serde_json::to_string(u).expect("undo serializes"));
-            let undone_by_json = serde_json::to_string(&c.undone_by).expect("undone_by serializes");
-            let intent_summary = c.intent.as_ref().map(|i| i.summary.as_str());
-            let intent_body = c.intent.as_ref().map(|i| i.body.as_str());
-            let intent_task = c.intent.as_ref().and_then(|i| i.task.as_deref());
-
-            upsert_change.execute(params![
-                id_str,
+            write_change(
+                conn,
                 slot.seq_order,
-                c.repo.to_string(),
-                c.pr as i64,
-                author_json,
-                c.author.session.as_deref(),
-                c.seen,
-                c.status().as_str(),
-                i64::from(c.is_closed()),
-                c.current.map(|r| r.to_string()),
-                c.last().map(|o| o.to_string()),
-                intent_summary,
-                intent_body,
-                intent_task,
-                landing_json,
-                landing_after,
-                undo_json,
-                c.reverted_by.map(|r| r.to_string()),
-                undone_by_json,
-            ])?;
-
-            for (ord, r) in c
-                .revisions
-                .iter()
-                .enumerate()
-                .skip(slot.persisted_revisions)
-            {
-                insert_rev.execute(params![
-                    id_str,
-                    ord as i64,
-                    r.id.to_string(),
-                    r.base.as_str(),
-                    r.head.as_str(),
-                    r.at,
-                ])?;
-            }
+                c,
+                (
+                    slot.persisted_revisions,
+                    slot.persisted_evidence,
+                    slot.persisted_classes,
+                ),
+                slot.degradations_dirty,
+                slot.intent_dirty,
+                true,
+            )?;
             slot.persisted_revisions = c.revisions.len();
-
-            for (ord, e) in c.evidence.iter().enumerate().skip(slot.persisted_evidence) {
-                let attest_json = e
-                    .attest
-                    .as_ref()
-                    .map(|a| serde_json::to_string(a).expect("attest serializes"));
-                insert_ev.execute(params![
-                    id_str,
-                    ord as i64,
-                    e.revision.to_string(),
-                    e.kind.as_str(),
-                    e.check,
-                    e.result.as_str(),
-                    e.source,
-                    attest_json,
-                    e.at,
-                ])?;
-            }
             slot.persisted_evidence = c.evidence.len();
-
-            for (ord, k) in c.classes.iter().enumerate().skip(slot.persisted_classes) {
-                let raised_json = serde_json::to_string(&k.raised).expect("raised serializes");
-                insert_class.execute(params![
-                    id_str,
-                    ord as i64,
-                    k.revision.to_string(),
-                    k.class.as_str(),
-                    k.because.as_deref(),
-                    i64::from(k.docs),
-                    k.policy,
-                    raised_json,
-                    k.at,
-                ])?;
-            }
             slot.persisted_classes = c.classes.len();
-
-            if slot.degradations_dirty {
-                del_deg.execute([&id_str])?;
-                for (ord, d) in c.degradations.iter().enumerate() {
-                    let what_json = serde_json::to_string(&d.what).expect("degraded serializes");
-                    insert_deg.execute(params![
-                        id_str,
-                        ord as i64,
-                        d.revision.to_string(),
-                        what_json,
-                        d.why,
-                        d.at,
-                        d.restored,
-                    ])?;
-                }
-                slot.degradations_dirty = false;
-            }
-
-            if slot.intent_dirty {
-                del_fts.execute([slot.seq_order])?;
-                if let Some(intent) = &c.intent {
-                    insert_fts.execute(params![
-                        slot.seq_order,
-                        id_str,
-                        intent.summary,
-                        intent.body,
-                        intent.task.as_deref().unwrap_or(""),
-                    ])?;
-                }
-                slot.intent_dirty = false;
-            }
+            slot.degradations_dirty = false;
+            slot.intent_dirty = false;
         }
 
-        let mut upsert_train = conn.prepare_cached(
-            "INSERT INTO trains (repo, data_json) VALUES (?1, ?2)
-             ON CONFLICT(repo) DO UPDATE SET data_json = excluded.data_json",
-        )?;
         for repo in self.dirty_trains.drain() {
             if let Some(train) = self.ledger.train(&repo) {
-                let data_json = serde_json::to_string(train).expect("train serializes");
-                upsert_train.execute(params![repo.to_string(), data_json])?;
+                write_train(conn, &repo, train)?;
             }
         }
 
-        let mut upsert_cand = conn.prepare_cached(
-            "INSERT INTO candidates (
-                 id, repo, seq, tree, commit_id, sole_change_id, sole_revision, is_red, data_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(id) DO UPDATE SET
-                 sole_change_id = excluded.sole_change_id,
-                 sole_revision = excluded.sole_revision,
-                 is_red = excluded.is_red,
-                 data_json = excluded.data_json",
-        )?;
         for cid in self.dirty_candidates.drain() {
             if let Some(cand) = self.ledger.candidate(cid) {
                 let seq = self.candidate_seqs[&cid];
-                let (sole_change_id, sole_revision) = if cand.changes.len() == 1 {
-                    (
-                        Some(cand.changes[0].change.to_string()),
-                        Some(cand.changes[0].revision.to_string()),
-                    )
-                } else {
-                    (None, None)
-                };
-                let is_red = i64::from(cand.state == crate::ledger::State::Red);
-                let data_json = serde_json::to_string(cand).expect("candidate serializes");
-                upsert_cand.execute(params![
-                    cid.to_string(),
-                    cand.repo.to_string(),
-                    seq,
-                    cand.tree.as_str(),
-                    cand.commit.as_str(),
-                    sole_change_id,
-                    sole_revision,
-                    is_red,
-                    data_json,
-                ])?;
+                write_candidate(conn, seq, cand)?;
             }
         }
 
-        let outside = self.ledger.take_outside_for_index();
-        if !outside.is_empty() {
-            let mut insert_outside = conn.prepare_cached(
-                "INSERT INTO outside (ord, repo, before_commit, after_commit, at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?;
-            for o in outside {
-                let ord = self.next_outside_ord;
-                self.next_outside_ord += 1;
-                insert_outside.execute(params![
-                    ord,
-                    o.repo.to_string(),
-                    o.before.as_ref().map(|c| c.as_str()),
-                    o.after.as_str(),
-                    o.at,
-                ])?;
-            }
+        for o in self.ledger.take_outside_for_index() {
+            let ord = self.next_outside_ord;
+            self.next_outside_ord += 1;
+            write_outside(conn, ord, &o)?;
         }
         Ok(())
     }
 }
 
+/// Inserts or updates a change row and its child tables (`revisions`,
+/// `evidence`, `classes`, `degradations`, `intent_fts`). When `replace` is
+/// `false` (cold seed into freshly cleared tables), existing degradation and
+/// FTS rows don't need to be deleted before inserting.
+pub(super) fn write_change(
+    conn: &Connection,
+    seq_order: i64,
+    c: &Change,
+    from: (usize, usize, usize),
+    degradations_dirty: bool,
+    intent_dirty: bool,
+    replace: bool,
+) -> Result<(), IndexError> {
+    let mut upsert_change = conn.prepare_cached(
+        "INSERT INTO changes (
+            id, seq_order, repo, pr, author_json, author_session, seen,
+            status, closed, current_rev, last_op_id,
+            intent_summary, intent_body, intent_task,
+            landing_json, landing_after, undo_json, reverted_by, undone_by_json
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+            ?15, ?16, ?17, ?18, ?19
+        ) ON CONFLICT(id) DO UPDATE SET
+            status = excluded.status,
+            closed = excluded.closed,
+            current_rev = excluded.current_rev,
+            last_op_id = excluded.last_op_id,
+            intent_summary = excluded.intent_summary,
+            intent_body = excluded.intent_body,
+            intent_task = excluded.intent_task,
+            landing_json = excluded.landing_json,
+            landing_after = excluded.landing_after,
+            undo_json = excluded.undo_json,
+            reverted_by = excluded.reverted_by,
+            undone_by_json = excluded.undone_by_json",
+    )?;
+    let id_str = c.id.to_string();
+    let author_json = serde_json::to_string(&c.author).expect("actor serializes");
+    let landing_json = c
+        .landing
+        .as_ref()
+        .map(|l| serde_json::to_string(&StoredLanding::from(l)).expect("landing serializes"));
+    let landing_after = c.landing.as_ref().map(|l| l.after.as_str().to_owned());
+    let undo_json = c
+        .undo
+        .as_ref()
+        .map(|u| serde_json::to_string(u).expect("undo serializes"));
+    let undone_by_json = serde_json::to_string(&c.undone_by).expect("undone_by serializes");
+    let intent_summary = c.intent.as_ref().map(|i| i.summary.as_str());
+    let intent_body = c.intent.as_ref().map(|i| i.body.as_str());
+    let intent_task = c.intent.as_ref().and_then(|i| i.task.as_deref());
+
+    upsert_change.execute(params![
+        id_str,
+        seq_order,
+        c.repo.to_string(),
+        c.pr as i64,
+        author_json,
+        c.author.session.as_deref(),
+        c.seen,
+        c.status().as_str(),
+        i64::from(c.is_closed()),
+        c.current.map(|r| r.to_string()),
+        c.last().map(|o| o.to_string()),
+        intent_summary,
+        intent_body,
+        intent_task,
+        landing_json,
+        landing_after,
+        undo_json,
+        c.reverted_by.map(|r| r.to_string()),
+        undone_by_json,
+    ])?;
+
+    let (persisted_revisions, persisted_evidence, persisted_classes) = from;
+    if persisted_revisions < c.revisions.len() {
+        let mut insert_rev = conn.prepare_cached(
+            "INSERT INTO revisions (change_id, ord, id, base, head, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for (ord, r) in c.revisions.iter().enumerate().skip(persisted_revisions) {
+            insert_rev.execute(params![
+                id_str,
+                ord as i64,
+                r.id.to_string(),
+                r.base.as_str(),
+                r.head.as_str(),
+                r.at,
+            ])?;
+        }
+    }
+
+    if persisted_evidence < c.evidence.len() {
+        let mut insert_ev = conn.prepare_cached(
+            "INSERT INTO evidence (change_id, ord, revision, kind, check_name, result, source, attest_json, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        for (ord, e) in c.evidence.iter().enumerate().skip(persisted_evidence) {
+            let attest_json = e
+                .attest
+                .as_ref()
+                .map(|a| serde_json::to_string(a).expect("attest serializes"));
+            insert_ev.execute(params![
+                id_str,
+                ord as i64,
+                e.revision.to_string(),
+                e.kind.as_str(),
+                e.check,
+                e.result.as_str(),
+                e.source,
+                attest_json,
+                e.at,
+            ])?;
+        }
+    }
+
+    if persisted_classes < c.classes.len() {
+        let mut insert_class = conn.prepare_cached(
+            "INSERT INTO classes (change_id, ord, revision, class, because, docs, policy, raised_json, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        for (ord, k) in c.classes.iter().enumerate().skip(persisted_classes) {
+            let raised_json = serde_json::to_string(&k.raised).expect("raised serializes");
+            insert_class.execute(params![
+                id_str,
+                ord as i64,
+                k.revision.to_string(),
+                k.class.as_str(),
+                k.because.as_deref(),
+                i64::from(k.docs),
+                k.policy,
+                raised_json,
+                k.at,
+            ])?;
+        }
+    }
+
+    if degradations_dirty {
+        if replace {
+            let mut del_deg =
+                conn.prepare_cached("DELETE FROM degradations WHERE change_id = ?1")?;
+            del_deg.execute([&id_str])?;
+        }
+        if !c.degradations.is_empty() {
+            let mut insert_deg = conn.prepare_cached(
+                "INSERT INTO degradations (change_id, ord, revision, what_json, why, at, restored)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for (ord, d) in c.degradations.iter().enumerate() {
+                let what_json = serde_json::to_string(&d.what).expect("degraded serializes");
+                insert_deg.execute(params![
+                    id_str,
+                    ord as i64,
+                    d.revision.to_string(),
+                    what_json,
+                    d.why,
+                    d.at,
+                    d.restored,
+                ])?;
+            }
+        }
+    }
+
+    if intent_dirty {
+        if replace {
+            let mut del_fts = conn.prepare_cached("DELETE FROM intent_fts WHERE rowid = ?1")?;
+            del_fts.execute([seq_order])?;
+        }
+        if let Some(intent) = &c.intent {
+            let mut insert_fts = conn.prepare_cached(
+                "INSERT INTO intent_fts (rowid, change_id, summary, body, task)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            insert_fts.execute(params![
+                seq_order,
+                id_str,
+                intent.summary,
+                intent.body,
+                intent.task.as_deref().unwrap_or(""),
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn write_train(conn: &Connection, repo: &Repo, train: &Train) -> Result<(), IndexError> {
+    let mut upsert_train = conn.prepare_cached(
+        "INSERT INTO trains (repo, data_json) VALUES (?1, ?2)
+         ON CONFLICT(repo) DO UPDATE SET data_json = excluded.data_json",
+    )?;
+    let data_json = serde_json::to_string(train).expect("train serializes");
+    upsert_train.execute(params![repo.to_string(), data_json])?;
+    Ok(())
+}
+
+pub(super) fn write_candidate(
+    conn: &Connection,
+    seq: i64,
+    cand: &Candidate,
+) -> Result<(), IndexError> {
+    let mut upsert_cand = conn.prepare_cached(
+        "INSERT INTO candidates (
+             id, repo, seq, tree, commit_id, sole_change_id, sole_revision, is_red, data_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(id) DO UPDATE SET
+             sole_change_id = excluded.sole_change_id,
+             sole_revision = excluded.sole_revision,
+             is_red = excluded.is_red,
+             data_json = excluded.data_json",
+    )?;
+    let (sole_change_id, sole_revision) = if cand.changes.len() == 1 {
+        (
+            Some(cand.changes[0].change.to_string()),
+            Some(cand.changes[0].revision.to_string()),
+        )
+    } else {
+        (None, None)
+    };
+    let is_red = i64::from(cand.state == crate::ledger::State::Red);
+    let data_json = serde_json::to_string(cand).expect("candidate serializes");
+    upsert_cand.execute(params![
+        cand.id.to_string(),
+        cand.repo.to_string(),
+        seq,
+        cand.tree.as_str(),
+        cand.commit.as_str(),
+        sole_change_id,
+        sole_revision,
+        is_red,
+        data_json,
+    ])?;
+    Ok(())
+}
+
+pub(super) fn write_outside(conn: &Connection, ord: i64, o: &Outside) -> Result<(), IndexError> {
+    let mut insert_outside = conn.prepare_cached(
+        "INSERT INTO outside (ord, repo, before_commit, after_commit, at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    insert_outside.execute(params![
+        ord,
+        o.repo.to_string(),
+        o.before.as_ref().map(|c| c.as_str()),
+        o.after.as_str(),
+        o.at,
+    ])?;
+    Ok(())
+}
+
 /// Checks `anchor` against the index read up to `base`: one after the base
-/// in the `ops` table in O(log N), one at or below it through the manifest
-/// and the sealed segment holding it, as the log itself checks it.
+/// in the `ops` table in O(log N), one at or below it through `manifest`
+/// (or loaded from `ledger_dir` when `None`) and the sealed segment holding
+/// it, as the log itself checks it.
 pub(crate) fn check_anchor_in_db(
     conn: &Connection,
     ledger_dir: &Path,
     key: &VerifyingKey,
     base: Option<Anchor>,
+    manifest: Option<&Manifest>,
     anchor: Option<Anchor>,
 ) -> Result<(), IndexError> {
     let Some(a) = anchor else {
         return Ok(());
     };
     if a.seq <= base.map_or(0, |b| b.seq) {
-        return active::check_anchors(ledger_dir, key, base, &[], &[a]).map_err(IndexError::Log);
+        return active::check_anchors_with(ledger_dir, key, base, manifest, &[], &[a])
+            .map_err(IndexError::Log);
     }
     let found: Option<String> = conn
         .query_row(
