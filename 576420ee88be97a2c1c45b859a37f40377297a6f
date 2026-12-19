@@ -1,0 +1,73 @@
+{
+  "conary": "note v1",
+  "change": "4v583sj0qdk2kwnczwynhj90ed",
+  "repo": {
+    "owner": "FieldmouseWorks",
+    "name": "Conary"
+  },
+  "pr": 839,
+  "url": "https://github.com/FieldmouseWorks/Conary/pull/839",
+  "summary": "ci: use reusable attest workflow for pushes and pull requests",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "6ab0217d4f72c28f250e9609be7db8304fef5e4dbca6e9fd51f3fd5736f02b38",
+    "before": "ebf1650e216ce1ccc0a34068644081f257289d2e",
+    "after": "576420ee88be97a2c1c45b859a37f40377297a6f",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797651510000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "changes",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50438419642/job/155628558873"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50438419578/job/155628558205"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#839)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50438419578"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#839)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50438419578"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#839)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50438419578"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#839)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50438419578"
+    },
+    {
+      "kind": "ci",
+      "check": "cargo",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50438419642/job/155628617812"
+    }
+  ]
+}
