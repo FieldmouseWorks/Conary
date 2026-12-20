@@ -1,0 +1,73 @@
+{
+  "conary": "note v1",
+  "change": "07rdj4tx1kh2hkwq8fmx0n07rq",
+  "repo": {
+    "owner": "FieldmouseWorks",
+    "name": "Conary"
+  },
+  "pr": 841,
+  "url": "https://github.com/FieldmouseWorks/Conary/pull/841",
+  "summary": "ci, cn: update house action pin and drop stale burrow comment",
+  "task": null,
+  "author": {
+    "kind": "person",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": null
+  },
+  "landing": {
+    "revision": "5681d8d8a33876d72d2ebbbbcf452df59212ffbb61ae42ee17195bbb475ade36",
+    "before": "958fce4f6f567706fa14573252f9a28d31fb3774",
+    "after": "71e01ee7e2dd6ea5ece2925d1e3d3b84c8ab65ee",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1797726605000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "cargo",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50559127609/job/156005454168"
+    },
+    {
+      "kind": "ci",
+      "check": "changes",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50559127609/job/156005401031"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50559127538/job/156005400579"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#841)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50559127538"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#841)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50559127538"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#841)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50559127538"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#841)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/50559127538"
+    }
+  ]
+}
