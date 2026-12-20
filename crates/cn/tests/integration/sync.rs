@@ -1,6 +1,5 @@
-//! `cn sync` against a GitHub on localhost: its lines and exit statuses, as
-//! burrow's `burrow-ledger-sync` reads them (0 synced, 75 booked for five
-//! minutes on, anything else failed).
+//! `cn sync` against a GitHub on localhost: its lines and exit statuses
+//! (0 synced, 75 booked for five minutes on, anything else failed).
 
 use serde_json::Value;
 
