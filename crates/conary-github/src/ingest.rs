@@ -761,12 +761,79 @@ pub(crate) fn own_head(pr: &PullRequest, repo: &Repo) -> bool {
     name.and_then(|n| n.parse::<Repo>().ok()).as_ref() == Some(repo)
 }
 
+const SESSION_MARKER: &str = "<!-- conary-session:";
+const MAX_SESSION_LEN: usize = 256;
+
+static T3_THREAD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"t3-thread://v\d+/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+").unwrap());
+
 static SESSION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"https://claude\.ai/code/session_\w+").unwrap());
 
-/// An agent says which session it is by linking it in the PR body.
+/// Lines of `body` outside Markdown fenced code blocks (` ``` ` or `~~~`).
+fn unfenced_lines(body: &str) -> impl Iterator<Item = &str> {
+    let mut fence: Option<(char, usize)> = None;
+    body.lines().filter(move |line| {
+        let trimmed = line.trim();
+        if let Some((ch, len)) = fence {
+            let count = trimmed.bytes().take_while(|&b| b == ch as u8).count();
+            if count >= len && trimmed[count..].trim().is_empty() {
+                fence = None;
+            }
+            return false;
+        }
+        if let Some(ch) = trimmed.chars().next().filter(|&c| c == '`' || c == '~') {
+            let count = trimmed.bytes().take_while(|&b| b == ch as u8).count();
+            if count >= 3 && (ch == '~' || !trimmed[count..].contains('`')) {
+                fence = Some((ch, count));
+                return false;
+            }
+        }
+        true
+    })
+}
+
+/// A standalone `<!-- conary-session: <id> -->` marker outside fenced code
+/// blocks, preferring the last valid one so markers appended at the end of a
+/// PR body win over examples quoted earlier.
+fn session_marker(body: &str) -> Option<String> {
+    let mut found = None;
+    for line in unfenced_lines(body) {
+        let Some(rest) = line.trim().strip_prefix(SESSION_MARKER) else {
+            continue;
+        };
+        let Some(raw) = rest.strip_suffix("-->") else {
+            continue;
+        };
+        let id = raw.trim();
+        if !id.is_empty()
+            && id.len() <= MAX_SESSION_LEN
+            && !id.contains("-->")
+            && id.chars().all(|c| !c.is_whitespace() && !c.is_control())
+        {
+            found = Some(id.to_owned());
+        }
+    }
+    found
+}
+
+/// The first `t3-thread://` URI outside fenced code blocks.
+fn t3_thread(body: &str) -> Option<String> {
+    unfenced_lines(body)
+        .find_map(|line| T3_THREAD.find(line))
+        .map(|m| m.as_str().to_owned())
+}
+
+/// An agent says which session it is by stamping a `<!-- conary-session: ... -->`
+/// marker or linking its session/thread in the PR body.
 fn actor(pr: &PullRequest, body: &str) -> Actor {
-    let session = SESSION.find(body).map(|m| m.as_str().to_owned());
+    let session = session_marker(body)
+        .or_else(|| t3_thread(body))
+        .or_else(|| {
+            unfenced_lines(body)
+                .find_map(|line| SESSION.find(line))
+                .map(|m| m.as_str().to_owned())
+        });
     let kind = if pr.user.kind == "Bot" {
         ActorKind::Bot
     } else if session.is_some() {
@@ -793,7 +860,7 @@ static THREAD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"https://claude\.ai/code/project/\w+\?thread=\w+").unwrap());
 
 /// What the work came from: the first issue the body closes or refers to,
-/// as `owner/name#N`, or else the project thread it links. A bare `#N` is
+/// as `owner/name#N`, or else the thread link it carries. A bare `#N` is
 /// the PR's own repository's, in its one spelling ([`Repo::canonical`]), so
 /// callers that know the repository in two cases record one intent; one the
 /// body names is kept as its author wrote it.
@@ -804,7 +871,11 @@ fn task(repo: &Repo, body: &str) -> Option<String> {
             .map_or_else(|| repo.canonical(), |r| r.as_str().to_owned());
         return Some(format!("{on}#{}", &m[2]));
     }
-    THREAD.find(body).map(|m| m.as_str().to_owned())
+    t3_thread(body).or_else(|| {
+        unfenced_lines(body)
+            .find_map(|line| THREAD.find(line))
+            .map(|m| m.as_str().to_owned())
+    })
 }
 
 /// One CI result on a commit, as GitHub reports it: its check, its result
