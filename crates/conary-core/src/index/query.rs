@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::id::{CandidateId, ChangeId, CommitId, RevisionId};
-use crate::ledger::{Candidate, Change, Evidence, Held, Status, Train, Undo};
+use crate::ledger::{Candidate, Change, Evidence, Held, Ledger, Status, Train, Undo};
 use crate::notes::{Links, Note};
 use crate::op::{Actor, Repo};
 use crate::why::Onto;
@@ -346,14 +346,14 @@ pub(crate) fn query_red_alone(
     Ok(out)
 }
 
-/// Sanitizes an arbitrary user search string into a safe FTS5 MATCH query.
-///
-/// Supports quoted phrases (`"exact phrase"`) and trailing prefix wildcards
-/// (`term*`), while quoting every token so punctuation (`:`, `-`, `/`, `#`,
-/// `(`, `)`, `*`, `"`, SQL or FTS operators) never produces an FTS5 syntax
-/// error. Returns `None` when the query contains no searchable token.
-pub(crate) fn sanitize_fts_query(raw: &str) -> Option<String> {
-    let mut parts = Vec::new();
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QueryTerm {
+    Phrase(String),
+    Prefix(String),
+}
+
+fn parse_query_terms(raw: &str) -> Vec<QueryTerm> {
+    let mut terms = Vec::new();
     let mut chars = raw.chars().peekable();
     while let Some(&ch) = chars.peek() {
         if ch.is_whitespace() {
@@ -372,7 +372,7 @@ pub(crate) fn sanitize_fts_query(raw: &str) -> Option<String> {
                 }
             }
             if phrase.chars().any(char::is_alphanumeric) {
-                parts.push(format!("\"{}\"", phrase.replace('"', "\"\"")));
+                terms.push(QueryTerm::Phrase(phrase));
             }
         } else {
             let mut word = String::new();
@@ -388,17 +388,153 @@ pub(crate) fn sanitize_fts_query(raw: &str) -> Option<String> {
             if let Some(stem) = word.strip_suffix('*')
                 && stem.chars().any(char::is_alphanumeric)
             {
-                parts.push(format!("\"{}\"*", stem.replace('"', "\"\"")));
+                terms.push(QueryTerm::Prefix(stem.to_owned()));
             } else if word.chars().any(char::is_alphanumeric) {
-                parts.push(format!("\"{}\"", word.replace('"', "\"\"")));
+                terms.push(QueryTerm::Phrase(word));
             }
         }
     }
+    terms
+}
+
+/// Sanitizes an arbitrary user search string into a safe FTS5 MATCH query.
+///
+/// Supports quoted phrases (`"exact phrase"`) and trailing prefix wildcards
+/// (`term*`), while quoting every token so punctuation (`:`, `-`, `/`, `#`,
+/// `(`, `)`, `*`, `"`, SQL or FTS operators) never produces an FTS5 syntax
+/// error. Returns `None` when the query contains no searchable token.
+pub(crate) fn sanitize_fts_query(raw: &str) -> Option<String> {
+    let parts: Vec<String> = parse_query_terms(raw)
+        .into_iter()
+        .map(|term| match term {
+            QueryTerm::Phrase(s) => format!("\"{}\"", s.replace('"', "\"\"")),
+            QueryTerm::Prefix(s) => format!("\"{}\"*", s.replace('"', "\"\"")),
+        })
+        .collect();
     if parts.is_empty() {
         None
     } else {
         Some(parts.join(" "))
     }
+}
+
+fn tokenize_lower(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn tokens_match(haystack: &[String], needle: &[String], prefix: bool) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| {
+        if prefix {
+            let last = needle.len() - 1;
+            w[..last] == needle[..last] && w[last].starts_with(&needle[last])
+        } else {
+            w == needle
+        }
+    })
+}
+
+fn truncate_snippet(text: &str) -> String {
+    const MAX_CHARS: usize = 160;
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= MAX_CHARS {
+        collapsed
+    } else {
+        let mut out: String = collapsed.chars().take(MAX_CHARS).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+/// Searches change intents (`summary`, `body`, `task`) directly in an in-memory
+/// [`Ledger`], matching the query syntax of [`search_intents`] for memory
+/// fallback and `at` time-travel queries.
+pub(crate) fn search_ledger(
+    ledger: &Ledger,
+    raw_query: &str,
+    filter: &SearchFilter,
+) -> Vec<SearchHit> {
+    let terms: Vec<(Vec<String>, bool)> = parse_query_terms(raw_query)
+        .into_iter()
+        .filter_map(|t| match t {
+            QueryTerm::Phrase(s) => {
+                let toks = tokenize_lower(&s);
+                (!toks.is_empty()).then_some((toks, false))
+            }
+            QueryTerm::Prefix(s) => {
+                let toks = tokenize_lower(&s);
+                (!toks.is_empty()).then_some((toks, true))
+            }
+        })
+        .collect();
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let limit = if filter.limit == 0 { 50 } else { filter.limit };
+    let changes: Vec<&Change> = ledger.changes().collect();
+    let mut out = Vec::new();
+    for c in changes.into_iter().rev() {
+        if filter.repo.as_ref().is_some_and(|r| &c.repo != r) {
+            continue;
+        }
+        let status = c.status();
+        if filter.status.is_some_and(|s| status != s) {
+            continue;
+        }
+        let Some(intent) = c.intent.as_ref() else {
+            continue;
+        };
+        let fields: [(&str, Vec<String>); 3] = [
+            (&intent.summary, tokenize_lower(&intent.summary)),
+            (
+                intent.task.as_deref().unwrap_or(""),
+                intent
+                    .task
+                    .as_deref()
+                    .map(tokenize_lower)
+                    .unwrap_or_default(),
+            ),
+            (&intent.body, tokenize_lower(&intent.body)),
+        ];
+        if !terms.iter().all(|(needle, prefix)| {
+            fields
+                .iter()
+                .any(|(_, hay)| tokens_match(hay, needle, *prefix))
+        }) {
+            continue;
+        }
+        let snippet = fields
+            .iter()
+            .find(|(_, hay)| {
+                terms
+                    .iter()
+                    .any(|(needle, prefix)| tokens_match(hay, needle, *prefix))
+            })
+            .map(|(text, _)| truncate_snippet(text))
+            .unwrap_or_default();
+        out.push(SearchHit {
+            change: c.id,
+            repo: c.repo.clone(),
+            pr: c.pr,
+            url: c.url(),
+            status,
+            author: c.author.clone(),
+            summary: Some(intent.summary.clone()),
+            task: intent.task.clone(),
+            landed: c.landing.as_ref().map(|l| l.after.to_string()),
+            snippet,
+            rank: 0.0,
+        });
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
 }
 
 /// Searches change intents (`summary`, `body`, `task`) via FTS5.

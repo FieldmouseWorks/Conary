@@ -17,6 +17,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::id::{ChangeId, RevisionId};
+use crate::index::{SearchFilter, SearchHit};
 use crate::ledger::{Change, Evidence, Ledger, Status};
 use crate::notes::{self, Links, Note};
 use crate::op::Repo;
@@ -113,6 +114,23 @@ pub const METHODS: &[Method] = &[
             })
         },
     },
+    Method {
+        name: "search",
+        description: "Full-text search over change intents (summary, body, task), ranked by relevance.",
+        params: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query (words, \"quoted phrases\", or term* prefixes)."},
+                    "repo": {"type": "string", "description": "owner/name"},
+                    "status": {"enum": Status::ALL},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_SEARCH_LIMIT, "description": "Maximum matches to return (default 50)."},
+                },
+                "required": ["query"],
+                "additionalProperties": false,
+            })
+        },
+    },
 ];
 
 /// A JSON-RPC error.
@@ -177,6 +195,8 @@ pub trait QuerySource {
     /// `onto`, of only those whose landings brought some of it onto trunk
     /// ([`Onto::brought`]).
     fn get_landings(&self, repo: &Repo, onto: Option<&Onto>) -> Result<Vec<Note>, Error>;
+    /// Full-text search over change intents (`summary`, `body`, `task`).
+    fn search_intents(&self, query: &str, filter: &SearchFilter) -> Result<Vec<SearchHit>, Error>;
 }
 
 impl QuerySource for Ledger {
@@ -221,6 +241,10 @@ impl QuerySource for Ledger {
 
     fn get_landings(&self, repo: &Repo, onto: Option<&Onto>) -> Result<Vec<Note>, Error> {
         Ok(notes::landed_onto(self, repo, onto, Links::Kept).collect())
+    }
+
+    fn search_intents(&self, query: &str, filter: &SearchFilter) -> Result<Vec<SearchHit>, Error> {
+        Ok(crate::index::search_ledger(self, query, filter))
     }
 }
 
@@ -302,12 +326,23 @@ fn asked(request: &Request) -> Result<(Option<i64>, String, Value), Error> {
     Ok((Some(p.time), p.method, p.params))
 }
 
+const MAX_SEARCH_LIMIT: usize = 500;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LandingsParams {
     repo: String,
     #[serde(default)]
     commits: Option<Onto>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchParams {
+    query: String,
+    repo: Option<String>,
+    status: Option<Status>,
+    limit: Option<usize>,
 }
 
 /// The result of calling `method` with `params` on `ledger`. A change that
@@ -354,6 +389,25 @@ pub fn call_source<S: QuerySource + ?Sized>(
             let on = repo(&p.repo)?;
             let landed = source.get_landings(&on, p.commits.as_ref())?;
             Ok(json!(landed))
+        }
+        "search" => {
+            let p: SearchParams = params(raw)?;
+            let limit = match p.limit {
+                None => 50,
+                Some(n @ 1..=MAX_SEARCH_LIMIT) => n,
+                Some(_) => {
+                    return Err(Error::params(format!(
+                        "limit must be between 1 and {MAX_SEARCH_LIMIT}"
+                    )));
+                }
+            };
+            let filter = SearchFilter {
+                repo: p.repo.as_deref().map(repo).transpose()?,
+                status: p.status,
+                limit,
+            };
+            let hits = source.search_intents(&p.query, &filter)?;
+            Ok(json!(hits))
         }
         _ => Err(Error::new(
             Error::NO_METHOD,

@@ -42,6 +42,7 @@ mod seed;
 mod tests;
 
 pub use admin::{Freshness, IndexCleared, IndexStatus, IndexVerify, clear, status, verify};
+pub(crate) use query::search_ledger;
 pub use query::{SearchFilter, SearchHit};
 pub use schema::SCHEMA_VERSION;
 
@@ -475,6 +476,15 @@ impl QuerySource for LedgerIndex {
 
     fn get_landings(&self, repo: &Repo, onto: Option<&Onto>) -> Result<Vec<Note>, rpc::Error> {
         self.landings(repo, onto, Links::Kept)
+            .map_err(|e| rpc::Error::new(rpc::Error::FAILED, e.to_string()))
+    }
+
+    fn search_intents(
+        &self,
+        query: &str,
+        filter: &SearchFilter,
+    ) -> Result<Vec<SearchHit>, rpc::Error> {
+        self.search(query, filter)
             .map_err(|e| rpc::Error::new(rpc::Error::FAILED, e.to_string()))
     }
 }

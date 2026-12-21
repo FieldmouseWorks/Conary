@@ -20,8 +20,8 @@ pub const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18"];
 
 const INSTRUCTIONS: &str = "Conary's ledger: every PR on this machine's repos, \
 with its intent, author and session, revisions, evidence and landing. Use why \
-to find the change that brought a line onto trunk, and change_get for all of \
-a change.";
+to find the change that brought a line onto trunk, search to query past \
+intents across repos, and change_get for all of a change.";
 
 /// A call's tool name: its method's, with `_` for `.`, which tool names
 /// can't hold everywhere.

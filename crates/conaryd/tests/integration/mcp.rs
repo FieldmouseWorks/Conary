@@ -67,6 +67,12 @@ fn daemon(root: &Path, socket: &Path) -> (PathBuf, Store) {
                 session: None,
             },
         },
+        Body::Intent {
+            change,
+            summary: "index: expose search over mcp".into(),
+            body: "query past intents across repos".into(),
+            task: Some("o/r#1".into()),
+        },
         Body::Revision {
             change,
             base: a.clone(),
@@ -143,12 +149,21 @@ fn an_agent_lists_the_tools_and_calls_them_through_conaryd() {
             "evidence_query",
             "at",
             "landings",
+            "search",
             "why"
         ]
     );
 
     let changes = text(&ask(2, "tools/call", json!({"name": "change_list"})));
     assert_eq!(changes[0]["url"], "https://github.com/o/r/pull/1");
+    let hits = text(&ask(
+        6,
+        "tools/call",
+        json!({"name": "search", "arguments": {"query": "expose search", "repo": "o/r"}}),
+    ));
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert_eq!(hits[0]["pr"], 1);
+    assert_eq!(hits[0]["task"], "o/r#1");
     // At a time before anything was recorded, conaryd answers from the log
     // as it held then: nothing. At one after, all of it.
     let mut at_time = |time: i64| {

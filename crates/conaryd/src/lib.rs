@@ -230,6 +230,16 @@ impl rpc::QuerySource for TrackedIndex<'_> {
             .landings(repo, onto, Links::Kept)
             .map_err(|e| self.map_err(e))
     }
+
+    fn search_intents(
+        &self,
+        query: &str,
+        filter: &conary_core::index::SearchFilter,
+    ) -> Result<Vec<conary_core::index::SearchHit>, rpc::Error> {
+        self.index
+            .search(query, filter)
+            .map_err(|e| self.map_err(e))
+    }
 }
 
 /// The ledger conaryd's calls read: one shared reader or SQLite [`LedgerIndex`],
