@@ -359,7 +359,69 @@ fn tasks_are_read_from_the_body() {
     assert_eq!(task(&r, &body).as_deref(), Some("fieldmouseworks/burrow#3"));
     let body = format!("_Requested by **Peter** · [project thread]({thread})_");
     assert_eq!(task(&r, &body).as_deref(), Some(thread));
+    let t3 = "t3-thread://v2/env-00000000/thread-11111111";
+    assert_eq!(
+        task(&r, &format!("See [thread]({t3}).")).as_deref(),
+        Some(t3)
+    );
+    assert_eq!(
+        task(&r, &format!("Refs #9\n\n[thread]({t3})")).as_deref(),
+        Some("fieldmouseworks/burrow#9")
+    );
+    assert_eq!(task(&r, &format!("```text\n{t3}\n```")), None);
     assert_eq!(task(&r, "issue #7, see #8"), None);
+}
+
+#[test]
+fn actors_read_neutral_markers_and_t3_thread_links() {
+    let base_pr: PullRequest = serde_json::from_value(pr(12, HEAD, "open", false)).unwrap();
+
+    // Neutral marker sets Agent + session and wins over URLs elsewhere in the body.
+    let body = "Summary\n\n<!-- conary-session: t3:00000000-0000-0000-0000-000000000001 -->\n";
+    let got = actor(&base_pr, body);
+    assert_eq!(got.kind, ActorKind::Agent);
+    assert_eq!(
+        got.session.as_deref(),
+        Some("t3:00000000-0000-0000-0000-000000000001")
+    );
+
+    let t3 = "t3-thread://v2/env-00000000/thread-11111111";
+    let with_marker_and_urls = format!(
+        "Quotes https://claude.ai/code/session_old and {t3}\n\n<!-- conary-session: t3:chosen -->"
+    );
+    assert_eq!(
+        actor(&base_pr, &with_marker_and_urls).session.as_deref(),
+        Some("t3:chosen")
+    );
+
+    // A bare or markdown-linked t3-thread:// URI sets Agent + session without a marker.
+    let got = actor(&base_pr, &format!("Opened from [Seamless T3]({t3})."));
+    assert_eq!(got.kind, ActorKind::Agent);
+    assert_eq!(got.session.as_deref(), Some(t3));
+
+    // Markers and t3-thread URIs inside fenced code blocks are ignored, as are
+    // malformed markers (blank, whitespace inside token, oversized, or unclosed).
+    let fenced = format!(
+        "```html\n<!-- conary-session: t3:example -->\n{t3}\n```\n\
+         <!-- conary-session:   -->\n\
+         <!-- conary-session: has spaces -->\n\
+         <!-- conary-session: {} -->\n\
+         <!-- conary-session: unclosed",
+        "x".repeat(MAX_SESSION_LEN + 1)
+    );
+    let got = actor(&base_pr, &fenced);
+    assert_eq!(got.kind, ActorKind::Person);
+    assert_eq!(got.session, None);
+
+    // An undo PR mentioning a t3 session in its reason/marker is not attributed to it.
+    let undo_body = format!(
+        "Revert {t3}\n\n<!-- conary-undo: {{\"reverts\":[],\"asked\":{{\"actor\":{{\"session\":\"{t3}\"}}}},\"reason\":\"Revert {t3}\"}} -->"
+    );
+    let said = Undo::without(&undo_body, &[&format!("Revert {t3}")]);
+    let got = actor(&base_pr, &said);
+    assert_eq!(got.kind, ActorKind::Person);
+    assert_eq!(got.session, None);
+    assert_eq!(task(&repo(), &said), None);
 }
 
 #[test]

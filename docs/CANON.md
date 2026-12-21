@@ -103,8 +103,14 @@ Each line of `ops.jsonl` (and each sealed segment) contains one `Op` wrapping
 `Unsigned { parent: Option<OpId>, at: i64, body: Body }` and its Ed25519
 signature. Active `Body` variants:
 
-- `Observe` — first sighting of `(repo, pr)` with `ChangeId` and `Actor`.
-- `Intent` — PR `summary`, `body`, and extracted `task` (latest supersedes).
+- `Observe` — first sighting of `(repo, pr)` with `ChangeId` and `Actor`
+  (`author.session` is read from a standalone `<!-- conary-session: <id> -->`
+  marker, a `t3-thread://vN/<env>/<thread>` URI, or a
+  `https://claude.ai/code/session_...` URL in the PR body outside fenced code
+  blocks).
+- `Intent` — PR `summary`, `body`, and extracted `task` (first `Closes`/`Fixes`/
+  `Resolves`/`Refs` GitHub issue reference, falling back to a `t3-thread://` or
+  `https://claude.ai/code/project/...` thread link; latest supersedes).
 - `Revision` — `(base, head)` commit pair defining a `RevisionId`.
 - `Evidence` — `(revision, kind, check, result, source, attest: Option<Attest>)`.
   Duplicate detection includes `attest`, so an unattested record can be

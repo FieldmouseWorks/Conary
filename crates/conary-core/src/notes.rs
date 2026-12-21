@@ -327,6 +327,12 @@ mod tests {
         assert_eq!(left.evidence[0].source, "https://github.com/o/r/runs/1");
         // An issue isn't a session link.
         assert_eq!(note("o/r#3", Links::Left).task.as_deref(), Some("o/r#3"));
+        // T3 thread links are stripped in Links::Left and kept in Links::Kept.
+        let t3 = "t3-thread://v2/env-00000000/thread-11111111";
+        assert!(note(t3, Links::Kept).text().contains(t3));
+        let left_t3 = note(t3, Links::Left);
+        assert!(left_t3.task.is_none() && left_t3.author.session.is_none());
+        assert!(!left_t3.text().contains("t3-thread"));
     }
 
     #[test]
@@ -343,6 +349,7 @@ mod tests {
         for left in [
             "fix it (https://claude.ai/code/session_x) now",
             "see claude.ai/code/session_x",
+            "see t3-thread://v2/env-00000000/thread-11111111",
             "chatgpt.com/c/abc",
             "https://github.com/o/r,https://claude.ai/code/session_x",
             "https://github.com/o/r,claude.ai/code/session_x",
