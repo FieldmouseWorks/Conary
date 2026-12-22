@@ -377,3 +377,49 @@ fn the_list_offers_every_status_it_filters_by() {
         call(&ledger, "change.list", &json!({"status": status})).unwrap();
     }
 }
+
+#[test]
+fn search_queries_intents_and_validates_params() {
+    let (ledger, _, _) = ledger_then(|one, two| {
+        vec![
+            Body::Intent {
+                change: one,
+                summary: "storage: stream WAL checkpoints".into(),
+                body: "fixes \"quoted phrases\" in BufReader".into(),
+                task: Some("O/R#42".into()),
+            },
+            Body::Intent {
+                change: two,
+                summary: "storage: open follow-up".into(),
+                body: "tracks streaming follow-up".into(),
+                task: None,
+            },
+        ]
+    });
+    let search = |p| prs(&call(&ledger, "search", &p).unwrap());
+    assert_eq!(search(json!({"query": "BufReader"})), [1]);
+    assert_eq!(search(json!({"query": "\"quoted phrases\""})), [1]);
+    assert_eq!(search(json!({"query": "o/r#42"})), [1]);
+    assert_eq!(search(json!({"query": "stream*"})), [2, 1]);
+    assert_eq!(search(json!({"query": "storage", "status": "landed"})), [1]);
+    assert_eq!(
+        search(json!({"query": "storage", "repo": "O/R", "limit": 1})),
+        [2]
+    );
+    assert_eq!(
+        search(json!({"query": "storage", "repo": "o/other"})),
+        Vec::<u64>::new()
+    );
+    assert_eq!(search(json!({"query": "   ---   "})), Vec::<u64>::new());
+
+    for bad in [
+        json!({}),
+        json!({"query": "storage", "limit": 0}),
+        json!({"query": "storage", "limit": MAX_SEARCH_LIMIT + 1}),
+        json!({"query": "storage", "repo": "not-a-repo"}),
+        json!({"query": "storage", "status": "merged"}),
+    ] {
+        let e = call(&ledger, "search", &bad).unwrap_err();
+        assert_eq!(e.code, Error::INVALID_PARAMS, "{bad}: {e:?}");
+    }
+}

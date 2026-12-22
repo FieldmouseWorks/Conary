@@ -235,6 +235,16 @@ fn conaryd_binary_runs_socket_with_index_dir() {
 
     let got = rpc_call(&socket, 1, "change.get", json!({"change": c1.to_string()}));
     assert_eq!(got["result"]["pr"], 1);
+    let found = rpc_call(
+        &socket,
+        2,
+        "search",
+        json!({"query": "SQLite", "repo": "EXAMPLE/PROJECT", "status": "landed", "limit": 5}),
+    );
+    let hits = found["result"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{found}");
+    assert_eq!(hits[0]["pr"], 1);
+    assert_eq!(hits[0]["task"], "example/project#1");
     assert!(socket_index.join(DB).is_file());
     assert!(socket_index.join(TAG).is_file());
     assert!(!ledger_dir.join(TAG).exists());

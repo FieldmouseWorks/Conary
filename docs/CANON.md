@@ -253,7 +253,7 @@ change with a `Body::Undo` op:
   checkout and matches the commit against the local ledger (or index), falling
   back to fetched `refs/notes/conary` in clones without a ledger.
 - **`conaryd` & `conary-mcp`:** serve `change.get`, `change.list`,
-  `evidence.query`, `landings`, and `at` (`crates/conary-core/src/rpc.rs`)
+  `evidence.query`, `landings`, `search`, and `at` (`crates/conary-core/src/rpc.rs`)
   over JSON-RPC 2.0 (Unix socket) and MCP stdio.
 - **Time-travel (`at`):** replays ops up to a Unix-millisecond timestamp
   starting from the newest checkpoint at or before that time.
