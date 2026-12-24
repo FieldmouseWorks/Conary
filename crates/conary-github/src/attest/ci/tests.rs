@@ -3176,3 +3176,163 @@ fn round18_repath_deletion_cargo_with_negative_added_root_kelvin_glob_wrapper_an
         );
     }
 }
+
+#[test]
+fn round19_ambiguous_repath_enclosing_path_mod_repath_macro_non_ascii_ancestor_and_copied_symlink()
+{
+    // P1-1: deleting decoy `src/lib/tests/old.rs` while actual `src/tests/old.rs`
+    // remains must NOT exempt repathing `#[path = "tests/old.rs"] mod cases;` to
+    // `#[path = "tests/new.rs"] mod cases;`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/lib/tests")).unwrap();
+        std::fs::create_dir_all(r.join("src/tests")).unwrap();
+        std::fs::write(r.join("src/lib/tests/old.rs"), "#[test]\nfn decoy() {}\n").unwrap();
+        std::fs::write(r.join("src/tests/old.rs"), "pub fn real_old() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[path = \"tests/old.rs\"]\nmod cases;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::remove_file(r.join("src/lib/tests/old.rs")).unwrap();
+        std::fs::write(r.join("src/tests/new.rs"), "#[test]\nfn unrun() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[path = \"tests/new.rs\"]\nmod cases;\npub fn prod() -> i32 { 2 }\n#[test]\nfn reg() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1: decoy deletion must not exempt ambiguous old-target repath"
+        );
+    }
+
+    // P1-2: changing enclosing `#[path = "a"] mod holder { #[cfg(test)] mod cases; }`
+    // to `#[path = "b"]` alongside an inline regression must fail closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/a")).unwrap();
+        std::fs::create_dir_all(r.join("src/b")).unwrap();
+        std::fs::write(r.join("src/a/cases.rs"), "#[test]\nfn old_case() {}\n").unwrap();
+        std::fs::write(r.join("src/b/cases.rs"), "#[test]\nfn new_case() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[path = \"a\"]\nmod holder {\n    #[cfg(test)]\n    mod cases;\n}\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[path = \"b\"]\nmod holder {\n    #[cfg(test)]\n    mod cases;\n}\npub fn prod() -> i32 { 2 }\n#[test]\nfn reg() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2: changed enclosing #[path] on module holding #[cfg(test)] mod must fail closed"
+        );
+    }
+
+    // P1-3: repathing `#[path = "noop.rs"] mod defs;` -> `#[path = "gen.rs"] mod defs;`
+    // activates unchanged `crate::defs::make!()` caller in `client.rs`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/noop.rs"),
+            "#[macro_export]\nmacro_rules! noop_m { () => {}; }\npub use noop_m as make;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/gen.rs"),
+            "#[macro_export]\nmacro_rules! gen_m { () => { #[test] fn newtest() {} }; }\npub use gen_m as make;\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/client.rs"), "crate::defs::make!();\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[path = \"noop.rs\"]\nmod defs;\nmod client;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[path = \"gen.rs\"]\nmod defs;\nmod client;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-3: repathing mod defs from noop.rs to gen.rs must fail closed"
+        );
+    }
+
+    // P1-4: non-ASCII decomposed ancestor `mod cafe\u{0301} { mod cases; }`
+    // activating existing precomposed `src/café/cases.rs`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/caf\u{00e9}")).unwrap();
+        std::fs::write(
+            r.join("src/caf\u{00e9}/cases.rs"),
+            "#[test]\nfn newtest() {}\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod cafe\u{0301} {\n    mod cases;\n}\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-4: decomposed non-ASCII ancestor module must fail closed against precomposed path"
+        );
+    }
+
+    // P2-5: copied test root `tests/suite.inc` reached through unchanged
+    // symlink `src/cases.rs -> ../tests/suite.inc` including newly added `src/helper.inc`.
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::create_dir_all(r.join("tests")).unwrap();
+        std::fs::write(r.join("tests/suite.inc"), "#[test]\nfn old() {}\n").unwrap();
+        std::os::unix::fs::symlink("../tests/suite.inc", r.join("src/cases.rs")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[cfg(test)]\nmod cases;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/helper.inc"), "pub fn h() {}\n").unwrap();
+        std::fs::write(
+            r.join("tests/suite.inc"),
+            "include!(\"helper.inc\");\n#[test]\nfn new() { h(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[cfg(test)]\nmod cases;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P2-5: copied test root reached via symlink must check logical-dir include!"
+        );
+    }
+}

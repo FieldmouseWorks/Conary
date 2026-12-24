@@ -24,6 +24,7 @@ use super::{extract_external_mods, split_leading_prefix};
 
 pub(crate) type CfgSig = Vec<(String, String)>;
 pub(crate) type DangerousBindingKey = (String, Vec<String>, CfgSig, String, String);
+type ExtModBinding = (String, Vec<String>, CfgSig, String, Vec<String>);
 
 struct UseBinding {
     file: String,
@@ -42,6 +43,7 @@ pub(crate) struct RepoScan {
     renames: Vec<UseBinding>,
     direct_uses: Vec<UseBinding>,
     glob_uses: Vec<(String, Vec<String>, CfgSig, String)>,
+    ext_mods: Vec<ExtModBinding>,
     macros: Vec<RepoMacroDef>,
     has_macro_use: bool,
     has_unresolved_include: bool,
@@ -222,10 +224,13 @@ impl RepoScan {
         base_paths.extend(logical_paths.iter().map(String::as_str));
 
         // Record explicit `mod` / `#[path = ...]` parent->child edges (through
-        // tracked symlinks and logical alias paths) so parent-to-child lexical
-        // macro inheritance follows custom paths and symlinks.
+        // tracked symlinks and logical alias paths) AND track effective
+        // module-to-file bindings (including effective `#[cfg]`) so repathing
+        // `#[path = "noop.rs"] mod defs;` -> `#[path = "gen.rs"] mod defs;` is
+        // detected in dangerous bindings.
         if let Ok(exts) = extract_external_mods(src) {
             for ext in exts {
+                let mut resolved_targets = Vec::new();
                 for bp in &base_paths {
                     if let Ok(cands) = external_mod_candidate_paths(bp, &ext) {
                         for cand in cands {
@@ -233,10 +238,22 @@ impl RepoScan {
                                 self.mod_children
                                     .entry(rel_path.to_owned())
                                     .or_default()
-                                    .insert(resolved);
+                                    .insert(resolved.clone());
+                                if !resolved_targets.contains(&resolved) {
+                                    resolved_targets.push(resolved);
+                                }
                             }
                         }
                     }
+                }
+                if !resolved_targets.is_empty() {
+                    self.ext_mods.push((
+                        rel_path.to_owned(),
+                        ext.scope.clone(),
+                        ext.effective_cfg.clone(),
+                        ext.name.clone(),
+                        resolved_targets,
+                    ));
                 }
             }
         }
@@ -366,14 +383,37 @@ impl RepoScan {
                 set.insert(parent.to_owned());
             }
         };
+        let mut dangerous_files = BTreeSet::new();
         for (idx, m) in self.macros.iter().enumerate() {
             if test_gen[idx] {
+                dangerous_files.insert(m.file.clone());
                 record_mod_names(&m.file, &m.scope, &mut dangerous_modules);
             }
         }
         for (idx, b) in self.renames.iter().enumerate() {
             if rename_tainted[idx] {
+                dangerous_files.insert(b.file.clone());
                 record_mod_names(&b.file, &b.scope, &mut dangerous_modules);
+            }
+        }
+        for b in &self.direct_uses {
+            if matches_alias(&b.orig, &tainted) || matches_alias(&b.orig, &test_names) {
+                dangerous_files.insert(b.file.clone());
+                record_mod_names(&b.file, &b.scope, &mut dangerous_modules);
+            }
+        }
+        loop {
+            let mut changed = false;
+            for (parent, children) in &self.mod_children {
+                if !dangerous_files.contains(parent)
+                    && children.iter().any(|c| dangerous_files.contains(c))
+                    && dangerous_files.insert(parent.clone())
+                {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
             }
         }
         loop {
@@ -445,6 +485,20 @@ impl RepoScan {
                         cfg_sig.clone(),
                         format!("glob:{full_src}"),
                         name.clone(),
+                    ))
+                    .or_insert(0) += 1;
+                }
+            }
+        }
+        for (file, scope, cfg_sig, mod_name, targets) in &self.ext_mods {
+            for target in targets {
+                if dangerous_files.contains(target) {
+                    *out.entry((
+                        file.clone(),
+                        scope.clone(),
+                        cfg_sig.clone(),
+                        format!("ext_mod:{mod_name}->{target}"),
+                        mod_name.clone(),
                     ))
                     .or_insert(0) += 1;
                 }

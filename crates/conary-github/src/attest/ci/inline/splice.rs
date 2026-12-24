@@ -164,6 +164,14 @@ pub(super) fn validate_enclosing_and_file_cfg(
                     prefix.join("::")
                 ));
             }
+            let base_path = base.non_test_scopes.get(&prefix).map(|s| &s.path_attrs);
+            let head_path = head.non_test_scopes.get(&prefix).map(|s| &s.path_attrs);
+            if base_path != head_path {
+                return Err(format!(
+                    "enclosing module `{}` changed its #[path] attributes between base and head; cannot safely transplant inline tests",
+                    prefix.join("::")
+                ));
+            }
         }
     }
 

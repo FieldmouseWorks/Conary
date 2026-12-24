@@ -67,6 +67,7 @@ pub(crate) struct ExternalModChange {
     pub scope: Vec<String>,
     pub ancestor_path_dirs: Vec<Vec<String>>,
     pub name: String,
+    pub effective_cfg: Vec<(String, String)>,
     pub path_attrs: Vec<String>,
     pub has_unresolved_path: bool,
     /// True when the external `mod` declaration itself is `#[cfg(test)]`
@@ -150,6 +151,7 @@ pub(super) struct InnerTestItem {
 pub(super) struct NonTestScope {
     pub(super) close_brace: usize,
     pub(super) cfg_sig: Vec<(String, String)>,
+    pub(super) path_attrs: (Vec<String>, bool),
 }
 
 type CfgSig = Vec<(String, String)>;
@@ -249,6 +251,7 @@ fn external_mods_list(set: &BTreeSet<ExternalModDecl>) -> Vec<ExternalModChange>
             scope: d.scope.clone(),
             ancestor_path_dirs: d.ancestor_path_dirs.clone(),
             name: d.name.clone(),
+            effective_cfg: d.effective_cfg.clone(),
             path_attrs: d.path_attrs.clone(),
             has_unresolved_path: d.has_unresolved_path,
             is_test_only: d.is_test_only,
@@ -343,6 +346,7 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
                 scope: decl.scope.clone(),
                 ancestor_path_dirs: decl.ancestor_path_dirs.clone(),
                 name: decl.name.clone(),
+                effective_cfg: decl.effective_cfg.clone(),
                 path_attrs: decl.path_attrs.clone(),
                 has_unresolved_path: decl.has_unresolved_path,
                 is_test_only: decl.is_test_only,
@@ -875,9 +879,9 @@ fn walk_items(
                     let name = unraw(&m.ident);
                     let (mod_paths, mod_unres) = mod_path_attrs(&m.attrs);
                     let mut seg_opts = vec![name.clone()];
-                    for p in mod_paths {
-                        if !seg_opts.contains(&p) {
-                            seg_opts.push(p);
+                    for p in &mod_paths {
+                        if !seg_opts.contains(p) {
+                            seg_opts.push(p.clone());
                         }
                     }
                     out.non_test_sig
@@ -893,6 +897,7 @@ fn walk_items(
                         .or_insert(NonTestScope {
                             close_brace: brace.span.close().byte_range().start,
                             cfg_sig: mod_cfg,
+                            path_attrs: (mod_paths, mod_unres),
                         });
                     walk_items(
                         clean,

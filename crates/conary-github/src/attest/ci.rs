@@ -332,10 +332,13 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                     if let Some(aliases) = ext_logical.get(&decl_file) {
                         base_paths.extend(aliases.iter().cloned());
                     }
-                    // Verify whether this repath's OWN previous base target was
-                    // deleted in `changes` (so an unrelated deletion cannot
-                    // exempt a newly activated test file).
-                    let mut own_old_target_deleted = false;
+                    // Verify that this repath's OWN previous base target
+                    // resolved unambiguously and EVERY resolved base target was
+                    // deleted in `changes` (so deleting a decoy file like
+                    // `src/lib/tests/old.rs` while `src/tests/old.rs` remains
+                    // cannot exempt a repath to a newly activated test file).
+                    let mut resolved_old_count = 0usize;
+                    let mut all_old_deleted = true;
                     if ext.is_pure_repath
                         && let Some(old_paths) = &ext.was_path_attrs
                     {
@@ -348,23 +351,23 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                                 inline::external_mod_candidate_paths(bp, &old_ext)
                             {
                                 for old_raw in old_cands {
-                                    if let Ok(Some(old_target)) = base_tree.resolve(&old_raw)
-                                        && deleted_test_paths.contains(old_target.as_str())
-                                    {
-                                        own_old_target_deleted = true;
+                                    if let Ok(Some(old_target)) = base_tree.resolve(&old_raw) {
+                                        resolved_old_count += 1;
+                                        if !deleted_test_paths.contains(old_target.as_str()) {
+                                            all_old_deleted = false;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                    let mut matched_any = false;
+                    let own_old_target_deleted = resolved_old_count > 0 && all_old_deleted;
                     for bp in base_paths {
                         let candidates = inline::external_mod_candidate_paths(&bp, &ext)?;
                         for raw_target in candidates {
                             let Some(res) = head_tree.resolve_with_links(&raw_target)? else {
                                 continue;
                             };
-                            matched_any = true;
                             let target = res.target;
                             if res.logical != target {
                                 let entry = ext_logical.entry(target.clone()).or_default();
@@ -444,12 +447,21 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                             }
                         }
                     }
-                    if !matched_any
-                        && !ext.name.is_ascii()
-                        && head_tree.all_paths().any(|p| !p.is_ascii())
+                    let has_non_ascii_component = !ext.name.is_ascii()
+                        || ext.scope.iter().any(|s| !s.is_ascii())
+                        || ext
+                            .ancestor_path_dirs
+                            .iter()
+                            .flatten()
+                            .any(|s| !s.is_ascii())
+                        || ext.path_attrs.iter().any(|s| !s.is_ascii());
+                    if has_non_ascii_component
+                        && head_tree
+                            .all_paths()
+                            .any(|p| !p.is_ascii() && !visited.contains(p.as_str()))
                     {
                         return Err(format!(
-                            "{decl_file}: changed non-ASCII `mod {};` cannot be Unicode-NFC matched against non-ASCII repository paths; use ASCII module names or a dedicated test file",
+                            "{decl_file}: changed non-ASCII `mod {};` (or non-ASCII enclosing module) cannot be Unicode-NFC matched against unvisited non-ASCII repository paths; use ASCII module names or a dedicated test file",
                             ext.name
                         )
                         .into());
@@ -635,7 +647,12 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             {
                 if let Ok(exts) = inline::extract_external_mods(src) {
                     for ext in exts {
-                        queue.push_back((test_path.to_owned(), ext));
+                        queue.push_back((test_path.to_owned(), ext.clone()));
+                        if let Some(aliases) = logical_aliases.get(test_path) {
+                            for alias in aliases {
+                                queue.push_back((alias.clone(), ext.clone()));
+                            }
+                        }
                     }
                 }
                 let (incs, unresolved, _) =
@@ -647,7 +664,12 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                     .into());
                 }
                 for inc in incs {
-                    inc_queue.push_back((test_path.to_owned(), inc));
+                    inc_queue.push_back((test_path.to_owned(), inc.clone()));
+                    if let Some(aliases) = logical_aliases.get(test_path) {
+                        for alias in aliases {
+                            inc_queue.push_back((alias.clone(), inc.clone()));
+                        }
+                    }
                 }
             }
         }
