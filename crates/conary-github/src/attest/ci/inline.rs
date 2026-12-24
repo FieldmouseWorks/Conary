@@ -22,20 +22,20 @@ use syn::Item;
 use syn::spanned::Spanned;
 
 mod attrs;
+mod doc;
 mod repo;
 mod scan;
 mod splice;
 mod tokens;
 mod util;
 
+pub(super) use doc::extract_doc_include_paths;
 pub(crate) use repo::RepoScan;
 pub(crate) use scan::{
     external_mod_candidate_paths, extract_data_include_paths, extract_external_mods,
     extract_include_paths, file_mentions_macro_or_attr, scan_build_script_file,
 };
-pub(super) use util::{
-    extract_doc_include_paths, insert_all_exemptible_names, split_leading_prefix,
-};
+pub(super) use util::{insert_all_exemptible_names, is_pure_expr_fragment, split_leading_prefix};
 
 use attrs::{
     ItemClass, classify_attrs, collect_file_bindings, collect_token_attr_names,
@@ -43,16 +43,16 @@ use attrs::{
     macro_def_may_emit_test_attr, macro_invocation_mentions_test, matches_alias, mod_path_attrs,
     path_last_segment, tokens_declare_external_mod, tokens_mention_mod_keyword, unraw,
 };
+use doc::{collect_doctest_blocks, has_added_or_changed_doctest};
 use splice::{
     build_deletion_controls, diff_test_items, resolve_local_macros, splice_scopes,
     validate_enclosing_and_file_cfg, validate_splice_safety,
 };
 use tokens::collect_macro_callees;
 use util::{
-    collect_doctest_blocks, collect_macro_body_attr_names, collect_test_mod_inner,
-    collect_use_bindings, has_added_or_changed_doctest, is_macro_rules_item, item_byte_range,
-    item_key, item_namespaces, mod_header_sig, nested_test_item_error, outer_attrs,
-    test_use_bindings,
+    collect_macro_body_attr_names, collect_test_mod_inner, collect_use_bindings,
+    is_macro_rules_item, item_byte_range, item_key, item_namespaces, mod_header_sig,
+    nested_test_item_error, outer_attrs, test_use_bindings,
 };
 
 /// Rust item namespaces (value, type, macro) used for accurate production/test
@@ -114,6 +114,7 @@ pub(crate) struct Analysis {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AddedScan {
     pub has_inline_tests: bool,
+    pub has_non_test_items: bool,
     pub item_macros: BTreeSet<String>,
     pub unknown_attrs: BTreeSet<String>,
     pub external_mods: Vec<ExternalModChange>,
@@ -236,6 +237,7 @@ pub(crate) fn scan_added_with_namespaces(
     if has_inline_tests {
         return Ok(AddedScan {
             has_inline_tests: true,
+            has_non_test_items: !parsed.non_test_sig.is_empty(),
             item_macros: parsed.item_macros,
             unknown_attrs: parsed.unknown_attrs,
             external_mods: external_mods_list(&parsed.external_mods),
@@ -251,6 +253,7 @@ pub(crate) fn scan_added_with_namespaces(
     }
     Ok(AddedScan {
         has_inline_tests: false,
+        has_non_test_items: !parsed.non_test_sig.is_empty(),
         item_macros: parsed.item_macros,
         unknown_attrs: parsed.unknown_attrs,
         external_mods: external_mods_list(&parsed.external_mods),

@@ -545,4 +545,30 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
         !broken_runner_rejected.status.success(),
         "broken runner exiting 101 without executed test failures must be refused"
     );
+
+    // Broken rustdoc `--test-runtool` runner (`Couldn't run the test:`) still
+    // prints `test result: FAILED. 0 passed; 1 failed;` and must be refused.
+    let rustdoc_broken_runtool = crate::write_executable(
+        dir.path(),
+        "run-rustdoc-broken",
+        &format!(
+            "#!{}\necho \"Couldn't run the test: No such file or directory\"\necho 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'\nexit 101\n",
+            bash.display()
+        ),
+    );
+    let rustdoc_runtool_rejected = cn(&[
+        "judge-negative",
+        "--plan",
+        plan_file.to_str().unwrap(),
+        "--build",
+        build_ok.to_str().unwrap(),
+        "--run",
+        rustdoc_broken_runtool.to_str().unwrap(),
+        "--fail-exit-code",
+        "101",
+    ]);
+    assert!(
+        !rustdoc_runtool_rejected.status.success(),
+        "broken rustdoc runner (`Couldn't run the test:`) must be refused"
+    );
 }

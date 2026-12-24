@@ -509,15 +509,31 @@ pub(super) fn has_package_section(src: &str) -> bool {
 }
 
 /// Return true if a `Cargo.toml` defines a package whose `tests/*.rs` /
-/// `tests/*/main.rs` integration tests are auto-discovered by Cargo (i.e., has
-/// `[package]`/`[project]` AND does not set `autotests = false`).
+/// `tests/*/main.rs` integration tests are auto-discovered by Cargo:
+/// - Must define `[package]` or `[project]` (not a virtual `[workspace]`).
+/// - Explicit `autotests = true` / `false` wins.
+/// - Otherwise on Edition 2015 (absent or `"2015"`), explicit `[[test]]`
+///   entries suppress auto-discovery; on Edition 2018+, auto-discovery is on.
 pub(super) fn has_auto_integration_tests(src: &str) -> bool {
     let Ok(root) = parse_toml(src) else {
         return false;
     };
     for pkg_key in ["package", "project"] {
         if let Some(TomlValue::Table(pkg)) = root.get(pkg_key) {
-            return !matches!(pkg.get("autotests"), Some(TomlValue::Scalar(s)) if s == "false");
+            let autotests = match pkg.get("autotests") {
+                Some(TomlValue::Scalar(s)) if s == "false" => Some(false),
+                Some(TomlValue::Scalar(s)) if s == "true" => Some(true),
+                _ => None,
+            };
+            if let Some(explicit) = autotests {
+                return explicit;
+            }
+            let is_2015 = match pkg.get("edition") {
+                None => true,
+                Some(TomlValue::Str(e)) => e == "2015",
+                _ => false,
+            };
+            return !(is_2015 && root.contains_key("test"));
         }
     }
     false
@@ -606,4 +622,80 @@ fn strip_safe_deps(deps: &mut BTreeMap<String, TomlValue>) {
         }),
         _ => true,
     });
+}
+
+fn is_valid_cargo_target_stem(stem: &str) -> bool {
+    !stem.is_empty() && !stem.starts_with('.')
+}
+
+/// Whether `path` is a Cargo auto-discovered integration-test binary root
+/// (`tests/<stem>.rs` or `tests/<stem>/main.rs` directly under a Cargo package
+/// root with `autotests` enabled, or repo root when no `Cargo.toml` exists).
+pub(super) fn is_cargo_integration_test_root(
+    path: &str,
+    manifest_dirs: &std::collections::BTreeSet<String>,
+) -> bool {
+    let (prefix, after_tests) = if let Some(rest) = path.strip_prefix("tests/") {
+        ("", rest)
+    } else if let Some((pref, rest)) = path.rsplit_once("/tests/") {
+        (pref, rest)
+    } else {
+        return false;
+    };
+    if manifest_dirs.is_empty() {
+        if !prefix.is_empty() {
+            return false;
+        }
+    } else if !manifest_dirs.contains(prefix) {
+        return false;
+    }
+    let Some(rest) = after_tests.strip_suffix(".rs") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    match parts.as_slice() {
+        [stem] => is_valid_cargo_target_stem(stem),
+        [dir, "main"] => is_valid_cargo_target_stem(dir),
+        _ => false,
+    }
+}
+
+/// Whether the test changes add or change a test beyond pure moves. An
+/// added test path is a move only when the same revision deletes a test
+/// path with the identical mode, blob ID, and Cargo integration-test root
+/// class, each deletion accounting for one addition at most.
+pub(super) fn adds_tests(
+    tests: &[super::removal::Change],
+    base_manifest_dirs: &std::collections::BTreeSet<String>,
+    head_manifest_dirs: &std::collections::BTreeSet<String>,
+) -> bool {
+    let mut deleted = std::collections::HashMap::<(&str, &str, bool), usize>::new();
+    for change in tests.iter().filter(|c| c.deletes) {
+        *deleted
+            .entry((
+                &change.was_mode,
+                &change.was_id,
+                is_cargo_integration_test_root(&change.path, base_manifest_dirs),
+            ))
+            .or_default() += 1;
+    }
+    tests.iter().any(|change| {
+        if change.deletes {
+            return false;
+        }
+        if !change.added {
+            return true;
+        }
+        match deleted.get_mut(&(
+            change.mode.as_str(),
+            change.id.as_str(),
+            is_cargo_integration_test_root(&change.path, head_manifest_dirs),
+        )) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                false
+            }
+            _ => true,
+        }
+    })
 }

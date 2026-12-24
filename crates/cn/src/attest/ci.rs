@@ -197,7 +197,9 @@ fn strip_ansi(raw: &[u8]) -> String {
 /// doctest compilation failures and missing target runners) in ANSI-stripped
 /// command output.
 fn output_has_compile_or_runner_failure(clean: &str) -> bool {
-    clean.contains("Couldn't compile the test.")
+    clean.contains("Couldn't compile the test")
+        || clean.contains("Couldn't run the test")
+        || clean.contains("Couldn't generate the test")
         || clean.contains("error: could not compile ")
         || clean.contains("error: failed to compile ")
         || clean.contains("error: aborting due to ")

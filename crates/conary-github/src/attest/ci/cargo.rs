@@ -127,9 +127,10 @@ struct ManifestGraph {
     parse_ok: bool,
 }
 
-/// Extract production Cargo target paths (`[lib]`, `[[bin]]`, `[[example]]`)
-/// declared in a `Cargo.toml` so files matching `is_test_path` (like
-/// `[lib] path = "src/tests.rs"`) are still analyzed as production sources.
+/// Extract production Cargo target paths (`[lib]`, `[[bin]]`, `[[example]]`,
+/// `[[bench]]`) declared in a `Cargo.toml` so files matching `is_test_path`
+/// (like `[lib] path = "src/tests.rs"` or `[[example]] path = ...`) are still
+/// analyzed as production sources.
 pub(super) fn extract_cargo_prod_targets(src: &str) -> Vec<String> {
     let Ok(root) = parse_toml(src) else {
         return Vec::new();
@@ -138,10 +139,24 @@ pub(super) fn extract_cargo_prod_targets(src: &str) -> Vec<String> {
     if let Some(lib) = root.get("lib") {
         collect_table_path(lib, &mut out);
     }
-    for key in ["bin", "example"] {
+    for key in ["bin", "example", "bench"] {
         if let Some(val) = root.get(key) {
             collect_table_path(val, &mut out);
         }
+    }
+    out
+}
+
+/// Extract explicit `[[test]]` target paths from a `Cargo.toml` (including
+/// custom-path `harness = false` targets like `[[test]] path = "checks/basic.rs"`
+/// whose path would not otherwise match `is_test_path`).
+pub(super) fn extract_cargo_explicit_test_targets(src: &str) -> Vec<String> {
+    let Ok(root) = parse_toml(src) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(val) = root.get("test") {
+        collect_table_path(val, &mut out);
     }
     out
 }

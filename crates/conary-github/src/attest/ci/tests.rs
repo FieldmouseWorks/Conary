@@ -6898,3 +6898,299 @@ fn round37_test_helper_reachability_cargo_core_alias_cfg_attr_strip_symlink_mani
         }
     }
 }
+
+#[test]
+fn round38_added_bin_examples_prod_include_harness_numeric_ed2015_list_doctests_and_macro_doc_include()
+ {
+    // P1-2: newly added `src/bin/tests.rs` containing production code + `#[test]`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/bin")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/bin/tests.rs"),
+            "fn prod() -> i32 { 2 }\nfn main() {}\n#[test]\nfn added() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2: added `src/bin/tests.rs` with inline tests must fail closed"
+        );
+    }
+
+    // P1-3: implicit `examples/tests.rs` with `[[example]] name = "tests" test = true`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("examples")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[[example]]\nname = \"tests\"\ntest = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("examples/tests.rs"),
+            "pub fn prod() -> i32 { 1 }\nfn main() {}\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("examples/tests.rs"),
+            "pub fn prod() -> i32 { 2 }\nfn main() {}\n#[test]\nfn added() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let p = plan(r, &b, &h).unwrap();
+        assert!(
+            p.tree.is_some(),
+            "P1-3: `examples/tests.rs` production+test edit must build a negative tree"
+        );
+    }
+
+    // P1-4: `include!("../tests/support/val.rs")` (expr fragment) and `include_str!("../tests/support/val.txt")`.
+    for variant in ["include_expr", "include_str"] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::create_dir_all(r.join("tests/support")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let (lib_src, data_path, base_val, head_val) = if variant == "include_expr" {
+            (
+                "pub fn prod() -> i32 { include!(\"../tests/support/val.rs\") }\n",
+                "tests/support/val.rs",
+                "1\n",
+                "2\n",
+            )
+        } else {
+            (
+                "pub fn prod() -> &'static str { include_str!(\"../tests/support/val.txt\").trim() }\n",
+                "tests/support/val.txt",
+                "1\n",
+                "2\n",
+            )
+        };
+        std::fs::write(r.join("src/lib.rs"), lib_src).unwrap();
+        std::fs::write(r.join(data_path), base_val).unwrap();
+        let b = commit(r);
+        std::fs::write(r.join(data_path), head_val).unwrap();
+        std::fs::write(
+            r.join("tests/it.rs"),
+            "#[test]\nfn reg() { assert_eq!(app::prod().to_string(), \"2\"); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let p = plan(r, &b, &h).unwrap();
+        assert!(
+            p.tree.is_some(),
+            "P1-4 ({variant}): production input under `tests/` + new integration test must build negative tree"
+        );
+        let neg_val = git(r, &["show", &format!("{}:{data_path}", p.tree.unwrap())]).unwrap();
+        assert_eq!(
+            neg_val, base_val,
+            "P1-4 ({variant}): negative tree must retain base production input"
+        );
+    }
+
+    // P1-5: custom `[[test]] path = "checks/basic.rs"` with `harness = false`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::create_dir_all(r.join("checks")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[[test]]\nname = \"basic\"\npath = \"checks/basic.rs\"\nharness = false\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(r.join("checks/basic.rs"), "fn main() {}\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        std::fs::write(
+            r.join("checks/basic.rs"),
+            "fn main() { assert_eq!(app::prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let p = plan(r, &b, &h).unwrap();
+        assert!(
+            p.tree.is_some(),
+            "P1-5: custom `[[test]]` harness edit must trigger a negative run"
+        );
+        assert!(p.tests.contains(&"checks/basic.rs".to_owned()));
+    }
+
+    // P1-6a: numeric stem `tests/01.rs` activated from `tests/fixtures/raw.rs`.
+    // P1-6b: edition 2015 package with explicit `[[test]]` moving dormant test to active package.
+    for variant in ["numeric_01", "ed2015_explicit_test"] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        if variant == "numeric_01" {
+            std::fs::create_dir_all(r.join("src")).unwrap();
+            std::fs::create_dir_all(r.join("tests/fixtures")).unwrap();
+            std::fs::write(
+                r.join("Cargo.toml"),
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )
+            .unwrap();
+            std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+            std::fs::write(
+                r.join("tests/fixtures/raw.rs"),
+                "#[test]\nfn ok() { assert_eq!(app::prod(), 2); }\n",
+            )
+            .unwrap();
+            let b = commit(r);
+            std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+            std::fs::rename(r.join("tests/fixtures/raw.rs"), r.join("tests/01.rs")).unwrap();
+            let h = commit(r);
+            assert!(
+                plan(r, &b, &h).unwrap().tree.is_some(),
+                "P1-6a: move to `tests/01.rs` must trigger a negative run"
+            );
+        } else {
+            std::fs::create_dir_all(r.join("old/src")).unwrap();
+            std::fs::create_dir_all(r.join("old/tests")).unwrap();
+            std::fs::create_dir_all(r.join("app/src")).unwrap();
+            std::fs::create_dir_all(r.join("app/tests")).unwrap();
+            std::fs::write(
+                r.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"old\", \"app\"]\n",
+            )
+            .unwrap();
+            std::fs::write(
+                r.join("old/Cargo.toml"),
+                "[package]\nname = \"old\"\nversion = \"0.1.0\"\n[[test]]\nname = \"only\"\npath = \"tests/only.rs\"\n",
+            )
+            .unwrap();
+            std::fs::write(r.join("old/src/lib.rs"), "").unwrap();
+            std::fs::write(r.join("old/tests/only.rs"), "").unwrap();
+            std::fs::write(
+                r.join("old/tests/dormant.rs"),
+                "#[test]\nfn ok() { assert_eq!(app::prod(), 2); }\n",
+            )
+            .unwrap();
+            std::fs::write(
+                r.join("app/Cargo.toml"),
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )
+            .unwrap();
+            std::fs::write(r.join("app/src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+            let b = commit(r);
+            std::fs::write(r.join("app/src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+            std::fs::rename(
+                r.join("old/tests/dormant.rs"),
+                r.join("app/tests/activated.rs"),
+            )
+            .unwrap();
+            let h = commit(r);
+            assert!(
+                plan(r, &b, &h).unwrap().tree.is_some(),
+                "P1-6b: move from edition 2015 explicit-[[test]] package must trigger negative run"
+            );
+        }
+    }
+
+    // P1-7 & P1-8: list-prefixed fence, mixed space+tab indent, enum variant cfg,
+    // and macro-generated `#[doc = include_str!("../usage.md")]`.
+    for variant in [
+        "list_fence",
+        "mixed_tab",
+        "variant_cfg",
+        "macro_doc_include",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        match variant {
+            "list_fence" => {
+                std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+                let b = commit(r);
+                std::fs::write(
+                    r.join("src/lib.rs"),
+                    "/// - ```\n///   assert_eq!(app::prod(), 2);\n///   ```\npub fn prod() -> i32 { 2 }\n",
+                )
+                .unwrap();
+                let h = commit(r);
+                assert!(
+                    plan(r, &b, &h).is_err(),
+                    "P1-7 (list_fence) must fail closed"
+                );
+            }
+            "mixed_tab" => {
+                std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+                let b = commit(r);
+                std::fs::write(
+                    r.join("src/lib.rs"),
+                    "/// Example:\n///\n///  \tassert_eq!(app::prod(), 2);\npub fn prod() -> i32 { 2 }\n",
+                )
+                .unwrap();
+                let h = commit(r);
+                assert!(
+                    plan(r, &b, &h).is_err(),
+                    "P1-7 (mixed_tab) must fail closed"
+                );
+            }
+            "variant_cfg" => {
+                std::fs::write(
+                    r.join("src/lib.rs"),
+                    "pub fn prod() -> i32 { 1 }\npub enum E {\n    #[cfg(any())]\n    V {\n        /// ```\n        /// assert_eq!(app::prod(), 2);\n        /// ```\n        x: i32,\n    },\n}\n",
+                )
+                .unwrap();
+                let b = commit(r);
+                std::fs::write(
+                    r.join("src/lib.rs"),
+                    "pub fn prod() -> i32 { 2 }\npub enum E {\n    V {\n        /// ```\n        /// assert_eq!(app::prod(), 2);\n        /// ```\n        x: i32,\n    },\n}\n",
+                )
+                .unwrap();
+                let h = commit(r);
+                assert!(
+                    plan(r, &b, &h).is_err(),
+                    "P1-7 (variant_cfg) must fail closed"
+                );
+            }
+            "macro_doc_include" => {
+                std::fs::write(r.join("usage.md"), "# usage\n").unwrap();
+                std::fs::write(
+                    r.join("src/lib.rs"),
+                    "macro_rules! doc_fn { () => { #[doc = include_str!(\"../usage.md\")] pub fn prod() -> i32 { 1 } }; }\ndoc_fn!();\n",
+                )
+                .unwrap();
+                let b = commit(r);
+                std::fs::write(
+                    r.join("usage.md"),
+                    "# usage\n```rust\nassert_eq!(app::prod(), 2);\n```\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    r.join("src/lib.rs"),
+                    "macro_rules! doc_fn { () => { #[doc = include_str!(\"../usage.md\")] pub fn prod() -> i32 { 2 } }; }\ndoc_fn!();\n",
+                )
+                .unwrap();
+                let h = commit(r);
+                assert!(
+                    plan(r, &b, &h).is_err(),
+                    "P1-8 (macro_doc_include) must fail closed"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+}

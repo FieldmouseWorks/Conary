@@ -10,6 +10,8 @@ use super::{Result, cargo, git_bytes, inline, removal, toml, tree};
 pub(super) struct DiscoveredSources {
     pub(super) rust_sources: BTreeSet<String>,
     pub(super) prod_reachable_sources: BTreeSet<String>,
+    pub(super) prod_data_inputs: BTreeSet<String>,
+    pub(super) explicit_cargo_test_targets: BTreeSet<String>,
     pub(super) doc_include_files: BTreeSet<String>,
     pub(super) manifest_dirs: BTreeSet<String>,
     pub(super) logical_aliases: BTreeMap<String, Vec<String>>,
@@ -150,6 +152,8 @@ pub(super) fn collect_rust_source_paths(
 ) -> Result<DiscoveredSources> {
     let mut discovered: BTreeSet<String> = BTreeSet::new();
     let mut prod_reachable_sources: BTreeSet<String> = BTreeSet::new();
+    let mut prod_data_inputs: BTreeSet<String> = BTreeSet::new();
+    let mut explicit_cargo_test_targets: BTreeSet<String> = BTreeSet::new();
     let mut doc_include_files: BTreeSet<String> = BTreeSet::new();
     let mut manifest_dirs: BTreeSet<String> = BTreeSet::new();
     let mut package_dirs: BTreeSet<String> = BTreeSet::new();
@@ -208,6 +212,17 @@ pub(super) fn collect_rust_source_paths(
                     prod_reachable_sources.insert(res.target);
                 }
             }
+            for test_target in cargo::extract_cargo_explicit_test_targets(toml_src) {
+                let raw = if manifest_dir.is_empty() {
+                    test_target
+                } else {
+                    format!("{manifest_dir}/{test_target}")
+                };
+                if let Some(res) = tree_idx.resolve_with_links(&raw)? {
+                    explicit_cargo_test_targets.insert(res.target);
+                    explicit_cargo_test_targets.insert(res.logical);
+                }
+            }
             for target_path in target_paths {
                 let raw = if manifest_dir.is_empty() {
                     target_path
@@ -244,19 +259,25 @@ pub(super) fn collect_rust_source_paths(
             if sub == "src/lib.rs" || sub == "src/main.rs" {
                 return true;
             }
-            if let Some(after_bin) = sub.strip_prefix("src/bin/") {
-                let parts: Vec<&str> = after_bin.split('/').collect();
-                return parts.len() == 1 || (parts.len() == 2 && parts[1] == "main.rs");
+            for dir_prefix in ["src/bin/", "examples/", "benches/"] {
+                if let Some(after) = sub.strip_prefix(dir_prefix) {
+                    let parts: Vec<&str> = after.split('/').collect();
+                    if parts.len() == 1 || (parts.len() == 2 && parts[1] == "main.rs") {
+                        return true;
+                    }
+                }
             }
             false
         });
-        let is_non_test_src = !rel.starts_with("tests/")
+        let is_non_test_src = !explicit_cargo_test_targets.contains(rel)
+            && !rel.starts_with("tests/")
             && !rel.contains("/tests/")
             && !rel.ends_with("/tests.rs")
             && rel != "tests.rs"
             && !rel.ends_with("_test.rs")
             && !rel.ends_with("_tests.rs");
         if (is_implicit_pkg_prod || is_non_test_src)
+            && !explicit_cargo_test_targets.contains(rel)
             && let Some(res) = tree_idx.resolve_with_links(rel)?
         {
             prod_reachable_sources.insert(res.target);
@@ -420,6 +441,30 @@ pub(super) fn collect_rust_source_paths(
                     }
                 }
             }
+            if prod_reachable_sources.contains(&rel) {
+                let (data_incs, _) = inline::extract_data_include_paths(
+                    src,
+                    &extra_data_include_names,
+                    &extra_data_wrapper_names,
+                );
+                for bp in &base_paths {
+                    let base_dir = match bp.rsplit_once('/') {
+                        Some((d, _)) => d,
+                        None => "",
+                    };
+                    for data_inc in &data_incs {
+                        let raw = if base_dir.is_empty() {
+                            data_inc.clone()
+                        } else {
+                            format!("{base_dir}/{data_inc}")
+                        };
+                        if let Some(res) = tree_idx.resolve_with_links(&raw)? {
+                            prod_data_inputs.insert(res.target);
+                            prod_data_inputs.insert(res.logical);
+                        }
+                    }
+                }
+            }
         }
         if !added_any && !names_grew {
             break;
@@ -435,6 +480,8 @@ pub(super) fn collect_rust_source_paths(
     Ok(DiscoveredSources {
         rust_sources: discovered,
         prod_reachable_sources,
+        prod_data_inputs,
+        explicit_cargo_test_targets,
         doc_include_files,
         manifest_dirs,
         logical_aliases,
