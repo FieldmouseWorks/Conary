@@ -1780,3 +1780,188 @@ fn round12_toml_multiline_cross_file_includes_bidirectional_macros_build_helpers
         assert!(err.to_string().contains("E0583"), "{err}");
     }
 }
+
+#[test]
+fn round13_macro_inputs_reexports_build_unresolved_toml_quirks_nested_main_and_include_e0583() {
+    // P1-1: nested macro input `items! { include!("cases.inc"); }` discovers `cases.inc`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! items { ($($t:tt)*) => { $($t)* }; }\nitems! { include!(\"cases.inc\"); }\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/cases.inc"), "pub fn h() {}\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/cases.inc"),
+            "pub fn h() { let _ = 1; }\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).unwrap().tree.is_some(),
+            "include! nested inside macro invocation input must discover cases.inc"
+        );
+    }
+
+    // P1-2: changing `pub use crate::noop as make` to re-export a test generator OR `std::include`
+    // activates an UNCHANGED caller `alias::make!()` -> fails closed.
+    for new_alias in [
+        "pub use crate::gen_test as make;\n",
+        "pub use std::include as make;\n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "#[macro_export]\nmacro_rules! noop { ($($t:tt)*) => {}; }\n#[macro_export]\nmacro_rules! gen_test { ($($t:tt)*) => { #[test] fn added() {} }; }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/alias.rs"), "pub use crate::noop as make;\n").unwrap();
+        std::fs::write(r.join("src/cases.rs"), "#[test]\nfn added() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/caller.rs"),
+            "crate::alias::make!(\"cases.rs\");\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub mod alias;\nmod caller;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/alias.rs"), new_alias).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub mod alias;\nmod caller;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "changed re-export activating unchanged caller must fail closed: {new_alias}"
+        );
+    }
+
+    // P1-3: unchanged `build.rs` using `include!(concat!("config", ".rs"))` fails closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("build.rs"),
+            "include!(concat!(\"config\", \".rs\"));\nfn main() { setup(); }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("config.rs"), "fn setup() {}\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("config.rs"),
+            "fn setup() { println!(\"cargo::rustc-cfg=extra\"); }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "unresolved build.rs include! must fail closed"
+        );
+    }
+
+    // P1-4 + P2-1: UTF-8 BOM, `\xNN` escapes, `[project]` table, UTF-8 `'''café'''`,
+    // and `edition` change ("2015" -> "2018") all handled cleanly without panic.
+    for (label, base_toml, head_toml, edit_setup) in [
+        (
+            "BOM + [project] + \\xNN build script + UTF-8 literal",
+            "\u{feff}[project]\nname = \"demo\"\nversion = \"0.1.0\"\ndescription = '''caf\u{00e9}'''\nbuild = \"tools/\\x73etup.rs\"\n",
+            "\u{feff}[project]\nname = \"demo\"\nversion = \"0.1.0\"\ndescription = '''caf\u{00e9}'''\nbuild = \"tools/\\x73etup.rs\"\n",
+            true,
+        ),
+        (
+            "edition 2015 -> 2018",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2015\"\n",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+            false,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::create_dir(r.join("tools")).unwrap();
+        std::fs::write(r.join("Cargo.toml"), base_toml).unwrap();
+        std::fs::write(r.join("tools/setup.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("Cargo.toml"), head_toml).unwrap();
+        if edit_setup {
+            std::fs::write(
+                r.join("tools/setup.rs"),
+                "fn main() { println!(\"cargo::rustc-cfg=extra\"); }\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        let h = commit(r);
+        assert!(plan(r, &b, &h).is_err(), "{label}: must fail closed");
+    }
+
+    // P1-5: nested module `src/parent/main.rs` declaring `mod child;` resolves
+    // `src/parent/main/child.rs` and fails closed when it contains a test.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/parent/main")).unwrap();
+        std::fs::write(
+            r.join("src/parent/main/child.rs"),
+            "#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/parent/main.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(r.join("src/parent/mod.rs"), "pub mod main;\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub mod parent;\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/parent/main.rs"),
+            "mod child;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "nested src/parent/main.rs mod child; must resolve src/parent/main/child.rs"
+        );
+    }
+
+    // P2-2: spliced negative tree following `include!("checks.inc")` containing
+    // `mod child;` where `child.rs` is absent on base fails closed (E0583).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/checks.inc"), "mod child;\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/child.rs"), "pub fn c() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[cfg(test)]\nmod checks { include!(\"checks.inc\"); #[test] fn ok() {} }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let err = plan(r, &b, &h).err().expect(
+            "include! edge in spliced negative tree leading to missing child.rs must fail closed",
+        );
+        assert!(err.to_string().contains("E0583"), "{err}");
+    }
+}

@@ -291,8 +291,6 @@ pub(crate) fn extract_include_paths(
     impl<'ast> Visit<'ast> for IncludeFinder<'_> {
         fn visit_macro(&mut self, mac: &'ast syn::Macro) {
             if mac.path.is_ident("macro_rules") {
-                // Scan `macro_rules!` token bodies for literal `include!("...")`
-                // or non-literal `include!(...)` invocations.
                 scan_macro_tokens_for_includes(
                     &mac.tokens,
                     self.aliases,
@@ -309,6 +307,17 @@ pub(crate) fn extract_include_paths(
                 } else {
                     self.unresolved = true;
                 }
+            } else {
+                // Also recursively inspect arbitrary macro invocation inputs
+                // (e.g. `items! { include!("cases.inc"); }` or
+                // `items! { #[path = "cases.inc"] mod cases; }`).
+                scan_macro_tokens_for_includes(
+                    &mac.tokens,
+                    self.aliases,
+                    self.extra,
+                    &mut self.paths,
+                    &mut self.unresolved,
+                );
             }
             visit::visit_macro(self, mac);
         }
@@ -345,6 +354,15 @@ fn scan_macro_tokens_for_includes(
                     *unresolved = true;
                 }
             }
+        }
+        // Catch `#[path = "..."]` or external `mod <ident>;` inside macro inputs.
+        if let TokenTree::Ident(id) = &tts[i]
+            && unraw(id) == "mod"
+            && let Some(TokenTree::Ident(_)) = tts.get(i + 1)
+            && let Some(TokenTree::Punct(p)) = tts.get(i + 2)
+            && p.as_char() == ';'
+        {
+            *unresolved = true;
         }
         if let TokenTree::Group(g) = &tts[i] {
             scan_macro_tokens_for_includes(&g.stream(), aliases, extra, paths, unresolved);
@@ -503,7 +521,6 @@ pub(crate) fn external_mod_candidate_paths(
     };
     let file_name = decl_file.rsplit('/').next().unwrap_or(decl_file);
     let stem = file_name.strip_suffix(".rs").unwrap_or(file_name);
-    let is_mod_root = matches!(stem, "lib" | "main" | "mod");
 
     let join = |prefix: &str, sub: &str| -> Option<String> {
         let raw = if prefix.is_empty() {
@@ -514,17 +531,20 @@ pub(crate) fn external_mod_candidate_paths(
         normalize_rel_path(&raw)
     };
 
-    // Start from the file's base directory (and `<stem>/` for non-root module
-    // files), then expand each enclosing inline module using both its default
-    // directory segment and any `#[path = "..."]` overrides.
+    // Only `mod.rs` is unambiguously a directory module root; `lib.rs` and
+    // `main.rs` can ALSO be nested submodules (e.g. `src/parent/main.rs` with
+    // `src/parent/main/child.rs`), so conservatively check both `<stem>/` and
+    // `base_dir` for every file other than `mod.rs`.
     let mut start_dirs = Vec::new();
-    if is_mod_root {
+    if stem == "mod" {
         start_dirs.push(base_dir.clone());
     } else {
         if let Some(d) = join(&base_dir, stem) {
             start_dirs.push(d);
         }
-        start_dirs.push(base_dir.clone());
+        if !start_dirs.contains(&base_dir) {
+            start_dirs.push(base_dir.clone());
+        }
     }
 
     let mut dirs = start_dirs;

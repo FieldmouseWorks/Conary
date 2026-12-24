@@ -29,12 +29,14 @@ pub(super) fn extract_cargo_paths(src: &str) -> (Vec<String>, Vec<String>, bool)
     let mut target_paths = Vec::new();
     let mut build_scripts = Vec::new();
 
-    if let Some(TomlValue::Table(pkg)) = root.get("package")
-        && let Some(TomlValue::Str(build)) = pkg.get("build")
-        && !build.is_empty()
-    {
-        build_scripts.push(build.clone());
-        target_paths.push(build.clone());
+    for pkg_key in ["package", "project"] {
+        if let Some(TomlValue::Table(pkg)) = root.get(pkg_key)
+            && let Some(TomlValue::Str(build)) = pkg.get("build")
+            && !build.is_empty()
+        {
+            build_scripts.push(build.clone());
+            target_paths.push(build.clone());
+        }
     }
     if let Some(lib) = root.get("lib") {
         collect_table_path(lib, &mut target_paths);
@@ -77,7 +79,13 @@ pub(super) fn check_cargo_and_config_manifests(
     extra_include_names: &BTreeSet<String>,
     all: &[removal::Change],
 ) -> Result<()> {
-    let build_script_sources = collect_build_script_sources(repo, base, head, extra_include_names);
+    let (build_script_sources, has_unresolved_build_dep) =
+        collect_build_script_sources(repo, base, head, extra_include_names);
+    if has_unresolved_build_dep {
+        return Err(
+            "repository contains an unparseable Cargo manifest or a build script with unresolvable `include!(...)`/`#[path]` dependencies that can activate tests without negative verification".into(),
+        );
+    }
     for a in all {
         let is_cargo_config = a.path == ".cargo/config.toml"
             || a.path == ".cargo/config"
@@ -134,15 +142,17 @@ pub(super) fn check_cargo_and_config_manifests(
 }
 
 /// Transitively collect every build script (`build.rs` and manifest-declared
-/// `[package] build = "..."`) and all its `mod` / `include!` helper source
-/// files across both `base` and `head`.
+/// `[package]`/`[project] build = "..."`) and all its `mod` / `include!` helper
+/// source files across both `base` and `head`, plus whether any manifest failed
+/// to parse or any build script had unresolvable `mod`/`include!` dependencies.
 fn collect_build_script_sources(
     repo: &Path,
     base: &str,
     head: &str,
     extra_include_names: &BTreeSet<String>,
-) -> BTreeSet<String> {
+) -> (BTreeSet<String>, bool) {
     let mut all_build_sources = BTreeSet::new();
+    let mut has_unresolved = false;
     for rev in [base, head] {
         let Ok(ls) = git(repo, &["ls-tree", "-r", "-z", "--name-only", rev]) else {
             continue;
@@ -160,13 +170,17 @@ fn collect_build_script_sources(
                     continue;
                 };
                 let Ok(src) = std::str::from_utf8(&bytes) else {
+                    has_unresolved = true;
                     continue;
                 };
                 let dir = match rel.rsplit_once('/') {
                     Some((d, _)) => d,
                     None => "",
                 };
-                let (_, scripts, _) = extract_cargo_paths(src);
+                let (_, scripts, ok) = extract_cargo_paths(src);
+                if !ok {
+                    has_unresolved = true;
+                }
                 for script in scripts {
                     let raw = if dir.is_empty() {
                         script
@@ -188,24 +202,37 @@ fn collect_build_script_sources(
                 continue;
             };
             let Ok(src) = std::str::from_utf8(&bytes) else {
+                has_unresolved = true;
                 continue;
             };
-            if let Ok(exts) = inline::extract_external_mods(src) {
-                for ext in exts {
-                    if let Ok(cands) = inline::external_mod_candidate_paths(&rel, &ext) {
-                        for cand in cands {
-                            if rev_files.contains(cand.as_str()) && seen.insert(cand.clone()) {
-                                queue.push_back(cand);
+            match inline::extract_external_mods(src) {
+                Ok(exts) => {
+                    for ext in exts {
+                        if ext.has_unresolved_path {
+                            has_unresolved = true;
+                        }
+                        if let Ok(cands) = inline::external_mod_candidate_paths(&rel, &ext) {
+                            for cand in cands {
+                                if rev_files.contains(cand.as_str()) && seen.insert(cand.clone()) {
+                                    queue.push_back(cand);
+                                }
                             }
+                        } else {
+                            has_unresolved = true;
                         }
                     }
                 }
+                Err(_) => has_unresolved = true,
             }
             let dir = match rel.rsplit_once('/') {
                 Some((d, _)) => d,
                 None => "",
             };
-            let (inc_paths, _) = inline::extract_include_paths(src, extra_include_names);
+            let (inc_paths, unresolved_inc) =
+                inline::extract_include_paths(src, extra_include_names);
+            if unresolved_inc {
+                has_unresolved = true;
+            }
             for inc in inc_paths {
                 let raw = if dir.is_empty() {
                     inc
@@ -221,7 +248,7 @@ fn collect_build_script_sources(
             }
         }
     }
-    all_build_sources
+    (all_build_sources, has_unresolved)
 }
 
 /// Conservative structural TOML diff for `Cargo.toml`: parses both manifests
@@ -240,8 +267,10 @@ fn cargo_manifest_may_activate_tests(base: &str, head: &str) -> bool {
 
 fn strip_non_activating(root: &mut BTreeMap<String, TomlValue>) {
     root.remove("lints");
-    if let Some(TomlValue::Table(pkg)) = root.get_mut("package") {
-        strip_safe_package_meta(pkg);
+    for pkg_key in ["package", "project"] {
+        if let Some(TomlValue::Table(pkg)) = root.get_mut(pkg_key) {
+            strip_safe_package_meta(pkg);
+        }
     }
     for dep_key in ["dependencies", "dev-dependencies", "build-dependencies"] {
         if let Some(TomlValue::Table(deps)) = root.get_mut(dep_key) {
@@ -260,13 +289,14 @@ fn strip_non_activating(root: &mut BTreeMap<String, TomlValue>) {
 }
 
 fn strip_safe_package_meta(pkg: &mut BTreeMap<String, TomlValue>) {
+    // `edition` is intentionally NOT stripped: switching editions (e.g. 2015 ->
+    // 2018) changes Cargo target/test auto-discovery semantics.
     for key in [
         "version",
         "description",
         "authors",
         "license",
         "license-file",
-        "edition",
         "rust-version",
         "repository",
         "homepage",
@@ -307,6 +337,7 @@ struct Parser<'a> {
 }
 
 fn parse_toml(src: &str) -> std::result::Result<BTreeMap<String, TomlValue>, String> {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let mut p = Parser { src, pos: 0 };
     let mut root = BTreeMap::new();
     let mut current_path: Vec<(String, bool)> = Vec::new(); // (segment, is_last_of_array_table)
@@ -657,16 +688,16 @@ impl<'a> Parser<'a> {
     fn parse_literal_string(&mut self) -> std::result::Result<String, String> {
         self.pos += 1; // `'`
         let start = self.pos;
-        while let Some(b) = self.peek_byte() {
-            if b == b'\'' {
+        while let Some(ch) = self.rest().chars().next() {
+            if ch == '\'' {
                 let s = self.src[start..self.pos].to_owned();
                 self.pos += 1;
                 return Ok(s);
             }
-            if b == b'\n' || b == b'\r' {
+            if ch == '\n' || ch == '\r' {
                 return Err("unterminated single-line TOML literal string".into());
             }
-            self.pos += 1;
+            self.pos += ch.len_utf8();
         }
         Err("unterminated TOML literal string".into())
     }
@@ -679,8 +710,8 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         let start = self.pos;
-        while !self.eof() {
-            if self.peek_str("'''") {
+        while let Some(ch) = self.rest().chars().next() {
+            if ch == '\'' && self.peek_str("'''") {
                 let mut quotes = 0;
                 while self.src.as_bytes().get(self.pos + quotes) == Some(&b'\'') && quotes < 5 {
                     quotes += 1;
@@ -690,7 +721,7 @@ impl<'a> Parser<'a> {
                 self.pos += quotes;
                 return Ok(s);
             }
-            self.pos += 1;
+            self.pos += ch.len_utf8();
         }
         Err("unterminated TOML multiline literal string".into())
     }
@@ -761,10 +792,12 @@ impl<'a> Parser<'a> {
             '"' => Ok('"'),
             '\\' => Ok('\\'),
             'b' => Ok('\u{0008}'),
+            'e' => Ok('\u{001B}'),
             'f' => Ok('\u{000C}'),
             'n' => Ok('\n'),
             'r' => Ok('\r'),
             't' => Ok('\t'),
+            'x' => self.parse_hex_char(2),
             'u' => self.parse_hex_char(4),
             'U' => self.parse_hex_char(8),
             other => Err(format!("invalid TOML escape `\\{other}`")),

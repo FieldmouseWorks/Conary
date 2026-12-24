@@ -152,6 +152,79 @@ impl RepoScan {
         }
     }
 
+    /// Return the set of all derived test/cfg/include alias names and
+    /// test/include-generating macro names (including renamed macro imports)
+    /// present in this repository snapshot. Used to detect when a PR's
+    /// re-export change (e.g. `pub use crate::noop as make` -> `pub use
+    /// crate::gen_test as make`) activates an unchanged caller elsewhere.
+    pub(crate) fn dangerous_dispatch_names(&self) -> BTreeSet<String> {
+        let mut tainted: BTreeSet<String> = [
+            "test",
+            "cfg",
+            "cfg_attr",
+            "include",
+            "wasm_bindgen_test",
+            "rstest",
+            "test_case",
+            "quickcheck",
+            "proptest",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let mut out = BTreeSet::new();
+        loop {
+            let mut changed = false;
+            for (orig, alias) in &self.renames {
+                if tainted.contains(orig) {
+                    if out.insert(alias.clone()) {
+                        changed = true;
+                    }
+                    if tainted.insert(alias.clone()) {
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut test_gen = vec![false; self.macros.len()];
+        let mut test_names = BTreeSet::new();
+        for (idx, m) in self.macros.iter().enumerate() {
+            if macro_def_may_emit_test_attr(&m.tokens, &out) {
+                test_gen[idx] = true;
+                test_names.insert(m.name.clone());
+                out.insert(m.name.clone());
+            }
+        }
+        loop {
+            let mut changed = false;
+            for (orig, alias) in &self.renames {
+                if test_names.contains(orig) {
+                    if out.insert(alias.clone()) {
+                        changed = true;
+                    }
+                    if test_names.insert(alias.clone()) {
+                        changed = true;
+                    }
+                }
+            }
+            for (idx, m) in self.macros.iter().enumerate() {
+                if !test_gen[idx] && m.callees.iter().any(|c| test_names.contains(c)) {
+                    test_gen[idx] = true;
+                    test_names.insert(m.name.clone());
+                    out.insert(m.name.clone());
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        out
+    }
+
     /// Collect all cross-file `include` alias names (`use std::include as load;`)
     /// and transitive `macro_rules!` wrapper names whose bodies invoke `include!`
     /// (for non-`.rs` source discovery).

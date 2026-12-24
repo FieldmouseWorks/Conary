@@ -383,6 +383,10 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                 "repository contains an unresolvable `include!(...)`, macro-wrapped include, or unparseable source alongside non-`.rs` edits that cannot be verified as test-free; use a literal include path or move tests into a dedicated test file".into(),
             );
         }
+        // Detect changed macro/attribute re-exports (e.g. `pub use crate::noop
+        // as make` -> `pub use crate::gen_test as make` or `std::include`) that
+        // activate UNCHANGED callers elsewhere in the repository.
+        check_newly_dangerous_reexports(repo, &base, head, &rust_sources, &extra_include_names)?;
         cargo::check_cargo_and_config_manifests(repo, &base, head, &extra_include_names, &all)?;
     }
 
@@ -416,10 +420,18 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         let mut visited: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let mut queue: std::collections::VecDeque<(String, inline::ExternalModChange)> =
             std::collections::VecDeque::new();
+        let mut inc_queue: std::collections::VecDeque<(String, String)> =
+            std::collections::VecDeque::new();
 
         for (decl_file, ext) in &changed_external_mods {
             if ext.is_test_only && spliced_by_path.contains_key(decl_file.as_str()) {
                 queue.push_back((decl_file.clone(), ext.clone()));
+            }
+        }
+        for (&spliced_path, &spliced_src) in &spliced_by_path {
+            let (incs, _) = inline::extract_include_paths(spliced_src, &extra_include_names);
+            for inc in incs {
+                inc_queue.push_back((spliced_path.to_owned(), inc));
             }
         }
         for &test_path in &copied_test_paths {
@@ -429,23 +441,91 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             if let Ok(bytes) =
                 git_bytes(repo, &["cat-file", "blob", &format!("{head}:{test_path}")])
                 && let Ok(src) = std::str::from_utf8(&bytes)
-                && let Ok(exts) = inline::extract_external_mods(src)
             {
-                for ext in exts {
-                    queue.push_back((test_path.to_owned(), ext));
+                if let Ok(exts) = inline::extract_external_mods(src) {
+                    for ext in exts {
+                        queue.push_back((test_path.to_owned(), ext));
+                    }
+                }
+                let (incs, _) = inline::extract_include_paths(src, &extra_include_names);
+                for inc in incs {
+                    inc_queue.push_back((test_path.to_owned(), inc));
                 }
             }
         }
 
-        while let Some((decl_file, ext)) = queue.pop_front() {
-            if ext.has_unresolved_path {
-                return Err(format!(
-                    "{decl_file}: spliced `mod {};` uses a non-literal `#[path = ...]` attribute",
-                    ext.name
-                )
-                .into());
+        let enqueue_neg_children =
+            |target: &str,
+             caller_file: &str,
+             queue: &mut std::collections::VecDeque<(String, inline::ExternalModChange)>,
+             inc_queue: &mut std::collections::VecDeque<(String, String)>| {
+                let neg_src: Option<String> = if let Some(&spliced) = spliced_by_path.get(target) {
+                    Some(spliced.to_owned())
+                } else if copied_test_paths.contains(target) {
+                    git_bytes(repo, &["cat-file", "blob", &format!("{head}:{target}")])
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok())
+                } else {
+                    git_bytes(repo, &["cat-file", "blob", &format!("{base}:{target}")])
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok())
+                };
+                if let Some(src) = neg_src {
+                    if let Ok(children) = inline::extract_external_mods(&src) {
+                        for child in children {
+                            queue.push_back((target.to_owned(), child.clone()));
+                            if caller_file != target {
+                                queue.push_back((caller_file.to_owned(), child));
+                            }
+                        }
+                    }
+                    let (incs, _) = inline::extract_include_paths(&src, &extra_include_names);
+                    for inc in incs {
+                        inc_queue.push_back((target.to_owned(), inc));
+                    }
+                }
+            };
+
+        while !queue.is_empty() || !inc_queue.is_empty() {
+            while let Some((decl_file, ext)) = queue.pop_front() {
+                if ext.has_unresolved_path {
+                    return Err(format!(
+                        "{decl_file}: spliced `mod {};` uses a non-literal `#[path = ...]` attribute",
+                        ext.name
+                    )
+                    .into());
+                }
+                for target in inline::external_mod_candidate_paths(&decl_file, &ext)? {
+                    if !all_files.contains(target.as_str()) {
+                        continue;
+                    }
+                    if !base_files.contains(target.as_str())
+                        && !copied_test_paths.contains(target.as_str())
+                    {
+                        return Err(format!(
+                            "{decl_file}: spliced `mod {};` transitively references added non-test file `{target}` which is absent on base and would fail compilation (E0583); place test helpers under a dedicated test path",
+                            ext.name
+                        )
+                        .into());
+                    }
+                    if visited.insert(target.clone()) {
+                        enqueue_neg_children(&target, &target, &mut queue, &mut inc_queue);
+                    }
+                }
             }
-            for target in inline::external_mod_candidate_paths(&decl_file, &ext)? {
+            while let Some((decl_file, inc)) = inc_queue.pop_front() {
+                let dir = match decl_file.rsplit_once('/') {
+                    Some((d, _)) => d,
+                    None => "",
+                };
+                let raw = if dir.is_empty() {
+                    inc
+                } else {
+                    format!("{dir}/{inc}")
+                };
+                let Some(target) = inline::normalize_rel_path(&raw) else {
+                    continue;
+                };
                 if !all_files.contains(target.as_str()) {
                     continue;
                 }
@@ -453,35 +533,12 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                     && !copied_test_paths.contains(target.as_str())
                 {
                     return Err(format!(
-                        "{decl_file}: spliced `mod {};` transitively references added non-test file `{target}` which is absent on base and would fail compilation (E0583); place test helpers under a dedicated test path",
-                        ext.name
+                        "{decl_file}: spliced `include!` transitively references added non-test file `{target}` which is absent on base and would fail compilation (E0583); place test helpers under a dedicated test path"
                     )
                     .into());
                 }
-                if !visited.insert(target.clone()) {
-                    continue;
-                }
-                // Inspect the exact file version that will exist in the
-                // negative tree (spliced > copied test head > base) for
-                // transitive child `mod` declarations.
-                let neg_src: Option<String> =
-                    if let Some(&spliced) = spliced_by_path.get(target.as_str()) {
-                        Some(spliced.to_owned())
-                    } else if copied_test_paths.contains(target.as_str()) {
-                        git_bytes(repo, &["cat-file", "blob", &format!("{head}:{target}")])
-                            .ok()
-                            .and_then(|b| String::from_utf8(b).ok())
-                    } else {
-                        git_bytes(repo, &["cat-file", "blob", &format!("{base}:{target}")])
-                            .ok()
-                            .and_then(|b| String::from_utf8(b).ok())
-                    };
-                if let Some(src) = neg_src
-                    && let Ok(children) = inline::extract_external_mods(&src)
-                {
-                    for child in children {
-                        queue.push_back((target.clone(), child));
-                    }
+                if visited.insert(target.clone()) {
+                    enqueue_neg_children(&target, &decl_file, &mut queue, &mut inc_queue);
                 }
             }
         }
@@ -541,6 +598,82 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         tests,
         judging,
     })
+}
+
+/// Compare dangerous macro/attribute/include dispatch names between `base` and
+/// `head`. If this PR introduces a newly dangerous alias or re-export (e.g.
+/// changing `pub use crate::noop as make` to `pub use crate::gen_test as make`
+/// or `std::include as load`), scan ALL Rust sources in `head` (including
+/// unchanged files) so an unchanged caller like `alias::make!()` cannot
+/// silently activate tests without negative verification.
+fn check_newly_dangerous_reexports(
+    repo: &std::path::Path,
+    base: &str,
+    head: &str,
+    head_rust_sources: &std::collections::BTreeSet<String>,
+    extra_include_names: &std::collections::BTreeSet<String>,
+) -> Result<()> {
+    let mut head_scan = inline::RepoScan::default();
+    for rel in head_rust_sources {
+        let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{head}:{rel}")]) else {
+            continue;
+        };
+        if let Ok(src) = std::str::from_utf8(&bytes) {
+            head_scan.ingest_file(rel, src, extra_include_names);
+        }
+    }
+    let head_dispatch = head_scan.dangerous_dispatch_names();
+    if head_dispatch.is_empty() {
+        return Ok(());
+    }
+
+    let ls_base = git(repo, &["ls-tree", "-r", "-z", "--name-only", base])?;
+    let base_all: std::collections::BTreeSet<&str> =
+        ls_base.split('\0').filter(|p| !p.is_empty()).collect();
+    let (base_rust_sources, base_extra_inc, _) = collect_rust_source_paths(repo, base, &base_all);
+    let mut base_scan = inline::RepoScan::default();
+    for rel in &base_rust_sources {
+        let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{base}:{rel}")]) else {
+            continue;
+        };
+        if let Ok(src) = std::str::from_utf8(&bytes) {
+            base_scan.ingest_file(rel, src, &base_extra_inc);
+        }
+    }
+    let base_dispatch = base_scan.dangerous_dispatch_names();
+    let newly_dangerous: std::collections::BTreeSet<String> =
+        head_dispatch.difference(&base_dispatch).cloned().collect();
+    if newly_dangerous.is_empty() {
+        return Ok(());
+    }
+
+    for rel in head_rust_sources {
+        let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{head}:{rel}")]) else {
+            continue;
+        };
+        let Ok(src) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        if let Ok(scan) = inline::scan_added(src) {
+            for mac in scan.item_macros {
+                if newly_dangerous.contains(&mac) {
+                    return Err(format!(
+                        "{rel}: unchanged or active caller invokes `{mac}!`, which was re-exported to a test/include generator by this change; move tests into a dedicated test file"
+                    )
+                    .into());
+                }
+            }
+            for attr in scan.unknown_attrs {
+                if newly_dangerous.contains(&attr) {
+                    return Err(format!(
+                        "{rel}: attribute `#[{attr}]` was re-exported to a test/cfg alias by this change; move tests into a dedicated test file"
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Transitively discover every Rust source file in `head`, including non-`.rs`
