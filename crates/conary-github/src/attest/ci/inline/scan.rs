@@ -100,14 +100,34 @@ fn meta_mentions_target(meta: &syn::Meta, targets: &BTreeSet<String>) -> bool {
 /// Ordinary static `println!("cargo::rerun-if-changed=...")` directives are
 /// permitted so unrelated production edits do not fail closed.
 /// Returns `(literal_included_files, has_unresolved_or_dynamic_dep)`.
-pub(crate) fn scan_build_script_file(src: &str) -> (Vec<String>, bool) {
+pub(crate) fn scan_build_script_file(
+    src: &str,
+    extra_data_include_names: &BTreeSet<String>,
+) -> (Vec<String>, bool) {
     let (_, _, clean) = split_leading_prefix(src);
     let Ok(ts) = clean.parse::<proc_macro2::TokenStream>() else {
         return (Vec::new(), true);
     };
+    let mut data_names: BTreeSet<String> = ["include_str".to_owned(), "include_bytes".to_owned()]
+        .into_iter()
+        .chain(extra_data_include_names.iter().cloned())
+        .collect();
+    let mut pairs = Vec::new();
+    collect_as_pairs(&ts, &mut pairs);
+    loop {
+        let mut changed = false;
+        for (orig, alias) in &pairs {
+            if matches_alias(orig, &data_names) && data_names.insert(alias.clone()) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     let mut included_files = Vec::new();
     let mut unresolved = false;
-    scan_build_tokens(&ts, &mut included_files, &mut unresolved);
+    scan_build_tokens(&ts, &data_names, &mut included_files, &mut unresolved);
     if let Ok(file) = syn::parse_file(clean) {
         let empty = BTreeSet::new();
         struct MacroCheck<'a> {
@@ -140,6 +160,7 @@ pub(crate) fn scan_build_script_file(src: &str) -> (Vec<String>, bool) {
 
 fn scan_build_tokens(
     tokens: &proc_macro2::TokenStream,
+    data_names: &BTreeSet<String>,
     included_files: &mut Vec<String>,
     unresolved: &mut bool,
 ) {
@@ -149,7 +170,7 @@ fn scan_build_tokens(
         match &tts[i] {
             TokenTree::Ident(id) => {
                 let name = unraw(id);
-                if matches!(name.as_str(), "include_str" | "include_bytes")
+                if matches_alias(&name, data_names)
                     && let Some(TokenTree::Punct(bang)) = tts.get(i + 1)
                     && bang.as_char() == '!'
                     && let Some(TokenTree::Group(args)) = tts.get(i + 2)
@@ -203,22 +224,28 @@ fn scan_build_tokens(
                     *unresolved = true;
                 }
             }
-            TokenTree::Group(g) => scan_build_tokens(&g.stream(), included_files, unresolved),
+            TokenTree::Group(g) => {
+                scan_build_tokens(&g.stream(), data_names, included_files, unresolved)
+            }
             _ => {}
         }
     }
 }
 
 /// Extract literal file paths from compile-time fixture macros
-/// (`include_str!("...")` / `include_bytes!("...")`, including local `as`
-/// aliases), returning `(paths, unresolved)`.
-pub(crate) fn extract_data_include_paths(src: &str) -> (Vec<String>, bool) {
+/// (`include_str!("...")` / `include_bytes!("...")`, including both local and
+/// cross-file `as` aliases and wrapper macros), returning `(paths, unresolved)`.
+pub(crate) fn extract_data_include_paths(
+    src: &str,
+    extra_data_include_names: &BTreeSet<String>,
+) -> (Vec<String>, bool) {
     let (_, _, clean) = split_leading_prefix(src);
     let Ok(ts) = clean.parse::<proc_macro2::TokenStream>() else {
         return (Vec::new(), false);
     };
     let mut aliases: BTreeSet<String> = ["include_str".to_owned(), "include_bytes".to_owned()]
         .into_iter()
+        .chain(extra_data_include_names.iter().cloned())
         .collect();
     let mut pairs = Vec::new();
     collect_as_pairs(&ts, &mut pairs);

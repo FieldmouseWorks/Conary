@@ -3340,38 +3340,36 @@ fn round19_ambiguous_repath_enclosing_path_mod_repath_macro_non_ascii_ancestor_a
 #[test]
 fn round20_path_removal_globs_macro_use_order_nfc_neg_symlink_root_and_include_str() {
     // P1-1: removing `#[path = "noop.rs"]` on `mod defs;` activates default
-    // `src/defs.rs` re-exporting a test generator.
+    // `src/defs.rs` which ONLY re-exports an existing generator (no inline
+    // `macro_rules!` inside `src/defs.rs`, exercising structural binding diff).
     {
         let dir = tempfile::tempdir().unwrap();
         let r = dir.path();
         run(r, &["init", "-q"]);
         std::fs::create_dir(r.join("src")).unwrap();
         std::fs::write(
-            r.join("src/noop.rs"),
-            "#[macro_export]\nmacro_rules! noop_m { () => {}; }\npub use noop_m as make;\n",
+            r.join("src/generators.rs"),
+            "#[macro_export]\nmacro_rules! noop_m { () => {}; }\n#[macro_export]\nmacro_rules! gen_m { () => { #[test] fn newtest() {} }; }\n",
         )
         .unwrap();
-        std::fs::write(
-            r.join("src/defs.rs"),
-            "#[macro_export]\nmacro_rules! gen_m { () => { #[test] fn newtest() {} }; }\npub use gen_m as make;\n",
-        )
-        .unwrap();
+        std::fs::write(r.join("src/noop.rs"), "pub use crate::noop_m as make;\n").unwrap();
+        std::fs::write(r.join("src/defs.rs"), "pub use crate::gen_m as make;\n").unwrap();
         std::fs::write(r.join("src/client.rs"), "crate::defs::make!();\n").unwrap();
         std::fs::write(
             r.join("src/lib.rs"),
-            "#[path = \"noop.rs\"]\nmod defs;\nmod client;\npub fn prod() -> i32 { 1 }\n",
+            "mod generators;\n#[path = \"noop.rs\"]\nmod defs;\nmod client;\npub fn prod() -> i32 { 1 }\n",
         )
         .unwrap();
         let b = commit(r);
         std::fs::write(
             r.join("src/lib.rs"),
-            "mod defs;\nmod client;\npub fn prod() -> i32 { 2 }\n",
+            "mod generators;\nmod defs;\nmod client;\npub fn prod() -> i32 { 2 }\n",
         )
         .unwrap();
         let h = commit(r);
         assert!(
             plan(r, &b, &h).is_err(),
-            "P1-1: removing #[path] to activate default defs.rs test generator must fail closed"
+            "P1-1: removing #[path] to activate default defs.rs re-exporting test generator must fail closed"
         );
     }
 
@@ -3516,6 +3514,249 @@ fn round20_path_removal_globs_macro_use_order_nfc_neg_symlink_root_and_include_s
         assert!(
             plan(r, &b, &h).is_err(),
             "P2-6: test include_str! referencing newly added non-test fixture must fail closed"
+        );
+    }
+}
+
+#[test]
+fn round21_structural_binding_diff_cross_file_fixture_alias_and_non_rs_symlink_test_root() {
+    // P1-1: moving local shadowing `macro_rules! make` from before `mod client;`
+    // to after `mod client;` activates `#[macro_use] mod generators;` in `client.rs`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/generators.rs"),
+            "macro_rules! make { () => { #[test] fn newtest() {} }; }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/client.rs"), "make!();\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[macro_use]\nmod generators;\nmacro_rules! make { () => {}; }\nmod client;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[macro_use]\nmod generators;\nmod client;\nmacro_rules! make { () => {}; }\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1: moving local shadowing macro_rules! past mod client must fail closed"
+        );
+    }
+
+    // P1-2: repathing shadowing `#[macro_use] #[path="noop.rs"] mod shadow;` to `empty.rs`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/generators.rs"),
+            "macro_rules! make { () => { #[test] fn newtest() {} }; }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/noop.rs"), "macro_rules! make { () => {}; }\n").unwrap();
+        std::fs::write(r.join("src/empty.rs"), "\n").unwrap();
+        std::fs::write(r.join("src/client.rs"), "make!();\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[macro_use]\nmod generators;\n#[macro_use]\n#[path = \"noop.rs\"]\nmod shadow;\nmod client;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[macro_use]\nmod generators;\n#[macro_use]\n#[path = \"empty.rs\"]\nmod shadow;\nmod client;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2: repathing shadowing #[macro_use] module to empty.rs must fail closed"
+        );
+    }
+
+    // P1-3: `#[path = "real.rs"] mod generators;` + `pub(crate) use crate::generators::*;`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/real.rs"),
+            "#[macro_export]\nmacro_rules! gen_m { () => { #[test] fn newtest() {} }; }\npub use gen_m as make;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/noop.rs"),
+            "#[macro_export]\nmacro_rules! noop_m { () => {}; }\npub use noop_m as make;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/gen.rs"),
+            "pub(crate) use crate::generators::*;\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/client.rs"), "use crate::defs::*;\nmake!();\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[path = \"real.rs\"]\nmod generators;\n#[path = \"noop.rs\"]\nmod defs;\nmod client;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[path = \"real.rs\"]\nmod generators;\n#[path = \"gen.rs\"]\nmod defs;\nmod client;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-3: renamed #[path] generator module behind glob re-export must fail closed"
+        );
+    }
+
+    // P1-4: removing `#[path = "noop"]` from enclosing `mod outer { pub(crate) mod defs; }`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/noop")).unwrap();
+        std::fs::create_dir_all(r.join("src/outer")).unwrap();
+        std::fs::write(
+            r.join("src/generators.rs"),
+            "#[macro_export]\nmacro_rules! noop_m { () => {}; }\n#[macro_export]\nmacro_rules! gen_m { () => { #[test] fn newtest() {} }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/noop/defs.rs"),
+            "pub use crate::noop_m as make;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/outer/defs.rs"),
+            "pub use crate::gen_m as make;\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/client.rs"), "crate::outer::defs::make!();\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod generators;\n#[path = \"noop\"]\nmod outer {\n    pub(crate) mod defs;\n}\nmod client;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod generators;\nmod outer {\n    pub(crate) mod defs;\n}\nmod client;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-4: removing enclosing inline mod #[path] activating generator must fail closed"
+        );
+    }
+
+    // Control: pure function-body production edit in a repo with a test-gen
+    // macro and unchanged binding structure still returns `tree: None`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/generators.rs"),
+            "macro_rules! make { () => { #[test] fn newtest() {} }; }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/client.rs"), "make!();\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[macro_use]\nmod generators;\nmod client;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[macro_use]\nmod generators;\nmod client;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let p =
+            plan(r, &b, &h).expect("pure prod body edit with unchanged binding structure passes");
+        assert!(p.tree.is_none());
+    }
+
+    // P2-5: cross-file `pub use std::include_str as fixture;` in new inline test.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/aliases.rs"),
+            "pub use std::include_str as fixture;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod aliases;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/data.txt"), "hello\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod aliases;\npub fn prod() -> i32 { 2 }\n#[test]\nfn ok() { let _ = crate::aliases::fixture!(\"data.txt\"); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P2-5: cross-file include_str alias referencing added fixture must fail closed"
+        );
+    }
+
+    // P2-6: non-`.rs` copied test root `tests/suite.inc` replaced with symlink
+    // `../src/suite.rs` referencing newly added fixture `src/data.txt`.
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::create_dir_all(r.join("tests")).unwrap();
+        std::fs::write(
+            r.join("src/suite.rs"),
+            "#[test]\nfn ok() { let _ = include_str!(\"data.txt\"); }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("tests/suite.inc"), "#[test]\nfn old() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[cfg(test)]\n#[path = \"../tests/suite.inc\"]\nmod suite;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::remove_file(r.join("tests/suite.inc")).unwrap();
+        std::os::unix::fs::symlink("../src/suite.rs", r.join("tests/suite.inc")).unwrap();
+        std::fs::write(r.join("src/data.txt"), "hello\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[cfg(test)]\n#[path = \"../tests/suite.inc\"]\nmod suite;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P2-6: non-.rs symlinked copied test root referencing added fixture must fail closed"
         );
     }
 }

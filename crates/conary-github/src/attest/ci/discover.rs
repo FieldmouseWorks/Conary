@@ -11,6 +11,7 @@ pub(super) struct DiscoveredSources {
     pub(super) rust_sources: BTreeSet<String>,
     pub(super) logical_aliases: BTreeMap<String, Vec<String>>,
     pub(super) extra_include_names: BTreeSet<String>,
+    pub(super) extra_data_include_names: BTreeSet<String>,
     pub(super) has_unresolved_include: bool,
 }
 
@@ -26,12 +27,13 @@ fn record_alias(aliases: &mut BTreeMap<String, Vec<String>>, target: &str, logic
     true
 }
 
-/// Compare dangerous macro/attribute/include dispatch bindings between `base`
-/// and `head`. Detects newly added/changed bindings (`head > base`) AND
-/// removed shadowing bindings (`base > head`, e.g. deleting an explicit no-op
-/// import that unshadows a glob-imported test generator), expands through
-/// unchanged downstream aliases/wrappers (including module prefixes), and scans
-/// ALL Rust sources in `head`.
+/// Compare structural binding signatures (`use`, `mod` headers/order/`#[path]`/
+/// `#[cfg]`/`#[macro_use]`, `extern crate`, `macro_rules!` defs/order, and
+/// `include!`) between `base` and `head` whenever `head` contains any
+/// test/cfg/include alias or test-generating `macro_rules!`. Pure function-body
+/// edits keep identical structural signatures and pass; ANY structural binding
+/// or lexical-ordering change in a repo with active dangerous symbols fails
+/// closed.
 pub(super) fn check_newly_dangerous_reexports(
     repo: &Path,
     base: &str,
@@ -54,8 +56,8 @@ pub(super) fn check_newly_dangerous_reexports(
             head_scan.ingest_file(rel, logical, src, extra_include_names, head_tree);
         }
     }
-    let (head_bindings, head_symbols) = head_scan.dangerous_scoped_bindings();
-    if head_bindings.is_empty() {
+    let head_symbols = head_scan.dangerous_symbols();
+    if head_symbols.is_empty() {
         return Ok(());
     }
 
@@ -81,27 +83,11 @@ pub(super) fn check_newly_dangerous_reexports(
             );
         }
     }
-    let (base_bindings, _) = base_scan.dangerous_scoped_bindings();
-    let mut newly_dangerous: BTreeSet<String> = head_bindings
-        .iter()
-        .filter(|(k, head_count)| {
-            let base_count = base_bindings.get(*k).copied().unwrap_or(0);
-            **head_count > base_count
-        })
-        .map(|((_, _, _, _, name), _)| name.clone())
-        .collect();
-    // Also detect removed shadowing bindings (`base > head`) that can expose an
-    // existing glob-imported or exported test generator on `head`.
-    for (k, base_count) in &base_bindings {
-        let head_count = head_bindings.get(k).copied().unwrap_or(0);
-        if *base_count > head_count {
-            newly_dangerous.insert(k.4.clone());
-        }
-    }
-    if newly_dangerous.is_empty() {
+    if head_scan.structural_sig() == base_scan.structural_sig()
+        && head_symbols == base_scan.dangerous_symbols()
+    {
         return Ok(());
     }
-    head_scan.expand_newly_dangerous(&mut newly_dangerous, &head_symbols);
 
     for rel in head_rust_sources {
         let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{head}:{rel}")]) else {
@@ -109,13 +95,13 @@ pub(super) fn check_newly_dangerous_reexports(
         };
         let Ok(src) = std::str::from_utf8(&bytes) else {
             return Err(format!(
-                "{rel}: non-UTF-8 Rust source alongside changed dangerous re-export"
+                "{rel}: non-UTF-8 Rust source alongside changed binding structure"
             )
             .into());
         };
-        if inline::file_mentions_macro_or_attr(src, &newly_dangerous) {
+        if inline::file_mentions_macro_or_attr(src, &head_symbols) {
             return Err(format!(
-                "{rel}: caller references a macro or attribute re-exported or unshadowed to a test/include generator by this change; move tests into a dedicated test file"
+                "{rel}: caller references a test/cfg/include alias or test-generating macro alongside structural `use`/`mod`/`macro_rules!` changes; move tests into a dedicated test file"
             )
             .into());
         }
@@ -179,6 +165,7 @@ pub(super) fn collect_rust_source_paths(
     }
 
     let mut extra_include_names: BTreeSet<String> = BTreeSet::new();
+    let mut extra_data_include_names: BTreeSet<String> = BTreeSet::new();
     let empty_names = BTreeSet::new();
     loop {
         let mut scan = inline::RepoScan::default();
@@ -192,8 +179,11 @@ pub(super) fn collect_rust_source_paths(
             }
         }
         let next_names = scan.include_dispatch_names();
-        let names_grew = next_names != extra_include_names;
+        let next_data_names = scan.data_include_dispatch_names();
+        let names_grew =
+            next_names != extra_include_names || next_data_names != extra_data_include_names;
         extra_include_names = next_names;
+        extra_data_include_names = next_data_names;
 
         let mut added_any = false;
         let snapshot: Vec<String> = discovered.iter().cloned().collect();
@@ -263,15 +253,16 @@ pub(super) fn collect_rust_source_paths(
         rust_sources: discovered,
         logical_aliases,
         extra_include_names,
+        extra_data_include_names,
         has_unresolved_include,
     })
 }
 
 /// Transitively verify that no spliced `#[cfg(test)] mod`, copied test file
 /// (including symlinked test roots), `include!`, or compile-time fixture
-/// (`include_str!` / `include_bytes!`) references a file, symlink, or `..`
-/// directory that exists on `head` but is absent from the negative tree
-/// (`base_tree ∪ copied_test_paths`).
+/// (`include_str!` / `include_bytes!`, including cross-file aliases) references
+/// a file, symlink, or `..` directory that exists on `head` but is absent from
+/// the negative tree (`base_tree ∪ copied_test_paths`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn validate_negative_tree_deps(
     repo: &Path,
@@ -282,6 +273,7 @@ pub(super) fn validate_negative_tree_deps(
     rust_sources: &BTreeSet<String>,
     logical_aliases: &BTreeMap<String, Vec<String>>,
     extra_include_names: &BTreeSet<String>,
+    extra_data_include_names: &BTreeSet<String>,
     changes: &[removal::Change],
     changed_external_mods: &[(String, inline::ExternalModChange)],
     spliced_by_path: &BTreeMap<&str, &str>,
@@ -347,7 +339,8 @@ pub(super) fn validate_negative_tree_deps(
             )
             .into());
         }
-        let (data_paths, unres_data) = inline::extract_data_include_paths(spliced_src);
+        let (data_paths, unres_data) =
+            inline::extract_data_include_paths(spliced_src, extra_data_include_names);
         if unres_data {
             return Err(format!(
                 "{spliced_path}: spliced file contains an unresolvable `include_str!`/`include_bytes!` that cannot be verified on base"
@@ -370,12 +363,16 @@ pub(super) fn validate_negative_tree_deps(
         }
     }
     for &test_path in &copied_test_paths {
-        if !test_path.ends_with(".rs") && !rust_sources.contains(test_path) {
-            continue;
-        }
         let Some(res) = head_tree.resolve_with_links(test_path)? else {
             continue;
         };
+        let is_rust = test_path.ends_with(".rs")
+            || res.target.ends_with(".rs")
+            || rust_sources.contains(test_path)
+            || rust_sources.contains(res.target.as_str());
+        if !is_rust {
+            continue;
+        }
         check_links_and_dirs_on_base(test_path, &res)?;
         let resolved_target = res.target;
         if !base_tree.files.contains(resolved_target.as_str())
@@ -426,7 +423,8 @@ pub(super) fn validate_negative_tree_deps(
                     inc_queue.push_back((bp.clone(), inc.clone()));
                 }
             }
-            let (data_paths, unres_data) = inline::extract_data_include_paths(src);
+            let (data_paths, unres_data) =
+                inline::extract_data_include_paths(src, extra_data_include_names);
             if unres_data {
                 return Err(format!(
                     "{test_path}: test file contains an unresolvable `include_str!`/`include_bytes!` that cannot be verified on base"
@@ -493,7 +491,8 @@ pub(super) fn validate_negative_tree_deps(
                     inc_queue.push_back((bp.clone(), inc.clone()));
                 }
             }
-            let (data_paths, unres_data) = inline::extract_data_include_paths(&src);
+            let (data_paths, unres_data) =
+                inline::extract_data_include_paths(&src, extra_data_include_names);
             if unres_data {
                 return Err(format!(
                     "{target}: transitively reached file in negative tree contains an unresolvable `include_str!`/`include_bytes!`"

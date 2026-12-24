@@ -165,6 +165,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         rust_sources,
         logical_aliases,
         extra_include_names,
+        extra_data_include_names,
         has_unresolved_include,
     } = discover::collect_rust_source_paths(repo, head, &head_tree)?;
 
@@ -575,7 +576,14 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             &logical_aliases,
             &extra_include_names,
         )?;
-        cargo::check_cargo_and_config_manifests(repo, &base, head, &extra_include_names, &all)?;
+        cargo::check_cargo_and_config_manifests(
+            repo,
+            &base,
+            head,
+            &extra_include_names,
+            &extra_data_include_names,
+            &all,
+        )?;
     }
 
     if !has_any_negative_test || !has_non_test_change {
@@ -605,6 +613,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             &rust_sources,
             &logical_aliases,
             &extra_include_names,
+            &extra_data_include_names,
             &changes,
             &changed_external_mods,
             &spliced_by_path,
