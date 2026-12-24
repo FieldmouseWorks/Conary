@@ -3336,3 +3336,186 @@ fn round19_ambiguous_repath_enclosing_path_mod_repath_macro_non_ascii_ancestor_a
         );
     }
 }
+
+#[test]
+fn round20_path_removal_globs_macro_use_order_nfc_neg_symlink_root_and_include_str() {
+    // P1-1: removing `#[path = "noop.rs"]` on `mod defs;` activates default
+    // `src/defs.rs` re-exporting a test generator.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/noop.rs"),
+            "#[macro_export]\nmacro_rules! noop_m { () => {}; }\npub use noop_m as make;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "#[macro_export]\nmacro_rules! gen_m { () => { #[test] fn newtest() {} }; }\npub use gen_m as make;\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/client.rs"), "crate::defs::make!();\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[path = \"noop.rs\"]\nmod defs;\nmod client;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\nmod client;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1: removing #[path] to activate default defs.rs test generator must fail closed"
+        );
+    }
+
+    // P1-2: activated file using `pub(crate) use crate::generators::*;` AND
+    // unchanged caller using `use crate::defs::*; make!();`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/generators.rs"),
+            "#[macro_export]\nmacro_rules! gen_m { () => { #[test] fn newtest() {} }; }\npub use gen_m as make;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/noop.rs"),
+            "#[macro_export]\nmacro_rules! noop_m { () => {}; }\npub use noop_m as make;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/gen.rs"),
+            "pub(crate) use crate::generators::*;\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/client.rs"), "use crate::defs::*;\nmake!();\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod generators;\n#[path = \"noop.rs\"]\nmod defs;\nmod client;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod generators;\n#[path = \"gen.rs\"]\nmod defs;\nmod client;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2: glob re-export in activated file + glob import in caller must fail closed"
+        );
+    }
+
+    // P1-3: reordering `#[macro_use]` modules OR removing `#[macro_use]` from
+    // shadowing noop module activates generator in unchanged `client.rs`.
+    for (head_lib, desc) in [
+        (
+            "#[macro_use]\nmod noop;\n#[macro_use]\nmod gen;\nmod client;\npub fn prod() -> i32 { 2 }\n",
+            "reordering #[macro_use] modules",
+        ),
+        (
+            "#[macro_use]\nmod gen;\nmod noop;\nmod client;\npub fn prod() -> i32 { 2 }\n",
+            "removing #[macro_use] from shadowing noop module",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/gen.rs"),
+            "macro_rules! make { () => { #[test] fn newtest() {} }; }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/noop.rs"), "macro_rules! make { () => {}; }\n").unwrap();
+        std::fs::write(r.join("src/client.rs"), "make!();\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[macro_use]\nmod gen;\n#[macro_use]\nmod noop;\nmod client;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/lib.rs"), head_lib).unwrap();
+        let h = commit(r);
+        assert!(plan(r, &b, &h).is_err(), "P1-3 ({desc}) must fail closed");
+    }
+
+    // P2-4: spliced `#[cfg(test)] mod cafe\u{0301} { mod cases; ... }` against
+    // newly added `src/café/cases.rs` must fail closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::create_dir_all(r.join("src/caf\u{00e9}")).unwrap();
+        std::fs::write(r.join("src/caf\u{00e9}/cases.rs"), "pub fn h() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[cfg(test)]\nmod cafe\u{0301} {\n    mod cases;\n    #[test]\n    fn ok() { cases::h(); }\n}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P2-4: spliced non-ASCII mod referencing added precomposed file must fail closed"
+        );
+    }
+
+    // P2-5: replacing `tests/cases.rs` with symlink `../src/suite.rs` where
+    // `src/suite.rs` declares `mod helper;` referencing newly added `src/helper.rs`.
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::create_dir_all(r.join("tests")).unwrap();
+        std::fs::write(r.join("src/suite.rs"), "mod helper;\n#[test]\nfn ok() {}\n").unwrap();
+        std::fs::write(r.join("tests/cases.rs"), "#[test]\nfn old() {}\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::remove_file(r.join("tests/cases.rs")).unwrap();
+        std::os::unix::fs::symlink("../src/suite.rs", r.join("tests/cases.rs")).unwrap();
+        std::fs::write(r.join("src/helper.rs"), "pub fn h() {}\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P2-5: symlinked copied test root referencing newly added helper must fail closed"
+        );
+    }
+
+    // P2-6: added inline test using `include_str!("data.txt")` referencing newly
+    // added `src/data.txt` absent on base must fail closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/data.txt"), "hello\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn ok() { let _ = include_str!(\"data.txt\"); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P2-6: test include_str! referencing newly added non-test fixture must fail closed"
+        );
+    }
+}

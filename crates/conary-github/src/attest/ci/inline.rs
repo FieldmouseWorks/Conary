@@ -29,8 +29,8 @@ mod util;
 
 pub(crate) use repo::RepoScan;
 pub(crate) use scan::{
-    external_mod_candidate_paths, extract_include_paths, file_mentions_macro_or_attr,
-    scan_build_script_file,
+    external_mod_candidate_paths, extract_data_include_paths, extract_include_paths,
+    file_mentions_macro_or_attr, scan_build_script_file,
 };
 pub(super) use util::split_leading_prefix;
 

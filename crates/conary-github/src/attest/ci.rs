@@ -587,260 +587,28 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         });
     }
 
-    // Transitively verify that no spliced `#[cfg(test)] mod` or copied test
-    // file pulls in a module whose file exists in `head` (`head_tree`) but is
-    // absent from the negative tree (`base_tree ∪ copied_test_paths`), which
-    // would fail compilation with `E0583` before any test executes.
+    // Transitively verify that no spliced `#[cfg(test)] mod`, copied test file
+    // (including symlinked test roots), `include!`, or `include_str!`/
+    // `include_bytes!` fixture pulls in a file, symlink, or `..` directory
+    // absent from the negative tree (`base_tree ∪ copied_test_paths`).
     if !pending_inline.is_empty() || !changes.is_empty() {
         let spliced_by_path: std::collections::BTreeMap<&str, &str> = pending_inline
             .iter()
             .map(|p| (p.change.path.as_str(), p.spliced.as_str()))
             .collect();
-        let copied_test_paths: std::collections::BTreeSet<&str> = changes
-            .iter()
-            .filter(|c| !c.deletes)
-            .map(|c| c.path.as_str())
-            .collect();
-
-        let mut visited: std::collections::BTreeSet<(String, String)> =
-            std::collections::BTreeSet::new();
-        let mut queue: std::collections::VecDeque<(String, inline::ExternalModChange)> =
-            std::collections::VecDeque::new();
-        let mut inc_queue: std::collections::VecDeque<(String, String)> =
-            std::collections::VecDeque::new();
-
-        for (decl_file, ext) in &changed_external_mods {
-            if ext.is_test_only && spliced_by_path.contains_key(decl_file.as_str()) {
-                queue.push_back((decl_file.clone(), ext.clone()));
-                if let Some(aliases) = logical_aliases.get(decl_file) {
-                    for alias in aliases {
-                        queue.push_back((alias.clone(), ext.clone()));
-                    }
-                }
-            }
-        }
-        for (&spliced_path, &spliced_src) in &spliced_by_path {
-            let (incs, unresolved, _) =
-                inline::extract_include_paths(spliced_src, &extra_include_names);
-            if unresolved {
-                return Err(format!(
-                    "{spliced_path}: spliced file contains an unresolvable `include!(...)` that cannot be verified on base (E0583); use a literal path or move tests into a dedicated test file"
-                )
-                .into());
-            }
-            for inc in incs {
-                inc_queue.push_back((spliced_path.to_owned(), inc.clone()));
-                if let Some(aliases) = logical_aliases.get(spliced_path) {
-                    for alias in aliases {
-                        inc_queue.push_back((alias.clone(), inc.clone()));
-                    }
-                }
-            }
-        }
-        for &test_path in &copied_test_paths {
-            if !test_path.ends_with(".rs") && !rust_sources.contains(test_path) {
-                continue;
-            }
-            if let Ok(bytes) =
-                git_bytes(repo, &["cat-file", "blob", &format!("{head}:{test_path}")])
-                && let Ok(src) = std::str::from_utf8(&bytes)
-            {
-                if let Ok(exts) = inline::extract_external_mods(src) {
-                    for ext in exts {
-                        queue.push_back((test_path.to_owned(), ext.clone()));
-                        if let Some(aliases) = logical_aliases.get(test_path) {
-                            for alias in aliases {
-                                queue.push_back((alias.clone(), ext.clone()));
-                            }
-                        }
-                    }
-                }
-                let (incs, unresolved, _) =
-                    inline::extract_include_paths(src, &extra_include_names);
-                if unresolved {
-                    return Err(format!(
-                        "{test_path}: test file contains an unresolvable `include!(...)` that cannot be verified on base (E0583); use a literal path"
-                    )
-                    .into());
-                }
-                for inc in incs {
-                    inc_queue.push_back((test_path.to_owned(), inc.clone()));
-                    if let Some(aliases) = logical_aliases.get(test_path) {
-                        for alias in aliases {
-                            inc_queue.push_back((alias.clone(), inc.clone()));
-                        }
-                    }
-                }
-            }
-        }
-
-        let enqueue_neg_children = |logical: &str,
-                                    target: &str,
-                                    caller_file: &str,
-                                    queue: &mut std::collections::VecDeque<(
-            String,
-            inline::ExternalModChange,
-        )>,
-                                    inc_queue: &mut std::collections::VecDeque<(
-            String,
-            String,
-        )>|
-         -> Result<()> {
-            let neg_src: Option<String> = if let Some(&spliced) = spliced_by_path.get(target) {
-                Some(spliced.to_owned())
-            } else if copied_test_paths.contains(target) {
-                git_bytes(repo, &["cat-file", "blob", &format!("{head}:{target}")])
-                    .ok()
-                    .and_then(|b| String::from_utf8(b).ok())
-            } else {
-                git_bytes(repo, &["cat-file", "blob", &format!("{base}:{target}")])
-                    .ok()
-                    .and_then(|b| String::from_utf8(b).ok())
-            };
-            if let Some(src) = neg_src {
-                let mut child_bases = vec![target.to_owned()];
-                if logical != target {
-                    child_bases.push(logical.to_owned());
-                }
-                if let Some(aliases) = logical_aliases.get(target) {
-                    for a in aliases {
-                        if !child_bases.contains(a) {
-                            child_bases.push(a.clone());
-                        }
-                    }
-                }
-                if let Ok(children) = inline::extract_external_mods(&src) {
-                    for child in children {
-                        for bp in &child_bases {
-                            queue.push_back((bp.clone(), child.clone()));
-                        }
-                        if caller_file != target && !child_bases.iter().any(|b| b == caller_file) {
-                            queue.push_back((caller_file.to_owned(), child));
-                        }
-                    }
-                }
-                let (incs, unresolved, _) =
-                    inline::extract_include_paths(&src, &extra_include_names);
-                if unresolved {
-                    return Err(format!(
-                            "{target}: transitively reached file in negative tree contains an unresolvable `include!(...)` (E0583)"
-                        )
-                        .into());
-                }
-                for inc in incs {
-                    for bp in &child_bases {
-                        inc_queue.push_back((bp.clone(), inc.clone()));
-                    }
-                }
-            }
-            Ok(())
-        };
-
-        let check_links_and_dirs_on_base = |decl_file: &str,
-                                            res: &tree::ResolvedPath|
-         -> Result<()> {
-            for (link_path, link_target) in &res.links {
-                let copied_same = changes
-                    .iter()
-                    .any(|c| !c.deletes && c.path == *link_path && c.mode == "120000");
-                let base_same = base_tree
-                    .symlinks
-                    .get(link_path)
-                    .is_some_and(|t| t == link_target);
-                if !base_same && !copied_same {
-                    return Err(format!(
-                            "{decl_file}: negative tree traverses symlink `{link_path} -> {link_target}` which is absent or differs on base and would fail compilation (E0583); place test helpers under a dedicated test path"
-                        )
-                        .into());
-                }
-            }
-            for dir in &res.dirs {
-                if !head_tree.has_dir(dir) {
-                    continue;
-                }
-                let prefix = format!("{dir}/");
-                let copied_creates_dir = copied_test_paths.iter().any(|p| p.starts_with(&prefix));
-                if !base_tree.has_dir(dir) && !copied_creates_dir {
-                    return Err(format!(
-                            "{decl_file}: negative tree traverses directory `{dir}` via `..` which is absent on base and would fail compilation (E0583); place test helpers under a dedicated test path"
-                        )
-                        .into());
-                }
-            }
-            Ok(())
-        };
-
-        while !queue.is_empty() || !inc_queue.is_empty() {
-            while let Some((decl_file, ext)) = queue.pop_front() {
-                if ext.has_unresolved_path {
-                    return Err(format!(
-                        "{decl_file}: spliced `mod {};` uses a non-literal `#[path = ...]` attribute",
-                        ext.name
-                    )
-                    .into());
-                }
-                for raw_target in inline::external_mod_candidate_paths(&decl_file, &ext)? {
-                    let Some(res) = head_tree.resolve_with_links(&raw_target)? else {
-                        continue;
-                    };
-                    check_links_and_dirs_on_base(&decl_file, &res)?;
-                    let target = res.target;
-                    let logical = res.logical;
-                    if !base_tree.files.contains(target.as_str())
-                        && !copied_test_paths.contains(target.as_str())
-                    {
-                        return Err(format!(
-                            "{decl_file}: spliced `mod {};` transitively references added non-test file `{target}` which is absent on base and would fail compilation (E0583); place test helpers under a dedicated test path",
-                            ext.name
-                        )
-                        .into());
-                    }
-                    if visited.insert((logical.clone(), target.clone())) {
-                        enqueue_neg_children(
-                            &logical,
-                            &target,
-                            &target,
-                            &mut queue,
-                            &mut inc_queue,
-                        )?;
-                    }
-                }
-            }
-            while let Some((decl_file, inc)) = inc_queue.pop_front() {
-                let dir = match decl_file.rsplit_once('/') {
-                    Some((d, _)) => d,
-                    None => "",
-                };
-                let raw = if dir.is_empty() {
-                    inc
-                } else {
-                    format!("{dir}/{inc}")
-                };
-                let Some(res) = head_tree.resolve_with_links(&raw)? else {
-                    continue;
-                };
-                check_links_and_dirs_on_base(&decl_file, &res)?;
-                let target = res.target;
-                let logical = res.logical;
-                if !base_tree.files.contains(target.as_str())
-                    && !copied_test_paths.contains(target.as_str())
-                {
-                    return Err(format!(
-                        "{decl_file}: spliced `include!` transitively references added non-test file `{target}` which is absent on base and would fail compilation (E0583); place test helpers under a dedicated test path"
-                    )
-                    .into());
-                }
-                if visited.insert((logical.clone(), target.clone())) {
-                    enqueue_neg_children(
-                        &logical,
-                        &target,
-                        &decl_file,
-                        &mut queue,
-                        &mut inc_queue,
-                    )?;
-                }
-            }
-        }
+        discover::validate_negative_tree_deps(
+            repo,
+            &base,
+            head,
+            &base_tree,
+            &head_tree,
+            &rust_sources,
+            &logical_aliases,
+            &extra_include_names,
+            &changes,
+            &changed_external_mods,
+            &spliced_by_path,
+        )?;
     }
 
     let mut inline_changes = Vec::with_capacity(pending_inline.len());

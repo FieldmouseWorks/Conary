@@ -209,6 +209,62 @@ fn scan_build_tokens(
     }
 }
 
+/// Extract literal file paths from compile-time fixture macros
+/// (`include_str!("...")` / `include_bytes!("...")`, including local `as`
+/// aliases), returning `(paths, unresolved)`.
+pub(crate) fn extract_data_include_paths(src: &str) -> (Vec<String>, bool) {
+    let (_, _, clean) = split_leading_prefix(src);
+    let Ok(ts) = clean.parse::<proc_macro2::TokenStream>() else {
+        return (Vec::new(), false);
+    };
+    let mut aliases: BTreeSet<String> = ["include_str".to_owned(), "include_bytes".to_owned()]
+        .into_iter()
+        .collect();
+    let mut pairs = Vec::new();
+    collect_as_pairs(&ts, &mut pairs);
+    loop {
+        let mut changed = false;
+        for (orig, alias) in &pairs {
+            if matches_alias(orig, &aliases) && aliases.insert(alias.clone()) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut paths = Vec::new();
+    let mut unresolved = false;
+    scan_data_include_tokens(&ts, &aliases, &mut paths, &mut unresolved);
+    (paths, unresolved)
+}
+
+fn scan_data_include_tokens(
+    tokens: &proc_macro2::TokenStream,
+    names: &BTreeSet<String>,
+    paths: &mut Vec<String>,
+    unresolved: &mut bool,
+) {
+    use proc_macro2::TokenTree;
+    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    for i in 0..tts.len() {
+        if let (TokenTree::Ident(id), Some(TokenTree::Punct(bang)), Some(TokenTree::Group(args))) =
+            (&tts[i], tts.get(i + 1), tts.get(i + 2))
+            && bang.as_char() == '!'
+            && matches_alias(&unraw(id), names)
+        {
+            if let Ok(lit) = syn::parse2::<syn::LitStr>(args.stream()) {
+                paths.push(lit.value());
+            } else {
+                *unresolved = true;
+            }
+        }
+        if let TokenTree::Group(g) = &tts[i] {
+            scan_data_include_tokens(&g.stream(), names, paths, unresolved);
+        }
+    }
+}
+
 /// Extract literal file paths from `include!("...")` (including local and
 /// cross-file `use std::include as load;` aliases AND `macro_rules!` wrappers
 /// around `include!`), returning `(paths, unresolved_include, parse_ok)`.

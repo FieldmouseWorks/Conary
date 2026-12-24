@@ -24,7 +24,8 @@ use super::{extract_external_mods, split_leading_prefix};
 
 pub(crate) type CfgSig = Vec<(String, String)>;
 pub(crate) type DangerousBindingKey = (String, Vec<String>, CfgSig, String, String);
-type ExtModBinding = (String, Vec<String>, CfgSig, String, Vec<String>);
+type ExtModBinding = (String, Vec<String>, CfgSig, String, String, Vec<String>);
+type ModOrderEntry = (String, bool, CfgSig);
 
 struct UseBinding {
     file: String,
@@ -44,6 +45,7 @@ pub(crate) struct RepoScan {
     direct_uses: Vec<UseBinding>,
     glob_uses: Vec<(String, Vec<String>, CfgSig, String)>,
     ext_mods: Vec<ExtModBinding>,
+    mod_orders: BTreeMap<(String, Vec<String>), Vec<ModOrderEntry>>,
     macros: Vec<RepoMacroDef>,
     has_macro_use: bool,
     has_unresolved_include: bool,
@@ -169,9 +171,17 @@ impl RepoScan {
                 );
             }
             fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
-                if has_macro_use_attr(&m.attrs) {
+                let has_mu = has_macro_use_attr(&m.attrs);
+                if has_mu {
                     self.scan.has_macro_use = true;
                 }
+                let mut eff_cfg = self.cfg_sig.clone();
+                eff_cfg.extend(enclosing_cfg_signature(&m.attrs));
+                self.scan
+                    .mod_orders
+                    .entry((self.rel_path.to_owned(), self.scope.clone()))
+                    .or_default()
+                    .push((unraw(&m.ident), has_mu, eff_cfg));
                 if m.content.is_some() {
                     let prev_cfg_len = self.cfg_sig.len();
                     self.cfg_sig.extend(enclosing_cfg_signature(&m.attrs));
@@ -184,9 +194,17 @@ impl RepoScan {
                 }
             }
             fn visit_item_extern_crate(&mut self, ec: &'ast syn::ItemExternCrate) {
-                if has_macro_use_attr(&ec.attrs) {
+                let has_mu = has_macro_use_attr(&ec.attrs);
+                if has_mu {
                     self.scan.has_macro_use = true;
                 }
+                let mut eff_cfg = self.cfg_sig.clone();
+                eff_cfg.extend(enclosing_cfg_signature(&ec.attrs));
+                self.scan
+                    .mod_orders
+                    .entry((self.rel_path.to_owned(), self.scope.clone()))
+                    .or_default()
+                    .push((format!("extern:{}", unraw(&ec.ident)), has_mu, eff_cfg));
                 visit::visit_item_extern_crate(self, ec);
             }
             fn visit_item_macro(&mut self, m: &'ast syn::ItemMacro) {
@@ -252,6 +270,7 @@ impl RepoScan {
                         ext.scope.clone(),
                         ext.effective_cfg.clone(),
                         ext.name.clone(),
+                        ext.path_attrs.join("|"),
                         resolved_targets,
                     ));
                 }
@@ -294,7 +313,9 @@ impl RepoScan {
     /// macros. Tracking full source path AND effective `#[cfg]` ensures
     /// `pub use defs::a::make;` -> `pub use defs::b::make;`, explicit `as make`,
     /// and complementary `#[cfg]` guard swaps are all detected.
-    pub(crate) fn dangerous_scoped_bindings(&self) -> BTreeMap<DangerousBindingKey, usize> {
+    pub(crate) fn dangerous_scoped_bindings(
+        &self,
+    ) -> (BTreeMap<DangerousBindingKey, usize>, BTreeSet<String>) {
         let mut tainted: BTreeSet<String> = [
             "test",
             "cfg",
@@ -430,11 +451,22 @@ impl RepoScan {
                     .split("::")
                     .any(|seg| matches_alias(seg, &dangerous_modules))
                 {
+                    if dangerous_files.insert(file.clone()) {
+                        changed = true;
+                    }
                     let prev_len = dangerous_modules.len();
                     record_mod_names(file, scope, &mut dangerous_modules);
                     if dangerous_modules.len() > prev_len {
                         changed = true;
                     }
+                }
+            }
+            for (parent, children) in &self.mod_children {
+                if !dangerous_files.contains(parent)
+                    && children.iter().any(|c| dangerous_files.contains(c))
+                    && dangerous_files.insert(parent.clone())
+                {
+                    changed = true;
                 }
             }
             if !changed {
@@ -490,17 +522,41 @@ impl RepoScan {
                 }
             }
         }
-        for (file, scope, cfg_sig, mod_name, targets) in &self.ext_mods {
+        let dangerous_symbols: BTreeSet<String> =
+            test_names.iter().chain(&derived_aliases).cloned().collect();
+        for (file, scope, cfg_sig, mod_name, path_sig, targets) in &self.ext_mods {
             for target in targets {
                 if dangerous_files.contains(target) {
                     *out.entry((
                         file.clone(),
                         scope.clone(),
                         cfg_sig.clone(),
-                        format!("ext_mod:{mod_name}->{target}"),
+                        format!("ext_mod:{mod_name}:{path_sig}->{target}"),
                         mod_name.clone(),
                     ))
                     .or_insert(0) += 1;
+                }
+            }
+        }
+        if !dangerous_symbols.is_empty() {
+            for ((file, scope), entries) in &self.mod_orders {
+                if entries.iter().any(|(_, has_mu, _)| *has_mu) {
+                    let order_sig: String = entries
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, (name, has_mu, cfg))| format!("{idx}:{name}:{has_mu}:{cfg:?}"))
+                        .collect::<Vec<_>>()
+                        .join("|");
+                    for sym in &dangerous_symbols {
+                        *out.entry((
+                            file.clone(),
+                            scope.clone(),
+                            Vec::new(),
+                            format!("macro_use_order:{order_sig}"),
+                            sym.clone(),
+                        ))
+                        .or_insert(0) += 1;
+                    }
                 }
             }
         }
@@ -527,14 +583,19 @@ impl RepoScan {
                 .or_insert(0) += 1;
             }
         }
-        out
+        (out, dangerous_symbols)
     }
 
     /// Transitively propagate a set of newly dangerous binding names through
     /// unchanged downstream re-exports (matching ANY path segment, including
-    /// module prefixes like `pub use crate::alias::chosen::make as build;`)
-    /// and wrapper macros (`macro_rules! wrap { () => { mid::make!(); }; }`).
-    pub(crate) fn expand_newly_dangerous(&self, names: &mut BTreeSet<String>) {
+    /// module prefixes like `pub use crate::alias::chosen::make as build;`),
+    /// downstream glob imports (`use crate::defs::*; make!();`), and wrapper
+    /// macros (`macro_rules! wrap { () => { mid::make!(); }; }`).
+    pub(crate) fn expand_newly_dangerous(
+        &self,
+        names: &mut BTreeSet<String>,
+        dangerous_symbols: &BTreeSet<String>,
+    ) {
         let record_mod = |file: &str, scope: &[String], set: &mut BTreeSet<String>| {
             for seg in scope {
                 set.insert(seg.clone());
@@ -563,6 +624,9 @@ impl RepoScan {
                 if full_src.split("::").any(|seg| matches_alias(seg, names)) {
                     let prev_len = names.len();
                     record_mod(file, scope, names);
+                    for sym in dangerous_symbols {
+                        names.insert(sym.clone());
+                    }
                     if names.len() > prev_len {
                         changed = true;
                     }
