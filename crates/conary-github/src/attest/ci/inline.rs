@@ -41,8 +41,8 @@ use splice::{
     validate_splice_safety,
 };
 use util::{
-    collect_use_bindings, is_macro_rules_item, item_byte_range, item_key, item_namespaces,
-    mod_header_sig, nested_test_item_error, outer_attrs, test_use_bindings,
+    collect_test_mod_inner, collect_use_bindings, is_macro_rules_item, item_byte_range, item_key,
+    item_namespaces, mod_header_sig, nested_test_item_error, outer_attrs, test_use_bindings,
 };
 
 /// Rust item namespaces (value, type, macro) used for accurate production/test
@@ -147,13 +147,13 @@ type IncludeInv = (Vec<String>, CfgSig, String);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct ExternalModDecl {
-    scope: Vec<String>,
-    ancestor_path_dirs: Vec<Vec<String>>,
-    name: String,
-    effective_cfg: CfgSig,
-    path_attrs: Vec<String>,
-    has_unresolved_path: bool,
-    is_test_only: bool,
+    pub(super) scope: Vec<String>,
+    pub(super) ancestor_path_dirs: Vec<Vec<String>>,
+    pub(super) name: String,
+    pub(super) effective_cfg: CfgSig,
+    pub(super) path_attrs: Vec<String>,
+    pub(super) has_unresolved_path: bool,
+    pub(super) is_test_only: bool,
 }
 
 struct LocalMacroDef {
@@ -639,25 +639,45 @@ fn walk_items(
                 let test_mod = match item {
                     Item::Mod(m) => {
                         if let Some((brace, inner)) = &m.content {
+                            let mod_name = unraw(&m.ident);
+                            let (mod_paths, mod_unres) = mod_path_attrs(&m.attrs);
+                            let mut seg_opts = vec![mod_name.clone()];
+                            for p in mod_paths {
+                                if !seg_opts.contains(&p) {
+                                    seg_opts.push(p);
+                                }
+                            }
                             let mut inner_items = Vec::new();
                             let mut mod_close_offsets = BTreeMap::new();
                             mod_close_offsets
                                 .insert(Vec::new(), brace.span.close().byte_range().start);
                             let mut sub_path = Vec::new();
                             let mut inner_mod_counts = BTreeMap::new();
+                            let prev_cfg_len = ancestor_cfgs.len();
+                            ancestor_cfgs.extend(enclosing_cfg_signature(&m.attrs));
+                            scope.push(mod_name.clone());
+                            ancestor_path_dirs.push(seg_opts);
                             collect_test_mod_inner(
                                 clean,
                                 inner,
+                                scope,
+                                ancestor_path_dirs,
+                                ancestor_unresolved_path || mod_unres,
+                                ancestor_cfgs,
                                 &mut sub_path,
                                 &mut inner_items,
                                 &mut mod_close_offsets,
                                 &mut inner_mod_counts,
                                 &mut out.has_any_macro_rules,
+                                &mut out.external_mods,
                             )?;
+                            ancestor_path_dirs.pop();
+                            scope.pop();
+                            ancestor_cfgs.truncate(prev_cfg_len);
                             for ((parent, name), count) in inner_mod_counts {
                                 if count > 1 {
                                     let mut full = scope.clone();
-                                    full.push(unraw(&m.ident));
+                                    full.push(mod_name.clone());
                                     full.extend(parent);
                                     full.push(name);
                                     return Err(format!(
@@ -857,72 +877,6 @@ fn walk_items(
                     out.non_test_sig.push(text);
                 }
             }
-        }
-    }
-    Ok(())
-}
-
-fn collect_test_mod_inner(
-    clean: &str,
-    items: &[Item],
-    sub_path: &mut Vec<String>,
-    out: &mut Vec<InnerTestItem>,
-    close_offsets: &mut BTreeMap<Vec<String>, usize>,
-    mod_counts: &mut BTreeMap<(Vec<String>, String), usize>,
-    has_any_macro_rules: &mut bool,
-) -> Result<(), String> {
-    for item in items {
-        let item_attrs = outer_attrs(item);
-        let span = item_byte_range(item, item_attrs);
-        let text = clean[span.clone()].trim().to_owned();
-        let key = item_key(item);
-        if is_macro_rules_item(item) {
-            *has_any_macro_rules = true;
-        }
-
-        let cfg_sig = enclosing_cfg_signature(item_attrs);
-        if let Item::Mod(m) = item
-            && let Some((brace, inner)) = &m.content
-        {
-            let name = unraw(&m.ident);
-            *mod_counts
-                .entry((sub_path.clone(), name.clone()))
-                .or_insert(0) += 1;
-            out.push(InnerTestItem {
-                sub_path: sub_path.clone(),
-                key,
-                namespaces: item_namespaces(item),
-                span,
-                text,
-                is_mod_container: true,
-                header_sig: Some(mod_header_sig(clean, m)),
-                cfg_sig,
-            });
-            sub_path.push(name);
-            close_offsets
-                .entry(sub_path.clone())
-                .or_insert(brace.span.close().byte_range().start);
-            collect_test_mod_inner(
-                clean,
-                inner,
-                sub_path,
-                out,
-                close_offsets,
-                mod_counts,
-                has_any_macro_rules,
-            )?;
-            sub_path.pop();
-        } else {
-            out.push(InnerTestItem {
-                sub_path: sub_path.clone(),
-                key,
-                namespaces: item_namespaces(item),
-                span,
-                text,
-                is_mod_container: false,
-                header_sig: None,
-                cfg_sig,
-            });
         }
     }
     Ok(())

@@ -2,6 +2,7 @@
 //! hooks, filters or programs run while deriving the attested identities.
 use std::process::{Command, Stdio};
 
+mod cargo;
 mod inline;
 pub mod removal;
 
@@ -158,11 +159,12 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     // Discover ALL Rust source files in `head` regardless of extension: every
     // `.rs` file plus any non-`.rs` target referenced via Cargo.toml `path =`,
     // `#[path = "..."]` module attributes, or `include!("...")`.
-    let rust_sources = collect_rust_source_paths(repo, head, &all_files);
+    let (rust_sources, has_unresolved_include) = collect_rust_source_paths(repo, head, &all_files);
 
     let mut pending_inline = Vec::new();
     let mut inline_adds_tests = false;
     let mut has_non_test_change = false;
+    let mut has_non_rust_non_test_edit = false;
     let mut needed_macros: std::collections::BTreeSet<(String, String)> =
         std::collections::BTreeSet::new();
     let mut needed_attrs = std::collections::BTreeSet::new();
@@ -244,6 +246,9 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                 });
             }
             continue;
+        }
+        if !a.deletes {
+            has_non_rust_non_test_edit = true;
         }
         has_non_test_change = true;
     }
@@ -371,7 +376,12 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     }
 
     if has_non_test_change && !(adds_tests(&changes) || inline_adds_tests) {
-        check_cargo_and_config_manifests(repo, &all)?;
+        if has_unresolved_include && has_non_rust_non_test_edit {
+            return Err(
+                "repository contains a non-literal `include!(...)` alongside non-`.rs` edits that cannot be verified as test-free; use a literal include path or move tests into a dedicated test file".into(),
+            );
+        }
+        cargo::check_cargo_and_config_manifests(repo, &base, head, &all)?;
     }
 
     if !(adds_tests(&changes) || inline_adds_tests) || !has_non_test_change {
@@ -484,14 +494,16 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
 
 /// Transitively discover every Rust source file in `head`, including non-`.rs`
 /// files referenced by `Cargo.toml` target `path = "..."`, `#[path = "..."]`
-/// module declarations, or `include!("...")`.
+/// module declarations, or `include!("...")`, plus whether any file contains a
+/// non-literal `include!(...)` that cannot be resolved statically.
 fn collect_rust_source_paths(
     repo: &std::path::Path,
     head: &str,
     all_files: &std::collections::BTreeSet<&str>,
-) -> std::collections::BTreeSet<String> {
+) -> (std::collections::BTreeSet<String>, bool) {
     let mut discovered: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut has_unresolved_include = false;
 
     for &rel in all_files {
         if rel.ends_with(".rs") && discovered.insert(rel.to_owned()) {
@@ -507,7 +519,8 @@ fn collect_rust_source_paths(
                 Some((d, _)) => d,
                 None => "",
             };
-            for target_path in extract_cargo_target_paths(toml_src) {
+            let (target_paths, _) = cargo::extract_cargo_paths(toml_src);
+            for target_path in target_paths {
                 let raw = if manifest_dir.is_empty() {
                     target_path
                 } else {
@@ -545,7 +558,11 @@ fn collect_rust_source_paths(
             Some((d, _)) => d,
             None => "",
         };
-        for inc in inline::extract_include_paths(src) {
+        let (inc_paths, unresolved) = inline::extract_include_paths(src);
+        if unresolved {
+            has_unresolved_include = true;
+        }
+        for inc in inc_paths {
             let raw = if base_dir.is_empty() {
                 inc
             } else {
@@ -560,199 +577,7 @@ fn collect_rust_source_paths(
         }
     }
 
-    discovered
-}
-
-/// Extract quoted `path = "..."` values from `Cargo.toml` target sections
-/// (`[lib]`, `[[bin]]`, `[[test]]`, `[[bench]]`, `[[example]]`, or `build =`).
-fn extract_cargo_target_paths(src: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for raw in src.lines() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        // Match both standalone `path = "..."` and inline `{ path = "..." }`.
-        for key in ["path", "build"] {
-            let mut rest = trimmed;
-            while let Some(pos) = rest.find(key) {
-                let before_ok = pos == 0
-                    || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric()
-                        && rest.as_bytes()[pos - 1] != b'_'
-                        && rest.as_bytes()[pos - 1] != b'-';
-                rest = &rest[pos + key.len()..];
-                if !before_ok {
-                    continue;
-                }
-                let after = rest.trim_start();
-                let Some(after_eq) = after.strip_prefix('=') else {
-                    continue;
-                };
-                let val = after_eq.trim_start();
-                if let Some(quoted) = val.strip_prefix('"')
-                    && let Some(end) = quoted.find('"')
-                {
-                    let p = &quoted[..end];
-                    if !p.is_empty() {
-                        out.push(p.to_owned());
-                    }
-                } else if let Some(quoted) = val.strip_prefix('\'')
-                    && let Some(end) = quoted.find('\'')
-                {
-                    let p = &quoted[..end];
-                    if !p.is_empty() {
-                        out.push(p.to_owned());
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Fail closed when a PR with production edits (and otherwise no negative run)
-/// adds, modifies, or deletes `.cargo/config*` or `build.rs`, or changes
-/// `Cargo.toml` outside pure non-activating dependency/metadata entries.
-fn check_cargo_and_config_manifests(repo: &std::path::Path, all: &[removal::Change]) -> Result<()> {
-    for a in all {
-        let is_cargo_config = a.path == ".cargo/config.toml"
-            || a.path == ".cargo/config"
-            || a.path.ends_with("/.cargo/config.toml")
-            || a.path.ends_with("/.cargo/config");
-        if is_cargo_config {
-            return Err(format!(
-                "{}: Cargo config changes (including deletions) can activate `#[cfg]` tests without negative verification",
-                a.path
-            )
-            .into());
-        }
-        let is_build_rs = a.path == "build.rs" || a.path.ends_with("/build.rs");
-        if is_build_rs {
-            return Err(format!(
-                "{}: build script changes can emit `cargo::rustc-cfg` and activate tests without negative verification",
-                a.path
-            )
-            .into());
-        }
-        if a.deletes {
-            continue;
-        }
-        let is_manifest = a.path == "Cargo.toml" || a.path.ends_with("/Cargo.toml");
-        if !is_manifest {
-            continue;
-        }
-        if a.added {
-            return Err(format!(
-                "{}: added Cargo manifest can declare `[[test]]` targets or features without negative verification",
-                a.path
-            )
-            .into());
-        }
-        let base_bytes = git_bytes(repo, &["cat-file", "blob", &a.was_id])?;
-        let head_bytes = git_bytes(repo, &["cat-file", "blob", &a.id])?;
-        let (Ok(base_src), Ok(head_src)) = (
-            std::str::from_utf8(&base_bytes),
-            std::str::from_utf8(&head_bytes),
-        ) else {
-            return Err(format!("{}: non-UTF-8 Cargo manifest", a.path).into());
-        };
-        if cargo_manifest_may_activate_tests(base_src, head_src) {
-            return Err(format!(
-                "{}: Cargo manifest changes outside pure dependency/metadata entries can activate tests (`[[test]]`, `[features]`, `[profile.*]`, `path`, `test`, workspace members) without negative verification",
-                a.path
-            )
-            .into());
-        }
-    }
-    Ok(())
-}
-
-/// Conservative allowlist diff for `Cargo.toml`: returns `true` (potentially
-/// test-activating) unless EVERY non-comment entry outside the strict
-/// non-activating allowlist is identical between `base` and `head`.
-fn cargo_manifest_may_activate_tests(base: &str, head: &str) -> bool {
-    let extract_sensitive = |src: &str| -> Vec<(String, String)> {
-        let mut section = String::new();
-        let mut sensitive = Vec::new();
-        let mut in_multiline = false;
-        for raw in src.lines() {
-            let trimmed = raw.trim();
-            if in_multiline {
-                sensitive.push((section.clone(), trimmed.to_owned()));
-                if trimmed.contains("\"\"\"") || trimmed.contains("'''") {
-                    in_multiline = false;
-                }
-                continue;
-            }
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if trimmed.contains("\"\"\"") || trimmed.contains("'''") {
-                in_multiline = true;
-                sensitive.push((section.clone(), trimmed.to_owned()));
-                continue;
-            }
-            if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
-                if let Some(end) = trimmed.find(']') {
-                    section = trimmed[1..end].trim().to_owned();
-                } else {
-                    sensitive.push((section.clone(), trimmed.to_owned()));
-                }
-                continue;
-            }
-            if trimmed.starts_with("[[") {
-                if let Some(end) = trimmed.find("]]") {
-                    section = format!("[[{}]]", trimmed[2..end].trim());
-                }
-                sensitive.push((section.clone(), trimmed.to_owned()));
-                continue;
-            }
-            let safe_dep_section = matches!(
-                section.as_str(),
-                "dependencies"
-                    | "dev-dependencies"
-                    | "build-dependencies"
-                    | "workspace.dependencies"
-            );
-            let safe_lint = matches!(section.as_str(), "lints" | "workspace.lints")
-                || section.starts_with("lints.")
-                || section.starts_with("workspace.lints.");
-            let safe_pkg_meta = matches!(section.as_str(), "package" | "workspace.package")
-                && trimmed.split_once('=').is_some_and(|(k, _)| {
-                    matches!(
-                        k.trim(),
-                        "version"
-                            | "description"
-                            | "authors"
-                            | "license"
-                            | "license-file"
-                            | "edition"
-                            | "rust-version"
-                            | "repository"
-                            | "homepage"
-                            | "documentation"
-                            | "readme"
-                            | "keywords"
-                            | "categories"
-                            | "publish"
-                    )
-                });
-            // Even inside dependency tables, lines mentioning `features`,
-            // `default-features`, `optional`, or `path` can enable features on
-            // a workspace member and activate conditional tests.
-            let is_safe = safe_lint
-                || safe_pkg_meta
-                || (safe_dep_section
-                    && !trimmed.contains("features")
-                    && !trimmed.contains("path")
-                    && !trimmed.contains("optional"));
-            if !is_safe {
-                sensitive.push((section.clone(), trimmed.to_owned()));
-            }
-        }
-        sensitive
-    };
-    extract_sensitive(base) != extract_sensitive(head)
+    (discovered, has_unresolved_include)
 }
 
 /// Read the exact tested tree, rejecting a revision unrelated to its head.

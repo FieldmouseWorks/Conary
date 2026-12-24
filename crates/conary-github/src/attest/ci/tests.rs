@@ -1370,3 +1370,200 @@ fn round10_non_rs_sources_cargo_profiles_build_rs_and_e0583_splice_guard() {
         assert!(err.to_string().contains("E0583"), "{err}");
     }
 }
+
+#[test]
+fn round11_non_rs_edge_variants_include_macros_custom_build_and_nested_e0583() {
+    // P1-2a: `include!(concat!("cases", ".inc"));` + editing `src/cases.inc` fails closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "include!(concat!(\"cases\", \".inc\"));\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/cases.inc"), "pub fn helper() {}\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "include!(concat!(\"cases\", \".inc\"));\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/cases.inc"),
+            "pub fn helper() {}\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "non-literal include!(concat!()) with non-.rs edit must fail closed"
+        );
+    }
+
+    // P1-2b: `use std::include as load; load!("cases.inc");` discovers `cases.inc`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "use std::include as load;\nload!(\"cases.inc\");\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/cases.inc"), "pub fn helper() {}\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "use std::include as load;\nload!(\"cases.inc\");\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/cases.inc"),
+            "pub fn helper() {}\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).unwrap().tree.is_some(),
+            "aliased load!(\"cases.inc\") must discover and plan cases.inc"
+        );
+    }
+
+    // P1-2c: `#[cfg(test)] mod checks { #[path = "cases.inc"] mod cases; }` discovers `cases.inc`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/checks")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 1 }\n#[cfg(test)]\nmod checks { #[path = \"cases.inc\"] mod cases; }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/checks/cases.inc"), "pub fn helper() {}\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[cfg(test)]\nmod checks { #[path = \"cases.inc\"] mod cases; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/checks/cases.inc"),
+            "pub fn helper() {}\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).unwrap().tree.is_some(),
+            "nested #[cfg(test)] mod #[path = \"cases.inc\"] must discover cases.inc"
+        );
+    }
+
+    // P1-2d: Cargo `[lib]` with quoted `"path" = "src/crate.inc"` discovers `src/crate.inc`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lib]\n\"path\" = \"src/crate.inc\"\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/crate.inc"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/crate.inc"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).unwrap().tree.is_some(),
+            "quoted Cargo [lib] \"path\" = \"src/crate.inc\" must be discovered"
+        );
+    }
+
+    // P1-3: macros imported via `include!("defs.rs");` are reachable in RepoScan.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "macro_rules! gen_case { () => { #[test] fn added() {} }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "include!(\"defs.rs\");\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "include!(\"defs.rs\");\npub fn prod() -> i32 { 2 }\ngen_case!();\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "test-generating macro imported via include! must fail closed"
+        );
+    }
+
+    // P1-4: custom manifest-declared `[package] build = "tools/setup.rs"` fails closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::create_dir(r.join("tools")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nbuild = \"tools/setup.rs\"\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("tools/setup.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("tools/setup.rs"),
+            "fn main() { println!(\"cargo::rustc-cfg=extra\"); }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "modifying custom build script tools/setup.rs must fail closed"
+        );
+    }
+
+    // P1-5: nested `#[cfg(test)] mod checks { mod helper; #[test] fn check() {} }`
+    // with new non-test `src/checks/helper.rs` fails closed (E0583 guard).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/checks")).unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/checks/helper.rs"), "pub fn h() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[cfg(test)]\nmod checks { mod helper; #[test] fn check() { assert!(true); } }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let err = plan(r, &b, &h)
+            .err()
+            .expect("nested mod helper inside #[cfg(test)] mod checks must fail closed");
+        assert!(err.to_string().contains("E0583"), "{err}");
+    }
+}

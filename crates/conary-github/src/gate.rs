@@ -216,27 +216,11 @@ pub fn evaluate(
     let revision = RevisionId::new(&base, &head);
     let fork = !ingest::own_head(&pr, repo);
 
-    let files = source.files(&full, base.as_str(), head.as_str())?;
+    let mut files = source.files(&full, base.as_str(), head.as_str())?;
     let timeline = source.timeline(&full, pr_number)?;
     let check_runs = source.check_runs(&full, head.as_str())?;
     let statuses = source.statuses(&full, head.as_str())?;
     let reviews = source.reviews(&full, pr_number)?;
-
-    // Monotonic label persistence: any `r2` or `review` label currently on the
-    // PR OR ever added in its immutable GitHub timeline permanently raises it.
-    let raised = monotonic_raises(&pr, &timeline);
-    let classified = policy.classify(repo, &files).raise(raised.clone());
-    let needs_human_approval =
-        classified.class == Class::R2 || classified.raised.iter().any(|l| l == REVIEW_LABEL);
-
-    let since = ingest::retargeted(&timeline);
-    let ignored_checks: BTreeSet<&str> = options.ignore_checks.iter().map(String::as_str).collect();
-    let ignored_statuses: BTreeSet<&str> =
-        options.ignore_statuses.iter().map(String::as_str).collect();
-
-    let latest = select_latest_runs(&check_runs, since.as_deref(), &ignored_checks);
-    let (failing_checks, pending_checks) =
-        inspect_latest(&latest, &statuses, since.as_deref(), &ignored_statuses);
 
     let mut blocking_reasons = Vec::new();
     let mut human_reasons = Vec::new();
@@ -277,6 +261,17 @@ pub fn evaluate(
                 ));
                 None
             } else {
+                // Also inspect the live-trunk-to-candidate diff so protected
+                // paths introduced by a trunk rename (e.g. trunk renamed
+                // `guide.md` -> `AGENTS.md` while PR edited `guide.md`)
+                // always classify as R2.
+                let cand_files = source.files(&full, trunk_id.as_str(), merge_sha)?;
+                files.cut |= cand_files.cut;
+                for p in cand_files.files {
+                    if !files.files.contains(&p) {
+                        files.files.push(p);
+                    }
+                }
                 Some(forge.tree(&full, merge_sha)?)
             }
         }
@@ -288,6 +283,22 @@ pub fn evaluate(
             None
         }
     };
+
+    // Monotonic label persistence: any `r2` or `review` label currently on the
+    // PR OR ever added in its immutable GitHub timeline permanently raises it.
+    let raised = monotonic_raises(&pr, &timeline);
+    let classified = policy.classify(repo, &files).raise(raised.clone());
+    let needs_human_approval =
+        classified.class == Class::R2 || classified.raised.iter().any(|l| l == REVIEW_LABEL);
+
+    let since = ingest::retargeted(&timeline);
+    let ignored_checks: BTreeSet<&str> = options.ignore_checks.iter().map(String::as_str).collect();
+    let ignored_statuses: BTreeSet<&str> =
+        options.ignore_statuses.iter().map(String::as_str).collect();
+
+    let latest = select_latest_runs(&check_runs, since.as_deref(), &ignored_checks);
+    let (failing_checks, pending_checks) =
+        inspect_latest(&latest, &statuses, since.as_deref(), &ignored_statuses);
 
     if !failing_checks.is_empty() {
         blocking_reasons.push(format!("failing checks: {}", failing_checks.join(", ")));

@@ -16,17 +16,18 @@ use super::attrs::{
     collect_macro_callees, has_macro_export_attr, has_macro_use_attr, macro_def_may_emit_test_attr,
     unraw,
 };
-use super::util::external_mod_candidate_paths;
+use super::util::{external_mod_candidate_paths, extract_include_paths, normalize_rel_path};
 use super::{extract_external_mods, split_leading_prefix};
 
 /// Repo-wide index of cross-file `use ... as ...` renames, `macro_rules!`
-/// definitions, and explicit `mod` / `#[path = ...]` parent->child edges
+/// definitions, and explicit `mod` / `#[path = ...]` / `include!` edges
 /// collected from source files in `head`.
 #[derive(Default)]
 pub(crate) struct RepoScan {
     renames: Vec<(String, String)>,
     macros: Vec<RepoMacroDef>,
     has_macro_use: bool,
+    has_unresolved_include: bool,
     imported_idents: BTreeSet<String>,
     mod_children: BTreeMap<String, BTreeSet<String>>,
 }
@@ -114,6 +115,29 @@ impl RepoScan {
                         .or_default()
                         .extend(cands);
                 }
+            }
+        }
+        // Record `include!("...")` lexical edges: macros defined in an included
+        // file flow into the including file (and transitively into its children).
+        let (inc_paths, unresolved_inc) = extract_include_paths(src);
+        if unresolved_inc {
+            self.has_unresolved_include = true;
+        }
+        let base_dir = match rel_path.rsplit_once('/') {
+            Some((d, _)) => d,
+            None => "",
+        };
+        for inc in inc_paths {
+            let raw = if base_dir.is_empty() {
+                inc
+            } else {
+                format!("{base_dir}/{inc}")
+            };
+            if let Some(norm) = normalize_rel_path(&raw) {
+                self.mod_children
+                    .entry(norm)
+                    .or_default()
+                    .insert(rel_path.to_owned());
             }
         }
     }
@@ -224,6 +248,7 @@ impl RepoScan {
                     }
                     let reachable = m.exported
                         || self.has_macro_use
+                        || self.has_unresolved_include
                         || self.imported_idents.contains(&m.name)
                         || self.is_ancestor_in_repo(&m.file, caller_file);
                     if reachable {

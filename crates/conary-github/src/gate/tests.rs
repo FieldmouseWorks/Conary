@@ -784,6 +784,7 @@ fn docs_never_bypass_attested_evidence_for_r2_or_zero_check_forks() {
     f.change(HEAD, BASE, "docs9");
     f.touch("docs9", &["docs/guide.md"]);
     f.put_commit(MERGE, &[BASE, HEAD], true);
+    f.touch(MERGE, &["docs/guide.md"]);
     f.put_pulls(REPO, [pr_json("outsider/repo", &[], Some(MERGE))]);
     f.put_checks(HEAD, json!([]));
     f.put_statuses(HEAD, json!([]));
@@ -2070,4 +2071,84 @@ fn final_pr_reread_catches_concurrent_close_retarget_and_r2_label() {
             .iter()
             .any(|r| r.contains("not the default branch"))
     );
+
+    // Astra Round-11 P1 #1: when trunk renamed `guide.md` -> `AGENTS.md` and
+    // the PR edited `guide.md`, `merge_base..head` only lists `guide.md` while
+    // `trunk..merge_commit` modifies `AGENTS.md`. The gate must classify the
+    // union as R2 (`Blocked`), never R1 `AllowAuto`.
+    struct CandidateTouchesAgents(Hub);
+    impl crate::api::Source for CandidateTouchesAgents {
+        fn diff(&self, r: &str, b: &str, h: &str) -> Result<String, ApiError> {
+            self.0.diff(r, b, h)
+        }
+        fn comments(&self, r: &str, p: u64) -> Result<Vec<crate::api::Comment>, ApiError> {
+            self.0.comments(r, p)
+        }
+        fn compare_commits(
+            &self,
+            r: &str,
+            b: &str,
+            h: &str,
+        ) -> Result<crate::api::History, ApiError> {
+            self.0.compare_commits(r, b, h)
+        }
+        fn pull(&self, r: &str, n: u64) -> Result<PullRequest, ApiError> {
+            self.0.pull(r, n)
+        }
+        fn pulls(&self, r: &str, w: crate::api::Pulls) -> Result<Vec<PullRequest>, ApiError> {
+            self.0.pulls(r, w)
+        }
+        fn check_runs(&self, r: &str, s: &str) -> Result<Vec<CheckRun>, ApiError> {
+            self.0.check_runs(r, s)
+        }
+        fn annotations(&self, r: &str, id: u64) -> Result<Vec<crate::api::Annotation>, ApiError> {
+            self.0.annotations(r, id)
+        }
+        fn statuses(&self, r: &str, s: &str) -> Result<Vec<Status>, ApiError> {
+            self.0.statuses(r, s)
+        }
+        fn reviews(&self, r: &str, n: u64) -> Result<Vec<Review>, ApiError> {
+            self.0.reviews(r, n)
+        }
+        fn commit(&self, r: &str, s: &str) -> Result<crate::api::Commit, ApiError> {
+            self.0.commit(r, s)
+        }
+        fn commit_pulls(&self, r: &str, s: &str) -> Result<Vec<u64>, ApiError> {
+            self.0.commit_pulls(r, s)
+        }
+        fn timeline(&self, r: &str, n: u64) -> Result<Vec<Event>, ApiError> {
+            self.0.timeline(r, n)
+        }
+        fn merge_base(&self, r: &str, a: &str, b: &str) -> Result<String, ApiError> {
+            self.0.merge_base(r, a, b)
+        }
+        fn files(&self, r: &str, b: &str, h: &str) -> Result<conary_core::policy::Paths, ApiError> {
+            if b == BASE && h == MERGE {
+                Ok(conary_core::policy::Paths {
+                    files: vec![conary_core::policy::Touched {
+                        path: "AGENTS.md".into(),
+                        from: None,
+                    }],
+                    cut: false,
+                })
+            } else {
+                self.0.files(r, b, h)
+            }
+        }
+    }
+
+    let (hub_rename, _) = setup_green_r1(&["guide.md"]);
+    let wrapped_rename = CandidateTouchesAgents(hub_rename);
+    let renamed_r2 = evaluate(
+        &wrapped_rename,
+        &wrapped_rename.0,
+        &default_policy(),
+        &trust(),
+        &repo(),
+        9,
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(renamed_r2.classified.class, Class::R2);
+    assert_eq!(renamed_r2.verdict, Verdict::Blocked);
 }

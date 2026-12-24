@@ -1,17 +1,18 @@
 //! Lexical prefix stripping, AST key/namespace helpers, and nested test-item
 //! inspection for inline Rust negative planning.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Item, UseTree};
 
-use super::Namespace;
 use super::attrs::{
-    ItemClass, classify_attrs, macro_def_may_emit_test_attr, macro_invocation_mentions_test, unraw,
+    ItemClass, classify_attrs, enclosing_cfg_signature, macro_def_may_emit_test_attr,
+    macro_invocation_mentions_test, mod_path_attrs, unraw,
 };
+use super::{ExternalModDecl, InnerTestItem, Namespace};
 
 /// Split any leading UTF-8 BOM and valid Rust shebang (`#!` NOT followed by
 /// `[` after skipping Rust `Pattern_White_Space` and comments, matching
@@ -266,27 +267,43 @@ fn collect_use_bindings_inner(
     }
 }
 
-/// Extract literal file paths from item-level or expression-level `include!("...")`
-/// invocations anywhere in a Rust source file (for non-`.rs` source discovery).
-pub(crate) fn extract_include_paths(src: &str) -> Vec<String> {
+/// Extract literal file paths from `include!("...")` (including aliased
+/// `use std::include as load; load!("...")`) anywhere in a Rust source file,
+/// plus a flag when any `include!(...)` uses a non-literal expression (e.g.
+/// `include!(concat!("cases", ".inc"))`) that cannot be resolved statically.
+pub(crate) fn extract_include_paths(src: &str) -> (Vec<String>, bool) {
     let (_, _, clean) = split_leading_prefix(src);
     let Ok(file) = syn::parse_file(clean) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
-    struct IncludeFinder(Vec<String>);
-    impl<'ast> Visit<'ast> for IncludeFinder {
+    let mut aliases = BTreeSet::new();
+    let mut local_namespaces = BTreeSet::new();
+    super::attrs::collect_file_bindings(&file, &mut aliases, &mut local_namespaces);
+    struct IncludeFinder<'a> {
+        aliases: &'a BTreeSet<String>,
+        paths: Vec<String>,
+        unresolved: bool,
+    }
+    impl<'ast> Visit<'ast> for IncludeFinder<'_> {
         fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-            if super::attrs::path_last_segment(&mac.path) == "include"
-                && let Ok(lit) = syn::parse2::<syn::LitStr>(mac.tokens.clone())
-            {
-                self.0.push(lit.value());
+            let name = super::attrs::path_last_segment(&mac.path);
+            if name == "include" || self.aliases.contains(&name) {
+                if let Ok(lit) = syn::parse2::<syn::LitStr>(mac.tokens.clone()) {
+                    self.paths.push(lit.value());
+                } else {
+                    self.unresolved = true;
+                }
             }
             visit::visit_macro(self, mac);
         }
     }
-    let mut finder = IncludeFinder(Vec::new());
+    let mut finder = IncludeFinder {
+        aliases: &aliases,
+        paths: Vec::new(),
+        unresolved: false,
+    };
     finder.visit_file(&file);
-    finder.0
+    (finder.paths, finder.unresolved)
 }
 
 /// Collect imported `(Namespace, name)` bindings from a test-only `Item::Use`
@@ -298,6 +315,116 @@ pub(super) fn test_use_bindings(tree: &UseTree) -> (Vec<(Namespace, String)>, bo
     collect_use_bindings(tree, &[], &mut set, &mut has_glob, &mut has_non_ascii);
     let bindings = set.into_iter().map(|(_, ns, name)| (ns, name)).collect();
     (bindings, has_glob)
+}
+
+/// Recursively collect inner items and nested external `mod` declarations
+/// inside a `#[cfg(test)] mod ... { ... }` block.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect_test_mod_inner(
+    clean: &str,
+    items: &[Item],
+    scope: &mut Vec<String>,
+    ancestor_path_dirs: &mut Vec<Vec<String>>,
+    ancestor_unresolved_path: bool,
+    ancestor_cfgs: &mut Vec<(String, String)>,
+    sub_path: &mut Vec<String>,
+    out: &mut Vec<InnerTestItem>,
+    close_offsets: &mut BTreeMap<Vec<String>, usize>,
+    mod_counts: &mut BTreeMap<(Vec<String>, String), usize>,
+    has_any_macro_rules: &mut bool,
+    external_mods: &mut BTreeSet<ExternalModDecl>,
+) -> Result<(), String> {
+    for item in items {
+        let item_attrs = outer_attrs(item);
+        let span = item_byte_range(item, item_attrs);
+        let text = clean[span.clone()].trim().to_owned();
+        let key = item_key(item);
+        if is_macro_rules_item(item) {
+            *has_any_macro_rules = true;
+        }
+
+        let cfg_sig = enclosing_cfg_signature(item_attrs);
+        if let Item::Mod(m) = item
+            && m.content.is_none()
+        {
+            let name = unraw(&m.ident);
+            let mut effective_cfg = ancestor_cfgs.clone();
+            effective_cfg.extend(cfg_sig.clone());
+            let (paths, unresolved) = mod_path_attrs(&m.attrs);
+            external_mods.insert(ExternalModDecl {
+                scope: scope.clone(),
+                ancestor_path_dirs: ancestor_path_dirs.clone(),
+                name,
+                effective_cfg,
+                path_attrs: paths,
+                has_unresolved_path: ancestor_unresolved_path || unresolved,
+                is_test_only: true,
+            });
+        }
+        if let Item::Mod(m) = item
+            && let Some((brace, inner)) = &m.content
+        {
+            let name = unraw(&m.ident);
+            let (mod_paths, mod_unres) = mod_path_attrs(&m.attrs);
+            let mut seg_opts = vec![name.clone()];
+            for p in mod_paths {
+                if !seg_opts.contains(&p) {
+                    seg_opts.push(p);
+                }
+            }
+            *mod_counts
+                .entry((sub_path.clone(), name.clone()))
+                .or_insert(0) += 1;
+            out.push(InnerTestItem {
+                sub_path: sub_path.clone(),
+                key,
+                namespaces: item_namespaces(item),
+                span,
+                text,
+                is_mod_container: true,
+                header_sig: Some(mod_header_sig(clean, m)),
+                cfg_sig: cfg_sig.clone(),
+            });
+            let prev_cfg_len = ancestor_cfgs.len();
+            ancestor_cfgs.extend(cfg_sig);
+            scope.push(name.clone());
+            ancestor_path_dirs.push(seg_opts);
+            sub_path.push(name);
+            close_offsets
+                .entry(sub_path.clone())
+                .or_insert(brace.span.close().byte_range().start);
+            collect_test_mod_inner(
+                clean,
+                inner,
+                scope,
+                ancestor_path_dirs,
+                ancestor_unresolved_path || mod_unres,
+                ancestor_cfgs,
+                sub_path,
+                out,
+                close_offsets,
+                mod_counts,
+                has_any_macro_rules,
+                external_mods,
+            )?;
+            sub_path.pop();
+            ancestor_path_dirs.pop();
+            scope.pop();
+            ancestor_cfgs.truncate(prev_cfg_len);
+        } else {
+            out.push(InnerTestItem {
+                sub_path: sub_path.clone(),
+                key,
+                namespaces: item_namespaces(item),
+                span,
+                text,
+                is_mod_container: false,
+                header_sig: None,
+                cfg_sig,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Normalize `.` and `..` segments in a repository-relative POSIX path so
