@@ -1965,3 +1965,199 @@ fn round13_macro_inputs_reexports_build_unresolved_toml_quirks_nested_main_and_i
         assert!(err.to_string().contains("E0583"), "{err}");
     }
 }
+
+#[test]
+fn round14_nested_macro_calls_scoped_reexports_build_inputs_and_utf8_escape() {
+    // P1-1: `items! { mod cases; }` AND `items! { crate::gen_test!(); }` both fail closed.
+    for head_lib in [
+        "macro_rules! items { ($($t:tt)*) => { $($t)* }; }\nitems! { mod cases; }\npub fn prod() -> i32 { 2 }\n",
+        "mod defs;\nmacro_rules! items { ($($t:tt)*) => { $($t)* }; }\nitems! { crate::gen_test!(); }\npub fn prod() -> i32 { 2 }\n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/cases.rs"), "#[test]\nfn added() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "#[macro_export]\nmacro_rules! gen_test { () => { #[test] fn added() {} }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\nmacro_rules! items { ($($t:tt)*) => { $($t)* }; }\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/lib.rs"), head_lib).unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "nested macro activation must fail closed: {head_lib}"
+        );
+    }
+
+    // P1-2: changing `noop as make` -> `gen_test as make` fails closed even when:
+    // (a) another module already exports a dangerous `make`,
+    // (b) the unchanged caller lives inside `#[cfg(test)] mod checks`, AND
+    // (c) the caller file also contains an unrelated `include!`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "#[macro_export]\nmacro_rules! noop { () => {}; }\n#[macro_export]\nmacro_rules! gen_test { () => { #[test] fn added() {} }; }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/other.rs"), "pub use crate::gen_test as make;\n").unwrap();
+        std::fs::write(r.join("src/alias.rs"), "pub use crate::noop as make;\n").unwrap();
+        std::fs::write(r.join("src/empty.inc"), "// ok\n").unwrap();
+        std::fs::write(
+            r.join("src/caller.rs"),
+            "include!(\"empty.inc\");\n#[cfg(test)]\nmod checks { crate::alias::make!(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub mod other;\npub mod alias;\nmod caller;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/alias.rs"), "pub use crate::gen_test as make;\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub mod other;\npub mod alias;\nmod caller;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "scoped re-export activating caller in #[cfg(test)] mod with include! must fail closed"
+        );
+    }
+
+    // P1-3a: build script macro emitting `mod $m;` fails closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("build.rs"),
+            "macro_rules! load { ($m:ident) => { mod $m; }; }\nload!(helper);\nfn main() { helper::run(); }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("helper.rs"), "pub fn run() {}\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("helper.rs"),
+            "pub fn run() { println!(\"cargo::rustc-cfg=extra\"); }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "build.rs macro mod $m; must fail closed"
+        );
+    }
+
+    // P1-3b: build script `include_str!("flag.txt")` reading modified `flag.txt` fails closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("build.rs"),
+            "fn main() { if include_str!(\"flag.txt\").trim() == \"on\" { println!(\"cargo::rustc-cfg=extra\"); } }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("flag.txt"), "off\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("flag.txt"), "on\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "modifying flag.txt read by build.rs include_str! must fail closed"
+        );
+    }
+
+    // P1-3c: build script observing `env!("CARGO_PKG_VERSION")` fails closed on version bump.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("build.rs"),
+            "fn main() { if env!(\"CARGO_PKG_VERSION\") == \"0.2.0\" { println!(\"cargo::rustc-cfg=extra\"); } }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.2.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "Cargo.toml version bump with build.rs must fail closed"
+        );
+    }
+
+    // P2-1: spliced `include!(concat!("checks", ".inc"))` fails closed instead of producing E0583 tree.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/checks.inc"), "#[test]\nfn ok() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[cfg(test)]\nmod checks { include!(concat!(\"checks\", \".inc\")); #[test] fn a() {} }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "spliced unresolved include!(concat!()) must fail closed"
+        );
+    }
+
+    // P2-2: malformed `\x0é` escape in Cargo.toml returns Err (no UTF-8 slice panic).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\ndescription = \"\\x0\u{00e9}\"\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "malformed \\x0é escape must fail closed without panicking"
+        );
+    }
+}

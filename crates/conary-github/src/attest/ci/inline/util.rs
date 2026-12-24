@@ -267,17 +267,129 @@ fn collect_use_bindings_inner(
     }
 }
 
-/// Extract literal file paths from `include!("...")` (including local and
-/// cross-file `use std::include as load;` aliases AND `macro_rules!` wrappers
-/// around `include!`), plus a flag when any `include!(...)` uses a non-literal
-/// expression or when `syn::parse_file` fails on the source file.
-pub(crate) fn extract_include_paths(
-    src: &str,
-    extra_include_names: &BTreeSet<String>,
-) -> (Vec<String>, bool) {
+/// Return true if `src` anywhere (including inside `#[cfg(test)] mod`,
+/// functions, macro invocation inputs, or files containing `include!`) invokes
+/// a macro or carries an attribute whose last path segment is in `targets`.
+/// Fails closed (returns `true`) if `src` cannot be parsed as Rust.
+pub(crate) fn file_mentions_macro_or_attr(src: &str, targets: &BTreeSet<String>) -> bool {
+    let (_, _, clean) = split_leading_prefix(src);
+    let Ok(file) = syn::parse_file(clean) else {
+        return true;
+    };
+    struct MentionFinder<'a> {
+        targets: &'a BTreeSet<String>,
+        found: bool,
+    }
+    impl<'ast> Visit<'ast> for MentionFinder<'_> {
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if self.found {
+                return;
+            }
+            if !mac.path.is_ident("macro_rules") {
+                let name = super::attrs::path_last_segment(&mac.path);
+                if self.targets.contains(&name) {
+                    self.found = true;
+                    return;
+                }
+                let mut nested = BTreeSet::new();
+                super::attrs::collect_macro_callees(&mac.tokens, &mut nested);
+                if nested.iter().any(|c| self.targets.contains(c)) {
+                    self.found = true;
+                    return;
+                }
+            }
+            visit::visit_macro(self, mac);
+        }
+        fn visit_attribute(&mut self, attr: &'ast Attribute) {
+            if self.found {
+                return;
+            }
+            if meta_mentions_target(&attr.meta, self.targets) {
+                self.found = true;
+                return;
+            }
+            visit::visit_attribute(self, attr);
+        }
+    }
+    let mut finder = MentionFinder {
+        targets,
+        found: false,
+    };
+    finder.visit_file(&file);
+    finder.found
+}
+
+fn meta_mentions_target(meta: &syn::Meta, targets: &BTreeSet<String>) -> bool {
+    let name = super::attrs::path_last_segment(meta.path());
+    if targets.contains(&name) {
+        return true;
+    }
+    if name == "cfg_attr"
+        && let syn::Meta::List(list) = meta
+    {
+        for tt in list.tokens.clone() {
+            if let proc_macro2::TokenTree::Ident(id) = tt
+                && targets.contains(&unraw(&id))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Extract literal file paths from `include_str!("...")` / `include_bytes!("...")`
+/// and report whether any build-script file contains a non-literal include/read
+/// or a macro emitting `mod ...;` / `$m!(...)`.
+pub(crate) fn scan_build_script_file(src: &str) -> (Vec<String>, bool) {
     let (_, _, clean) = split_leading_prefix(src);
     let Ok(file) = syn::parse_file(clean) else {
         return (Vec::new(), true);
+    };
+    let empty = BTreeSet::new();
+    struct BuildScanner<'a> {
+        empty: &'a BTreeSet<String>,
+        included_files: Vec<String>,
+        unresolved: bool,
+    }
+    impl<'ast> Visit<'ast> for BuildScanner<'_> {
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if mac.path.is_ident("macro_rules") {
+                if macro_def_may_emit_test_attr(&mac.tokens, self.empty) {
+                    self.unresolved = true;
+                }
+                return;
+            }
+            let name = super::attrs::path_last_segment(&mac.path);
+            if matches!(name.as_str(), "include_str" | "include_bytes") {
+                if let Ok(lit) = syn::parse2::<syn::LitStr>(mac.tokens.clone()) {
+                    self.included_files.push(lit.value());
+                } else {
+                    self.unresolved = true;
+                }
+            }
+            visit::visit_macro(self, mac);
+        }
+    }
+    let mut scanner = BuildScanner {
+        empty: &empty,
+        included_files: Vec::new(),
+        unresolved: false,
+    };
+    scanner.visit_file(&file);
+    (scanner.included_files, scanner.unresolved)
+}
+
+/// Extract literal file paths from `include!("...")` (including local and
+/// cross-file `use std::include as load;` aliases AND `macro_rules!` wrappers
+/// around `include!`), returning `(paths, unresolved_include, parse_ok)`.
+pub(crate) fn extract_include_paths(
+    src: &str,
+    extra_include_names: &BTreeSet<String>,
+) -> (Vec<String>, bool, bool) {
+    let (_, _, clean) = split_leading_prefix(src);
+    let Ok(file) = syn::parse_file(clean) else {
+        return (Vec::new(), false, false);
     };
     let mut aliases = BTreeSet::new();
     let mut local_namespaces = BTreeSet::new();
@@ -329,7 +441,7 @@ pub(crate) fn extract_include_paths(
         unresolved: false,
     };
     finder.visit_file(&file);
-    (finder.paths, finder.unresolved)
+    (finder.paths, finder.unresolved, true)
 }
 
 fn scan_macro_tokens_for_includes(

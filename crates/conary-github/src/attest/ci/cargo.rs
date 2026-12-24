@@ -83,9 +83,10 @@ pub(super) fn check_cargo_and_config_manifests(
         collect_build_script_sources(repo, base, head, extra_include_names);
     if has_unresolved_build_dep {
         return Err(
-            "repository contains an unparseable Cargo manifest or a build script with unresolvable `include!(...)`/`#[path]` dependencies that can activate tests without negative verification".into(),
+            "repository contains an unparseable Cargo manifest or a build script with unresolvable `include!(...)`/`#[path]`/macro dependencies that can activate tests without negative verification".into(),
         );
     }
+    let has_any_build_script = !build_script_sources.is_empty();
     for a in all {
         let is_cargo_config = a.path == ".cargo/config.toml"
             || a.path == ".cargo/config"
@@ -130,9 +131,9 @@ pub(super) fn check_cargo_and_config_manifests(
         ) else {
             return Err(format!("{}: non-UTF-8 Cargo manifest", a.path).into());
         };
-        if cargo_manifest_may_activate_tests(base_src, head_src) {
+        if cargo_manifest_may_activate_tests(base_src, head_src, has_any_build_script) {
             return Err(format!(
-                "{}: Cargo manifest changes outside pure dependency/metadata entries can activate tests (`[[test]]`, `[features]`, `[profile.*]`, `path`, `test`, workspace members) without negative verification",
+                "{}: Cargo manifest changes outside pure dependency/metadata entries can activate tests (`[[test]]`, `[features]`, `[profile.*]`, `path`, `test`, workspace members, or build-script-visible metadata) without negative verification",
                 a.path
             )
             .into());
@@ -228,9 +229,9 @@ fn collect_build_script_sources(
                 Some((d, _)) => d,
                 None => "",
             };
-            let (inc_paths, unresolved_inc) =
+            let (inc_paths, unresolved_inc, parse_ok) =
                 inline::extract_include_paths(src, extra_include_names);
-            if unresolved_inc {
+            if unresolved_inc || !parse_ok {
                 has_unresolved = true;
             }
             for inc in inc_paths {
@@ -246,6 +247,25 @@ fn collect_build_script_sources(
                     queue.push_back(norm);
                 }
             }
+            // Also scan build scripts and their helpers for `include_str!` /
+            // `include_bytes!` data files (added to `all_build_sources` so
+            // editing `flag.txt` fails closed) and macros emitting `mod $m;`.
+            let (data_files, unresolved_build) = inline::scan_build_script_file(src);
+            if unresolved_build {
+                has_unresolved = true;
+            }
+            for df in data_files {
+                let raw = if dir.is_empty() {
+                    df
+                } else {
+                    format!("{dir}/{df}")
+                };
+                if let Some(norm) = inline::normalize_rel_path(&raw)
+                    && rev_files.contains(norm.as_str())
+                {
+                    all_build_sources.insert(norm);
+                }
+            }
         }
     }
     (all_build_sources, has_unresolved)
@@ -254,22 +274,25 @@ fn collect_build_script_sources(
 /// Conservative structural TOML diff for `Cargo.toml`: parses both manifests
 /// completely (failing closed on any parse error), strips ONLY provably
 /// non-activating metadata/lint/pure-version-dependency entries, and returns
-/// `true` if anything else differs (catching multiline `features`, `[[test]]`,
-/// `[profile.*]`, `path`, `optional`, `build`, workspace members, etc.).
-fn cargo_manifest_may_activate_tests(base: &str, head: &str) -> bool {
+/// `true` if anything else differs. When the repository has a build script,
+/// `[package]`/`[project]` metadata (such as `version`) is NOT stripped
+/// because build scripts can observe `CARGO_PKG_*` via `env!()`.
+fn cargo_manifest_may_activate_tests(base: &str, head: &str, has_build_script: bool) -> bool {
     let (Ok(mut base_tbl), Ok(mut head_tbl)) = (parse_toml(base), parse_toml(head)) else {
         return true;
     };
-    strip_non_activating(&mut base_tbl);
-    strip_non_activating(&mut head_tbl);
+    strip_non_activating(&mut base_tbl, has_build_script);
+    strip_non_activating(&mut head_tbl, has_build_script);
     base_tbl != head_tbl
 }
 
-fn strip_non_activating(root: &mut BTreeMap<String, TomlValue>) {
+fn strip_non_activating(root: &mut BTreeMap<String, TomlValue>, has_build_script: bool) {
     root.remove("lints");
-    for pkg_key in ["package", "project"] {
-        if let Some(TomlValue::Table(pkg)) = root.get_mut(pkg_key) {
-            strip_safe_package_meta(pkg);
+    if !has_build_script {
+        for pkg_key in ["package", "project"] {
+            if let Some(TomlValue::Table(pkg)) = root.get_mut(pkg_key) {
+                strip_safe_package_meta(pkg);
+            }
         }
     }
     for dep_key in ["dependencies", "dev-dependencies", "build-dependencies"] {
@@ -279,7 +302,7 @@ fn strip_non_activating(root: &mut BTreeMap<String, TomlValue>) {
     }
     if let Some(TomlValue::Table(ws)) = root.get_mut("workspace") {
         ws.remove("lints");
-        if let Some(TomlValue::Table(pkg)) = ws.get_mut("package") {
+        if !has_build_script && let Some(TomlValue::Table(pkg)) = ws.get_mut("package") {
             strip_safe_package_meta(pkg);
         }
         if let Some(TomlValue::Table(deps)) = ws.get_mut("dependencies") {
@@ -560,10 +583,10 @@ impl<'a> Parser<'a> {
                 }
                 Ok(())
             }
-            _ => Err(format!(
-                "unexpected trailing TOML token near {:?}",
-                &self.rest()[..self.rest().len().min(20)]
-            )),
+            _ => {
+                let preview: String = self.rest().chars().take(20).collect();
+                Err(format!("unexpected trailing TOML token near {preview:?}"))
+            }
         }
     }
 
@@ -805,10 +828,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_hex_char(&mut self, len: usize) -> std::result::Result<char, String> {
-        if self.rest().len() < len {
-            return Err("truncated TOML unicode escape".into());
+        let Some(hex) = self.rest().get(..len) else {
+            return Err("invalid or truncated TOML unicode escape".into());
+        };
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid TOML unicode escape".into());
         }
-        let hex = &self.rest()[..len];
         self.pos += len;
         let code = u32::from_str_radix(hex, 16).map_err(|_| "invalid TOML unicode escape")?;
         char::from_u32(code).ok_or_else(|| "invalid unicode scalar in TOML".into())

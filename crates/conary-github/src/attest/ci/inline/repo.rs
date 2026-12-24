@@ -24,7 +24,7 @@ use super::{extract_external_mods, split_leading_prefix};
 /// collected from source files in `head`.
 #[derive(Default)]
 pub(crate) struct RepoScan {
-    renames: Vec<(String, String)>,
+    renames: Vec<(String, String, String)>, // (file, orig, alias)
     macros: Vec<RepoMacroDef>,
     has_macro_use: bool,
     has_unresolved_include: bool,
@@ -62,7 +62,9 @@ impl RepoScan {
                         let orig = unraw(&r.ident);
                         let alias = unraw(&r.rename);
                         if alias != "_" {
-                            self.scan.renames.push((orig, alias.clone()));
+                            self.scan
+                                .renames
+                                .push((self.rel_path.to_owned(), orig, alias.clone()));
                             self.scan.imported_idents.insert(alias);
                         }
                     }
@@ -125,8 +127,8 @@ impl RepoScan {
         // Record bidirectional `include!("...")` lexical edges: macros defined
         // in an included file flow into the caller, AND macros defined in the
         // caller before `include!` flow into the included file.
-        let (inc_paths, unresolved_inc) = extract_include_paths(src, extra_include_names);
-        if unresolved_inc {
+        let (inc_paths, unresolved_inc, parse_ok) = extract_include_paths(src, extra_include_names);
+        if unresolved_inc || !parse_ok {
             self.has_unresolved_include = true;
         }
         let base_dir = match rel_path.rsplit_once('/') {
@@ -152,12 +154,13 @@ impl RepoScan {
         }
     }
 
-    /// Return the set of all derived test/cfg/include alias names and
-    /// test/include-generating macro names (including renamed macro imports)
-    /// present in this repository snapshot. Used to detect when a PR's
-    /// re-export change (e.g. `pub use crate::noop as make` -> `pub use
-    /// crate::gen_test as make`) activates an unchanged caller elsewhere.
-    pub(crate) fn dangerous_dispatch_names(&self) -> BTreeSet<String> {
+    /// Return file-scoped `(file_path, binding_name)` pairs for all derived
+    /// test/cfg/include alias names and test/include-generating macro names
+    /// present in this repository snapshot. Keeping file identity ensures
+    /// changing `pub use crate::noop as make` -> `pub use crate::gen_test as
+    /// make` in one module is still detected even if another module already
+    /// exported a dangerous `make`.
+    pub(crate) fn dangerous_file_bindings(&self) -> BTreeSet<(String, String)> {
         let mut tainted: BTreeSet<String> = [
             "test",
             "cfg",
@@ -172,12 +175,16 @@ impl RepoScan {
         .into_iter()
         .map(str::to_owned)
         .collect();
+        let mut derived_aliases = BTreeSet::new();
         let mut out = BTreeSet::new();
         loop {
             let mut changed = false;
-            for (orig, alias) in &self.renames {
+            for (file, orig, alias) in &self.renames {
                 if tainted.contains(orig) {
-                    if out.insert(alias.clone()) {
+                    if out.insert((file.clone(), alias.clone())) {
+                        changed = true;
+                    }
+                    if derived_aliases.insert(alias.clone()) {
                         changed = true;
                     }
                     if tainted.insert(alias.clone()) {
@@ -192,17 +199,17 @@ impl RepoScan {
         let mut test_gen = vec![false; self.macros.len()];
         let mut test_names = BTreeSet::new();
         for (idx, m) in self.macros.iter().enumerate() {
-            if macro_def_may_emit_test_attr(&m.tokens, &out) {
+            if macro_def_may_emit_test_attr(&m.tokens, &derived_aliases) {
                 test_gen[idx] = true;
                 test_names.insert(m.name.clone());
-                out.insert(m.name.clone());
+                out.insert((m.file.clone(), m.name.clone()));
             }
         }
         loop {
             let mut changed = false;
-            for (orig, alias) in &self.renames {
+            for (file, orig, alias) in &self.renames {
                 if test_names.contains(orig) {
-                    if out.insert(alias.clone()) {
+                    if out.insert((file.clone(), alias.clone())) {
                         changed = true;
                     }
                     if test_names.insert(alias.clone()) {
@@ -214,7 +221,7 @@ impl RepoScan {
                 if !test_gen[idx] && m.callees.iter().any(|c| test_names.contains(c)) {
                     test_gen[idx] = true;
                     test_names.insert(m.name.clone());
-                    out.insert(m.name.clone());
+                    out.insert((m.file.clone(), m.name.clone()));
                     changed = true;
                 }
             }
@@ -232,7 +239,7 @@ impl RepoScan {
         let mut names: BTreeSet<String> = ["include".to_owned()].into_iter().collect();
         loop {
             let mut changed = false;
-            for (orig, alias) in &self.renames {
+            for (_, orig, alias) in &self.renames {
                 if names.contains(orig) && names.insert(alias.clone()) {
                     changed = true;
                 }
@@ -280,7 +287,7 @@ impl RepoScan {
         let mut derived_aliases = BTreeSet::new();
         loop {
             let mut changed = false;
-            for (orig, alias) in &self.renames {
+            for (_, orig, alias) in &self.renames {
                 if tainted.contains(orig) {
                     if derived_aliases.insert(alias.clone()) {
                         changed = true;
@@ -320,7 +327,7 @@ impl RepoScan {
             let mut renamed_test_macros = BTreeSet::new();
             loop {
                 let mut changed = false;
-                for (orig, alias) in &self.renames {
+                for (_, orig, alias) in &self.renames {
                     if test_names.contains(orig) {
                         if renamed_test_macros.insert(alias.clone()) {
                             changed = true;

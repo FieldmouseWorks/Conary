@@ -28,13 +28,16 @@ mod util;
 
 pub(crate) use repo::RepoScan;
 pub(super) use util::split_leading_prefix;
-pub(crate) use util::{external_mod_candidate_paths, extract_include_paths, normalize_rel_path};
+pub(crate) use util::{
+    external_mod_candidate_paths, extract_include_paths, file_mentions_macro_or_attr,
+    normalize_rel_path, scan_build_script_file,
+};
 
 use attrs::{
     ItemClass, classify_attrs, collect_file_bindings, collect_macro_callees,
     collect_unknown_attr_names, enclosing_cfg_signature, has_macro_use_attr,
     macro_def_may_emit_test_attr, macro_invocation_mentions_test, mod_path_attrs,
-    path_last_segment, unraw,
+    path_last_segment, tokens_declare_external_mod, unraw,
 };
 use splice::{
     build_deletion_controls, diff_test_items, splice_scopes, validate_enclosing_and_file_cfg,
@@ -817,6 +820,31 @@ fn walk_items(
                             out.invoked_local_macros.push((scope.clone(), name));
                         } else {
                             out.item_macros.insert(name);
+                        }
+                        // Also propagate nested macro callees inside invocation
+                        // inputs (e.g. `items! { crate::gen_test!(); }`) and
+                        // refuse macro inputs containing external `mod cases;`.
+                        let mut nested_callees = BTreeSet::new();
+                        collect_macro_callees(&mac.mac.tokens, &mut nested_callees);
+                        for callee in nested_callees {
+                            if callee == "include" || aliases.contains(&callee) {
+                                let mut eff_cfg = ancestor_cfgs.clone();
+                                eff_cfg.extend(enclosing_cfg_signature(item_attrs));
+                                out.include_invocations.push((
+                                    scope.clone(),
+                                    eff_cfg,
+                                    text.clone(),
+                                ));
+                            } else {
+                                out.item_macros.insert(callee);
+                            }
+                        }
+                        if tokens_declare_external_mod(&mac.mac.tokens) {
+                            out.suspicious_prod_items.push((
+                                scope.clone(),
+                                text.clone(),
+                                "item-level macro invocation contains an external `mod <ident>;` declaration that can activate tests; move tests into a dedicated test file".into(),
+                            ));
                         }
                         if macro_invocation_mentions_test(&mac.mac.tokens, aliases) {
                             out.suspicious_prod_items.push((

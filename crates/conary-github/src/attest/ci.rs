@@ -429,7 +429,14 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             }
         }
         for (&spliced_path, &spliced_src) in &spliced_by_path {
-            let (incs, _) = inline::extract_include_paths(spliced_src, &extra_include_names);
+            let (incs, unresolved, _) =
+                inline::extract_include_paths(spliced_src, &extra_include_names);
+            if unresolved {
+                return Err(format!(
+                    "{spliced_path}: spliced file contains an unresolvable `include!(...)` that cannot be verified on base (E0583); use a literal path or move tests into a dedicated test file"
+                )
+                .into());
+            }
             for inc in incs {
                 inc_queue.push_back((spliced_path.to_owned(), inc));
             }
@@ -447,44 +454,65 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                         queue.push_back((test_path.to_owned(), ext));
                     }
                 }
-                let (incs, _) = inline::extract_include_paths(src, &extra_include_names);
+                let (incs, unresolved, _) =
+                    inline::extract_include_paths(src, &extra_include_names);
+                if unresolved {
+                    return Err(format!(
+                        "{test_path}: test file contains an unresolvable `include!(...)` that cannot be verified on base (E0583); use a literal path"
+                    )
+                    .into());
+                }
                 for inc in incs {
                     inc_queue.push_back((test_path.to_owned(), inc));
                 }
             }
         }
 
-        let enqueue_neg_children =
-            |target: &str,
-             caller_file: &str,
-             queue: &mut std::collections::VecDeque<(String, inline::ExternalModChange)>,
-             inc_queue: &mut std::collections::VecDeque<(String, String)>| {
-                let neg_src: Option<String> = if let Some(&spliced) = spliced_by_path.get(target) {
-                    Some(spliced.to_owned())
-                } else if copied_test_paths.contains(target) {
-                    git_bytes(repo, &["cat-file", "blob", &format!("{head}:{target}")])
-                        .ok()
-                        .and_then(|b| String::from_utf8(b).ok())
-                } else {
-                    git_bytes(repo, &["cat-file", "blob", &format!("{base}:{target}")])
-                        .ok()
-                        .and_then(|b| String::from_utf8(b).ok())
-                };
-                if let Some(src) = neg_src {
-                    if let Ok(children) = inline::extract_external_mods(&src) {
-                        for child in children {
-                            queue.push_back((target.to_owned(), child.clone()));
-                            if caller_file != target {
-                                queue.push_back((caller_file.to_owned(), child));
-                            }
+        let enqueue_neg_children = |target: &str,
+                                    caller_file: &str,
+                                    queue: &mut std::collections::VecDeque<(
+            String,
+            inline::ExternalModChange,
+        )>,
+                                    inc_queue: &mut std::collections::VecDeque<(
+            String,
+            String,
+        )>|
+         -> Result<()> {
+            let neg_src: Option<String> = if let Some(&spliced) = spliced_by_path.get(target) {
+                Some(spliced.to_owned())
+            } else if copied_test_paths.contains(target) {
+                git_bytes(repo, &["cat-file", "blob", &format!("{head}:{target}")])
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+            } else {
+                git_bytes(repo, &["cat-file", "blob", &format!("{base}:{target}")])
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+            };
+            if let Some(src) = neg_src {
+                if let Ok(children) = inline::extract_external_mods(&src) {
+                    for child in children {
+                        queue.push_back((target.to_owned(), child.clone()));
+                        if caller_file != target {
+                            queue.push_back((caller_file.to_owned(), child));
                         }
                     }
-                    let (incs, _) = inline::extract_include_paths(&src, &extra_include_names);
-                    for inc in incs {
-                        inc_queue.push_back((target.to_owned(), inc));
-                    }
                 }
-            };
+                let (incs, unresolved, _) =
+                    inline::extract_include_paths(&src, &extra_include_names);
+                if unresolved {
+                    return Err(format!(
+                            "{target}: transitively reached file in negative tree contains an unresolvable `include!(...)` (E0583)"
+                        )
+                        .into());
+                }
+                for inc in incs {
+                    inc_queue.push_back((target.to_owned(), inc));
+                }
+            }
+            Ok(())
+        };
 
         while !queue.is_empty() || !inc_queue.is_empty() {
             while let Some((decl_file, ext)) = queue.pop_front() {
@@ -509,7 +537,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                         .into());
                     }
                     if visited.insert(target.clone()) {
-                        enqueue_neg_children(&target, &target, &mut queue, &mut inc_queue);
+                        enqueue_neg_children(&target, &target, &mut queue, &mut inc_queue)?;
                     }
                 }
             }
@@ -538,7 +566,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                     .into());
                 }
                 if visited.insert(target.clone()) {
-                    enqueue_neg_children(&target, &decl_file, &mut queue, &mut inc_queue);
+                    enqueue_neg_children(&target, &decl_file, &mut queue, &mut inc_queue)?;
                 }
             }
         }
@@ -622,8 +650,8 @@ fn check_newly_dangerous_reexports(
             head_scan.ingest_file(rel, src, extra_include_names);
         }
     }
-    let head_dispatch = head_scan.dangerous_dispatch_names();
-    if head_dispatch.is_empty() {
+    let head_bindings = head_scan.dangerous_file_bindings();
+    if head_bindings.is_empty() {
         return Ok(());
     }
 
@@ -640,9 +668,11 @@ fn check_newly_dangerous_reexports(
             base_scan.ingest_file(rel, src, &base_extra_inc);
         }
     }
-    let base_dispatch = base_scan.dangerous_dispatch_names();
-    let newly_dangerous: std::collections::BTreeSet<String> =
-        head_dispatch.difference(&base_dispatch).cloned().collect();
+    let base_bindings = base_scan.dangerous_file_bindings();
+    let newly_dangerous: std::collections::BTreeSet<String> = head_bindings
+        .difference(&base_bindings)
+        .map(|(_, name)| name.clone())
+        .collect();
     if newly_dangerous.is_empty() {
         return Ok(());
     }
@@ -652,25 +682,16 @@ fn check_newly_dangerous_reexports(
             continue;
         };
         let Ok(src) = std::str::from_utf8(&bytes) else {
-            continue;
+            return Err(format!(
+                "{rel}: non-UTF-8 Rust source alongside changed dangerous re-export"
+            )
+            .into());
         };
-        if let Ok(scan) = inline::scan_added(src) {
-            for mac in scan.item_macros {
-                if newly_dangerous.contains(&mac) {
-                    return Err(format!(
-                        "{rel}: unchanged or active caller invokes `{mac}!`, which was re-exported to a test/include generator by this change; move tests into a dedicated test file"
-                    )
-                    .into());
-                }
-            }
-            for attr in scan.unknown_attrs {
-                if newly_dangerous.contains(&attr) {
-                    return Err(format!(
-                        "{rel}: attribute `#[{attr}]` was re-exported to a test/cfg alias by this change; move tests into a dedicated test file"
-                    )
-                    .into());
-                }
-            }
+        if inline::file_mentions_macro_or_attr(src, &newly_dangerous) {
+            return Err(format!(
+                "{rel}: caller references a macro or attribute re-exported to a test/include generator by this change; move tests into a dedicated test file"
+            )
+            .into());
         }
     }
     Ok(())
@@ -771,8 +792,9 @@ fn collect_rust_source_paths(
                 Some((d, _)) => d,
                 None => "",
             };
-            let (inc_paths, unresolved) = inline::extract_include_paths(src, &extra_include_names);
-            if unresolved {
+            let (inc_paths, unresolved, parse_ok) =
+                inline::extract_include_paths(src, &extra_include_names);
+            if unresolved || !parse_ok {
                 has_unresolved_include = true;
             }
             for inc in inc_paths {

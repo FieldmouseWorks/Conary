@@ -773,6 +773,38 @@ fn collect_meta_paths(meta: &Meta, out: &mut Vec<String>, unresolved: &mut bool)
     }
 }
 
+/// Return true if an arbitrary token stream contains an external module
+/// declaration (`mod <ident>;` or `mod $m;`), which can load an external file
+/// when expanded by a macro.
+pub(super) fn tokens_declare_external_mod(tokens: &TokenStream) -> bool {
+    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    for i in 0..tts.len() {
+        if let TokenTree::Ident(id) = &tts[i]
+            && unraw(id) == "mod"
+        {
+            let semi = match (tts.get(i + 1), tts.get(i + 2)) {
+                (Some(TokenTree::Ident(_)), Some(TokenTree::Punct(p))) => Some(p),
+                (Some(TokenTree::Punct(d)), Some(TokenTree::Ident(_))) if d.as_char() == '$' => {
+                    match tts.get(i + 3) {
+                        Some(TokenTree::Punct(p)) => Some(p),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if semi.is_some_and(|p| p.as_char() == ';') {
+                return true;
+            }
+        }
+        if let TokenTree::Group(g) = &tts[i]
+            && tokens_declare_external_mod(&g.stream())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Return true if a non-test item-level macro invocation (e.g. `make!(test)`
 /// or `wrap!(include)`) passes `test`, `include`, or any test/include alias.
 pub(super) fn macro_invocation_mentions_test(
