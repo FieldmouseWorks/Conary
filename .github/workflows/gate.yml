@@ -1,0 +1,125 @@
+# Dogfooded Conary PR merge gate on FieldmouseWorks/Conary.
+# Runs strictly from the default branch via workflow_run (after cargo CI and
+# its attestations complete), pull_request_review (human approvals/revocations),
+# pull_request_target (label/reopen changes, never checking out PR code), and
+# manual workflow_dispatch.
+name: gate
+on:
+  workflow_run:
+    workflows: ["cargo"]
+    types: [completed]
+  pull_request_review:
+    types: [submitted, dismissed]
+  pull_request_target:
+    types: [labeled, unlabeled, reopened]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Pull request number to evaluate"
+        required: true
+        type: number
+
+concurrency:
+  group: >-
+    conary-gate-${{ github.event.pull_request.number || inputs.pr || github.event.workflow_run.head_sha || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      should-run: ${{ steps.find.outputs.should-run }}
+      pr: ${{ steps.find.outputs.pr }}
+      head: ${{ steps.find.outputs.head }}
+    steps:
+      - name: Resolve open pull request to evaluate
+        id: find
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PR: ${{ inputs.pr }}
+          EVENT_PR: ${{ github.event.pull_request.number }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          EVENT_STATE: ${{ github.event.pull_request.state }}
+          WF_EVENT: ${{ github.event.workflow_run.event }}
+          WF_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          WF_PR_NUM: ${{ github.event.workflow_run.pull_requests[0].number }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          pr=""
+          head=""
+          case "$EVENT_NAME" in
+            workflow_dispatch)
+              pr="$INPUT_PR"
+              head="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq '.head.sha')"
+              ;;
+            pull_request_review|pull_request_target)
+              if [ "$EVENT_STATE" != "open" ]; then
+                echo "should-run=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              pr="$EVENT_PR"
+              head="$EVENT_HEAD"
+              ;;
+            workflow_run)
+              if [ "$WF_EVENT" != "pull_request" ] || [ -z "$WF_HEAD_SHA" ]; then
+                echo "should-run=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              if [ -n "$WF_PR_NUM" ]; then
+                pr="$WF_PR_NUM"
+              else
+                pr="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${WF_HEAD_SHA}/pulls" \
+                  --jq ".[] | select(.state == \"open\" and .base.ref == \"${DEFAULT_BRANCH}\" and .head.sha == \"${WF_HEAD_SHA}\") | .number" \
+                  | head -n 1 || true)"
+              fi
+              if [ -z "$pr" ]; then
+                echo "should-run=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              head="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq 'select(.state == "open") | .head.sha' || true)"
+              if [ -z "$head" ] || [ "$head" != "$WF_HEAD_SHA" ]; then
+                echo "should-run=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              ;;
+            *)
+              echo "should-run=false" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+          echo "should-run=true" >> "$GITHUB_OUTPUT"
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+
+  gate:
+    needs: resolve
+    if: needs.resolve.outputs.should-run == 'true'
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      statuses: write
+      pull-requests: write
+    uses: ./.github/workflows/conary-gate.yml
+    with:
+      pr: ${{ fromJSON(needs.resolve.outputs.pr) }}
+      head: ${{ needs.resolve.outputs.head }}
+      signer-workflows: "FieldmouseWorks/Conary/.github/workflows/attest.yml"
+      approvers: ${{ vars.CONARY_APPROVERS || '' }}
+      judgment-checks: ${{ vars.CONARY_JUDGMENT_CHECKS || '' }}
+      ignore-checks: "gate / gate,gate / resolve"
+      ignore-statuses: "conary/gate"
+      status-context: "conary/gate"
+      post-comment: true
+    secrets:
+      producer-keys-json: ${{ secrets.CONARY_PRODUCER_KEYS_JSON }}

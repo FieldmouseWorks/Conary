@@ -1,0 +1,82 @@
+# Stateless PR Merge Gate
+
+`cn gate` evaluates whether a GitHub pull request may merge onto trunk using
+only GitHub's REST API, trusted policy on the default branch, and attested
+exact-tree evidence—with no daemon, no local ledger, and no anchor repository.
+
+## Verdicts and exit codes
+
+| Verdict | Exit code | Meaning |
+|---|---|---|
+| `allow-auto` | `0` | `R0`/`R1` (not `review`-raised) with valid exact-tree attested positive CI and negative-run evidence; eligible to merge automatically without human approval. |
+| `allow-approved` | `0` | `R2` or `review`-raised with all required exact-tree evidence, required candidate-bound `conary service v1` judgment (for `R2`), and an authorized non-author human approval bound to the exact candidate head and live trunk. |
+| `needs-human` | `65` | `R2` or `review`-raised change whose automated checks, attestations, and judgments are clean, waiting on an authorized non-author human approval bound to head and live trunk. |
+| `blocked` | `65` | Missing/invalid exact-tree attested evidence, missing required judgment, failing or pending checks/statuses, unmergeable or stale candidate tree, closed PR, or non-trunk base. |
+
+Exit `75` means GitHub was unavailable (transient error); exit `2` means
+invalid CLI arguments.
+
+## Security invariants
+
+- **Policy from live trunk only.** `--repo-dir` reads
+  `origin/<default-branch>:.conary/policy.json` from git objects without
+  executing candidate files, and `cn gate` refuses evaluation if that commit
+  does not match the live trunk SHA returned by GitHub. `ALWAYS_R2`
+  (`AGENTS.md`, `CLAUDE.md`, `.github/`, `.conary/`, `CODEOWNERS`) is enforced
+  in code and cannot be lowered by policy.
+- **Candidate-diff classification.** Policy classifies both the PR's
+  `base..head` diff and the live `trunk..candidate` merge diff, retaining the
+  higher risk class (catching protected paths introduced by trunk renames).
+- **Monotonic label raises.** `r2` and `review` labels are read from immutable
+  PR timeline events and can only raise requirements; removing a label never
+  lowers risk class.
+- **Exact-tree & trunk binding.** Positive CI and negative-run attestations
+  must verify cryptographically (GitHub OIDC against a trusted default-branch
+  signer workflow on a fresh runner, or a trusted `conary service v1` Ed25519
+  key) and bind the exact candidate tree (and exact live trunk merge parent for
+  `R2`).
+- **Authorized human approvals.** For `R2` and `review`-raised PRs, approvals
+  must come from a configured `--approver LOGIN:ID` account other than the PR
+  author, must not be superseded by a later or undated revocation, and must
+  explicitly bind the candidate head and live trunk.
+- **Final live revalidation.** After verifying attestations, `cn gate`
+  re-reads live PR state, trunk, timeline raises, reviews, check runs, and
+  commit statuses before issuing an allow verdict.
+
+## CLI usage
+
+```sh
+cn gate owner/repo 42 \
+  --head "$HEAD_SHA" \
+  --repo-dir .conary-default \
+  --default-branch main \
+  --signer-workflow FieldmouseWorks/Conary/.github/workflows/attest.yml \
+  --approver "alice:12345" \
+  --ignore-status conary/gate \
+  --markdown-out "$RUNNER_TEMP/gate.md"
+```
+
+Pass `--policy FILE` for an external policy file, `--default-policy` to
+explicitly opt into `{}` (with `ALWAYS_R2`), `--judgment-check CHECK` and
+`--producer-keys FILE` for `R2` service judgments, and `--markdown` or
+`--human` for human-readable output.
+
+## Reusable GitHub Actions workflow (`.github/workflows/conary-gate.yml`)
+
+Repositories can enforce the gate without running any server by calling
+[`.github/workflows/conary-gate.yml`](../.github/workflows/conary-gate.yml)
+pinned to a commit SHA on `FieldmouseWorks/Conary`'s default branch.
+
+The reusable workflow never checks out or executes untrusted PR head code: it
+checks out only the repository's default branch for `.conary/policy.json`,
+installs `cn` from a SHA-256-verified release (or a pinned default-branch
+commit of `FieldmouseWorks/Conary`), runs `cn gate`, publishes the
+`conary/gate` commit status, and optionally upserts a single
+`<!-- conary-gate -->` PR summary comment.
+
+Trigger the caller workflow from default-branch events (`workflow_run` after
+your CI attestation workflow completes, `pull_request_review`,
+`pull_request_target` on label/reopen events, and `workflow_dispatch`) so a PR
+cannot modify the gate workflow that judges it. See
+[`.github/workflows/gate.yml`](../.github/workflows/gate.yml) and
+[`.conary/policy.json`](../.conary/policy.json) for Conary's own live setup.

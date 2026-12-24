@@ -1,6 +1,7 @@
-# Plain-Cargo Linux CI: formats, lints, tests, builds, and smoke-tests Conary
-# release archives on stock ubuntu-latest with no Nix and no burrow dependency,
-# using the toolchain pinned in rust-toolchain.toml via stock rustup.
+# Plain-Cargo Linux CI: formats, lints, tests, builds, runs compiler-backed
+# negative verification, and smoke-tests Conary release archives on stock
+# ubuntu-latest with no Nix and no burrow dependency, using the toolchain
+# pinned in rust-toolchain.toml via stock rustup.
 name: cargo
 on:
   pull_request:
@@ -87,11 +88,104 @@ jobs:
         run: cargo test --workspace --locked
       - name: Build release binaries
         run: cargo build --release --locked --bin cn --bin conaryd --bin conary-mcp
+      - name: Validate in-repo Conary policy
+        if: hashFiles('.conary/policy.json') != ''
+        run: target/release/cn policy .conary/policy.json
       - name: Smoke-test release archive packaging
         uses: ./.github/actions/package-release
         with:
           version: dev-${{ github.sha }}
           out-dir: dist
+
+  negative:
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.cargo == 'true' && needs.changes.outputs.ci != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.judge.outputs.result }}
+    steps:
+      - name: Checkout candidate git history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Checkout pinned Conary judge tool outside candidate tree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: FieldmouseWorks/Conary
+          ref: 10c7b368ad138964bd77796aee60fceddccf8fa1
+          path: .conary-judge-src
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            .conary-judge-src
+          key: conary-negative
+      - name: Build pinned cn judge binary
+        id: tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/conary-judge-tool"
+          rm -rf "$work"
+          mkdir -p "$work"
+          (cd .conary-judge-src && cargo build --release --locked --bin cn)
+          install -m 0755 .conary-judge-src/target/release/cn "$work/cn"
+          rm -rf .conary-judge-src
+          echo "cn=$work/cn" >> "$GITHUB_OUTPUT"
+      - name: Plan and judge negative run
+        id: judge
+        shell: bash
+        env:
+          CN_BIN: ${{ steps.tool.outputs.cn }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/conary-negative"
+          rm -rf "$work"
+          mkdir -p "$work"
+          repo="$(pwd)"
+          "$CN_BIN" attest prepare-negative --repo "$repo" --base "$BASE" --head "$HEAD" > "$work/plan.json"
+          cat > "$work/build.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          tree="$1"
+          dir="$RUNNER_TEMP/conary-negative/work-$tree"
+          if [ ! -d "$dir" ]; then
+            mkdir -p "$dir"
+            git -C "$NEG_REPO" archive "$tree" | tar -xf - -C "$dir"
+          fi
+          cd "$dir"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/conary-negative/target-$tree" cargo test --workspace --locked --no-run
+          EOF
+          cat > "$work/run.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          tree="$1"
+          dir="$RUNNER_TEMP/conary-negative/work-$tree"
+          cd "$dir"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/conary-negative/target-$tree" cargo test --workspace --locked --no-fail-fast
+          EOF
+          chmod 0755 "$work/build.sh" "$work/run.sh"
+          NEG_REPO="$repo" "$CN_BIN" attest judge-negative \
+            --plan "$work/plan.json" \
+            --repo "$repo" \
+            --cargo \
+            --build "$work/build.sh" \
+            --run "$work/run.sh" \
+            --fail-exit-code 101 > "$work/result.txt"
+          result="$(tr -d '[:space:]' < "$work/result.txt")"
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+          test "$result" = "fail" || test "$result" = "none"
 
   attest:
     needs: [changes, cargo]
@@ -103,3 +197,16 @@ jobs:
     uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@9d14f651927c06f7cbe202e33fa6f46725e78e09
     with:
       jobs: ${{ toJSON(needs) }}
+
+  attest-negative:
+    needs: [changes, negative]
+    if: always() && github.event_name == 'pull_request' && needs.negative.result == 'success' && needs.changes.outputs.ci != 'true'
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@9d14f651927c06f7cbe202e33fa6f46725e78e09
+    with:
+      jobs: ${{ toJSON(needs) }}
+      negative-result: ${{ needs.negative.outputs.result }}
+      negative-check: "cargo test --workspace --locked --no-fail-fast"

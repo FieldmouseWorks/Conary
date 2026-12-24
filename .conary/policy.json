@@ -1,0 +1,18 @@
+{
+  "r2": [
+    "^packaging/",
+    "^flake\\.nix$",
+    "^flake\\.lock$",
+    "^rust-toolchain\\.toml$",
+    "^docs/ci-attestation\\.md$"
+  ],
+  "docs": [
+    "^docs/",
+    "\\.md$",
+    "^LICENSE$"
+  ],
+  "notDocs": [
+    "^docs/ci-attestation\\.md$"
+  ],
+  "live": false
+}
