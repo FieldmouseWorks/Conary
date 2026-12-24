@@ -51,19 +51,19 @@ All logic lives in the two libraries; the binaries remain thin layers over them:
   (`mcp.rs`).
 - **`crates/conary-github`** — GitHub REST client (`api.rs`), multi-owner
   tokens (`tokens.rs`), account matching by numeric ID (`account.rs`), ETag &
-  merge-base cache (`cache.rs`), anchor management (`anchor.rs`), two-phase
-  ingest (`ingest.rs`), class evaluation (`class.rs`), review protocol
-  adapters (`reviews.rs`), undo PR creation (`undo.rs`), note publishing
-  (`notes.rs`), and CI / service attestation planning & verification
-  (`attest.rs`).
+  ETag & merge-base cache (`cache.rs`), anchor management (`anchor.rs`),
+  two-phase ingest (`ingest.rs`), class evaluation (`class.rs`), stateless
+  PR merge gate (`gate.rs`), review protocol adapters (`reviews.rs`), undo PR
+  creation (`undo.rs`), note publishing (`notes.rs`), and CI / service
+  attestation planning & verification (`attest.rs`).
 - **`crates/conaryd`** — hardened read-only Unix-socket JSON-RPC daemon serving
   `conary_core::rpc` over `/run/conary/conaryd.sock`. It executes no `git`
   commands.
 - **`crates/conary-mcp`** — MCP stdio server exposing the ledger's JSON-RPC
   calls as tools.
 - **`crates/cn`** — operator and CI CLI (`cn init`, `sync`, `ingest`,
-  `backfill`, `verify`, `log`, `why`, `at`, `search`, `class`, `policy`,
-  `undo`, `attest`, `cache`, `index`, `ledger`).
+  `backfill`, `verify`, `log`, `why`, `at`, `search`, `class`, `gate`,
+  `policy`, `undo`, `attest`, `cache`, `index`, `ledger`).
 
 ## 3. On-Disk Ledger Layout & Durability
 

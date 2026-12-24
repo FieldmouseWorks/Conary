@@ -26,6 +26,7 @@ use conary_github::{Api, Config, Ingested, Tokens, ingest, notes};
 mod attest;
 mod cache_cmd;
 mod exit;
+mod gate_cmd;
 mod index_cmd;
 mod ledger_access;
 mod ledger_cmd;
@@ -280,6 +281,12 @@ enum Command {
         #[command(flatten)]
         github: GithubArgs,
     },
+    /// Statelessly evaluate a PR merge gate: risk class, immutable timeline
+    /// label raises, attested exact-tree CI and negative-run evidence, and
+    /// non-author human approvals for `R2` / `review` changes. Needs no local
+    /// ledger or anchor repo. Exits 0 on allow, 65 on blocked / needs-human,
+    /// and 75 when GitHub is unavailable.
+    Gate(gate_cmd::GateArgs),
     /// Check a class policy file (`docs/CANON.md`): read as `cn
     /// class` reads it, a key this cn doesn't know, a bad pattern or a repo
     /// named twice refused. Says the digest a `classify` op names it by. A
@@ -353,6 +360,7 @@ impl std::error::Error for Unnamed {}
 
 fn run(cli: &Cli) -> Result<()> {
     match &cli.command {
+        Command::Gate(args) => gate_cmd::run(cli, args)?,
         Command::Policy { policy } => {
             let digest = Policy::load(policy)?.digest().to_owned();
             if cli.human {

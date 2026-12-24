@@ -9,6 +9,7 @@ pub mod attest;
 pub mod branches;
 pub mod cache;
 pub mod class;
+pub mod gate;
 pub mod ingest;
 pub mod notes;
 pub mod reviews;
