@@ -1315,3 +1315,370 @@ fn round43_judge_negative_target_identity_base_coverage_injection_and_profile() 
         "CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=false mismatch must be refused"
     );
 }
+
+#[test]
+fn round44_judge_negative_ipc_isolation_wrongtree_controls_runners_and_p2s() {
+    let dir = tempfile::tempdir().unwrap();
+    let bash = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join("bash"))
+        .find(|b| b.is_file())
+        .unwrap();
+
+    let run_case = |label: &str,
+                    base_files: &[(&str, &str)],
+                    head_files: &[(&str, Option<&str>)],
+                    symlinks: &[(&str, &str)],
+                    build_cmd: &str,
+                    run_cmd: &str,
+                    extra_args: &[&str]| {
+        let case_dir = dir.path().join(label);
+        let repo = case_dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        for (rel, body) in base_files {
+            let p = repo.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(p, body).unwrap();
+        }
+        for (link_rel, target) in symlinks {
+            let p = repo.join(link_rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::os::unix::fs::symlink(target, p).unwrap();
+        }
+        let base = commit(&repo);
+        for (rel, body) in head_files {
+            let p = repo.join(rel);
+            match body {
+                Some(text) => {
+                    if let Some(parent) = p.parent() {
+                        std::fs::create_dir_all(parent).unwrap();
+                    }
+                    std::fs::write(p, text).unwrap();
+                }
+                None => {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let head = commit(&repo);
+        let plan_json = made(cn(&[
+            "prepare-negative",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            &base,
+            "--head",
+            &head,
+        ]));
+        let plan_file = case_dir.join("plan.json");
+        std::fs::write(&plan_file, plan_json.to_string()).unwrap();
+        let script_head = format!(
+            "#!{}\nset -euo pipefail\ntree=\"$1\"\nw=\"{}/w-$tree\"\nif [ ! -d \"$w\" ]; then\n  mkdir -p \"$w\"\n  git -C \"{}\" archive \"$tree\" | tar -x -C \"$w\"\nfi\ncd \"$w\"\nexport CARGO_TARGET_DIR=\"{}/t-$tree\"\n",
+            bash.display(),
+            case_dir.display(),
+            repo.display(),
+            case_dir.display(),
+        );
+        let build_sh =
+            crate::write_executable(&case_dir, "build", &format!("{script_head}{build_cmd}\n"));
+        let run_sh =
+            crate::write_executable(&case_dir, "run", &format!("{script_head}{run_cmd}\n"));
+        let mut args = vec![
+            "judge-negative",
+            "--plan",
+            plan_file.to_str().unwrap(),
+            "--repo",
+            repo.to_str().unwrap(),
+            "--cargo",
+            "--build",
+            build_sh.to_str().unwrap(),
+            "--run",
+            run_sh.to_str().unwrap(),
+            "--fail-exit-code",
+            "101",
+        ];
+        args.extend_from_slice(extra_args);
+        cn(&args)
+    };
+
+    let pkg = "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    let lib = "pub fn n() -> i32 { 1 }\n";
+
+    // P1-1: Test process sees a non-file pipe on fd 1 and stripped CONARY_* / CARGO_TARGET_*_RUNNER env.
+    let out_iso = run_case(
+        "iso",
+        &[
+            ("Cargo.toml", pkg),
+            ("src/lib.rs", lib),
+            (
+                "tests/it.rs",
+                "#[test] fn check() {\n    let meta = std::fs::metadata(\"/proc/self/fd/1\").unwrap();\n    assert!(!meta.file_type().is_file(), \"stdout fd must be a pipe, not a writable file\");\n    for (k, _) in std::env::vars() {\n        assert!(!k.starts_with(\"CONARY_\"), \"CONARY_* env leaked: {k}\");\n        assert!(!(k.starts_with(\"CARGO_TARGET_\") && k.ends_with(\"_RUNNER\")), \"runner env leaked: {k}\");\n    }\n}\n",
+            ),
+        ],
+        &[("src/lib.rs", Some("pub fn n() -> i32 { 2 }\n"))],
+        &[],
+        "cargo test --workspace --no-run",
+        "cargo test --workspace --no-fail-fast",
+        &[],
+    );
+    assert!(
+        out_iso.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_iso.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out_iso.stdout), "none\n");
+
+    // P1-2 (`wrongtree`): Building head then switching cd to base's checkout on run must be refused.
+    let out_wrong = run_case(
+        "wrongtree",
+        &[
+            ("Cargo.toml", pkg),
+            ("src/lib.rs", lib),
+            (
+                "tests/it.rs",
+                "#[test] fn check() { assert_eq!(probe::n(), 1); }\n",
+            ),
+        ],
+        &[
+            ("src/lib.rs", Some("pub fn n() -> i32 { 2 }\n")),
+            (
+                "tests/it.rs",
+                Some("#[test] fn check() { assert_eq!(probe::n(), 3); }\n"),
+            ),
+        ],
+        &[],
+        "cargo test --workspace --no-run",
+        "if [ ! -f ../saved ]; then pwd > ../saved; elif grep -q '{ 2 }' src/lib.rs; then cd \"$(cat ../saved)\"; export CARGO_TARGET_DIR=\"$(dirname \"$(cat ../saved)\")/t-$(basename \"$(cat ../saved)\" | sed 's/^w-//')\"; fi; cargo test --workspace --no-fail-fast",
+        &[],
+    );
+    assert!(
+        !out_wrong.status.success(),
+        "running cached base binary on head must be refused"
+    );
+
+    // P1-3 (`removed`): Skipping an existing test only during deletion control must be refused.
+    let out_removed = run_case(
+        "removed",
+        &[
+            ("Cargo.toml", pkg),
+            ("src/lib.rs", lib),
+            (
+                "tests/it.rs",
+                "#[test] fn old() { assert!(probe::n() == 2 || std::path::Path::new(\"tests/fixture\").exists()); }\n",
+            ),
+            ("tests/fixture", "a\n"),
+        ],
+        &[
+            ("tests/fixture", None),
+            ("tests/new.rs", Some("#[test] fn added() {}\n")),
+            ("src/lib.rs", Some("pub fn n() -> i32 { 2 }\n")),
+        ],
+        &[],
+        "cargo test --workspace --no-run",
+        "if [ ! -f tests/fixture ] && [ ! -f tests/new.rs ]; then cargo test --workspace --no-fail-fast -- --skip old; else cargo test --workspace --no-fail-fast; fi",
+        &[],
+    );
+    assert!(
+        !out_removed.status.success(),
+        "filtered deletion control skipping existing test must be refused"
+    );
+
+    // P1-5 (`runner`): `.cargo/config.toml` `[target.<triple>] runner = ["env", "RUN_CHECK=1"]` must be preserved.
+    let out_runner = run_case(
+        "runner",
+        &[
+            ("Cargo.toml", pkg),
+            ("src/lib.rs", lib),
+            (
+                ".cargo/config.toml",
+                "[target.x86_64-unknown-linux-gnu]\nrunner = [\"env\", \"RUN_CHECK=1\"]\n",
+            ),
+            (
+                "tests/it.rs",
+                "#[test] fn check() { if std::env::var_os(\"RUN_CHECK\").is_some() { assert_eq!(probe::n(), 1); } }\n",
+            ),
+        ],
+        &[("src/lib.rs", Some("pub fn n() -> i32 { 2 }\n"))],
+        &[],
+        "cargo test --workspace --no-run",
+        "cargo test --workspace --no-fail-fast",
+        &[],
+    );
+    assert!(
+        !out_runner.status.success(),
+        ".cargo/config.toml target runner must execute rather than be silently replaced"
+    );
+
+    // P1-6 (`codegen` and `cfgpair2`): `--codegen=` and reversed repeated `-C` flags must be caught.
+    let out_codegen = run_case(
+        "codegen",
+        &[
+            ("Cargo.toml", pkg),
+            (
+                "src/lib.rs",
+                "pub fn n() -> i32 { 1 }\n#[test] fn check() {}\n",
+            ),
+        ],
+        &[(
+            "src/lib.rs",
+            Some(
+                "pub fn n() -> i32 { 2 }\n#[cfg(debug_assertions)] #[test] fn check() {}\n#[cfg(not(debug_assertions))] #[test] fn check() { assert_eq!(n(), 2); }\n",
+            ),
+        )],
+        &[],
+        "RUSTFLAGS=--codegen=debug-assertions=no cargo test --workspace --no-run",
+        "RUSTFLAGS=--codegen=debug-assertions=no cargo test --workspace --no-fail-fast",
+        &[],
+    );
+    assert!(
+        !out_codegen.status.success(),
+        "--codegen=debug-assertions=no mismatch must be refused"
+    );
+    let out_cfgpair = run_case(
+        "cfgpair2",
+        &[
+            ("Cargo.toml", pkg),
+            (
+                "src/lib.rs",
+                "pub fn n() -> i32 { 1 }\n#[test] fn check() {}\n",
+            ),
+        ],
+        &[(
+            "src/lib.rs",
+            Some(
+                "pub fn n() -> i32 { 2 }\n#[cfg(debug_assertions)] #[test] fn check() {}\n#[cfg(not(debug_assertions))] #[test] fn check() { assert_eq!(n(), 2); }\n",
+            ),
+        )],
+        &[],
+        "RUSTFLAGS='-C debug-assertions=yes -C debug-assertions=no' cargo test --workspace --no-run",
+        "RUSTFLAGS='-C debug-assertions=yes -C debug-assertions=no' cargo test --workspace --no-fail-fast",
+        &[
+            "--cargo-arg=--config=build.rustflags=[\"-C\",\"debug-assertions=no\",\"-C\",\"debug-assertions=yes\"]",
+        ],
+    );
+    assert!(
+        !out_cfgpair.status.success(),
+        "reversed repeated -C debug-assertions order must be refused"
+    );
+
+    // P2-1 (`multidoc`), P2-2 (`custom101`), P2-3 (`symsrc`), P2-4 (`samecrate`): Valid executions must pass.
+    let out_multidoc = run_case(
+        "multidoc",
+        &[
+            ("Cargo.toml", pkg),
+            (
+                "src/lib.rs",
+                "/// ```\n/// assert_eq!(1, 1);\n/// ```\n/// ```standalone_crate\n/// assert_eq!(1, 1);\n/// ```\npub fn n() -> i32 { 1 }\n",
+            ),
+        ],
+        &[(
+            "src/lib.rs",
+            Some(
+                "/// ```\n/// assert_eq!(1, 1);\n/// ```\n/// ```standalone_crate\n/// assert_eq!(1, 1);\n/// ```\npub fn n() -> i32 { 2 }\n",
+            ),
+        )],
+        &[],
+        "cargo test --workspace --no-run",
+        "cargo test --workspace --no-fail-fast",
+        &[],
+    );
+    assert!(
+        out_multidoc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_multidoc.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out_multidoc.stdout), "none\n");
+
+    let out_custom101 = run_case(
+        "custom101",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[[test]]\nname = \"custom\"\nharness = false\n",
+            ),
+            ("src/lib.rs", lib),
+            ("tests/custom.rs", "fn main() {}\n"),
+        ],
+        &[
+            ("src/lib.rs", Some("pub fn n() -> i32 { 2 }\n")),
+            (
+                "tests/custom.rs",
+                Some("fn main() { assert_eq!(probe::n(), 2); }\n"),
+            ),
+        ],
+        &[],
+        "cargo test --workspace --no-run",
+        "cargo test --workspace --no-fail-fast",
+        &[],
+    );
+    assert!(
+        out_custom101.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_custom101.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out_custom101.stdout), "fail\n");
+
+    let out_symsrc = run_case(
+        "symsrc",
+        &[
+            ("Cargo.toml", pkg),
+            ("src/lib.rs", lib),
+            ("support.rs", "#[test] fn ok() {}\n"),
+        ],
+        &[("src/lib.rs", Some("pub fn n() -> i32 { 2 }\n"))],
+        &[("tests/it.rs", "../support.rs")],
+        "cargo test --workspace --no-run",
+        "cargo test --workspace --no-fail-fast",
+        &[],
+    );
+    assert!(
+        out_symsrc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_symsrc.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out_symsrc.stdout), "none\n");
+
+    let out_samecrate = run_case(
+        "samecrate",
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nresolver = \"3\"\nmembers = [\"one\", \"two\"]\n",
+            ),
+            (
+                "one/Cargo.toml",
+                "[package]\nname = \"one\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nname = \"shared\"\n",
+            ),
+            (
+                "two/Cargo.toml",
+                "[package]\nname = \"two\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nname = \"shared\"\n",
+            ),
+            (
+                "one/src/lib.rs",
+                "/// ```\n/// assert_eq!(1, 1);\n/// ```\npub fn n() -> i32 { 1 }\n",
+            ),
+            (
+                "two/src/lib.rs",
+                "/// ```\n/// assert_eq!(1, 1);\n/// ```\npub fn n() -> i32 { 1 }\n",
+            ),
+        ],
+        &[(
+            "one/src/lib.rs",
+            Some("/// ```\n/// assert_eq!(1, 1);\n/// ```\npub fn n() -> i32 { 2 }\n"),
+        )],
+        &[],
+        "cargo test --workspace --no-run",
+        "cargo test --workspace --no-fail-fast",
+        &[],
+    );
+    assert!(
+        out_samecrate.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_samecrate.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out_samecrate.stdout), "none\n");
+}

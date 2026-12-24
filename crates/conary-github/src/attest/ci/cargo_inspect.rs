@@ -2,8 +2,8 @@
 //!
 //! Queries the real toolchain (`cargo metadata`, `cargo build`, `cargo test
 //! --no-run -v`, `rustc --emit=mir` via `RUSTC_WORKSPACE_WRAPPER`, test binary
-//! `--list` / `--list --ignored`, and `cargo test --doc -- --list`) on exact
-//! git-tree checkouts materialized directly from git objects.
+//! `--list` / `--list --ignored`, and unified `cargo test --workspace --doc -- --list`
+//! via `RUSTDOC`) on exact git-tree checkouts materialized directly from git objects.
 //!
 //! Callers run `inspect_tree_with_args(repo, &plan.base_tree, ...)` and
 //! old-code runtime controls BEFORE compiling or executing any candidate tree.
@@ -12,137 +12,31 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod doc_surface;
+mod model;
 mod parse;
 mod tree;
 mod verify;
 
+pub use self::model::{
+    CargoVerification, DocTargetExpectation, DocTargetKey, TargetExpectation, TargetKey,
+    TreeSnapshot,
+};
+
 use self::parse::{
-    artifact_dep_files, artifact_mir_file, artifact_src_rel, artifact_target_key,
-    canonicalize_to_rel, collect_build_script_inputs, extra_filename_suffix, is_harness_plumbing,
-    list_libtest_executable, parse_dep_info, parse_libtest_extra_filenames, parse_mir_blocks,
-    record_path_and_symlink_prefixes, strip_doctest_line_number,
+    artifact_dep_files, artifact_mir_file, artifact_src_canon_rel, artifact_src_rel,
+    artifact_target_key, canonicalize_to_rel, collect_build_script_inputs, extra_filename_suffix,
+    is_harness_plumbing, lexical_to_rel, list_libtest_executable, parse_dep_info,
+    parse_libtest_extra_filenames, parse_mir_blocks, record_path_and_symlink_prefixes,
+    strip_doctest_line_number,
 };
 pub use self::parse::{doctest_display_key, normalize_slash_path};
 pub use self::tree::{
-    ConfigRecorder, RecordedBinary, RecordedRun, read_config_and_binaries, read_config_log,
-    read_run_records,
+    RustcInvocation, extract_target_triples, hash_file_blake3, host_target_triple,
+    parse_rustc_invocation, read_config_log, resolve_configured_runners, target_runner_env_var,
 };
-use self::tree::{materialize_tree, write_rustc_wrapper};
+use self::tree::{materialize_tree, write_rustc_wrapper, write_rustdoc_list_wrapper};
 pub use self::verify::verify_snapshots;
 use super::{Plan, Result, git, oid, repo_root};
-
-/// Unique compiler-observed Cargo target identity.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct TargetKey {
-    pub manifest_rel: String,
-    pub kind: Vec<String>,
-    pub name: String,
-}
-
-/// Per-target runtime test expectation used by `cn attest judge-negative` to
-/// enforce target-qualified execution coverage and failure attribution.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TargetExpectation {
-    pub crate_name: String,
-    pub src_rel: String,
-    pub ws_src_rel: String,
-    pub is_harness_false: bool,
-    pub active_tests: BTreeSet<String>,
-    pub ignored_tests: BTreeSet<String>,
-}
-
-/// Summary returned after compiler-backed verification succeeds, used by
-/// `cn attest judge-negative` to cross-check live test execution identities,
-/// compile configurations, and coverage on `base_tree`, `negative`, and
-/// `head_tree`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CargoVerification {
-    /// Expected per-target test inventories on `base_tree`.
-    pub base_targets: BTreeMap<TargetKey, TargetExpectation>,
-    /// Expected per-target test inventories on `negative` (empty when `None`).
-    pub neg_targets: BTreeMap<TargetKey, TargetExpectation>,
-    /// Expected per-target test inventories on `head_tree`.
-    pub head_targets: BTreeMap<TargetKey, TargetExpectation>,
-    /// Expected active doctests per crate on `base_tree`: `crate -> (display_key -> count)`.
-    pub base_active_doctests: BTreeMap<String, BTreeMap<String, usize>>,
-    /// Expected active doctests per crate on `negative`.
-    pub neg_active_doctests: BTreeMap<String, BTreeMap<String, usize>>,
-    /// Expected active doctests per crate on `head_tree`.
-    pub head_active_doctests: BTreeMap<String, BTreeMap<String, usize>>,
-    /// Expected ignored doctest counts per crate on `base_tree`.
-    pub base_ignored_doctests: BTreeMap<String, usize>,
-    /// Expected ignored doctest counts per crate on `negative`.
-    pub neg_ignored_doctests: BTreeMap<String, usize>,
-    /// Expected ignored doctest counts per crate on `head_tree`.
-    pub head_ignored_doctests: BTreeMap<String, usize>,
-    /// Expected multiset of active (non-ignored) test names on `base_tree`.
-    pub base_active_tests: BTreeMap<String, usize>,
-    /// Expected multiset of active (non-ignored) test names on `head_tree`.
-    pub head_active_tests: BTreeMap<String, usize>,
-    /// Expected multiset of active (non-ignored) test names on `negative`
-    /// (empty when `plan.tree` is `None`).
-    pub neg_active_tests: BTreeMap<String, usize>,
-    /// Whether any `harness = false` test target was added or modified in this
-    /// revision (never true solely because an unrelated custom harness exists).
-    pub has_changed_harness_false: bool,
-    /// Workspace `rustc` config signatures logged during `base_tree` test build.
-    pub base_compile_configs: BTreeSet<String>,
-    /// Workspace `rustc` config signatures logged during `negative` test build.
-    pub neg_compile_configs: BTreeSet<String>,
-    /// Workspace `rustc` config signatures logged during `head_tree` test build.
-    pub head_compile_configs: BTreeSet<String>,
-}
-
-/// Compiler-observed inventory of one git tree across all Cargo workspaces.
-#[derive(Default)]
-pub struct TreeSnapshot {
-    /// Exact repo-relative files read by `profile.test == false` builds,
-    /// compiled production package manifests, and `build.rs` `rerun-if-changed`
-    /// directives (lexical, symlink prefixes, and canonical).
-    prod_inputs: BTreeSet<String>,
-    /// Repo-relative directories declared via `build.rs` `rerun-if-changed`
-    /// (`""` represents the repository root `.`).
-    prod_input_dirs: BTreeSet<String>,
-    /// Per-target production `.d` dep-info inputs (used to detect external
-    /// doctest inputs like `#[doc = include_str!("../sample.md")]`).
-    target_prod_inputs: BTreeMap<TargetKey, BTreeSet<String>>,
-    /// Normalized `build-script-executed` outputs (env, cfgs, link directives,
-    /// generated `OUT_DIR` file hashes) per in-repo package directory.
-    build_script_outputs: BTreeMap<String, String>,
-    /// Exact repo-relative files read by `profile.test == true` builds.
-    test_inputs: BTreeSet<String>,
-    /// Repo-relative `src_path` for each inspected test target.
-    target_src_paths: BTreeMap<TargetKey, String>,
-    /// Workspace-relative `src_path` for each inspected test target (matches
-    /// `rustc` `source_file` strings and `--run` binary source paths).
-    target_ws_src_paths: BTreeMap<TargetKey, String>,
-    /// Every test reported by libtest (`harness = true`) executables (`--list`).
-    tests: BTreeSet<(TargetKey, String)>,
-    /// Subset of `tests` marked `#[ignore]` (`--list --ignored`).
-    ignored_tests: BTreeSet<(TargetKey, String)>,
-    /// Multiset of all doctests `(crate_name, ws_rel_file, item_without_line)`.
-    doctests: BTreeMap<(String, String, String), usize>,
-    /// Multiset of ignored doctests (`--doc -- --list --ignored`).
-    ignored_doctests: BTreeMap<(String, String, String), usize>,
-    /// Repo-relative files containing at least one doctest.
-    doctest_files: BTreeSet<String>,
-    /// Crate names containing at least one doctest.
-    doctest_crates: BTreeSet<String>,
-    /// Raw file contents of `.rs` files in `doctest_files` (for doc-surface checks).
-    doc_file_sources: BTreeMap<String, String>,
-    /// Every `harness = false` test target mapped to its exact `.d` dep-info inputs.
-    harness_false: BTreeMap<TargetKey, BTreeSet<String>>,
-    /// Normalized MIR blocks for `harness = false` test targets.
-    harness_false_mir: BTreeMap<TargetKey, BTreeMap<String, String>>,
-    /// Normalized MIR blocks from `profile.test == false` builds per target.
-    prod_mir: BTreeMap<(TargetKey, String), String>,
-    /// Normalized MIR blocks present only in `profile.test == true` (or differing
-    /// from `profile.test == false`) for each target, excluding compiler-generated
-    /// test-harness entry plumbing.
-    test_only_mir: BTreeMap<(TargetKey, String), String>,
-    /// Workspace `rustc` configuration signatures logged during `cargo test --no-run`.
-    test_compile_configs: BTreeSet<String>,
-}
 
 /// Return true if `tree` contains any `Cargo.toml` manifest.
 pub fn has_cargo_manifests(repo: &Path, tree: &str) -> Result<bool> {
@@ -168,12 +62,12 @@ pub fn verify_plan(repo: &Path, plan: &Plan) -> Result<CargoVerification> {
             base_targets: BTreeMap::new(),
             neg_targets: BTreeMap::new(),
             head_targets: BTreeMap::new(),
-            base_active_doctests: BTreeMap::new(),
-            neg_active_doctests: BTreeMap::new(),
-            head_active_doctests: BTreeMap::new(),
-            base_ignored_doctests: BTreeMap::new(),
-            neg_ignored_doctests: BTreeMap::new(),
-            head_ignored_doctests: BTreeMap::new(),
+            base_doctests: BTreeMap::new(),
+            neg_doctests: BTreeMap::new(),
+            head_doctests: BTreeMap::new(),
+            base_prod_hashes: BTreeMap::new(),
+            neg_prod_hashes: BTreeMap::new(),
+            head_prod_hashes: BTreeMap::new(),
             base_active_tests: BTreeMap::new(),
             head_active_tests: BTreeMap::new(),
             neg_active_tests: BTreeMap::new(),
@@ -190,103 +84,6 @@ pub fn verify_plan(repo: &Path, plan: &Plan) -> Result<CargoVerification> {
     };
     let head = inspect_tree(&root, &plan.head_tree)?;
     verify_snapshots(plan, &base, negative.as_ref(), &head)
-}
-
-impl TreeSnapshot {
-    fn is_prod_input(&self, rel: &str) -> bool {
-        if self.prod_inputs.contains(rel) {
-            return true;
-        }
-        self.prod_input_dirs
-            .iter()
-            .any(|dir| dir.is_empty() || rel == dir || rel.starts_with(&format!("{dir}/")))
-    }
-
-    fn active_doctest_counts(&self) -> BTreeMap<(String, String, String), usize> {
-        let mut out = BTreeMap::new();
-        for (k, &total) in &self.doctests {
-            let ign = self.ignored_doctests.get(k).copied().unwrap_or(0);
-            let active = total.saturating_sub(ign);
-            if active > 0 {
-                out.insert(k.clone(), active);
-            }
-        }
-        out
-    }
-
-    fn active_doctests_by_crate(&self) -> BTreeMap<String, BTreeMap<String, usize>> {
-        let mut by_crate: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
-        for ((crate_name, ws_file, item), active) in self.active_doctest_counts() {
-            let key = doctest_display_key(&ws_file, &item);
-            *by_crate
-                .entry(crate_name)
-                .or_default()
-                .entry(key)
-                .or_insert(0) += active;
-        }
-        by_crate
-    }
-
-    fn ignored_doctests_by_crate(&self) -> BTreeMap<String, usize> {
-        let mut by_crate: BTreeMap<String, usize> = BTreeMap::new();
-        for ((crate_name, _, _), &count) in &self.ignored_doctests {
-            *by_crate.entry(crate_name.clone()).or_insert(0) += count;
-        }
-        by_crate
-    }
-
-    fn target_expectations(&self) -> BTreeMap<TargetKey, TargetExpectation> {
-        let mut out = BTreeMap::new();
-        for (key, src_rel) in &self.target_src_paths {
-            let ws_src_rel = self
-                .target_ws_src_paths
-                .get(key)
-                .cloned()
-                .unwrap_or_else(|| src_rel.clone());
-            let is_harness_false = self.harness_false.contains_key(key);
-            let active_tests: BTreeSet<String> = self
-                .tests
-                .iter()
-                .filter(|(k, _)| k == key)
-                .filter(|t| !self.ignored_tests.contains(*t))
-                .map(|(_, n)| n.clone())
-                .collect();
-            let ignored_tests: BTreeSet<String> = self
-                .ignored_tests
-                .iter()
-                .filter(|(k, _)| k == key)
-                .map(|(_, n)| n.clone())
-                .collect();
-            out.insert(
-                key.clone(),
-                TargetExpectation {
-                    crate_name: key.name.replace('-', "_"),
-                    src_rel: src_rel.clone(),
-                    ws_src_rel,
-                    is_harness_false,
-                    active_tests,
-                    ignored_tests,
-                },
-            );
-        }
-        out
-    }
-
-    fn active_test_multiset(&self) -> BTreeMap<String, usize> {
-        let mut counts = BTreeMap::new();
-        for (_, name) in self
-            .tests
-            .iter()
-            .filter(|t| !self.ignored_tests.contains(*t))
-        {
-            *counts.entry(name.clone()).or_insert(0) += 1;
-        }
-        for ((_, ws_file, item), active) in self.active_doctest_counts() {
-            let key = doctest_display_key(&ws_file, &item);
-            *counts.entry(key).or_insert(0) += active;
-        }
-        counts
-    }
 }
 
 /// Materialize `tree` directly from git objects and inspect all Cargo
@@ -310,6 +107,7 @@ pub fn inspect_tree_with_args(
     materialize_tree(&root, tree, &src_dir)?;
     let canonical_root = std::fs::canonicalize(&src_dir)?;
     let mir_wrapper = write_rustc_wrapper(work.path(), true)?;
+    let rustdoc_wrapper = write_rustdoc_list_wrapper(work.path())?;
 
     let workspace_roots = discover_workspace_roots(&root, tree, &canonical_root)?;
     let mut snap = TreeSnapshot::default();
@@ -349,31 +147,43 @@ pub fn inspect_tree_with_args(
         )?;
         snap.test_compile_configs.extend(read_config_log(&cfg_log));
 
-        for (pkg_spec, crate_name) in &target_kinds.doctest_packages {
+        if target_kinds.has_doctests {
+            let list_log = work.path().join(format!("doc-list-{idx}.log"));
             run_cargo_doctest_list(
                 ws_root,
                 &canonical_root,
                 &test_target,
+                &rustdoc_wrapper,
+                &list_log,
                 locked,
                 cargo_args,
                 &pkg_dirs,
-                pkg_spec,
-                crate_name,
                 false,
                 &mut snap,
             )?;
+            let ign_log = work.path().join(format!("doc-ign-{idx}.log"));
             run_cargo_doctest_list(
                 ws_root,
                 &canonical_root,
                 &test_target,
+                &rustdoc_wrapper,
+                &ign_log,
                 locked,
                 cargo_args,
                 &pkg_dirs,
-                pkg_spec,
-                crate_name,
                 true,
                 &mut snap,
             )?;
+        }
+    }
+
+    for rel in snap.prod_inputs.iter().chain(snap.test_inputs.iter()) {
+        let p = canonical_root.join(rel);
+        if p.is_file()
+            && !snap.compiled_file_hashes.contains_key(rel)
+            && let Some(h) = hash_file_blake3(&p)
+        {
+            snap.compiled_file_hashes.insert(rel.clone(), h);
         }
     }
 
@@ -431,8 +241,7 @@ struct TargetKinds {
     has_lib: bool,
     has_bins: bool,
     has_examples: bool,
-    /// `(pkg_spec, lib_crate_name)` for each workspace member with doctests enabled.
-    doctest_packages: Vec<(String, String)>,
+    has_doctests: bool,
 }
 
 fn workspace_target_kinds(meta: &serde_json::Value) -> TargetKinds {
@@ -448,34 +257,20 @@ fn workspace_target_kinds(meta: &serde_json::Value) -> TargetKinds {
             if !members.is_empty() && !members.contains(id) {
                 continue;
             }
-            let pkg_spec = match (
-                pkg.get("name").and_then(|v| v.as_str()),
-                pkg.get("version").and_then(|v| v.as_str()),
-            ) {
-                (Some(n), Some(v)) => format!("{n}@{v}"),
-                _ => continue,
-            };
             if let Some(targets) = pkg.get("targets").and_then(|v| v.as_array()) {
                 for tgt in targets {
                     let is_doctest = tgt
                         .get("doctest")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let crate_name = tgt
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .map(|n| n.replace('-', "_"));
                     if let Some(arr) = tgt.get("kind").and_then(|v| v.as_array()) {
                         for k in arr.iter().filter_map(|v| v.as_str()) {
                             match k {
                                 "lib" | "rlib" | "dylib" | "cdylib" | "staticlib"
                                 | "proc-macro" => {
                                     kinds.has_lib = true;
-                                    if is_doctest && let Some(cname) = &crate_name {
-                                        let entry = (pkg_spec.clone(), cname.clone());
-                                        if !kinds.doctest_packages.contains(&entry) {
-                                            kinds.doctest_packages.push(entry);
-                                        }
+                                    if is_doctest {
+                                        kinds.has_doctests = true;
                                     }
                                 }
                                 "bin" => kinds.has_bins = true,
@@ -567,9 +362,6 @@ fn cargo_metadata(ws_root: &Path, locked: bool) -> Result<serde_json::Value> {
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
-/// Map every package ID whose `manifest_path` resides inside `canonical_root`
-/// (including both workspace members and in-repo path dependencies such as
-/// `tests/dep`) to its package directory.
 fn package_dirs_by_id(
     meta: &serde_json::Value,
     canonical_root: &Path,
@@ -606,9 +398,6 @@ fn run_cargo_prod_build(
     if !target_kinds.has_lib && !target_kinds.has_bins && !target_kinds.has_examples {
         return Ok(BTreeMap::new());
     }
-    // Use `cargo build` (not `cargo check`) so non-workspace path dependencies
-    // emit full `rlib`s with optimized MIR rather than metadata-only `.rmeta`
-    // files that fail workspace `--emit=mir`.
     let mut cmd = cargo_cmd(ws_root, Some(target_dir), Some(mir_wrapper), None);
     cmd.args(["build", "--workspace", "--message-format=json"]);
     if target_kinds.has_lib {
@@ -656,6 +445,18 @@ fn run_cargo_prod_build(
                         canonical_root,
                         &mut snap.prod_inputs,
                     );
+                    if let Some(mrel) =
+                        canonicalize_to_rel(manifest, canonical_root, canonical_root)
+                        && let Some(h) = hash_file_blake3(Path::new(manifest))
+                    {
+                        snap.compiled_file_hashes.insert(mrel, h);
+                    }
+                }
+                if let Some(src) = msg.pointer("/target/src_path").and_then(|v| v.as_str())
+                    && let Some(srel) = artifact_src_rel(&msg, canonical_root)
+                    && let Some(h) = hash_file_blake3(Path::new(src))
+                {
+                    snap.compiled_file_hashes.insert(srel, h);
                 }
                 let Some(key) = artifact_target_key(&msg, canonical_root) else {
                     continue;
@@ -747,8 +548,27 @@ fn run_cargo_test_inspect(
         if let Some(src_rel) = artifact_src_rel(&msg, canonical_root) {
             snap.target_src_paths.insert(key.clone(), src_rel);
         }
+        if let Some(canon_src_rel) = artifact_src_canon_rel(&msg, canonical_root) {
+            snap.target_canon_src_paths
+                .insert(key.clone(), canon_src_rel);
+        }
         if let Some(ws_src_rel) = artifact_src_rel(&msg, ws_root) {
             snap.target_ws_src_paths.insert(key.clone(), ws_src_rel);
+        }
+        if let Some(src_abs) = msg.pointer("/target/src_path").and_then(|v| v.as_str())
+            && let Some(h) = hash_file_blake3(Path::new(src_abs))
+        {
+            snap.target_src_hashes.insert(key.clone(), h.clone());
+            if let Some(srel) = snap.target_src_paths.get(&key) {
+                snap.compiled_file_hashes.insert(srel.clone(), h);
+            }
+        }
+        if let Some(manifest_abs) = msg.get("manifest_path").and_then(|v| v.as_str())
+            && let Some(h) = hash_file_blake3(Path::new(manifest_abs))
+        {
+            snap.target_manifest_hashes.insert(key.clone(), h.clone());
+            snap.compiled_file_hashes
+                .insert(key.manifest_rel.clone(), h);
         }
 
         let Some(exe) = msg.get("executable").and_then(|v| v.as_str()) else {
@@ -808,16 +628,27 @@ fn run_cargo_doctest_list(
     ws_root: &Path,
     canonical_root: &Path,
     target_dir: &Path,
+    rustdoc_wrapper: &Path,
+    doc_log: &Path,
     locked: bool,
     cargo_args: &[String],
     pkg_dirs: &BTreeMap<String, PathBuf>,
-    pkg_spec: &str,
-    crate_name: &str,
     ignored_only: bool,
     snap: &mut TreeSnapshot,
 ) -> Result<()> {
+    let _ = std::fs::remove_file(doc_log);
     let mut cmd = cargo_cmd(ws_root, Some(target_dir), None, None);
-    cmd.args(["test", "-p", pkg_spec, "--doc"]);
+    match std::env::var("RUSTDOC") {
+        Ok(prev) if !prev.is_empty() => {
+            cmd.env("CONARY_PREV_RUSTDOC", prev);
+        }
+        _ => {
+            cmd.env_remove("CONARY_PREV_RUSTDOC");
+        }
+    }
+    cmd.env("RUSTDOC", rustdoc_wrapper);
+    cmd.env("CONARY_DOC_LIST_LOG", doc_log);
+    cmd.args(["test", "--workspace", "--doc"]);
     if locked {
         cmd.arg("--locked");
     }
@@ -829,13 +660,63 @@ fn run_cargo_doctest_list(
     let out = cmd.output()?;
     if !out.status.success() {
         return Err(format!(
-            "cargo test -p {pkg_spec} --doc -- --list failed: {}",
+            "cargo test --workspace --doc -- --list failed: {}",
             String::from_utf8_lossy(&out.stderr)
         )
         .into());
     }
 
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
+    let Ok(log_text) = std::fs::read_to_string(doc_log) else {
+        return Ok(());
+    };
+    let mut current_key: Option<DocTargetKey> = None;
+    for line in log_text.lines() {
+        if let Some(rest) = line.strip_prefix("===CONARY_DOC_BEGIN===|") {
+            let parts: Vec<&str> = rest.splitn(3, '|').collect();
+            if parts.len() == 3 {
+                let crate_name = parts[0].trim().to_owned();
+                let manifest_dir = parts[1].trim();
+                let src_arg = parts[2].trim();
+                let manifest_abs = if manifest_dir.is_empty() {
+                    ws_root.join("Cargo.toml")
+                } else {
+                    Path::new(manifest_dir).join("Cargo.toml")
+                };
+                let manifest_rel =
+                    canonicalize_to_rel(&manifest_abs.to_string_lossy(), ws_root, canonical_root)
+                        .unwrap_or_else(|| "Cargo.toml".to_owned());
+                let key = DocTargetKey {
+                    manifest_rel,
+                    crate_name,
+                };
+                if !ignored_only {
+                    let src_full = if Path::new(src_arg).is_absolute() {
+                        PathBuf::from(src_arg)
+                    } else {
+                        ws_root.join(src_arg)
+                    };
+                    let src_rel = lexical_to_rel(&src_full, canonical_root)
+                        .or_else(|| canonicalize_to_rel(src_arg, ws_root, canonical_root))
+                        .unwrap_or_else(|| normalize_slash_path(src_arg));
+                    let ws_src_rel = lexical_to_rel(&src_full, ws_root)
+                        .or_else(|| canonicalize_to_rel(src_arg, ws_root, ws_root))
+                        .unwrap_or_else(|| normalize_slash_path(src_arg));
+                    let src_hash = hash_file_blake3(&src_full).unwrap_or_default();
+                    let manifest_hash = hash_file_blake3(&manifest_abs).unwrap_or_default();
+                    snap.doctest_target_meta
+                        .insert(key.clone(), (src_rel, ws_src_rel, src_hash, manifest_hash));
+                }
+                current_key = Some(key);
+            }
+            continue;
+        }
+        if line == "===CONARY_DOC_END===" {
+            current_key = None;
+            continue;
+        }
+        let Some(key) = current_key.as_ref() else {
+            continue;
+        };
         let trimmed = line.trim();
         let Some(entry) = trimmed.strip_suffix(": test") else {
             continue;
@@ -855,16 +736,19 @@ fn run_cargo_doctest_list(
         let ws_rel = canonicalize_to_rel(raw_trimmed, ws_root, ws_root)
             .unwrap_or_else(|| normalize_slash_path(raw_trimmed));
         if !ignored_only {
-            snap.doctest_files.insert(repo_rel);
-            snap.doctest_crates.insert(crate_name.to_owned());
+            snap.doctest_files.insert(repo_rel.clone());
+            snap.doctest_files_by_target
+                .entry(key.clone())
+                .or_default()
+                .insert(repo_rel);
             *snap
                 .doctests
-                .entry((crate_name.to_owned(), ws_rel, item))
+                .entry((key.clone(), ws_rel, item))
                 .or_insert(0) += 1;
         } else {
             *snap
                 .ignored_doctests
-                .entry((crate_name.to_owned(), ws_rel, item))
+                .entry((key.clone(), ws_rel, item))
                 .or_insert(0) += 1;
         }
     }

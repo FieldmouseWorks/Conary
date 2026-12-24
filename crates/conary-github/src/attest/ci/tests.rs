@@ -1621,3 +1621,201 @@ fn round43_symlinks_path_deps_buildscript_span_doc_and_nested_moves() {
         );
     }
 }
+
+#[test]
+fn round44_custom_harness_mir_slash_doc_attr_config_features_and_scoping() {
+    let pkg = "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    let custom_toml = format!(
+        "{pkg}[[test]]\nname = \"custom\"\npath = \"tests/custom.rs\"\nharness = false\n[features]\nskip = []\n"
+    );
+
+    // 1. P1-4a (`custcfg`): Custom harness compiled out via default feature on head.
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", &custom_toml),
+            ("src/lib.rs", "pub fn n() -> i32 { 1 }\n"),
+            ("tests/custom.rs", "fn main() {}\n"),
+        ]);
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "Cargo.toml",
+                    &format!("{custom_toml}default = [\"skip\"]\n"),
+                ),
+                (
+                    "tests/custom.rs",
+                    "fn main() { #[cfg(not(feature = \"skip\"))] assert_eq!(probe::n(), 2); }\n",
+                ),
+            ],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(p.tree.is_some());
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "custom harness compiled out on head must be refused"
+        );
+    }
+
+    // 2. P1-4b (`custnone`): Existing custom harness assertion activated via default feature on `none` plan.
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", &custom_toml),
+            ("src/lib.rs", "pub fn n() -> i32 { 1 }\n"),
+            (
+                "tests/custom.rs",
+                "fn main() { #[cfg(feature = \"skip\")] assert_eq!(probe::n(), 2); }\n",
+            ),
+        ]);
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "Cargo.toml",
+                    &format!("{custom_toml}default = [\"skip\"]\n"),
+                ),
+                ("src/lib.rs", "pub fn n() -> i32 { 2 }\n"),
+            ],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(p.tree.is_none());
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "activating conditional custom-harness assertion on none plan must be refused"
+        );
+    }
+
+    // 3. P1-7 (`slash`): Changing `"\\"` to `"//"` in production and inline test must not normalize equal.
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", pkg),
+            (
+                "src/lib.rs",
+                "pub fn value() -> &'static str { \"\\\\\" }\n#[test] fn check() { assert_eq!(value(), \"\\\\\"); }\n",
+            ),
+        ]);
+        write_files(
+            dir.path(),
+            &[(
+                "src/lib.rs",
+                "pub fn value() -> &'static str { \"//\" }\n#[test] fn check() { assert_eq!(value(), \"//\"); }\n",
+            )],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "MIR path normalization must never rewrite user backslash literals to slashes"
+        );
+    }
+
+    // 4. P1-8a (`docattr`) & P1-8b (`docconfig`): Comment between `#` and `[doc = ...]` and `.cargo/config.toml` `[env]`.
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", pkg),
+            (
+                "src/lib.rs",
+                "# /*comment*/ [doc = \"```\\nassert_eq!(probe::n(), 1);\\n```\"]\npub fn n() -> i32 { 1 }\n",
+            ),
+        ]);
+        write_files(
+            dir.path(),
+            &[(
+                "src/lib.rs",
+                "# /*comment*/ [doc = \"```\\nassert_eq!(probe::n(), 2);\\n```\"]\npub fn n() -> i32 { 2 }\n",
+            )],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "comment between # and [doc = ...] must be recognized as a doc attribute"
+        );
+    }
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", pkg),
+            (".cargo/config.toml", "[env]\nWANT = \"1\"\n"),
+            (
+                "src/lib.rs",
+                "#[doc = concat!(\"```\\nassert_eq!(probe::n(), \", env!(\"WANT\"), \");\\n```\")]\npub fn n() -> i32 { 1 }\n",
+            ),
+        ]);
+        write_files(
+            dir.path(),
+            &[
+                (".cargo/config.toml", "[env]\nWANT = \"2\"\n"),
+                (
+                    "src/lib.rs",
+                    "#[doc = concat!(\"```\\nassert_eq!(probe::n(), \", env!(\"WANT\"), \");\\n```\")]\npub fn n() -> i32 { 2 }\n",
+                ),
+            ],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "changing .cargo/config.toml [env] consumed by dynamic doctest must be refused"
+        );
+    }
+
+    // 5. P1-9 (`docfeat`): Workspace feature unification must discover doctest activated by sibling crate.
+    {
+        let ws_toml = "[workspace]\nresolver = \"3\"\nmembers = [\"one\", \"two\"]\n";
+        let one_toml = "[package]\nname = \"one\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\nextra = []\n";
+        let two_toml = "[package]\nname = \"two\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\none = { path = \"../one\", features = [\"extra\"] }\n";
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", ws_toml),
+            ("one/Cargo.toml", one_toml),
+            ("two/Cargo.toml", two_toml),
+            ("one/src/lib.rs", "pub fn n() -> i32 { 1 }\n"),
+            ("two/src/lib.rs", "pub fn n() -> i32 { 1 }\n"),
+        ]);
+        write_files(
+            dir.path(),
+            &[(
+                "one/src/lib.rs",
+                "#[cfg_attr(feature = \"extra\", doc = \"```\\nassert_eq!(one::n(), 2);\\n```\")]\npub fn n() -> i32 { 2 }\n",
+            )],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "workspace feature-unified doctest must be discovered and refused on none plan"
+        );
+    }
+
+    // 6. P2-5 (`dynspread`): Dynamic doc in package `two` must not block ordinary edit in package `one`.
+    {
+        let ws_toml = "[workspace]\nresolver = \"3\"\nmembers = [\"one\", \"two\"]\n";
+        let one_toml = "[package]\nname = \"one\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        let two_toml = "[package]\nname = \"two\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", ws_toml),
+            ("one/Cargo.toml", one_toml),
+            ("two/Cargo.toml", two_toml),
+            (
+                "one/src/lib.rs",
+                "/// ```\n/// assert_eq!(1, 1);\n/// ```\nmod helper;\npub fn n() -> i32 { 1 }\n",
+            ),
+            ("one/src/helper.rs", "pub fn f() {}\n"),
+            (
+                "two/src/lib.rs",
+                "#[doc = concat!(\"```\\nassert_eq!(1, 1);\\n```\")]\npub fn n() -> i32 { 1 }\n",
+            ),
+        ]);
+        write_files(
+            dir.path(),
+            &[("one/src/helper.rs", "pub fn f() -> i32 { 2 }\n")],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_ok(),
+            "dynamic doc in unrelated workspace package must not reject edits in another package"
+        );
+    }
+}

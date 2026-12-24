@@ -13,12 +13,14 @@ use super::{AttestCommand, GateArgs, Out};
 use crate::{Cli, Result};
 use conary_github::attest::ci::{self, cargo_inspect, removal};
 
+mod libtest;
 mod verify_run;
+mod wrap;
 
-use self::verify_run::{
-    TreeExecution, output_has_compile_or_runner_failure, output_has_test_failure, strip_ansi,
-    verify_negative_run, verify_tree_pass_run,
-};
+use self::libtest::{output_has_compile_or_runner_failure, output_has_test_failure, strip_ansi};
+use self::verify_run::{TreeExecution, verify_negative_run, verify_tree_pass_run};
+pub(crate) use self::wrap::maybe_run_wrapper;
+use self::wrap::{IpcRecorder, RecordedBinary, RecordedRun};
 
 #[derive(Args)]
 pub struct RevisionArgs {
@@ -93,7 +95,8 @@ pub struct JudgeArgs {
     repo: Option<PathBuf>,
     /// Explicitly require compiler-backed Cargo/Rust negative verification
     /// (`cargo build`, `cargo test --no-run -v`, `--emit=mir`, `--list`, and
-    /// `--doc -- --list` across `base_tree`, `negative`, and `head_tree`).
+    /// unified `--workspace --doc -- --list` across `base_tree`, deletion
+    /// controls, `negative`, and `head_tree`).
     #[arg(long, requires = "repo")]
     cargo: bool,
     /// Additional Cargo feature/profile/target arguments forwarded to
@@ -156,38 +159,54 @@ pub fn judge(args: &JudgeArgs) -> Result<()> {
         false
     };
 
-    let cfg_recorder = if use_cargo {
-        Some(cargo_inspect::ConfigRecorder::new(&args.cargo_args)?)
+    let cargo_repo = if use_cargo {
+        Some(
+            args.repo
+                .as_deref()
+                .ok_or("--repo is required for Cargo verification")?,
+        )
     } else {
         None
     };
 
-    let bin_map: RefCell<BTreeMap<String, cargo_inspect::RecordedBinary>> =
+    let recorder = if use_cargo {
+        Some(IpcRecorder::new(&args.cargo_args)?)
+    } else {
+        None
+    };
+
+    let earlier_bins_by_hash: RefCell<BTreeMap<String, RecordedBinary>> =
         RefCell::new(BTreeMap::new());
     let capture_output = fail_codes.contains(&101) || use_cargo;
 
     let run_tree = |tree: &str| -> Result<TreeExecution> {
-        let cfg_log = cfg_recorder.as_ref().map(|r| r.log_path(tree));
-        let run_dir = cfg_recorder.as_ref().map(|r| r.run_dir(tree));
-        if let Some(log) = &cfg_log {
-            let _ = std::fs::remove_file(log);
+        let configured_runners = match (cargo_repo, &recorder) {
+            (Some(repo), Some(rec)) => {
+                let triples: Vec<String> = rec
+                    .runner_shims()
+                    .iter()
+                    .map(|(t, _, _)| t.clone())
+                    .collect();
+                cargo_inspect::resolve_configured_runners(repo, tree, &triples)?
+            }
+            _ => BTreeMap::new(),
+        };
+
+        if let Some(rec) = &recorder {
+            rec.begin_tree(tree);
         }
-        if let Some(dir) = &run_dir {
-            let _ = std::fs::remove_dir_all(dir);
-            std::fs::create_dir_all(dir)?;
-        }
+
         if let Some(build) = &args.build {
             eprintln!("building tree {tree}");
-            let bstatus = sanitized_command(
-                build,
-                cfg_recorder.as_ref(),
-                cfg_log.as_deref(),
-                None, // do not record test executions during `--build`
-            )
-            .arg(tree)
-            .stdout(std::io::stderr())
-            .status()?;
+            let bstatus =
+                sanitized_command(build, recorder.as_ref(), tree, false, &configured_runners)
+                    .arg(tree)
+                    .stdout(std::io::stderr())
+                    .status()?;
             if !bstatus.success() {
+                if let Some(rec) = &recorder {
+                    let _ = rec.finish_tree(tree);
+                }
                 return Err(
                     format!("the negative build command failed on tree {tree}: {bstatus}").into(),
                 );
@@ -195,52 +214,76 @@ pub fn judge(args: &JudgeArgs) -> Result<()> {
         }
         eprintln!("running the negative command on tree {tree}");
         // Its output is never this command's, which is the verdict word.
-        let status = if capture_output {
+        let (status, stdout, stderr) = if capture_output {
             let output = sanitized_command(
                 &args.run,
-                cfg_recorder.as_ref(),
-                cfg_log.as_deref(),
-                run_dir.as_deref(),
+                recorder.as_ref(),
+                tree,
+                true,
+                &configured_runners,
             )
             .arg(tree)
             .output()?;
             use std::io::Write as _;
             let _ = std::io::stderr().write_all(&output.stdout);
             let _ = std::io::stderr().write_all(&output.stderr);
-            let stdout = strip_ansi(&output.stdout);
-            let stderr = strip_ansi(&output.stderr);
-            if fail_codes.contains(&101) && output.status.code() == Some(101) {
-                if output_has_compile_or_runner_failure(&stdout)
-                    || output_has_compile_or_runner_failure(&stderr)
-                {
-                    return Err(format!(
-                        "the negative command failed to compile or execute tests on tree {tree} rather than failing at test runtime"
-                    )
-                    .into());
-                }
-                if !output_has_test_failure(&stdout) && !output_has_test_failure(&stderr) {
-                    return Err(format!(
-                        "the negative command exited 101 on tree {tree} without reporting any executed test failure (`test result: FAILED.` with nonzero failed count)"
-                    )
-                    .into());
-                }
-            }
-            output.status
+            (
+                output.status,
+                strip_ansi(&output.stdout),
+                strip_ansi(&output.stderr),
+            )
         } else {
-            sanitized_command(&args.run, cfg_recorder.as_ref(), None, None)
-                .arg(tree)
-                .stdout(std::io::stderr())
-                .status()?
+            let status = sanitized_command(
+                &args.run,
+                recorder.as_ref(),
+                tree,
+                false,
+                &configured_runners,
+            )
+            .arg(tree)
+            .stdout(std::io::stderr())
+            .status()?;
+            (status, String::new(), String::new())
         };
-        let (compile_configs, bins) = cfg_log
-            .as_deref()
-            .map(cargo_inspect::read_config_and_binaries)
+
+        let recorded = recorder
+            .as_ref()
+            .map(|r| r.finish_tree(tree))
             .unwrap_or_default();
-        bin_map.borrow_mut().extend(bins);
-        let runs = run_dir
-            .as_deref()
-            .map(cargo_inspect::read_run_records)
-            .unwrap_or_default();
+
+        if fail_codes.contains(&101) && status.code() == Some(101) {
+            if output_has_compile_or_runner_failure(&stdout)
+                || output_has_compile_or_runner_failure(&stderr)
+            {
+                return Err(format!(
+                    "the negative command failed to compile or execute tests on tree {tree} rather than failing at test runtime"
+                )
+                .into());
+            }
+            let has_recorded_test_fail = recorded.runs.iter().any(|r| match r {
+                RecordedRun::Test { exit_code, .. } | RecordedRun::Doc { exit_code, .. } => {
+                    *exit_code != 0
+                }
+            });
+            let ok_for_101 = output_has_test_failure(&stdout)
+                || output_has_test_failure(&stderr)
+                || (use_cargo && has_recorded_test_fail);
+            if !ok_for_101 {
+                return Err(format!(
+                    "the negative command exited 101 on tree {tree} without reporting any executed test failure (`test result: FAILED.` or recorded failing test binary)"
+                )
+                .into());
+            }
+        }
+
+        for b in &recorded.bins {
+            if !b.exe_hash.is_empty() {
+                earlier_bins_by_hash
+                    .borrow_mut()
+                    .insert(b.exe_hash.clone(), b.clone());
+            }
+        }
+
         let passed = match status.code() {
             Some(0) => true,
             Some(code) if fail_codes.contains(&code) => false,
@@ -252,19 +295,10 @@ pub fn judge(args: &JudgeArgs) -> Result<()> {
         };
         Ok(TreeExecution {
             passed,
-            compile_configs,
-            runs,
+            compile_configs: recorded.compile_configs,
+            bins: recorded.bins,
+            runs: recorded.runs,
         })
-    };
-
-    let cargo_repo = if use_cargo {
-        Some(
-            args.repo
-                .as_deref()
-                .ok_or("--repo is required for Cargo verification")?,
-        )
-    } else {
-        None
     };
 
     // Always inspect unmodified `base_tree` FIRST (when using Cargo), before
@@ -297,14 +331,15 @@ pub fn judge(args: &JudgeArgs) -> Result<()> {
                 .into());
             }
             if let Some(v) = &verification {
-                let bins = bin_map.borrow();
+                let earlier = earlier_bins_by_hash.borrow();
                 verify_tree_pass_run(
                     "head",
                     &v.head_targets,
-                    &v.head_active_doctests,
+                    &v.head_doctests,
                     &v.head_compile_configs,
+                    &v.head_prod_hashes,
                     &head_exec,
-                    &bins,
+                    &earlier,
                 )?;
             }
         }
@@ -364,32 +399,66 @@ pub fn judge(args: &JudgeArgs) -> Result<()> {
             }
             if let Some(v) = &verification {
                 let runs = tree_runs.borrow();
-                let bins = bin_map.borrow();
+                let earlier = earlier_bins_by_hash.borrow();
                 let base_exec = runs
                     .get(&plan.base_tree)
                     .ok_or("missing execution record for the unmodified base tree")?;
                 verify_tree_pass_run(
                     "base",
                     &v.base_targets,
-                    &v.base_active_doctests,
+                    &v.base_doctests,
                     &v.base_compile_configs,
+                    &v.base_prod_hashes,
                     base_exec,
-                    &bins,
+                    &earlier,
                 )?;
+
+                // Verify full coverage on EVERY old-code deletion control tree
+                // (`removed` and `restored[*].control`) whose passing result
+                // authorized failure attribution.
+                if let (Some(repo), Some(judging)) = (cargo_repo, &plan.judging) {
+                    let mut control_trees: Vec<(&str, &str)> =
+                        vec![("removed-control", &judging.removed)];
+                    for r in &judging.restored {
+                        control_trees.push(("restored-control", &r.control));
+                    }
+                    for (ctrl_label, ctrl_tree) in control_trees {
+                        if let Some(ctrl_exec) = runs.get(ctrl_tree)
+                            && ctrl_exec.passed
+                        {
+                            let ctrl_snap = cargo_inspect::inspect_tree_with_args(
+                                repo,
+                                ctrl_tree,
+                                &args.cargo_args,
+                            )?;
+                            verify_tree_pass_run(
+                                ctrl_label,
+                                &ctrl_snap.target_expectations(),
+                                &ctrl_snap.doctest_expectations(),
+                                ctrl_snap.test_compile_configs(),
+                                ctrl_snap.compiled_file_hashes(),
+                                ctrl_exec,
+                                &earlier,
+                            )?;
+                        }
+                    }
+                }
+
                 let head_pass = verify_tree_pass_run(
                     "head",
                     &v.head_targets,
-                    &v.head_active_doctests,
+                    &v.head_doctests,
                     &v.head_compile_configs,
+                    &v.head_prod_hashes,
                     &head_exec,
-                    &bins,
+                    &earlier,
                 )?;
                 let neg_exec = runs
                     .get(negative_tree)
                     .ok_or("missing execution record for the signed negative tree")?;
-                // Always verify target-qualified coverage and failure
-                // attribution on the exact signed `negative_tree`.
-                verify_negative_run(v, neg_exec, &head_pass, &bins)?;
+                // Always verify target-qualified coverage, blob binding, and
+                // failure attribution on the exact signed `negative_tree`.
+                verify_negative_run(v, neg_exec, &head_pass, &earlier)?;
             }
             println!("fail");
         }
@@ -400,16 +469,17 @@ pub fn judge(args: &JudgeArgs) -> Result<()> {
 
 fn sanitized_command(
     program: &Path,
-    recorder: Option<&cargo_inspect::ConfigRecorder>,
-    cfg_log: Option<&Path>,
-    run_dir: Option<&Path>,
+    recorder: Option<&IpcRecorder>,
+    tree: &str,
+    wrap_runners: bool,
+    configured_runners: &BTreeMap<String, Vec<String>>,
 ) -> std::process::Command {
     let mut cmd = std::process::Command::new(program);
     cmd.env_remove("GITHUB_OUTPUT")
         .env_remove("GITHUB_ENV")
         .env_remove("GITHUB_PATH")
         .env_remove("GITHUB_STEP_SUMMARY");
-    if let (Some(rec), Some(log)) = (recorder, cfg_log) {
+    if let Some(rec) = recorder {
         match std::env::var("RUSTC_WORKSPACE_WRAPPER") {
             Ok(prev) if !prev.is_empty() => {
                 cmd.env("CONARY_PREV_WORKSPACE_WRAPPER", prev);
@@ -418,30 +488,45 @@ fn sanitized_command(
                 cmd.env_remove("CONARY_PREV_WORKSPACE_WRAPPER");
             }
         }
-        cmd.env("RUSTC_WORKSPACE_WRAPPER", rec.wrapper_path());
-        cmd.env("CONARY_RUSTC_CONFIG_LOG", log);
-    }
-    if let (Some(rec), Some(dir)) = (recorder, run_dir) {
-        for var in rec.runner_env_vars() {
-            if let Ok(prev) = std::env::var(var)
-                && !prev.is_empty()
-            {
-                cmd.env("CONARY_PREV_TEST_RUNNER", prev);
+        cmd.env("RUSTC_WORKSPACE_WRAPPER", rec.rustc_shim());
+        cmd.env("CONARY_IPC_SOCK", rec.sock_path());
+        cmd.env("CONARY_IPC_TOKEN", rec.token());
+        cmd.env("CONARY_IPC_TREE", tree);
+
+        if wrap_runners {
+            let mut prev_runners: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (triple, var, shim) in rec.runner_shims() {
+                if let Ok(prev) = std::env::var(var)
+                    && !prev.is_empty()
+                {
+                    let argv: Vec<String> = prev.split_whitespace().map(str::to_owned).collect();
+                    if !argv.is_empty() {
+                        prev_runners.insert(triple.clone(), argv);
+                    }
+                } else if let Some(cfg_argv) = configured_runners.get(triple) {
+                    prev_runners.insert(triple.clone(), cfg_argv.clone());
+                }
+                cmd.env(var, shim);
             }
-            cmd.env(var, rec.runner_path());
+            if !prev_runners.is_empty() {
+                if let Ok(json) = serde_json::to_string(&prev_runners) {
+                    cmd.env("CONARY_PREV_TEST_RUNNER_JSON", json);
+                }
+            } else {
+                cmd.env_remove("CONARY_PREV_TEST_RUNNER_JSON");
+            }
+            match std::env::var("RUSTDOC") {
+                Ok(prev) if !prev.is_empty() => {
+                    cmd.env("CONARY_PREV_RUSTDOC", prev);
+                }
+                _ => {
+                    cmd.env_remove("CONARY_PREV_RUSTDOC");
+                }
+            }
+            cmd.env("RUSTDOC", rec.rustdoc_shim());
+        } else {
+            cmd.env_remove("CONARY_PREV_TEST_RUNNER_JSON");
         }
-        match std::env::var("RUSTDOC") {
-            Ok(prev) if !prev.is_empty() => {
-                cmd.env("CONARY_PREV_RUSTDOC", prev);
-            }
-            _ => {
-                cmd.env_remove("CONARY_PREV_RUSTDOC");
-            }
-        }
-        cmd.env("RUSTDOC", rec.rustdoc_path());
-        cmd.env("CONARY_TEST_RUN_DIR", dir);
-    } else {
-        cmd.env_remove("CONARY_TEST_RUN_DIR");
     }
     cmd
 }

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::{Plan, Result};
 use super::doc_surface::{analyze_rs_doc_surface, rs_doc_surface_unchanged};
-use super::{CargoVerification, TargetKey, TreeSnapshot};
+use super::{CargoVerification, DocTargetKey, TargetKey, TreeSnapshot};
 
 /// Verify all compiler-backed negative-run invariants across previously
 /// inspected snapshots of `base_tree`, `negative` (when `plan.tree` is `Some`),
@@ -33,9 +33,7 @@ pub fn verify_snapshots(
     }
 
     // 1b. Verify that overlaying `plan.test_paths` onto `base_tree` never
-    //     alters production compilation (`prod_mir`) or `build.rs` outputs
-    //     (catches undeclared `build.rs` reads, path-dependency changes, and
-    //     proc-macro reads of `tests/` files).
+    //     alters production compilation (`prod_mir`) or `build.rs` outputs.
     if let Some(neg) = negative {
         if base.build_script_outputs != neg.build_script_outputs {
             return Err(
@@ -66,16 +64,10 @@ pub fn verify_snapshots(
         .map(TreeSnapshot::target_expectations)
         .unwrap_or_default();
 
-    let base_active_doctests = base.active_doctests_by_crate();
-    let head_active_doctests = head.active_doctests_by_crate();
-    let neg_active_doctests = negative
-        .map(TreeSnapshot::active_doctests_by_crate)
-        .unwrap_or_default();
-
-    let base_ignored_doctests = base.ignored_doctests_by_crate();
-    let head_ignored_doctests = head.ignored_doctests_by_crate();
-    let neg_ignored_doctests = negative
-        .map(TreeSnapshot::ignored_doctests_by_crate)
+    let base_doctests = base.doctest_expectations();
+    let head_doctests = head.doctest_expectations();
+    let neg_doctests = negative
+        .map(TreeSnapshot::doctest_expectations)
         .unwrap_or_default();
 
     let base_active_tests = base.active_test_multiset();
@@ -84,20 +76,21 @@ pub fn verify_snapshots(
         .map(TreeSnapshot::active_test_multiset)
         .unwrap_or_default();
 
-    // Pure test-only revision (no non-test paths changed, and none of the
-    // changed test paths are production inputs or changed production MIR):
-    // no negative run is needed, though callers still run the head positive control.
+    // Pure test-only revision: no negative run is needed, though callers still
+    // run the head positive control.
     if changed_non_test.is_empty() {
         return Ok(CargoVerification {
             base_targets,
             neg_targets,
             head_targets,
-            base_active_doctests,
-            neg_active_doctests,
-            head_active_doctests,
-            base_ignored_doctests,
-            neg_ignored_doctests,
-            head_ignored_doctests,
+            base_doctests,
+            neg_doctests,
+            head_doctests,
+            base_prod_hashes: base.compiled_file_hashes.clone(),
+            neg_prod_hashes: negative
+                .map(|n| n.compiled_file_hashes.clone())
+                .unwrap_or_default(),
+            head_prod_hashes: head.compiled_file_hashes.clone(),
             base_active_tests,
             head_active_tests,
             neg_active_tests,
@@ -152,8 +145,7 @@ pub fn verify_snapshots(
     let base_active_docs = base.active_doctest_counts();
 
     // 2. Reject newly added `#[ignore]`d tests or doctests alongside non-test
-    //    changes: newly added tests cannot be permanently ignored while
-    //    attesting `unrun: []`.
+    //    changes.
     let added_ignored: Vec<String> = head_ignored_set
         .difference(&base.ignored_tests)
         .take(5)
@@ -171,7 +163,7 @@ pub fn verify_snapshots(
         .iter()
         .filter(|(k, hc)| **hc > base.ignored_doctests.get(*k).copied().unwrap_or(0))
         .take(5)
-        .map(|((c, f, item), _)| format!("{c}: {f} - {item}"))
+        .map(|((dt, f, item), _)| format!("{}: {f} - {item}", dt.crate_name))
         .collect();
     if !added_ignored_docs.is_empty() {
         return Err(format!(
@@ -187,7 +179,7 @@ pub fn verify_snapshots(
     let added_tests: Vec<&(TargetKey, String)> = head_all_set.difference(&base.tests).collect();
     let newly_active_tests: Vec<&(TargetKey, String)> =
         head_active_set.difference(&base_active_set).collect();
-    let added_doctests: Vec<(&(String, String, String), usize)> = head_active_docs
+    let added_doctests: Vec<(&(DocTargetKey, String, String), usize)> = head_active_docs
         .iter()
         .filter_map(|(k, &hc)| {
             let bc = base_active_docs.get(k).copied().unwrap_or(0);
@@ -223,7 +215,7 @@ pub fn verify_snapshots(
                 let sample: Vec<String> = added_doctests
                     .iter()
                     .take(5)
-                    .map(|((c, f, item), _)| format!("{c}: {f} - {item}"))
+                    .map(|((dt, f, item), _)| format!("{}: {f} - {item}", dt.crate_name))
                     .collect();
                 return Err(format!(
                     "head introduces or activates Rust doctest(s) ({}); move regression tests into a dedicated test file so negative verification can run them against base",
@@ -267,10 +259,6 @@ pub fn verify_snapshots(
                 .into());
             }
 
-            // Target-qualified check: any target whose tests were added OR
-            // modified on `negative` relative to `base` must keep its active
-            // tests active (neither dropped via `autotests=false`/`#[cfg]` nor
-            // `#[ignore]`d) on `head`.
             let neg_modified_targets: BTreeSet<&TargetKey> = neg
                 .test_only_mir
                 .iter()
@@ -292,9 +280,6 @@ pub fn verify_snapshots(
                 .into());
             }
 
-            // Check whether any `harness = false` target was added or modified
-            // on `negative`, and ensure every such target still exists on `head`
-            // (cannot be disabled via `autotests = false` on head).
             for (t, deps) in &neg.harness_false {
                 let changed = !base.harness_false.contains_key(t)
                     || deps.iter().any(|d| changed_test.contains(d.as_str()))
@@ -315,7 +300,7 @@ pub fn verify_snapshots(
                 .iter()
                 .filter(|(k, hc)| neg_active_docs.get(*k).copied().unwrap_or(0) < *hc)
                 .take(5)
-                .map(|((c, f, item), _)| format!("{c}: {f} - {item}"))
+                .map(|((dt, f, item), _)| format!("{}: {f} - {item}", dt.crate_name))
                 .collect();
             if !missing_doctests.is_empty() {
                 return Err(format!(
@@ -368,11 +353,8 @@ pub fn verify_snapshots(
     }
 
     // 6. Reject modifications to non-test files containing doctests (or
-    //    external inputs of crates with dynamic docs such as
-    //    `#[doc = include_str!("../sample.md")]`) unless the file is `.rs`,
-    //    the doctest inventory is unchanged, and its token-aware doc surface
-    //    (doc comments, complete balanced attributes, and non-exempt macros) is
-    //    byte-for-byte identical between `base` and `head`.
+    //    external inputs / Cargo config of THAT specific package when it uses
+    //    dynamic docs such as `#[doc = include_str!(...)]` or `env!(...)`).
     for path in &changed_non_test {
         if base.doctest_files.contains(*path) || head.doctest_files.contains(*path) {
             let safe_unchanged_rs = path.ends_with(".rs")
@@ -392,8 +374,9 @@ pub fn verify_snapshots(
     }
     check_external_doctest_inputs(base, head, &changed_non_test)?;
 
-    // 7. Compare `head.test_only_mir` against `negative` (for mixed plans) or
-    //    `base` (for `none` plans), mapping pure integration-test moves cleanly.
+    // 7. Compare BOTH `head.test_only_mir` AND `head.harness_false_mir` against
+    //    `baseline = negative.unwrap_or(base)` (catching `custcfg`, `custnone`,
+    //    inline test edits, and `#[cfg(test)]` helper mutations).
     let baseline = negative.unwrap_or(base);
     for ((target, sym), head_mir) in &head.test_only_mir {
         let mapped = (map_head_key(target), sym.clone());
@@ -406,6 +389,19 @@ pub fn verify_snapshots(
             _ => {
                 return Err(format!(
                     "modified non-test code altered test-only Rust item `{sym}` in target `{}` ({}); move tests and `#[cfg(test)]` helpers into dedicated test files (`tests/`, `**/tests.rs`, `**/tests/**`)",
+                    target.name, target.manifest_rel
+                )
+                .into());
+            }
+        }
+    }
+    for (target, head_blocks) in &head.harness_false_mir {
+        let mapped = map_head_key(target);
+        match baseline.harness_false_mir.get(&mapped) {
+            Some(base_blocks) if base_blocks == head_blocks => {}
+            _ => {
+                return Err(format!(
+                    "modified non-test code or Cargo feature configuration altered custom-harness test target `{}` ({}); custom-harness assertions must match between baseline and head",
                     target.name, target.manifest_rel
                 )
                 .into());
@@ -434,12 +430,14 @@ pub fn verify_snapshots(
         base_targets,
         neg_targets,
         head_targets,
-        base_active_doctests,
-        neg_active_doctests,
-        head_active_doctests,
-        base_ignored_doctests,
-        neg_ignored_doctests,
-        head_ignored_doctests,
+        base_doctests,
+        neg_doctests,
+        head_doctests,
+        base_prod_hashes: base.compiled_file_hashes.clone(),
+        neg_prod_hashes: negative
+            .map(|n| n.compiled_file_hashes.clone())
+            .unwrap_or_default(),
+        head_prod_hashes: head.compiled_file_hashes.clone(),
         base_active_tests,
         head_active_tests,
         neg_active_tests,
@@ -452,39 +450,60 @@ pub fn verify_snapshots(
     })
 }
 
-/// If any crate with doctests uses dynamic documentation attributes or macros
-/// (such as `#[doc = include_str!("../sample.md")]`), reject modifications to
-/// any non-`.rs` or other production input of that crate (like `sample.md`),
-/// since those files can alter doctest assertions without changing the `.rs`
-/// file text.
+fn is_cargo_config_path(path: &str) -> bool {
+    path == ".cargo/config"
+        || path == ".cargo/config.toml"
+        || path.ends_with("/.cargo/config")
+        || path.ends_with("/.cargo/config.toml")
+}
+
+/// Package-scoped dynamic-doc guard: only when a SPECIFIC doctest target
+/// (`DocTargetKey`) uses dynamic documentation (`#[doc = include_str!(...)]`,
+/// `#[doc = concat!(..., env!(...))]`, or non-exempt macros), reject changes to
+/// THAT package's production inputs, its manifest, workspace config, or
+/// `.cargo/config*` files — without leaking restrictions to unrelated packages
+/// in the same workspace.
 fn check_external_doctest_inputs(
     base: &TreeSnapshot,
     head: &TreeSnapshot,
     changed_non_test: &BTreeSet<&str>,
 ) -> Result<()> {
     for snap in [base, head] {
-        if snap.doctest_crates.is_empty() {
-            continue;
-        }
-        let any_dynamic_doc = snap
-            .doc_file_sources
-            .values()
-            .any(|src| analyze_rs_doc_surface(src).has_dynamic_doc);
-        if !any_dynamic_doc {
-            continue;
-        }
-        for (target, deps) in &snap.target_prod_inputs {
-            let crate_name = target.name.replace('-', "_");
-            if !snap.doctest_crates.contains(&crate_name) {
+        for (doc_key, doc_files) in &snap.doctest_files_by_target {
+            let target_has_dynamic_doc = doc_files.iter().any(|rel| {
+                snap.doc_file_sources
+                    .get(rel)
+                    .is_some_and(|src| analyze_rs_doc_surface(src).has_dynamic_doc)
+            });
+            if !target_has_dynamic_doc {
                 continue;
             }
+            // Reject any `.cargo/config*` (drives `env!(...)` via `[env]`) or
+            // this target's own `Cargo.toml` (drives `env!("CARGO_PKG_*")`).
             for path in changed_non_test {
-                if deps.contains(*path) && !snap.doctest_files.contains(*path) {
+                if is_cargo_config_path(path) || *path == doc_key.manifest_rel {
                     return Err(format!(
-                        "modified non-test file `{path}` is read by crate `{}` which has dynamic doctests (e.g. `#[doc = include_str!(...)]`); move regression tests into a dedicated test file so negative verification can run them against base",
-                        target.name
+                        "modified non-test file `{path}` can alter dynamic doctest expansion in crate `{}` ({}); move regression tests into a dedicated test file so negative verification can run them against base",
+                        doc_key.crate_name, doc_key.manifest_rel
                     )
                     .into());
+                }
+            }
+            // Reject any external `.d` input compiled into THIS specific package's lib target.
+            for (target, deps) in &snap.target_prod_inputs {
+                if target.manifest_rel != doc_key.manifest_rel
+                    || target.name.replace('-', "_") != doc_key.crate_name
+                {
+                    continue;
+                }
+                for path in changed_non_test {
+                    if deps.contains(*path) && !doc_files.contains(*path) {
+                        return Err(format!(
+                            "modified non-test file `{path}` is read by crate `{}` ({}) which has dynamic doctests (e.g. `#[doc = include_str!(...)]`); move regression tests into a dedicated test file so negative verification can run them against base",
+                            doc_key.crate_name, doc_key.manifest_rel
+                        )
+                        .into());
+                    }
                 }
             }
         }

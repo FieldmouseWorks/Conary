@@ -1,20 +1,26 @@
 //! Target-qualified runtime verification for `cn attest judge-negative`.
 //!
-//! Validates compile-config signatures (`CFG|...`) and isolated per-process
-//! test/doctest records (`CARGO_TARGET_<TRIPLE>_RUNNER` and `RUSTDOC` wrappers)
-//! across `base_tree`, `negative`, and `head_tree`.
+//! Validates compile-config signatures (`CFG|...`), per-tree artifact BLAKE3
+//! hashes (`src_hash`, `manifest_hash`, `exe_hash`), and isolated piped
+//! per-process test/doctest records across `base_tree`, deletion controls,
+//! `negative`, and `head_tree`.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use super::libtest::{
+    SingleLibtestOutput, output_has_compile_or_runner_failure, parse_libtest_stdout, strip_ansi,
+};
+use super::wrap::{RecordedBinary, RecordedRun};
 use crate::Result;
 use conary_github::attest::ci::cargo_inspect::{
-    self, CargoVerification, RecordedBinary, RecordedRun, TargetExpectation, TargetKey,
+    self, CargoVerification, DocTargetExpectation, DocTargetKey, TargetExpectation, TargetKey,
 };
 
 /// Result of executing `--build` + `--run` on a single materialized tree.
 pub(super) struct TreeExecution {
     pub passed: bool,
     pub compile_configs: BTreeSet<String>,
+    pub bins: Vec<RecordedBinary>,
     pub runs: Vec<RecordedRun>,
 }
 
@@ -25,20 +31,7 @@ pub(super) struct TreeExecution {
 pub(super) struct HeadPassRecord {
     pub passed_libtests: BTreeSet<(TargetKey, String)>,
     pub passed_harness_false: BTreeSet<TargetKey>,
-    pub passed_doctests: BTreeSet<(String, String)>,
-}
-
-/// Parsed results from a single isolated libtest or `rustdoc --test` process.
-#[derive(Clone, Debug, Default)]
-pub(super) struct SingleLibtestOutput {
-    pub passed: BTreeMap<String, usize>,
-    pub failed: BTreeMap<String, usize>,
-    pub ignored: usize,
-    pub summary_ok: bool,
-    pub summary_passed: usize,
-    pub summary_failed: usize,
-    pub summary_saw_any: bool,
-    pub reconciliation_error: Option<String>,
+    pub passed_doctests: BTreeSet<(DocTargetKey, String)>,
 }
 
 pub(super) fn verify_compile_configs(
@@ -71,33 +64,84 @@ pub(super) fn verify_compile_configs(
     Ok(())
 }
 
+/// Verify that every compiled binary recorded on `label` actually compiled
+/// sources matching this exact tree's git blobs (rejects `--build` switching
+/// checkouts to another tree).
+fn verify_compiled_blob_hashes(
+    label: &str,
+    bins: &[RecordedBinary],
+    expected_file_hashes: &BTreeMap<String, String>,
+) -> Result<()> {
+    if expected_file_hashes.is_empty() {
+        return Ok(());
+    }
+    for bin in bins {
+        let mut checks: Vec<(&str, &str)> = Vec::new();
+        if !bin.src_file.is_empty() && !bin.src_hash.is_empty() {
+            checks.push((bin.src_file.as_str(), bin.src_hash.as_str()));
+        }
+        for (dep_rel, dep_hash) in &bin.dep_hashes {
+            checks.push((dep_rel.as_str(), dep_hash.as_str()));
+        }
+        for (raw_rel, observed_hash) in checks {
+            let norm_src = cargo_inspect::normalize_slash_path(raw_rel);
+            let matching_expected: Vec<&String> = expected_file_hashes
+                .iter()
+                .filter(|(rel, _)| *rel == &norm_src || rel.ends_with(&format!("/{norm_src}")))
+                .map(|(_, h)| h)
+                .collect();
+            if !matching_expected.is_empty()
+                && !matching_expected.iter().any(|h| *h == observed_hash)
+            {
+                return Err(format!(
+                    "compiled source `{raw_rel}` (crate `{}`) on {label} does not match the exact git blob of tree {label}; refusing execution against a different checkout",
+                    bin.crate_name
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Verify that every active libtest target, custom `harness = false` target,
-/// and active doctest crate executed and passed cleanly on `label` (`base` or
-/// `head`).
+/// and active doctest package executed and passed cleanly on `label` (`base`,
+/// deletion control, or `head`), strictly bound to THIS tree's artifacts.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn verify_tree_pass_run(
     label: &str,
     targets: &BTreeMap<TargetKey, TargetExpectation>,
-    active_doctests: &BTreeMap<String, BTreeMap<String, usize>>,
+    doctests: &BTreeMap<DocTargetKey, DocTargetExpectation>,
     expected_configs: &BTreeSet<String>,
+    expected_file_hashes: &BTreeMap<String, String>,
     exec: &TreeExecution,
-    bin_map: &BTreeMap<String, RecordedBinary>,
+    earlier_bins_by_hash: &BTreeMap<String, RecordedBinary>,
 ) -> Result<HeadPassRecord> {
     verify_compile_configs(label, &exec.compile_configs, expected_configs)?;
+    verify_compiled_blob_hashes(label, &exec.bins, expected_file_hashes)?;
 
     let mut pass_record = HeadPassRecord::default();
     let mut covered_targets: BTreeSet<TargetKey> = BTreeSet::new();
-    let mut covered_doc_crates: BTreeSet<String> = BTreeSet::new();
+    let mut covered_doc_targets: BTreeSet<DocTargetKey> = BTreeSet::new();
 
     for rec in &exec.runs {
         match rec {
             RecordedRun::Test {
                 exe,
+                exe_hash,
                 exit_code,
                 stdout,
                 stderr,
                 ..
             } => {
-                let (key, exp) = resolve_test_target(label, exe, targets, bin_map)?;
+                let (key, exp) = resolve_test_target(
+                    label,
+                    exe,
+                    exe_hash,
+                    targets,
+                    &exec.bins,
+                    earlier_bins_by_hash,
+                )?;
                 let clean_out = strip_ansi(stdout.as_bytes());
                 let clean_err = strip_ansi(stderr.as_bytes());
                 if *exit_code != 0 {
@@ -120,7 +164,7 @@ pub(super) fn verify_tree_pass_run(
                         )
                         .into());
                     }
-                    let parsed = parse_single_libtest_stdout(&clean_out);
+                    let parsed = parse_libtest_stdout(&clean_out, false);
                     validate_libtest_process(label, &key.name, &exp.src_rel, *exit_code, &parsed)?;
                     if !parsed.failed.is_empty() || !parsed.summary_ok {
                         return Err(format!(
@@ -154,11 +198,23 @@ pub(super) fn verify_tree_pass_run(
             }
             RecordedRun::Doc {
                 crate_name,
+                src,
+                src_hash,
+                manifest_dir,
+                manifest_hash,
                 exit_code,
                 stdout,
                 stderr,
-                ..
             } => {
+                let (doc_key, exp) = resolve_doc_target(
+                    label,
+                    crate_name,
+                    src,
+                    src_hash,
+                    manifest_dir,
+                    manifest_hash,
+                    doctests,
+                )?;
                 let clean_out = strip_ansi(stdout.as_bytes());
                 let clean_err = strip_ansi(stderr.as_bytes());
                 if *exit_code != 0
@@ -166,26 +222,34 @@ pub(super) fn verify_tree_pass_run(
                     || output_has_compile_or_runner_failure(&clean_err)
                 {
                     return Err(format!(
-                        "doctests for crate `{crate_name}` failed or errored on {label} (exit {exit_code})"
+                        "doctests for crate `{}` ({}) failed or errored on {label} (exit {exit_code})",
+                        doc_key.crate_name, doc_key.manifest_rel
                     )
                     .into());
                 }
-                let parsed = parse_single_libtest_stdout(&clean_out);
-                validate_libtest_process(label, crate_name, "doctests", *exit_code, &parsed)?;
-                let empty = BTreeMap::new();
-                let expected_docs = active_doctests.get(crate_name).unwrap_or(&empty);
-                if parsed.passed != *expected_docs || !parsed.failed.is_empty() {
+                let parsed = parse_libtest_stdout(&clean_out, true);
+                validate_libtest_process(
+                    label,
+                    &doc_key.crate_name,
+                    &doc_key.manifest_rel,
+                    *exit_code,
+                    &parsed,
+                )?;
+                if parsed.passed != exp.active_doctests || !parsed.failed.is_empty() {
                     return Err(format!(
-                        "doctests for crate `{crate_name}` on {label} passed {:?} instead of expected {:?}",
-                        parsed.passed, expected_docs
+                        "doctests for crate `{}` ({}) on {label} passed {:?} instead of expected {:?}",
+                        doc_key.crate_name,
+                        doc_key.manifest_rel,
+                        parsed.passed,
+                        exp.active_doctests
                     )
                     .into());
                 }
-                covered_doc_crates.insert(crate_name.clone());
-                for doc_key in expected_docs.keys() {
+                covered_doc_targets.insert(doc_key.clone());
+                for doc_disp in exp.active_doctests.keys() {
                     pass_record
                         .passed_doctests
-                        .insert((crate_name.clone(), doc_key.clone()));
+                        .insert((doc_key.clone(), doc_disp.clone()));
                 }
             }
         }
@@ -201,10 +265,11 @@ pub(super) fn verify_tree_pass_run(
             .into());
         }
     }
-    for (crate_name, docs) in active_doctests {
-        if !docs.is_empty() && !covered_doc_crates.contains(crate_name) {
+    for (doc_key, exp) in doctests {
+        if !exp.active_doctests.is_empty() && !covered_doc_targets.contains(doc_key) {
             return Err(format!(
-                "required doctests for crate `{crate_name}` did not execute on {label}; refusing incomplete test execution"
+                "required doctests for crate `{}` ({}) did not execute on {label}; refusing incomplete test execution",
+                doc_key.crate_name, doc_key.manifest_rel
             )
             .into());
         }
@@ -213,36 +278,45 @@ pub(super) fn verify_tree_pass_run(
     Ok(pass_record)
 }
 
-/// Verify exact per-target coverage and target-qualified failure attribution on
-/// the signed `negative_tree`.
+/// Verify exact per-target coverage, blob binding, and target-qualified
+/// failure attribution on the signed `negative_tree`.
 pub(super) fn verify_negative_run(
     v: &CargoVerification,
     neg_exec: &TreeExecution,
     head_pass: &HeadPassRecord,
-    bin_map: &BTreeMap<String, RecordedBinary>,
+    earlier_bins_by_hash: &BTreeMap<String, RecordedBinary>,
 ) -> Result<()> {
     verify_compile_configs(
         "negative",
         &neg_exec.compile_configs,
         &v.neg_compile_configs,
     )?;
+    verify_compiled_blob_hashes("negative", &neg_exec.bins, &v.neg_prod_hashes)?;
 
     let mut covered_targets: BTreeSet<TargetKey> = BTreeSet::new();
-    let mut covered_doc_crates: BTreeSet<String> = BTreeSet::new();
+    let mut covered_doc_targets: BTreeSet<DocTargetKey> = BTreeSet::new();
     let mut failed_libtests: BTreeSet<(TargetKey, String)> = BTreeSet::new();
     let mut failed_harness_false: BTreeSet<TargetKey> = BTreeSet::new();
-    let mut failed_doctests: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut failed_doctests: BTreeSet<(DocTargetKey, String)> = BTreeSet::new();
 
     for rec in &neg_exec.runs {
         match rec {
             RecordedRun::Test {
                 exe,
+                exe_hash,
                 exit_code,
                 stdout,
                 stderr,
                 ..
             } => {
-                let (key, exp) = resolve_test_target("negative", exe, &v.neg_targets, bin_map)?;
+                let (key, exp) = resolve_test_target(
+                    "negative",
+                    exe,
+                    exe_hash,
+                    &v.neg_targets,
+                    &neg_exec.bins,
+                    earlier_bins_by_hash,
+                )?;
                 let clean_out = strip_ansi(stdout.as_bytes());
                 let clean_err = strip_ansi(stderr.as_bytes());
                 if exp.is_harness_false {
@@ -269,7 +343,7 @@ pub(super) fn verify_negative_run(
                         )
                         .into());
                     }
-                    let parsed = parse_single_libtest_stdout(&clean_out);
+                    let parsed = parse_libtest_stdout(&clean_out, false);
                     validate_libtest_process(
                         "negative",
                         &key.name,
@@ -305,48 +379,62 @@ pub(super) fn verify_negative_run(
             }
             RecordedRun::Doc {
                 crate_name,
+                src,
+                src_hash,
+                manifest_dir,
+                manifest_hash,
                 exit_code,
                 stdout,
                 stderr,
-                ..
             } => {
+                let (doc_key, exp) = resolve_doc_target(
+                    "negative",
+                    crate_name,
+                    src,
+                    src_hash,
+                    manifest_dir,
+                    manifest_hash,
+                    &v.neg_doctests,
+                )?;
                 let clean_out = strip_ansi(stdout.as_bytes());
                 let clean_err = strip_ansi(stderr.as_bytes());
                 if output_has_compile_or_runner_failure(&clean_out)
                     || output_has_compile_or_runner_failure(&clean_err)
                 {
                     return Err(format!(
-                        "doctests for crate `{crate_name}` reported a compile or runner error on negative"
+                        "doctests for crate `{}` ({}) reported a compile or runner error on negative",
+                        doc_key.crate_name, doc_key.manifest_rel
                     )
                     .into());
                 }
-                let parsed = parse_single_libtest_stdout(&clean_out);
-                validate_libtest_process("negative", crate_name, "doctests", *exit_code, &parsed)?;
+                let parsed = parse_libtest_stdout(&clean_out, true);
+                validate_libtest_process(
+                    "negative",
+                    &doc_key.crate_name,
+                    &doc_key.manifest_rel,
+                    *exit_code,
+                    &parsed,
+                )?;
                 let mut executed: BTreeMap<String, usize> = BTreeMap::new();
                 for (name, &c) in &parsed.passed {
                     *executed.entry(name.clone()).or_insert(0) += c;
                 }
                 for (name, &c) in &parsed.failed {
                     *executed.entry(name.clone()).or_insert(0) += c;
-                    failed_doctests.insert((crate_name.clone(), name.clone()));
+                    failed_doctests.insert((doc_key.clone(), name.clone()));
                 }
-                let empty = BTreeMap::new();
-                let expected_docs = v.neg_active_doctests.get(crate_name).unwrap_or(&empty);
-                if executed != *expected_docs {
+                if executed != exp.active_doctests {
                     return Err(format!(
-                        "doctests for crate `{crate_name}` on negative executed {:?} instead of expected {:?}",
-                        executed, expected_docs
+                        "doctests for crate `{}` ({}) on negative executed {:?} instead of expected {:?}",
+                        doc_key.crate_name, doc_key.manifest_rel, executed, exp.active_doctests
                     )
                     .into());
                 }
-                covered_doc_crates.insert(crate_name.clone());
+                covered_doc_targets.insert(doc_key);
             }
         }
     }
 
-    // 1. Every active target and doctest crate on the signed `negative_tree`
-    //    must have executed (catches fail-fast, skipped binaries, duplicate runs
-    //    of one binary masking another, and forged stdout).
     for (key, exp) in &v.neg_targets {
         let required = exp.is_harness_false || !exp.active_tests.is_empty();
         if required && !covered_targets.contains(key) {
@@ -357,18 +445,16 @@ pub(super) fn verify_negative_run(
             .into());
         }
     }
-    for (crate_name, docs) in &v.neg_active_doctests {
-        if !docs.is_empty() && !covered_doc_crates.contains(crate_name) {
+    for (doc_key, exp) in &v.neg_doctests {
+        if !exp.active_doctests.is_empty() && !covered_doc_targets.contains(doc_key) {
             return Err(format!(
-                "active doctests for crate `{crate_name}` on the signed negative tree did not execute"
+                "active doctests for crate `{}` ({}) on the signed negative tree did not execute",
+                doc_key.crate_name, doc_key.manifest_rel
             )
             .into());
         }
     }
 
-    // 2. Target-qualified failure attribution: at least one test, custom
-    //    harness, or doctest that failed on `negative` MUST have executed and
-    //    passed on `head` with the exact same target identity.
     let libtest_caught = failed_libtests
         .iter()
         .any(|k| head_pass.passed_libtests.contains(k));
@@ -396,26 +482,13 @@ pub(super) fn verify_negative_run(
     Ok(())
 }
 
-fn resolve_test_target<'a>(
-    label: &str,
-    exe: &str,
+fn match_binary_to_target<'a>(
+    bin: &RecordedBinary,
     targets: &'a BTreeMap<TargetKey, TargetExpectation>,
-    bin_map: &BTreeMap<String, RecordedBinary>,
-) -> Result<(TargetKey, &'a TargetExpectation)> {
-    let fname = Path::new(exe)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| format!("unparseable test executable path `{exe}` on {label}"))?;
-    let stem = fname.strip_suffix(".exe").unwrap_or(fname);
-    let bin = bin_map.get(stem).ok_or_else(|| {
-        format!(
-            "executed test binary `{fname}` on {label} was not recorded by `RUSTC_WORKSPACE_WRAPPER`; refusing unverified or pre-built test executable"
-        )
-    })?;
-
+) -> Vec<(&'a TargetKey, &'a TargetExpectation)> {
     let norm_src = cargo_inspect::normalize_slash_path(&bin.src_file);
     let norm_manifest = cargo_inspect::normalize_slash_path(&bin.manifest_dir);
-    let matches: Vec<(&TargetKey, &TargetExpectation)> = targets
+    targets
         .iter()
         .filter(|(k, exp)| {
             if exp.crate_name != bin.crate_name || exp.is_harness_false == bin.is_test {
@@ -424,7 +497,9 @@ fn resolve_test_target<'a>(
             if !norm_src.is_empty() {
                 let src_ok = norm_src == exp.ws_src_rel
                     || norm_src == exp.src_rel
-                    || norm_src.ends_with(&format!("/{}", exp.ws_src_rel));
+                    || norm_src == exp.canon_src_rel
+                    || norm_src.ends_with(&format!("/{}", exp.ws_src_rel))
+                    || norm_src.ends_with(&format!("/{}", exp.src_rel));
                 if !src_ok {
                     return false;
                 }
@@ -441,21 +516,196 @@ fn resolve_test_target<'a>(
             }
             true
         })
+        .collect()
+}
+
+fn resolve_test_target<'a>(
+    label: &str,
+    exe: &str,
+    exe_hash: &str,
+    targets: &'a BTreeMap<TargetKey, TargetExpectation>,
+    tree_bins: &[RecordedBinary],
+    earlier_bins_by_hash: &BTreeMap<String, RecordedBinary>,
+) -> Result<(TargetKey, &'a TargetExpectation)> {
+    let fname = Path::new(exe)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("unparseable test executable path `{exe}` on {label}"))?;
+    let stem = fname.strip_suffix(".exe").unwrap_or(fname);
+    if exe_hash.is_empty() {
+        return Err(format!("could not hash executed test binary `{exe}` on {label}").into());
+    }
+
+    // 1. Prefer a binary compiled during THIS tree's `--build`/`--run` with
+    //    the exact executed BLAKE3 hash.
+    let from_this_tree = tree_bins
+        .iter()
+        .rev()
+        .find(|b| b.exe_hash == exe_hash && b.exe_stem == stem);
+
+    let (bin, came_from_this_tree) = match from_this_tree {
+        Some(b) => (b, true),
+        None => {
+            // Allow an unchanged binary from a shared `CARGO_TARGET_DIR` ONLY
+            // if THIS tree did NOT compile a fresher binary for the same target
+            // AND the binary's source & manifest BLAKE3 hashes match THIS tree.
+            let Some(prev) = earlier_bins_by_hash.get(exe_hash) else {
+                return Err(format!(
+                    "executed test binary `{fname}` (hash {exe_hash}) on {label} was not compiled for tree {label}; refusing stale or cross-tree executable"
+                )
+                .into());
+            };
+            (prev, false)
+        }
+    };
+
+    let matches = match_binary_to_target(bin, targets);
+    let (key, exp) = match matches.as_slice() {
+        [(k, exp)] => ((*k).clone(), *exp),
+        [] => {
+            return Err(format!(
+                "executed test binary `{fname}` (crate `{}`, src `{}`) on {label} does not match any expected Cargo target",
+                bin.crate_name, bin.src_file
+            )
+            .into());
+        }
+        _ => {
+            return Err(format!(
+                "executed test binary `{fname}` (crate `{}`, src `{}`) on {label} matched multiple Cargo targets ambiguously",
+                bin.crate_name, bin.src_file
+            )
+            .into());
+        }
+    };
+
+    // If THIS tree compiled a binary for `key`, executing an older tree's
+    // binary with a different hash (`wrongtree`) must always fail closed.
+    if !came_from_this_tree {
+        let this_tree_compiled_key = tree_bins.iter().any(|tb| {
+            let m = match_binary_to_target(tb, targets);
+            m.len() == 1 && m[0].0 == &key
+        });
+        if this_tree_compiled_key {
+            return Err(format!(
+                "executed test binary `{fname}` on {label} does not match the freshly compiled binary for target `{}` ({}) on tree {label}; refusing cross-tree executable",
+                key.name, exp.src_rel
+            )
+            .into());
+        }
+    }
+
+    if !exp.src_hash.is_empty() && bin.src_hash != exp.src_hash {
+        return Err(format!(
+            "executed test target `{}` ({}) on {label} was compiled from different source bytes than tree {label}",
+            key.name, exp.src_rel
+        )
+        .into());
+    }
+    if !exp.manifest_hash.is_empty() && bin.manifest_hash != exp.manifest_hash {
+        return Err(format!(
+            "executed test target `{}` ({}) on {label} was compiled with a different Cargo.toml than tree {label}",
+            key.name, exp.src_rel
+        )
+        .into());
+    }
+
+    Ok((key, exp))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_doc_target<'a>(
+    label: &str,
+    crate_name: &str,
+    src: &str,
+    src_hash: &str,
+    manifest_dir: &str,
+    manifest_hash: &str,
+    doctests: &'a BTreeMap<DocTargetKey, DocTargetExpectation>,
+) -> Result<(DocTargetKey, &'a DocTargetExpectation)> {
+    let norm_src = cargo_inspect::normalize_slash_path(src);
+    let norm_manifest = cargo_inspect::normalize_slash_path(manifest_dir);
+    let matches: Vec<(&DocTargetKey, &DocTargetExpectation)> = doctests
+        .iter()
+        .filter(|(k, exp)| {
+            if k.crate_name != crate_name {
+                return false;
+            }
+            if !norm_manifest.is_empty() {
+                if let Some(parent) = Path::new(&k.manifest_rel).parent().and_then(|p| p.to_str())
+                    && !parent.is_empty()
+                {
+                    let dir_ok =
+                        norm_manifest == parent || norm_manifest.ends_with(&format!("/{parent}"));
+                    if !dir_ok {
+                        return false;
+                    }
+                } else if !exp.ws_src_rel.is_empty() && !norm_src.is_empty() {
+                    let src_ok = norm_src == exp.ws_src_rel
+                        || norm_src == exp.src_rel
+                        || norm_src.ends_with(&format!("/{}", exp.ws_src_rel));
+                    if !src_ok {
+                        return false;
+                    }
+                }
+            } else if !exp.ws_src_rel.is_empty() && !norm_src.is_empty() {
+                let src_ok = norm_src == exp.ws_src_rel
+                    || norm_src == exp.src_rel
+                    || norm_src.ends_with(&format!("/{}", exp.ws_src_rel));
+                if !src_ok {
+                    return false;
+                }
+            }
+            true
+        })
         .collect();
 
-    match matches.as_slice() {
-        [(k, exp)] => Ok(((*k).clone(), *exp)),
-        [] => Err(format!(
-            "executed test binary `{fname}` (crate `{}`, src `{}`) on {label} does not match any expected Cargo target",
-            bin.crate_name, bin.src_file
+    let (key, exp) = match matches.as_slice() {
+        [(k, exp)] => ((*k).clone(), *exp),
+        [] => {
+            return Err(format!(
+                "executed doctests for crate `{crate_name}` (src `{src}`) on {label} do not match any expected Cargo package"
+            )
+            .into());
+        }
+        _ => {
+            // Disambiguate by exact source path when multiple packages share a
+            // crate name and one sits at the workspace root.
+            let narrowed: Vec<(&DocTargetKey, &DocTargetExpectation)> = matches
+                .into_iter()
+                .filter(|(_, exp)| {
+                    norm_src == exp.ws_src_rel
+                        || norm_src == exp.src_rel
+                        || norm_src.ends_with(&format!("/{}", exp.src_rel))
+                })
+                .collect();
+            match narrowed.as_slice() {
+                [(k, exp)] => ((*k).clone(), *exp),
+                _ => {
+                    return Err(format!(
+                        "executed doctests for crate `{crate_name}` (src `{src}`) on {label} matched multiple Cargo packages ambiguously"
+                    )
+                    .into());
+                }
+            }
+        }
+    };
+
+    if !exp.src_hash.is_empty() && src_hash != exp.src_hash {
+        return Err(format!(
+            "executed doctests for crate `{}` ({}) on {label} read different source bytes than tree {label}",
+            key.crate_name, key.manifest_rel
         )
-        .into()),
-        _ => Err(format!(
-            "executed test binary `{fname}` (crate `{}`, src `{}`) on {label} matched multiple Cargo targets ambiguously",
-            bin.crate_name, bin.src_file
-        )
-        .into()),
+        .into());
     }
+    if !exp.manifest_hash.is_empty() && manifest_hash != exp.manifest_hash {
+        return Err(format!(
+            "executed doctests for crate `{}` ({}) on {label} used a different Cargo.toml than tree {label}",
+            key.crate_name, key.manifest_rel
+        )
+        .into());
+    }
+
+    Ok((key, exp))
 }
 
 fn validate_libtest_process(
@@ -490,279 +740,4 @@ fn validate_libtest_process(
         .into());
     }
     Ok(())
-}
-
-pub(super) fn strip_ansi(raw: &[u8]) -> String {
-    let text = String::from_utf8_lossy(raw);
-    let mut clean = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
-            for next in chars.by_ref() {
-                if ('@'..='~').contains(&next) {
-                    break;
-                }
-            }
-        } else {
-            clean.push(c);
-        }
-    }
-    clean
-}
-
-/// Detect rustc/rustdoc/Cargo compilation or runner-launch errors (including
-/// doctest compilation failures and missing target runners) in ANSI-stripped
-/// command output.
-pub(super) fn output_has_compile_or_runner_failure(clean: &str) -> bool {
-    clean.contains("Couldn't compile the test")
-        || clean.contains("Couldn't run the test")
-        || clean.contains("Couldn't generate the test")
-        || clean.contains("error: could not compile ")
-        || clean.contains("error: failed to compile ")
-        || clean.contains("error: aborting due to ")
-        || clean.contains("could not execute process")
-        || clean.contains("never executed")
-}
-
-/// Require affirmative evidence that at least one test executed and failed
-/// (matching libtest/rustdoc's `test result: FAILED. X passed; Y failed;`
-/// summary with `Y >= 1`).
-pub(super) fn output_has_test_failure(clean: &str) -> bool {
-    clean.lines().any(|line| {
-        let Some(rest) = line.trim().strip_prefix("test result: FAILED.") else {
-            return false;
-        };
-        rest.split(';').any(|part| {
-            let mut words = part.split_whitespace();
-            matches!(
-                (words.next().and_then(|n| n.parse::<usize>().ok()), words.next()),
-                (Some(n), Some("failed")) if n > 0
-            )
-        })
-    })
-}
-
-enum SingleState {
-    Idle,
-    Running {
-        expected: usize,
-        passed: usize,
-        failed: usize,
-        ignored: usize,
-    },
-    InFailures {
-        expected: usize,
-        passed: usize,
-        failed: usize,
-        ignored: usize,
-        last_summary: Option<(bool, usize, usize, usize)>,
-    },
-    Done,
-}
-
-fn parse_running_header(line: &str) -> Option<usize> {
-    let rest = line.strip_prefix("running ")?;
-    let mut words = rest.split_whitespace();
-    let count: usize = words.next()?.parse().ok()?;
-    let unit = words.next()?;
-    if matches!(unit, "test" | "tests") && words.next().is_none() {
-        Some(count)
-    } else {
-        None
-    }
-}
-
-fn parse_summary_counts(rest: &str) -> (usize, usize, usize) {
-    let (mut passed, mut failed, mut ignored) = (0usize, 0usize, 0usize);
-    for part in rest.split(';') {
-        let mut words = part.split_whitespace();
-        if let (Some(n), Some(kind)) = (
-            words.next().and_then(|s| s.parse::<usize>().ok()),
-            words.next(),
-        ) {
-            match kind {
-                "passed" => passed = passed.saturating_add(n),
-                "failed" => failed = failed.saturating_add(n),
-                "ignored" => ignored = ignored.saturating_add(n),
-                _ => {}
-            }
-        }
-    }
-    (passed, failed, ignored)
-}
-
-/// Parse stdout of ONE isolated libtest or `rustdoc --test` process.
-///
-/// Because each test binary runs in its own isolated capture, a single process
-/// produces at most one `running N tests` section. Once `failures:` is entered,
-/// the parser NEVER transitions back to `Idle` or `Running`; it ignores all
-/// captured test stdout inside `failures:` and reconciles only the final
-/// `test result:` line at the end of stdout against the exact per-test outcomes
-/// recorded before `failures:`.
-pub(super) fn parse_single_libtest_stdout(stream: &str) -> SingleLibtestOutput {
-    let mut out = SingleLibtestOutput::default();
-    let mut state = SingleState::Idle;
-
-    for line in stream.lines() {
-        let trimmed = line.trim();
-        let summary = if let Some(rest) = trimmed.strip_prefix("test result: ok.") {
-            Some((true, rest))
-        } else {
-            trimmed
-                .strip_prefix("test result: FAILED.")
-                .map(|rest| (false, rest))
-        };
-
-        match &mut state {
-            SingleState::Idle => {
-                if let Some(expected) = parse_running_header(trimmed) {
-                    state = SingleState::Running {
-                        expected,
-                        passed: 0,
-                        failed: 0,
-                        ignored: 0,
-                    };
-                } else if summary.is_some() {
-                    out.reconciliation_error.get_or_insert_with(|| {
-                        "saw `test result:` without preceding `running N tests` header".to_owned()
-                    });
-                }
-            }
-            SingleState::Running {
-                expected,
-                passed,
-                failed,
-                ignored,
-            } => {
-                if trimmed == "failures:" {
-                    state = SingleState::InFailures {
-                        expected: *expected,
-                        passed: *passed,
-                        failed: *failed,
-                        ignored: *ignored,
-                        last_summary: None,
-                    };
-                    continue;
-                }
-                if let Some((is_ok, rest)) = summary {
-                    let (s_passed, s_failed, s_ignored) = parse_summary_counts(rest);
-                    out.summary_saw_any = true;
-                    out.summary_ok = is_ok;
-                    out.summary_passed = s_passed;
-                    out.summary_failed = s_failed;
-                    out.ignored = s_ignored;
-                    if s_passed != *passed
-                        || s_failed != *failed
-                        || s_ignored != *ignored
-                        || s_passed + s_failed + s_ignored != *expected
-                    {
-                        out.reconciliation_error.get_or_insert_with(|| {
-                            format!(
-                                "section expected {expected} tests (observed {passed} ok, {failed} failed, {ignored} ignored) vs summary ({s_passed} passed, {s_failed} failed, {s_ignored} ignored)"
-                            )
-                        });
-                    }
-                    state = SingleState::Done;
-                    continue;
-                }
-                if parse_running_header(trimmed).is_some() {
-                    out.reconciliation_error.get_or_insert_with(|| {
-                        "unexpected second `running N tests` header inside single test process"
-                            .to_owned()
-                    });
-                    continue;
-                }
-                if let Some(rest) = trimmed.strip_prefix("test ")
-                    && let Some((raw_name, status)) = rest.rsplit_once(" ... ")
-                {
-                    let status = status.trim();
-                    let raw_name = raw_name
-                        .strip_suffix(" - should panic")
-                        .unwrap_or(raw_name)
-                        .trim();
-                    let norm_name = normalize_libtest_name(raw_name);
-                    if status == "ok" {
-                        *passed += 1;
-                        *out.passed.entry(norm_name).or_insert(0) += 1;
-                    } else if status == "FAILED" {
-                        *failed += 1;
-                        *out.failed.entry(norm_name).or_insert(0) += 1;
-                    } else if status == "ignored" || status.starts_with("ignored,") {
-                        *ignored += 1;
-                    }
-                }
-            }
-            SingleState::InFailures { last_summary, .. } => {
-                if let Some((is_ok, rest)) = summary {
-                    let (s_passed, s_failed, s_ignored) = parse_summary_counts(rest);
-                    *last_summary = Some((is_ok, s_passed, s_failed, s_ignored));
-                }
-            }
-            SingleState::Done => {
-                if parse_running_header(trimmed).is_some() || summary.is_some() {
-                    out.reconciliation_error.get_or_insert_with(|| {
-                        "unexpected trailing libtest section inside single test process".to_owned()
-                    });
-                }
-            }
-        }
-    }
-
-    match state {
-        SingleState::Done => {}
-        SingleState::InFailures {
-            expected,
-            passed,
-            failed,
-            ignored,
-            last_summary: Some((is_ok, s_passed, s_failed, s_ignored)),
-        } => {
-            out.summary_saw_any = true;
-            out.summary_ok = is_ok;
-            out.summary_passed = s_passed;
-            out.summary_failed = s_failed;
-            out.ignored = s_ignored;
-            if s_passed != passed
-                || s_failed != failed
-                || s_ignored != ignored
-                || s_passed + s_failed + s_ignored != expected
-            {
-                out.reconciliation_error.get_or_insert_with(|| {
-                    format!(
-                        "section expected {expected} tests (observed {passed} ok, {failed} failed, {ignored} ignored) vs final summary ({s_passed} passed, {s_failed} failed, {s_ignored} ignored)"
-                    )
-                });
-            }
-        }
-        SingleState::InFailures {
-            last_summary: None, ..
-        }
-        | SingleState::Running { .. } => {
-            out.reconciliation_error
-                .get_or_insert_with(|| "unterminated libtest `running N tests` section".to_owned());
-        }
-        SingleState::Idle => {}
-    }
-
-    out
-}
-
-fn normalize_libtest_name(raw: &str) -> String {
-    let trimmed = raw
-        .strip_suffix(" - compile")
-        .or_else(|| raw.strip_suffix(" - compile fail"))
-        .unwrap_or(raw);
-    if let Some((file_part, tail)) = trimmed.split_once(" - ")
-        && tail.ends_with(')')
-        && let Some((item_part, line_part)) = tail
-            .rsplit_once(" (line ")
-            .or_else(|| tail.strip_prefix("(line ").map(|line_tail| ("", line_tail)))
-        && line_part[..line_part.len() - 1]
-            .bytes()
-            .all(|b| b.is_ascii_digit())
-    {
-        return cargo_inspect::doctest_display_key(file_part.trim(), item_part.trim());
-    }
-    raw.to_owned()
 }

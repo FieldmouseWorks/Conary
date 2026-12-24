@@ -173,14 +173,14 @@ pub(super) fn collect_build_script_inputs(
 }
 
 fn normalize_temp_paths(s: &str, canonical_root: &Path, target_dir: &Path) -> String {
-    let root_s = path_to_slash(canonical_root);
-    let tgt_s = path_to_slash(target_dir);
-    let mut out = s.replace('\\', "/");
+    let root_s = canonical_root.to_string_lossy();
+    let tgt_s = target_dir.to_string_lossy();
+    let mut out = s.to_owned();
     if !tgt_s.is_empty() {
-        out = out.replace(&tgt_s, "<TARGET>");
+        out = out.replace(tgt_s.as_ref(), "<TARGET>");
     }
     if !root_s.is_empty() {
-        out = out.replace(&root_s, "<REPO>");
+        out = out.replace(root_s.as_ref(), "<REPO>");
     }
     out
 }
@@ -286,6 +286,12 @@ pub(super) fn artifact_target_key(
 }
 
 pub(super) fn artifact_src_rel(msg: &serde_json::Value, base_root: &Path) -> Option<String> {
+    let src = msg.pointer("/target/src_path")?.as_str()?;
+    lexical_to_rel(Path::new(src), base_root)
+        .or_else(|| canonicalize_to_rel(src, base_root, base_root))
+}
+
+pub(super) fn artifact_src_canon_rel(msg: &serde_json::Value, base_root: &Path) -> Option<String> {
     let src = msg.pointer("/target/src_path")?.as_str()?;
     canonicalize_to_rel(src, base_root, base_root)
 }

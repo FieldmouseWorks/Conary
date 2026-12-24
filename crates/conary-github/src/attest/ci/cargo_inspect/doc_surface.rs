@@ -206,6 +206,27 @@ fn skip_balanced_group(src: &str, i: usize) -> usize {
     j
 }
 
+/// Skip ASCII whitespace and Rust comments (`//...` and nested `/*...*/`)
+/// starting at `i`, returning the next non-trivia byte index.
+fn skip_ws_and_comments(src: &str, mut i: usize) -> usize {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    loop {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i = src[i..].find('\n').map(|o| i + o + 1).unwrap_or(len);
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i = skip_block_comment(src, i);
+            continue;
+        }
+        return i;
+    }
+}
+
 /// Token-aware extraction of a `.rs` file's doc-bearing syntax surface:
 /// - All doc comments (`///`, `//!`, `/**`, `/*!`), verbatim.
 /// - All complete balanced attributes (`#[...]`, `#![...]`), spanning any number
@@ -250,15 +271,9 @@ pub(super) fn analyze_rs_doc_surface(src: &str) -> DocSurface {
             }
             let word = &src[start..scan];
             if word == "macro_rules" {
-                let mut k = scan;
-                while k < len && bytes[k].is_ascii_whitespace() {
-                    k += 1;
-                }
+                let mut k = skip_ws_and_comments(src, scan);
                 if k < len && bytes[k] == b'!' {
-                    k += 1;
-                    while k < len && bytes[k].is_ascii_whitespace() {
-                        k += 1;
-                    }
+                    k = skip_ws_and_comments(src, k + 1);
                     let ns = k;
                     while k < len && is_ident_continue(bytes[k]) {
                         k += 1;
@@ -317,12 +332,9 @@ pub(super) fn analyze_rs_doc_surface(src: &str) -> DocSurface {
             continue;
         }
         if bytes[i] == b'#' {
-            let mut k = i + 1;
+            let mut k = skip_ws_and_comments(src, i + 1);
             if k < len && bytes[k] == b'!' {
-                k += 1;
-            }
-            while k < len && bytes[k].is_ascii_whitespace() {
-                k += 1;
+                k = skip_ws_and_comments(src, k + 1);
             }
             if k < len && bytes[k] == b'[' {
                 let end = skip_balanced_group(src, k);
@@ -354,23 +366,15 @@ pub(super) fn analyze_rs_doc_surface(src: &str) -> DocSurface {
             let qualified = prev_was_colon_colon;
             prev_was_colon_colon = false;
 
-            let mut k = i;
-            while k < len && bytes[k].is_ascii_whitespace() {
-                k += 1;
-            }
+            let k = skip_ws_and_comments(src, i);
             if k < len && bytes[k] == b'!' {
-                let mut m = k + 1;
-                while m < len && bytes[m].is_ascii_whitespace() {
-                    m += 1;
-                }
+                let mut m = skip_ws_and_comments(src, k + 1);
                 // Handle `macro_rules! name { ... }` as well as `<mac>!(...)`.
                 if ident == "macro_rules" && m < len && is_ident_start(bytes[m]) {
                     while m < len && is_ident_continue(bytes[m]) {
                         m += 1;
                     }
-                    while m < len && bytes[m].is_ascii_whitespace() {
-                        m += 1;
-                    }
+                    m = skip_ws_and_comments(src, m);
                 }
                 if m < len && matches!(bytes[m], b'(' | b'[' | b'{') {
                     let end = skip_balanced_group(src, m);
