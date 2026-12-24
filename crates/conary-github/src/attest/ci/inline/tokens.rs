@@ -375,41 +375,59 @@ pub(super) fn scan_use_tokens(
                 }
                 if !in_use {
                     // Skip bodies of `fn`/`impl`/`trait`/`struct`/`enum`/`union`
-                    // and `const`/`static`/`let` initializers so ordinary
-                    // expression casts (`x as usize`, `<T as Trait>::Item`)
-                    // never count as item-level `as` renames.
-                    let is_brace_item = id == "fn"
+                    // declarations and `type`/`const`/`static`/`let` items so
+                    // ordinary expression casts (`x as usize`) and qualified
+                    // associated types (`<u8 as Add>::Output`) never count as
+                    // item-level `as` renames. Never skip function-pointer
+                    // types like `fn()` and never skip past a `use` keyword.
+                    let is_fn_decl = id == "fn"
+                        && (matches!(tts.get(i + 1), Some(TokenTree::Ident(_)))
+                            || matches!(
+                                tts.get(i + 1),
+                                Some(TokenTree::Punct(d)) if d.as_char() == '$'
+                            ));
+                    let is_brace_item = is_fn_decl
                         || id == "impl"
                         || id == "trait"
                         || id == "struct"
                         || id == "enum"
                         || id == "union";
-                    let is_semi_item = (id == "const" || id == "static" || id == "let")
-                        && !matches!(
-                            tts.get(i + 1),
-                            Some(TokenTree::Ident(next)) if next == "fn" || next == "unsafe"
-                        );
+                    let is_semi_item =
+                        (id == "type" || id == "const" || id == "static" || id == "let")
+                            && !matches!(
+                                tts.get(i + 1),
+                                Some(TokenTree::Ident(next)) if next == "fn" || next == "unsafe"
+                            );
                     if is_brace_item {
                         i += 1;
                         while i < tts.len() {
                             match &tts[i] {
-                                TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => break,
-                                TokenTree::Punct(p) if p.as_char() == ';' => break,
+                                TokenTree::Ident(next) if next == "use" => break,
+                                TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => {
+                                    i += 1;
+                                    break;
+                                }
+                                TokenTree::Punct(p) if p.as_char() == ';' => {
+                                    i += 1;
+                                    break;
+                                }
                                 _ => i += 1,
                             }
                         }
-                        i += 1;
                         continue;
                     }
                     if is_semi_item {
                         i += 1;
                         while i < tts.len() {
-                            if matches!(&tts[i], TokenTree::Punct(p) if p.as_char() == ';') {
-                                break;
+                            match &tts[i] {
+                                TokenTree::Ident(next) if next == "use" => break,
+                                TokenTree::Punct(p) if p.as_char() == ';' => {
+                                    i += 1;
+                                    break;
+                                }
+                                _ => i += 1,
                             }
-                            i += 1;
                         }
-                        i += 1;
                         continue;
                     }
                 }
@@ -490,4 +508,89 @@ pub(super) fn scan_use_tokens(
     if in_use && !in_use_brace {
         *has_dynamic_alias = true;
     }
+}
+
+/// Return true if `tts[bang_idx]` is `!` in a dynamic metavariable macro
+/// invocation (`$m!(...)`, `$m!$args`, `$($p)*!(...)`, `$($p)::*!(...)`,
+/// `$($p)...*!(...)`, etc.), supporting up to 3-punctuation Rust separators
+/// (`...`, `..=`, `<<=`, `>>=`) and metavariable argument forwarding (`!$args`).
+pub(super) fn is_dynamic_macro_bang(tts: &[proc_macro2::TokenTree], bang_idx: usize) -> bool {
+    use proc_macro2::{Delimiter, TokenTree};
+    let Some(TokenTree::Punct(bang)) = tts.get(bang_idx) else {
+        return false;
+    };
+    let valid_rhs = matches!(tts.get(bang_idx + 1), Some(TokenTree::Group(_)))
+        || matches!(tts.get(bang_idx + 1), Some(TokenTree::Punct(p)) if p.as_char() == '$');
+    if bang.as_char() != '!' || !valid_rhs {
+        return false;
+    }
+    if bang_idx >= 2
+        && matches!(
+            (&tts[bang_idx - 2], &tts[bang_idx - 1]),
+            (TokenTree::Punct(d), TokenTree::Ident(_)) if d.as_char() == '$'
+        )
+    {
+        return true;
+    }
+    if bang_idx >= 3
+        && matches!(&tts[bang_idx - 1], TokenTree::Punct(op) if matches!(op.as_char(), '*' | '+' | '?'))
+    {
+        for sep_len in 0..=3 {
+            if bang_idx >= 3 + sep_len {
+                let dollar_idx = bang_idx - 3 - sep_len;
+                if matches!(&tts[dollar_idx], TokenTree::Punct(d) if d.as_char() == '$')
+                    && matches!(&tts[dollar_idx + 1], TokenTree::Group(g) if g.delimiter() == Delimiter::Parenthesis)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Return true if `tts[idx..]` is a split metavariable macro call where `!`
+/// itself is forwarded via a metavariable: `$m $bang (...)`, `$m $bang $args`,
+/// or `include $bang (...)`.
+pub(super) fn is_split_metavar_macro_call(tts: &[proc_macro2::TokenTree], idx: usize) -> bool {
+    use proc_macro2::TokenTree;
+    // `$m $bang <Group|$args>`
+    if let (
+        Some(TokenTree::Punct(d1)),
+        Some(TokenTree::Ident(_)),
+        Some(TokenTree::Punct(d2)),
+        Some(TokenTree::Ident(_)),
+        Some(rhs),
+    ) = (
+        tts.get(idx),
+        tts.get(idx + 1),
+        tts.get(idx + 2),
+        tts.get(idx + 3),
+        tts.get(idx + 4),
+    ) && d1.as_char() == '$'
+        && d2.as_char() == '$'
+        && (matches!(rhs, TokenTree::Group(_))
+            || matches!(rhs, TokenTree::Punct(d3) if d3.as_char() == '$'))
+    {
+        return true;
+    }
+    // `include $bang <Group|$args>`
+    if let (
+        Some(TokenTree::Ident(id)),
+        Some(TokenTree::Punct(d)),
+        Some(TokenTree::Ident(_)),
+        Some(rhs),
+    ) = (
+        tts.get(idx),
+        tts.get(idx + 1),
+        tts.get(idx + 2),
+        tts.get(idx + 3),
+    ) && unraw(id) == "include"
+        && d.as_char() == '$'
+        && (matches!(rhs, TokenTree::Group(_))
+            || matches!(rhs, TokenTree::Punct(d2) if d2.as_char() == '$'))
+    {
+        return true;
+    }
+    false
 }

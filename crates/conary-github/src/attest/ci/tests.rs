@@ -4681,3 +4681,131 @@ fn round26_repeated_macro_paths_split_as_attr_tt_and_with_count_cast() {
         assert_eq!(p.tests, vec!["src/other.rs"]);
     }
 }
+
+#[test]
+fn round27_fn_ptr_args_dynamic_include_dispatch_split_hash_and_assoc_type() {
+    // P1-1: function-pointer argument `fn()` before `pub use ... as case;`
+    // must NOT be mistaken for a `fn` declaration body skip.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "macro_rules! bind { ($ty:ty, $i:item) => { pub type Callback = $ty; $i }; }\nbind!(fn(), pub use std::prelude::v1::test as case;);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 2 }\n#[crate::defs::case]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1: `bind!(fn(), pub use ... as case;)` must fail closed"
+        );
+    }
+
+    // P1-2: all four dynamic `include!` dispatch forms must fail closed on
+    // non-`.rs` edits (`include!$args`, `$m!$args`, `$m $bang (...)`,
+    // `$($m)...*!(...)`).
+    let dispatch_cases = [
+        (
+            "include!$args",
+            "macro_rules! inc { ($args:tt) => { include!$args; }; }\ninc!((\"cases.inc\"));\n",
+        ),
+        (
+            "$m!$args",
+            "macro_rules! inc { ($m:ident, $args:tt) => { $m!$args; }; }\ninc!(include, (\"cases.inc\"));\n",
+        ),
+        (
+            "$m $bang (...)",
+            "macro_rules! inc { ($m:ident, $bang:tt) => { $m $bang (\"cases.inc\"); }; }\ninc!(include, !);\n",
+        ),
+        (
+            "$($m)...*!(...)",
+            "macro_rules! inc { ($($m:ident)...*) => { $($m)...*!(\"cases.inc\"); }; }\ninc!(include);\n",
+        ),
+    ];
+    for (label, lib_src) in dispatch_cases {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/cases.inc"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), lib_src).unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/cases.inc"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2 ({label}): dynamic include dispatch must fail closed on `.inc` edit"
+        );
+    }
+
+    // P1-3: forwarding `#` separately (`emit!(#);`) while changing macro body
+    // to `$hash [test] fn added() {}` must fail closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/defs.rs"), "emit!(#);\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! emit { ($hash:tt) => { fn added() {} }; }\nmod defs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! emit { ($hash:tt) => { $hash [test] fn added() {} }; }\nmod defs;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-3: `$hash [test]` attribute punctuation forwarding must fail closed"
+        );
+    }
+
+    // P2-1: qualified associated type `<u8 as std::ops::Add>::Output` inside a
+    // `type` item emitted by `with_count!(use std::primitive::u8;)` must NOT
+    // block unrelated production edits with inline tests.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/helpers.rs"),
+            "macro_rules! with_count {\n    ($i:item) => {\n        $i\n        pub type Output = <u8 as std::ops::Add>::Output;\n    };\n}\nwith_count!(use std::primitive::u8;);\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/other.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub mod helpers;\npub mod other;\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/other.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks_prod() { assert_eq!(super::prod(), 2); }\n}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let p = plan(r, &b, &h)
+            .expect("P2-1: qualified associated type `<u8 as Add>::Output` must not fail closed");
+        assert!(p.tree.is_some());
+        assert_eq!(p.tests, vec!["src/other.rs"]);
+    }
+}

@@ -10,10 +10,10 @@ use syn::Attribute;
 use syn::visit::{self, Visit};
 
 use super::attrs::{
-    collect_macro_callees, collect_token_attr_names, is_dynamic_macro_bang,
-    macro_def_may_emit_test_attr, matches_alias, path_last_segment, tokens_declare_external_mod,
-    unraw,
+    collect_macro_callees, collect_token_attr_names, macro_def_may_emit_test_attr, matches_alias,
+    path_last_segment, tokens_declare_external_mod, unraw,
 };
+use super::tokens::{is_dynamic_macro_bang, is_split_metavar_macro_call};
 use super::util::split_leading_prefix;
 
 /// Return true if `src` anywhere (including inside `#[cfg(test)] mod`,
@@ -461,23 +461,26 @@ fn scan_macro_tokens_for_includes(
     }
     let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
     for i in 0..tts.len() {
-        if let (TokenTree::Ident(id), Some(TokenTree::Punct(bang)), Some(TokenTree::Group(args))) =
-            (&tts[i], tts.get(i + 1), tts.get(i + 2))
+        if let (TokenTree::Ident(id), Some(TokenTree::Punct(bang))) = (&tts[i], tts.get(i + 1))
             && bang.as_char() == '!'
         {
             let name = unraw(id);
             if name == "include" || matches_alias(&name, aliases) || matches_alias(&name, extra) {
-                if let Ok(lit) = syn::parse2::<syn::LitStr>(args.stream()) {
+                if let Some(TokenTree::Group(args)) = tts.get(i + 2)
+                    && let Ok(lit) = syn::parse2::<syn::LitStr>(args.stream())
+                {
                     paths.push(lit.value());
                 } else {
+                    // Catches `include!(concat!(...))`, `include!$args`,
+                    // and split `inc!(include!)`.
                     *unresolved = true;
                 }
             }
         }
         // Catch metavariable macro dispatch (`$name!("cases.inc")`,
-        // `$($p)*!("cases.inc")`, `$($p)::*!("cases.inc")`), which can invoke
-        // `include!` indirectly.
-        if is_dynamic_macro_bang(&tts, i) {
+        // `$m!$args`, `$($p)...*!("cases.inc")`, `$m $bang ("cases.inc")`),
+        // which can invoke `include!` indirectly.
+        if is_dynamic_macro_bang(&tts, i) || is_split_metavar_macro_call(&tts, i) {
             *unresolved = true;
         }
         if let TokenTree::Group(g) = &tts[i] {

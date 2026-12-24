@@ -18,6 +18,8 @@ use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
+
+use super::tokens::{is_dynamic_macro_bang, is_split_metavar_macro_call};
 use syn::{Attribute, Ident, LitBool, Meta, MetaList, Path, Token, UseTree};
 
 /// Classification of a Rust item with respect to test vs. production builds.
@@ -641,9 +643,28 @@ pub(super) fn macro_def_may_emit_test_attr(
                 return true;
             }
         }
-        // Catch metavariable macro dispatch (`$m!(...)`, `$($p)::*!(...)`),
-        // which can forward `include!(...)` or any test-generating macro.
-        if is_dynamic_macro_bang(&tts, i) {
+        // Catch attribute punctuation forwarded via a metavariable:
+        // `$hash [test] fn added() {}` or `$hash ![test]`.
+        if let (TokenTree::Punct(dollar), Some(TokenTree::Ident(_))) = (&tts[i], tts.get(i + 1))
+            && dollar.as_char() == '$'
+        {
+            let mut next = i + 2;
+            if let Some(TokenTree::Punct(bang)) = tts.get(next)
+                && bang.as_char() == '!'
+            {
+                next += 1;
+            }
+            if let Some(TokenTree::Group(g)) = tts.get(next)
+                && g.delimiter() == Delimiter::Bracket
+                && bracket_tokens_may_be_test(&g.stream(), aliases)
+            {
+                return true;
+            }
+        }
+        // Catch metavariable macro dispatch (`$m!(...)`, `$m!$args`,
+        // `$($p)...*!(...)`, `$m $bang (...)`), which can forward `include!`
+        // or any test-generating macro.
+        if is_dynamic_macro_bang(&tts, i) || is_split_metavar_macro_call(&tts, i) {
             return true;
         }
         // Catch external `mod ...;` declarations (including `mod $m;` and
@@ -655,20 +676,22 @@ pub(super) fn macro_def_may_emit_test_attr(
             return true;
         }
         // Catch indirect macro forwarding passing `test` as a meta argument
-        // (e.g. `() => { make!(test); }`) OR invoking `include!(...)` (or an
-        // alias of `include!`).
-        if let (TokenTree::Ident(id), Some(TokenTree::Punct(bang)), Some(TokenTree::Group(args))) =
-            (&tts[i], tts.get(i + 1), tts.get(i + 2))
+        // (e.g. `() => { make!(test); }`) OR invoking `include!(...)` /
+        // `include!$args` (or an alias of `include!`).
+        if let (TokenTree::Ident(id), Some(TokenTree::Punct(bang))) = (&tts[i], tts.get(i + 1))
             && bang.as_char() == '!'
         {
             let callee = unraw(id);
-            if callee != "macro_rules"
-                && (callee == "include"
-                    || matches_alias(&callee, aliases)
-                    || macro_invocation_mentions_test(&args.stream(), aliases)
-                    || tokens_mention_mod_keyword(&args.stream()))
-            {
-                return true;
+            if callee != "macro_rules" {
+                if callee == "include" || matches_alias(&callee, aliases) {
+                    return true;
+                }
+                if let Some(TokenTree::Group(args)) = tts.get(i + 2)
+                    && (macro_invocation_mentions_test(&args.stream(), aliases)
+                        || tokens_mention_mod_keyword(&args.stream()))
+                {
+                    return true;
+                }
             }
         }
         if let TokenTree::Group(g) = &tts[i]
@@ -878,41 +901,6 @@ fn tokens_mention_ident(tokens: &TokenStream, target: &str) -> bool {
             TokenTree::Ident(id) if unraw(&id) == target => return true,
             TokenTree::Group(g) if tokens_mention_ident(&g.stream(), target) => return true,
             _ => {}
-        }
-    }
-    false
-}
-
-/// Return true if `tts[bang_idx]` is `!` followed by a delimited group in a
-/// dynamic metavariable macro invocation (`$m!(...)`, `$($p)*!(...)`,
-/// `$($p)::*!(...)`, `$($p),+!(...)`, etc.).
-pub(super) fn is_dynamic_macro_bang(tts: &[TokenTree], bang_idx: usize) -> bool {
-    let Some(TokenTree::Punct(bang)) = tts.get(bang_idx) else {
-        return false;
-    };
-    if bang.as_char() != '!' || !matches!(tts.get(bang_idx + 1), Some(TokenTree::Group(_))) {
-        return false;
-    }
-    if bang_idx >= 2
-        && matches!(
-            (&tts[bang_idx - 2], &tts[bang_idx - 1]),
-            (TokenTree::Punct(d), TokenTree::Ident(_)) if d.as_char() == '$'
-        )
-    {
-        return true;
-    }
-    if bang_idx >= 3
-        && matches!(&tts[bang_idx - 1], TokenTree::Punct(op) if matches!(op.as_char(), '*' | '+' | '?'))
-    {
-        for sep_len in 0..=2 {
-            if bang_idx >= 3 + sep_len {
-                let dollar_idx = bang_idx - 3 - sep_len;
-                if matches!(&tts[dollar_idx], TokenTree::Punct(d) if d.as_char() == '$')
-                    && matches!(&tts[dollar_idx + 1], TokenTree::Group(g) if g.delimiter() == Delimiter::Parenthesis)
-                {
-                    return true;
-                }
-            }
         }
     }
     false
