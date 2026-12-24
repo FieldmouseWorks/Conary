@@ -697,9 +697,10 @@ fn macro_def_may_emit_test_attr_inner(
 }
 
 /// Collect unqualified names of all `<ident>!(...)`, `<ident>!$args`, and
-/// (when the macro accepts `:tt` metavariables capable of supplying `!`) any
-/// non-keyword expansion identifier (such as `inner $b $a;` or `$(inner)* $b $a`)
-/// for transitive macro call-graph propagation.
+/// (when the macro expansion contains `!` or accepts `:tt` metavariables
+/// capable of supplying `!`) any non-keyword expansion identifier — including
+/// raw identifiers like `r#type` and repetition-separated calls like
+/// `inner $(! ($n);)*` — for transitive macro call-graph propagation.
 pub(super) fn collect_macro_callees(tokens: &TokenStream, out: &mut BTreeSet<String>) {
     let mut tt_vars = BTreeSet::new();
     collect_tt_metavars(tokens, &mut tt_vars);
@@ -714,18 +715,31 @@ pub(super) fn collect_macro_callees(tokens: &TokenStream, out: &mut BTreeSet<Str
             && gt.as_char() == '>'
         {
             found_arrow = true;
-            collect_macro_callees_inner(&expansion.stream(), has_tt, out);
+            let arm_can_invoke = has_tt || tokens_contain_bang(&expansion.stream());
+            collect_macro_callees_inner(&expansion.stream(), arm_can_invoke, out);
             i += 3;
             continue;
         }
         i += 1;
     }
     if !found_arrow {
-        collect_macro_callees_inner(tokens, has_tt, out);
+        let can_invoke = has_tt || tokens_contain_bang(tokens);
+        collect_macro_callees_inner(tokens, can_invoke, out);
     }
 }
 
-fn collect_macro_callees_inner(tokens: &TokenStream, has_tt: bool, out: &mut BTreeSet<String>) {
+fn tokens_contain_bang(tokens: &TokenStream) -> bool {
+    for tt in tokens.clone() {
+        match tt {
+            TokenTree::Punct(p) if p.as_char() == '!' => return true,
+            TokenTree::Group(g) if tokens_contain_bang(&g.stream()) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn collect_macro_callees_inner(tokens: &TokenStream, can_invoke: bool, out: &mut BTreeSet<String>) {
     let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
     for i in 0..tts.len() {
         if let (TokenTree::Ident(id), Some(TokenTree::Punct(bang)), Some(rhs)) =
@@ -738,13 +752,15 @@ fn collect_macro_callees_inner(tokens: &TokenStream, has_tt: bool, out: &mut BTr
             if name != "macro_rules" {
                 out.insert(name);
             }
-        } else if has_tt
+        } else if can_invoke
             && let TokenTree::Ident(id) = &tts[i]
             && !(i > 0 && matches!(&tts[i - 1], TokenTree::Punct(d) if d.as_char() == '$'))
         {
-            let name = unraw(id);
+            // Check raw token text before unrawing so raw macro identifiers
+            // like `r#type` are preserved rather than filtered as keywords.
+            let raw = id.to_string();
             if !matches!(
-                name.as_str(),
+                raw.as_str(),
                 "macro_rules"
                     | "fn"
                     | "struct"
@@ -782,11 +798,11 @@ fn collect_macro_callees_inner(tokens: &TokenStream, has_tt: bool, out: &mut BTr
                     | "true"
                     | "false"
             ) {
-                out.insert(name);
+                out.insert(unraw(id));
             }
         }
         if let TokenTree::Group(g) = &tts[i] {
-            collect_macro_callees_inner(&g.stream(), has_tt, out);
+            collect_macro_callees_inner(&g.stream(), can_invoke, out);
         }
     }
 }

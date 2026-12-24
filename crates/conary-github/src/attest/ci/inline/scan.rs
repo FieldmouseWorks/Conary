@@ -14,7 +14,8 @@ use super::attrs::{
     path_last_segment, tokens_declare_external_mod, unraw,
 };
 use super::tokens::{
-    is_dynamic_macro_bang, tokens_contain_standalone_bang, tokens_have_unresolved_include_ref,
+    is_dynamic_macro_bang, tokens_contain_standalone_bang, tokens_contain_unresolved_include_ident,
+    tokens_have_unresolved_include_ref,
 };
 use super::util::split_leading_prefix;
 
@@ -348,6 +349,7 @@ pub(crate) fn extract_include_paths(
             collect_token_include_aliases(&ts, extra_include_names, &mut local_aliases);
             scan_macro_tokens_for_includes(
                 &ts,
+                true,
                 &local_aliases,
                 extra_include_names,
                 &mut paths,
@@ -366,9 +368,10 @@ pub(crate) fn extract_include_paths(
         unresolved: bool,
     }
     impl<'ast> Visit<'ast> for IncludeFinder<'_> {
-        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+            let mac = &item.mac;
             if mac.path.is_ident("macro_rules") {
-                scan_macro_tokens_for_includes(
+                scan_macro_def_for_includes(
                     &mac.tokens,
                     self.aliases,
                     self.extra,
@@ -388,11 +391,55 @@ pub(crate) fn extract_include_paths(
                     self.unresolved = true;
                 }
             } else {
-                if tokens_contain_standalone_bang(&mac.tokens) {
+                if tokens_contain_standalone_bang(&mac.tokens)
+                    || tokens_contain_unresolved_include_ident(
+                        &mac.tokens,
+                        self.aliases,
+                        self.extra,
+                    )
+                {
                     self.unresolved = true;
                 }
                 scan_macro_tokens_for_includes(
                     &mac.tokens,
+                    true,
+                    self.aliases,
+                    self.extra,
+                    &mut self.paths,
+                    &mut self.unresolved,
+                );
+            }
+        }
+
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if mac.path.is_ident("macro_rules") {
+                scan_macro_def_for_includes(
+                    &mac.tokens,
+                    self.aliases,
+                    self.extra,
+                    &mut self.paths,
+                    &mut self.unresolved,
+                );
+                return;
+            }
+            let name = path_last_segment(&mac.path);
+            if name == "include"
+                || matches_alias(&name, self.aliases)
+                || matches_alias(&name, self.extra)
+            {
+                if let Ok(lit) = syn::parse2::<syn::LitStr>(mac.tokens.clone()) {
+                    self.paths.push(lit.value());
+                } else {
+                    self.unresolved = true;
+                }
+            } else {
+                // Non-item macro calls (such as `format!("{}", include)` inside
+                // function bodies) cannot register module-scope tests; only
+                // inspect them for explicit nested `include!(...)` or dynamic
+                // `$m!(...)` calls rather than bare variable names.
+                scan_macro_tokens_for_includes(
+                    &mac.tokens,
+                    false,
                     self.aliases,
                     self.extra,
                     &mut self.paths,
@@ -453,7 +500,7 @@ fn collect_as_pairs(tokens: &proc_macro2::TokenStream, pairs: &mut Vec<(String, 
     }
 }
 
-fn scan_macro_tokens_for_includes(
+fn scan_macro_def_for_includes(
     tokens: &proc_macro2::TokenStream,
     aliases: &BTreeSet<String>,
     extra: &BTreeSet<String>,
@@ -461,8 +508,48 @@ fn scan_macro_tokens_for_includes(
     unresolved: &mut bool,
 ) {
     use proc_macro2::TokenTree;
+    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    let mut found_arrow = false;
+    let mut i = 0;
+    while i < tts.len() {
+        if let (TokenTree::Punct(eq), Some(TokenTree::Punct(gt)), Some(TokenTree::Group(expansion))) =
+            (&tts[i], tts.get(i + 1), tts.get(i + 2))
+            && eq.as_char() == '='
+            && gt.as_char() == '>'
+        {
+            found_arrow = true;
+            if tokens_contain_standalone_bang(&expansion.stream()) {
+                *unresolved = true;
+            }
+            scan_macro_tokens_for_includes(
+                &expansion.stream(),
+                true,
+                aliases,
+                extra,
+                paths,
+                unresolved,
+            );
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    if !found_arrow {
+        scan_macro_tokens_for_includes(tokens, true, aliases, extra, paths, unresolved);
+    }
+}
+
+fn scan_macro_tokens_for_includes(
+    tokens: &proc_macro2::TokenStream,
+    check_unresolved_ident: bool,
+    aliases: &BTreeSet<String>,
+    extra: &BTreeSet<String>,
+    paths: &mut Vec<String>,
+    unresolved: &mut bool,
+) {
+    use proc_macro2::TokenTree;
     if tokens_declare_external_mod(tokens)
-        || tokens_have_unresolved_include_ref(tokens, aliases, extra)
+        || (check_unresolved_ident && tokens_have_unresolved_include_ref(tokens, aliases, extra))
     {
         *unresolved = true;
     }
@@ -490,7 +577,14 @@ fn scan_macro_tokens_for_includes(
             *unresolved = true;
         }
         if let TokenTree::Group(g) = &tts[i] {
-            scan_macro_tokens_for_includes(&g.stream(), aliases, extra, paths, unresolved);
+            scan_macro_tokens_for_includes(
+                &g.stream(),
+                check_unresolved_ident,
+                aliases,
+                extra,
+                paths,
+                unresolved,
+            );
         }
     }
 }

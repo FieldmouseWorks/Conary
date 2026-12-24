@@ -5102,3 +5102,165 @@ fn round29_split_include_callee_rep_hash_type_as_and_parenthesized_calc() {
         assert!(p.tests.is_empty());
     }
 }
+
+#[test]
+fn round30_chained_include_raw_callees_helper_attr_grouped_alias_and_format_include() {
+    // P1-1: split `include!` across chained macro definitions (`outer!(include)`
+    // -> `d!($m, !)` -> `$m $b ("cases.inc")`) must fail closed on `.inc` edits.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/cases.inc"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! d { ($m:ident, $b:tt) => { $m $b (\"cases.inc\"); }; }\nmacro_rules! outer { ($m:ident) => { d!($m, !); }; }\nouter!(include);\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/cases.inc"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1: chained `outer!(include)` -> `d!($m, !)` must fail closed on `.inc` edit"
+        );
+    }
+
+    // P1-2a: repetition-wrapped `!` (`inner $(! ($n);)*`) without `:tt`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/defs.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! inner { ($n:ident) => { #[test] fn $n() {} }; }\nmacro_rules! outer { ($($n:ident)*) => { inner $(! ($n);)* }; }\nmod defs;\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "pub fn prod() -> i32 { 2 }\nouter!(added);\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2a: `inner $(! ($n);)*` must preserve transitive callee edge"
+        );
+    }
+
+    // P1-2b: raw keyword macro identifier `r#type $b $a;` must not be filtered.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/defs.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! r#type { () => { #[test] fn added() {} }; }\nmacro_rules! outer { ($b:tt $a:tt) => { r#type $b $a; }; }\nmod defs;\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "pub fn prod() -> i32 { 2 }\nouter!(! ());\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2b: raw identifier `r#type $b $a;` must preserve transitive callee edge"
+        );
+    }
+
+    // P1-3: attribute construction across macro calls (`helper!(#, $a)` ->
+    // `$h [$a] fn added() {}`) with unchanged `emit!(test);`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/defs.rs"), "emit!(test);\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! helper { ($h:tt, $a:ident) => { $h [$a] fn added() {} }; }\nmacro_rules! emit { ($a:ident) => { fn added() {} }; }\nmod defs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! helper { ($h:tt, $a:ident) => { $h [$a] fn added() {} }; }\nmacro_rules! emit { ($a:ident) => { helper!(#, $a); }; }\nmod defs;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-3: attribute construction across `emit -> helper!(#, $a)` must fail closed"
+        );
+    }
+
+    // P1-4a & P1-4b: grouped alias `bind!(use test as (case);)` and nested
+    // macro invocation `outer!(use std::prelude::v1::test;)` -> `bind!($u $p; type as case);`.
+    for (label, defs_src) in [
+        (
+            "grouped alias",
+            "macro_rules! bind { ($u:ident $t:ident $a:ident ($c:ident);) => { pub $u std::prelude::v1::$t $a $c; }; }\nbind!(use test as (case););\n",
+        ),
+        (
+            "nested type as case",
+            "macro_rules! bind { ($u:ident $p:path; type $a:ident $c:ident) => { pub $u $p $a $c; }; }\nmacro_rules! outer { ($u:ident $p:path;) => { bind!($u $p; type as case); }; }\nouter!(use std::prelude::v1::test;);\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/defs.rs"), defs_src).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 2 }\n#[crate::defs::case]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-4 ({label}): split import alias must fail closed"
+        );
+    }
+
+    // P2: `format!("{}", include)` inside a function body must NOT block a
+    // README-only change.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn fmt(include: bool) -> String { format!(\"{}\", include) }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("README.md"), "# Demo\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("README.md"), "# Demo\n\nUpdated.\n").unwrap();
+        let h = commit(r);
+        let p = plan(r, &b, &h)
+            .expect("P2: `format!(\"{}\", include)` inside a function must not block README edits");
+        assert!(p.tree.is_none());
+        assert!(p.tests.is_empty());
+    }
+}
