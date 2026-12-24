@@ -97,6 +97,56 @@ pub(super) fn extract_cargo_tool_deps(src: &str) -> BTreeSet<String> {
     out
 }
 
+/// Inspect a `Cargo.toml` for `[lib] proc-macro = true` (or `proc_macro = true`)
+/// and all local `path = "..."` dependencies so the planner can identify local
+/// procedural-macro crates and their transitive local path dependencies.
+pub(super) fn extract_cargo_proc_macro_info(src: &str) -> (bool, Vec<String>) {
+    let Ok(root) = parse_toml(src) else {
+        return (false, Vec::new());
+    };
+    let is_proc_macro = matches!(
+        root.get("lib"),
+        Some(TomlValue::Table(lib))
+            if matches!(lib.get("proc-macro"), Some(TomlValue::Scalar(s)) if s == "true")
+                || matches!(lib.get("proc_macro"), Some(TomlValue::Scalar(s)) if s == "true")
+    );
+    let mut path_deps = Vec::new();
+    let mut scan_dep_table = |val: &TomlValue| {
+        if let TomlValue::Table(deps) = val {
+            for v in deps.values() {
+                if let TomlValue::Table(dep_tbl) = v
+                    && let Some(TomlValue::Str(p)) = dep_tbl.get("path")
+                    && !p.is_empty()
+                {
+                    path_deps.push(p.clone());
+                }
+            }
+        }
+    };
+    for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(v) = root.get(key) {
+            scan_dep_table(v);
+        }
+    }
+    if let Some(TomlValue::Table(ws)) = root.get("workspace")
+        && let Some(v) = ws.get("dependencies")
+    {
+        scan_dep_table(v);
+    }
+    if let Some(TomlValue::Table(targets)) = root.get("target") {
+        for cfg_val in targets.values() {
+            if let TomlValue::Table(cfg_tbl) = cfg_val {
+                for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                    if let Some(v) = cfg_tbl.get(key) {
+                        scan_dep_table(v);
+                    }
+                }
+            }
+        }
+    }
+    (is_proc_macro, path_deps)
+}
+
 fn collect_table_path(val: &TomlValue, out: &mut Vec<String>) {
     match val {
         TomlValue::Table(map) => {

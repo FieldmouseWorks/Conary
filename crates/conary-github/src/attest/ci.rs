@@ -181,6 +181,9 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         extra_data_include_names,
         extra_data_wrapper_names,
         shadowed_tool_namespaces,
+        proc_macro_dirs,
+        proc_macro_files,
+        has_local_proc_macro,
         has_unresolved_include,
         has_dynamic_macro_alias,
     } = discover::collect_rust_source_paths(repo, head, &head_tree)?;
@@ -550,6 +553,11 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         }
 
         if !needed_macros.is_empty() || !needed_attrs.is_empty() {
+            if has_local_proc_macro {
+                return Err(
+                    "repository defines a local proc-macro crate; non-builtin attributes, derives, and item macros cannot be statically verified as test-free; move tests into a dedicated test file".into(),
+                );
+            }
             if has_unresolved_include {
                 return Err(
                     "repository contains an unresolvable `include!(...)` or include wrapper, so cross-file macros/attributes cannot be verified as test-free; move tests into a dedicated test file".into(),
@@ -600,6 +608,21 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             return Err(
                 "repository contains an unresolvable `include!(...)`, macro-wrapped include, or unparseable source alongside non-`.rs` edits that cannot be verified as test-free; use a literal include path or move tests into a dedicated test file".into(),
             );
+        }
+        if has_local_proc_macro
+            && let Some(pm_edit) = all.iter().find(|a| {
+                !changes.iter().any(|c| c.path == a.path)
+                    && (proc_macro_files.contains(&a.path)
+                        || proc_macro_dirs.iter().any(|d| {
+                            d.is_empty() || a.path == *d || a.path.starts_with(&format!("{d}/"))
+                        }))
+            })
+        {
+            return Err(format!(
+                "{}: changes inside a local proc-macro crate or its local path dependencies can generate or activate tests in unchanged callers without negative verification",
+                pm_edit.path
+            )
+            .into());
         }
         discover::check_newly_dangerous_reexports(
             repo,

@@ -5748,3 +5748,228 @@ fn round33_mod_discovery_valid_macro_use_rewrite_and_tool_namespace_shadowing() 
         );
     }
 }
+
+#[test]
+fn round34_include_tool_shadow_verbatim_use_raw_mod_unicode_and_proc_macro() {
+    // P1-1: `mod clippy` in crate root shadowing `#[clippy::test]` inside an
+    // `include!`d `part.rs` (both alone and alongside a second ordinary test).
+    for extra_test in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod clippy { pub use std::prelude::v1::test; }\ninclude!(\"part.rs\");\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/part.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        let mut head_part =
+            "pub fn prod() -> i32 { 2 }\n#[clippy::test]\nfn added() { assert_eq!(prod(), 2); }\n"
+                .to_owned();
+        if extra_test {
+            head_part.push_str("#[test]\nfn second() { assert_eq!(prod(), 2); }\n");
+        }
+        std::fs::write(r.join("src/part.rs"), head_part).unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1 (extra_test={extra_test}): cross-file `mod clippy` + `include!` must fail closed"
+        );
+    }
+
+    // P1-2a: `pub use {::std::prelude::v1::test as case};` (`Item::Verbatim`)
+    // in both same-file and cross-file forms, with and without a second test.
+    for extra_test in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "pub use {::std::prelude::v1::test as case};\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        let mut head_lib = "mod defs;\npub fn prod() -> i32 { 2 }\n#[crate::defs::case]\nfn added() { assert_eq!(prod(), 2); }\n".to_owned();
+        if extra_test {
+            head_lib.push_str("#[test]\nfn second() { assert_eq!(prod(), 2); }\n");
+        }
+        std::fs::write(r.join("src/lib.rs"), head_lib).unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2a cross-file (extra_test={extra_test}): `Item::Verbatim` test alias must fail closed"
+        );
+    }
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub use {::std::prelude::v1::test as case};\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub use {::std::prelude::v1::test as case};\npub fn prod() -> i32 { 2 }\n#[case]\nfn added() { assert_eq!(prod(), 2); }\n#[test]\nfn second() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2a same-file: `Item::Verbatim` test alias beside ordinary test must fail closed"
+        );
+    }
+
+    // P1-2b: `use {::std::include as load};` (`Item::Verbatim`) discovering `.inc`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "use {::std::include as load};\nload!(\"cases.inc\");\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/cases.inc"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/cases.inc"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn added() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let res = plan(r, &b, &h);
+        assert!(
+            res.is_err() || res.as_ref().unwrap().tree.is_some(),
+            "P1-2b: `use {{::std::include as load}};` must discover `cases.inc`"
+        );
+    }
+
+    // P1-3: `mod r#mod;` resolves children of `src/mod.rs` under `src/mod/`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/mod/inner")).unwrap();
+        std::fs::write(r.join("src/lib.rs"), "mod r#mod;\n").unwrap();
+        std::fs::write(
+            r.join("src/mod.rs"),
+            "mod inner { #[path = \"defs.inc\"] pub mod defs; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/mod/inner/defs.inc"),
+            "pub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/mod/inner/defs.inc"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn added() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let res = plan(r, &b, &h);
+        assert!(
+            res.is_err() || res.as_ref().unwrap().tree.is_some(),
+            "P1-3: `mod r#mod;` must discover `src/mod/inner/defs.inc`"
+        );
+    }
+
+    // P1-4: Unicode NFD module ident (`cafe\u{301}`) resolving to NFC directory (`café`).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/caf\u{00e9}")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod cafe\u{0301} { #[path = \"defs.inc\"] pub mod defs; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/caf\u{00e9}/defs.inc"),
+            "pub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/caf\u{00e9}/defs.inc"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn added() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-4: decomposed Unicode module name with non-ASCII `.inc` edit must fail closed"
+        );
+    }
+
+    // P1-5: Local Cargo proc-macro crate defining `#[markers::case]` / `#[derive(markers::Case)]`
+    // and edits inside the proc-macro crate itself.
+    for variant in ["attr", "derive", "edit_pm"] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("markers/src")).unwrap();
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nmarkers = { path = \"markers\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("markers/Cargo.toml"),
+            "[package]\nname = \"markers\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("markers/src/lib.rs"),
+            "use proc_macro::TokenStream;\n#[proc_macro_attribute]\npub fn case(_: TokenStream, item: TokenStream) -> TokenStream { item }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        match variant {
+            "attr" => {
+                std::fs::write(
+                    r.join("src/lib.rs"),
+                    "pub fn prod() -> i32 { 2 }\n#[markers::case]\nfn added() { assert_eq!(prod(), 2); }\n",
+                )
+                .unwrap();
+            }
+            "derive" => {
+                std::fs::write(
+                    r.join("src/lib.rs"),
+                    "pub fn prod() -> i32 { 2 }\n#[derive(markers::Case)]\nstruct S;\n",
+                )
+                .unwrap();
+            }
+            "edit_pm" => {
+                std::fs::write(
+                    r.join("markers/src/lib.rs"),
+                    "use proc_macro::TokenStream;\n#[proc_macro_attribute]\npub fn case(_: TokenStream, item: TokenStream) -> TokenStream { format!(\"#[test] {item}\").parse().unwrap() }\n",
+                )
+                .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-5 ({variant}): local proc-macro crate must fail closed"
+        );
+    }
+}

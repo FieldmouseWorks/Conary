@@ -28,8 +28,8 @@ use super::scan::{external_mod_candidate_paths, extract_external_mods, extract_i
 use super::split_leading_prefix;
 use super::tokens::{
     TOOL_NAMESPACES, collect_macro_callees, macro_def_may_forward_items, scan_macro_def_reexports,
-    scan_use_tokens, tokens_contain_keyword, tokens_contain_pound, tokens_have_attr_metavar,
-    tokens_may_contain_test_or_activation, tokens_mention_bare_test_attr,
+    scan_use_tokens, tokens_contain_keyword, tokens_contain_pound, tokens_contain_star,
+    tokens_have_attr_metavar, tokens_may_contain_test_or_activation, tokens_mention_bare_test_attr,
 };
 use super::util::mod_header_sig;
 
@@ -53,6 +53,8 @@ pub(crate) struct RepoScan {
     has_unresolved_include: bool,
     imported_idents: BTreeSet<String>,
     shadowed_tool_namespaces: BTreeSet<String>,
+    has_local_proc_macro: bool,
+    proc_macro_files: BTreeSet<String>,
     mod_children: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -81,16 +83,27 @@ fn span_with_attrs(span: proc_macro2::Span, attrs: &[Attribute]) -> Range<usize>
     range
 }
 
-fn walk_use_tree(prefix: &mut Vec<String>, tree: &UseTree, scan: &mut RepoScan) {
+fn walk_use_tree(
+    prefix: &mut Vec<String>,
+    tree: &UseTree,
+    rel_path: &str,
+    has_glob: &mut bool,
+    scan: &mut RepoScan,
+) {
     match tree {
         UseTree::Path(p) => {
-            prefix.push(unraw(&p.ident));
-            walk_use_tree(prefix, &p.tree, scan);
+            let seg = unraw(&p.ident);
+            if prefix.is_empty() && seg == "proc_macro" {
+                scan.has_local_proc_macro = true;
+                scan.proc_macro_files.insert(rel_path.to_owned());
+            }
+            prefix.push(seg);
+            walk_use_tree(prefix, &p.tree, rel_path, has_glob, scan);
             prefix.pop();
         }
         UseTree::Group(g) => {
             for item in &g.items {
-                walk_use_tree(prefix, item, scan);
+                walk_use_tree(prefix, item, rel_path, has_glob, scan);
             }
         }
         UseTree::Rename(r) => {
@@ -102,6 +115,9 @@ fn walk_use_tree(prefix: &mut Vec<String>, tree: &UseTree, scan: &mut RepoScan) 
                 } else {
                     orig
                 };
+                if TOOL_NAMESPACES.contains(&alias.as_str()) {
+                    scan.shadowed_tool_namespaces.insert(alias.clone());
+                }
                 scan.renames.push(UseRename {
                     orig: resolved_orig,
                     alias: alias.clone(),
@@ -117,10 +133,15 @@ fn walk_use_tree(prefix: &mut Vec<String>, tree: &UseTree, scan: &mut RepoScan) 
                 } else {
                     name
                 };
+                if TOOL_NAMESPACES.contains(&bound.as_str()) {
+                    scan.shadowed_tool_namespaces.insert(bound.clone());
+                }
                 scan.imported_idents.insert(bound);
             }
         }
-        UseTree::Glob(_) => {}
+        UseTree::Glob(_) => {
+            *has_glob = true;
+        }
     }
 }
 
@@ -151,19 +172,40 @@ impl RepoScan {
             clean: &'a str,
             scope: Vec<String>,
             sig: Vec<String>,
+            has_glob_use: bool,
             scan: &'a mut RepoScan,
         }
         impl<'ast> Visit<'ast> for Collector<'_> {
+            fn visit_attribute(&mut self, attr: &'ast Attribute) {
+                if matches!(
+                    path_last_segment(attr.path()).as_str(),
+                    "proc_macro" | "proc_macro_attribute" | "proc_macro_derive"
+                ) {
+                    self.scan.has_local_proc_macro = true;
+                    self.scan.proc_macro_files.insert(self.rel_path.to_owned());
+                }
+                visit::visit_attribute(self, attr);
+            }
             fn visit_item_use(&mut self, u: &'ast syn::ItemUse) {
                 let text = self.clean[span_with_attrs(u.span(), &u.attrs)].trim();
                 self.sig
                     .push(format!("use:{}:{text}", self.scope.join("::")));
                 let mut prefix = Vec::new();
-                walk_use_tree(&mut prefix, &u.tree, self.scan);
+                walk_use_tree(
+                    &mut prefix,
+                    &u.tree,
+                    self.rel_path,
+                    &mut self.has_glob_use,
+                    self.scan,
+                );
             }
             fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
                 if has_macro_use_attr(&m.attrs) {
                     self.scan.has_macro_use = true;
+                }
+                let mod_name = unraw(&m.ident);
+                if TOOL_NAMESPACES.contains(&mod_name.as_str()) {
+                    self.scan.shadowed_tool_namespaces.insert(mod_name.clone());
                 }
                 self.sig.push(format!(
                     "mod:{}:{}:{}",
@@ -172,7 +214,7 @@ impl RepoScan {
                     mod_header_sig(self.clean, m)
                 ));
                 if m.content.is_some() {
-                    self.scope.push(unraw(&m.ident));
+                    self.scope.push(mod_name);
                     visit::visit_item_mod(self, m);
                     self.scope.pop();
                 } else {
@@ -182,6 +224,10 @@ impl RepoScan {
             fn visit_item_extern_crate(&mut self, ec: &'ast syn::ItemExternCrate) {
                 if has_macro_use_attr(&ec.attrs) {
                     self.scan.has_macro_use = true;
+                }
+                if unraw(&ec.ident) == "proc_macro" {
+                    self.scan.has_local_proc_macro = true;
+                    self.scan.proc_macro_files.insert(self.rel_path.to_owned());
                 }
                 let bound = ec
                     .rename
@@ -195,6 +241,45 @@ impl RepoScan {
                 self.sig
                     .push(format!("extern_crate:{}:{text}", self.scope.join("::")));
                 visit::visit_item_extern_crate(self, ec);
+            }
+            fn visit_item(&mut self, item: &'ast syn::Item) {
+                if let syn::Item::Verbatim(tokens) = item {
+                    self.sig
+                        .push(format!("verbatim:{}:{tokens}", self.scope.join("::")));
+                    let mut unused_wildcards = BTreeSet::new();
+                    let mut unused_kw = false;
+                    let mut unused_as = false;
+                    let mut raw_renames = Vec::new();
+                    scan_use_tokens(
+                        tokens,
+                        false,
+                        false,
+                        false,
+                        false,
+                        &mut raw_renames,
+                        &mut unused_wildcards,
+                        &mut self.scan.has_dynamic_macro_alias,
+                        &mut unused_kw,
+                        &mut unused_as,
+                        &mut self.scan.shadowed_tool_namespaces,
+                    );
+                    for (orig, alias) in raw_renames {
+                        if TOOL_NAMESPACES.contains(&alias.as_str()) {
+                            self.scan.shadowed_tool_namespaces.insert(alias.clone());
+                        }
+                        self.scan.imported_idents.insert(alias.clone());
+                        self.scan.renames.push(UseRename { orig, alias });
+                    }
+                    if tokens_contain_keyword(tokens, "use") && tokens_contain_star(tokens) {
+                        self.has_glob_use = true;
+                    }
+                    if tokens_contain_keyword(tokens, "proc_macro") {
+                        self.scan.has_local_proc_macro = true;
+                        self.scan.proc_macro_files.insert(self.rel_path.to_owned());
+                    }
+                } else {
+                    visit::visit_item(self, item);
+                }
             }
             fn visit_item_macro(&mut self, m: &'ast syn::ItemMacro) {
                 if m.mac.path.is_ident("macro_rules")
@@ -307,9 +392,11 @@ impl RepoScan {
             clean,
             scope: Vec::new(),
             sig,
+            has_glob_use: false,
             scan: self,
         };
         collector.visit_file(&file);
+        let file_has_glob_use = collector.has_glob_use;
         let collected_sig = collector.sig;
         if !collected_sig.is_empty() {
             self.structural_items
@@ -345,6 +432,10 @@ impl RepoScan {
         if unresolved_inc || !parse_ok {
             self.has_unresolved_include = true;
         }
+        if file_has_glob_use && (!inc_paths.is_empty() || unresolved_inc) {
+            self.shadowed_tool_namespaces
+                .extend(TOOL_NAMESPACES.iter().map(|s| (*s).to_owned()));
+        }
         for bp in &base_paths {
             let base_dir = bp.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
             for inc in &inc_paths {
@@ -377,6 +468,14 @@ impl RepoScan {
 
     pub(crate) fn shadowed_tool_namespaces(&self) -> &BTreeSet<String> {
         &self.shadowed_tool_namespaces
+    }
+
+    pub(crate) fn has_local_proc_macro(&self) -> bool {
+        self.has_local_proc_macro
+    }
+
+    pub(crate) fn proc_macro_files(&self) -> &BTreeSet<String> {
+        &self.proc_macro_files
     }
 
     pub(crate) fn has_dynamic_macro_alias(&self) -> bool {

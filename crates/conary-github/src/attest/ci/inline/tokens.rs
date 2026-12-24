@@ -604,6 +604,46 @@ pub(super) fn scan_use_tokens(
     }
 }
 
+/// Return true if `tokens` contains any `*` punctuation token (recursively
+/// inside groups), used to detect glob imports inside `Item::Verbatim` `use`
+/// items such as `pub use {::crate::defs::*};`.
+pub(super) fn tokens_contain_star(tokens: &proc_macro2::TokenStream) -> bool {
+    use proc_macro2::TokenTree;
+    for tt in tokens.clone() {
+        match tt {
+            TokenTree::Punct(p) if p.as_char() == '*' => return true,
+            TokenTree::Group(g) if tokens_contain_star(&g.stream()) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Collect non-keyword identifiers appearing inside an `Item::Verbatim`
+/// binding item (such as `use {::crate::tools::tokio};`) so local namespace
+/// shadowing applies even for forms `syn` parses as `Item::Verbatim`.
+pub(super) fn collect_verbatim_bound_idents(
+    tokens: &proc_macro2::TokenStream,
+    out: &mut BTreeSet<String>,
+) {
+    use proc_macro2::TokenTree;
+    for tt in tokens.clone() {
+        match tt {
+            TokenTree::Ident(id) => {
+                let s = unraw(&id);
+                if !matches!(
+                    s.as_str(),
+                    "pub" | "crate" | "super" | "self" | "use" | "as" | "mod" | "extern" | "_"
+                ) {
+                    out.insert(s);
+                }
+            }
+            TokenTree::Group(g) => collect_verbatim_bound_idents(&g.stream(), out),
+            _ => {}
+        }
+    }
+}
+
 /// Collect metavariable names bound to `:tt` in a `macro_rules!` pattern or
 /// token stream (e.g. `$bang:tt`, `$($m:tt)*`).
 pub(super) fn collect_tt_metavars(tokens: &proc_macro2::TokenStream, out: &mut BTreeSet<String>) {

@@ -504,6 +504,12 @@ pub(super) fn parse_and_index(
             .non_test_sig
             .push(clean[attr.span().byte_range()].trim().to_owned());
     }
+    collect_unknown_attr_names(
+        &file.attrs,
+        &local_namespaces,
+        has_glob_use,
+        &mut parsed.unknown_attrs,
+    );
 
     let mut scope = Vec::new();
     let mut ancestor_path_dirs = Vec::new();
@@ -821,6 +827,16 @@ fn walk_items(
                         out.non_ascii_prod_scopes.insert(scope.clone());
                     }
                     out.prod_namespaces.insert((scope.clone(), ns, name));
+                }
+                if let Item::Verbatim(ts) = item
+                    && (macro_def_may_emit_test_attr(ts, aliases)
+                        || attrs::tokens_declare_external_mod(ts))
+                {
+                    out.suspicious_prod_items.push((
+                        scope.clone(),
+                        text.clone(),
+                        "unparsed verbatim item can declare tests or external modules; move tests into a dedicated test file".into(),
+                    ));
                 }
                 if let Item::Macro(mac) = item {
                     if is_macro_rules_item(item) {

@@ -63,6 +63,21 @@ pub(crate) fn file_mentions_macro_or_attr(src: &str, targets: &BTreeSet<String>)
             }
             visit::visit_attribute(self, attr);
         }
+        fn visit_item(&mut self, item: &'ast syn::Item) {
+            if self.found {
+                return;
+            }
+            if let syn::Item::Verbatim(tokens) = item {
+                let mut nested = BTreeSet::new();
+                collect_macro_callees(tokens, &mut nested);
+                collect_token_attr_names(tokens, &mut nested);
+                if nested.iter().any(|c| matches_alias(c, self.targets)) {
+                    self.found = true;
+                }
+            } else {
+                visit::visit_item(self, item);
+            }
+        }
     }
     impl MentionFinder<'_> {
         fn check_macro(&mut self, mac: &syn::Macro) {
@@ -484,6 +499,22 @@ pub(crate) fn extract_include_paths(
             }
             visit::visit_macro(self, mac);
         }
+
+        fn visit_item(&mut self, item: &'ast syn::Item) {
+            if let syn::Item::Verbatim(tokens) = item {
+                scan_macro_tokens_for_includes(
+                    tokens,
+                    true,
+                    self.aliases,
+                    self.extra,
+                    self.wrappers,
+                    &mut self.paths,
+                    &mut self.unresolved,
+                );
+            } else {
+                visit::visit_item(self, item);
+            }
+        }
     }
     let mut finder = IncludeFinder {
         aliases: &aliases,
@@ -696,6 +727,15 @@ pub(crate) fn extract_external_mods(src: &str) -> Result<Vec<super::ExternalModC
                 });
             }
         }
+        fn visit_item(&mut self, item: &'ast syn::Item) {
+            if let syn::Item::Verbatim(tokens) = item {
+                if tokens_declare_external_mod(tokens) {
+                    self.unresolved_path = true;
+                }
+            } else {
+                visit::visit_item(self, item);
+            }
+        }
     }
     let mut finder = ModFinder {
         scope: Vec::new(),
@@ -739,18 +779,14 @@ pub(crate) fn external_mod_candidate_paths(
         })
     };
 
-    // Only `mod.rs` is unambiguously a directory module root; `lib.rs` and
-    // `main.rs` can ALSO be nested submodules (e.g. `src/parent/main.rs` with
-    // `src/parent/main/child.rs`), so conservatively check both `<stem>/` and
-    // `base_dir` for every file other than `mod.rs`.
+    // Even `mod.rs` can be a non-directory submodule via `mod r#mod;` (whose
+    // children live under `<base_dir>/mod/...`), just as `lib.rs` and `main.rs`
+    // can be nested submodules. Conservatively check both `<stem>/` and
+    // `base_dir` for every file.
     let mut start_dirs = Vec::new();
-    if stem == "mod" {
+    start_dirs.push(join_raw(&base_dir, stem)?);
+    if !start_dirs.contains(&base_dir) {
         start_dirs.push(base_dir.clone());
-    } else {
-        start_dirs.push(join_raw(&base_dir, stem)?);
-        if !start_dirs.contains(&base_dir) {
-            start_dirs.push(base_dir.clone());
-        }
     }
 
     let mut dirs = start_dirs;

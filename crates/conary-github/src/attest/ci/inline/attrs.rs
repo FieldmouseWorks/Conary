@@ -208,6 +208,45 @@ pub(super) fn collect_file_bindings(
             let mut prefix = Vec::new();
             self.walk_use_tree(&mut prefix, &u.tree);
         }
+        fn visit_item(&mut self, item: &'ast syn::Item) {
+            if let syn::Item::Verbatim(tokens) = item {
+                let mut unused_wildcards = BTreeSet::new();
+                let mut has_dynamic = false;
+                let mut mentions_kw = false;
+                let mut unused_as = false;
+                let mut raw_renames = Vec::new();
+                let mut shadowed = BTreeSet::new();
+                super::tokens::scan_use_tokens(
+                    tokens,
+                    false,
+                    false,
+                    false,
+                    false,
+                    &mut raw_renames,
+                    &mut unused_wildcards,
+                    &mut has_dynamic,
+                    &mut mentions_kw,
+                    &mut unused_as,
+                    &mut shadowed,
+                );
+                for (orig, alias) in raw_renames {
+                    self.namespaces.insert(alias.clone());
+                    self.renames.push((orig, alias));
+                }
+                self.namespaces.extend(shadowed);
+                if has_dynamic
+                    || (super::tokens::tokens_contain_keyword(tokens, "use")
+                        && super::tokens::tokens_contain_star(tokens))
+                {
+                    self.has_glob_use = true;
+                }
+                if mentions_kw {
+                    super::tokens::collect_verbatim_bound_idents(tokens, &mut self.namespaces);
+                }
+            } else {
+                visit::visit_item(self, item);
+            }
+        }
     }
     impl BindingCollector {
         fn walk_use_tree(&mut self, prefix: &mut Vec<String>, tree: &UseTree) {
@@ -581,6 +620,50 @@ fn collect_unknown_meta_names(
     {
         for applied in &parsed.applied {
             collect_unknown_meta_names(applied, local_namespaces, has_glob_use, out);
+        }
+        return;
+    }
+
+    if path.leading_colon.is_none()
+        && is_single_ident(path, "derive")
+        && !has_glob_use
+        && !local_namespaces.contains("derive")
+        && let Meta::List(list) = meta
+    {
+        let Ok(traits) = list
+            .parse_args_with(syn::punctuated::Punctuated::<Path, syn::Token![,]>::parse_terminated)
+        else {
+            out.insert("derive".to_owned());
+            return;
+        };
+        for trait_path in &traits {
+            let t_segs: Vec<String> = trait_path
+                .segments
+                .iter()
+                .map(|s| unraw(&s.ident))
+                .collect();
+            let Some(t_last) = t_segs.last().map(String::as_str) else {
+                continue;
+            };
+            let builtin_derive = trait_path.leading_colon.is_none()
+                && t_segs.len() == 1
+                && !has_glob_use
+                && !local_namespaces.contains(t_last)
+                && matches!(
+                    t_last,
+                    "Clone"
+                        | "Copy"
+                        | "Debug"
+                        | "Default"
+                        | "PartialEq"
+                        | "Eq"
+                        | "PartialOrd"
+                        | "Ord"
+                        | "Hash"
+                );
+            if !builtin_derive {
+                out.insert(t_last.to_owned());
+            }
         }
         return;
     }

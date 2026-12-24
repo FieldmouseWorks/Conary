@@ -15,6 +15,9 @@ pub(super) struct DiscoveredSources {
     pub(super) extra_data_include_names: BTreeSet<String>,
     pub(super) extra_data_wrapper_names: BTreeSet<String>,
     pub(super) shadowed_tool_namespaces: BTreeSet<String>,
+    pub(super) proc_macro_dirs: BTreeSet<String>,
+    pub(super) proc_macro_files: BTreeSet<String>,
+    pub(super) has_local_proc_macro: bool,
     pub(super) has_unresolved_include: bool,
     pub(super) has_dynamic_macro_alias: bool,
 }
@@ -146,7 +149,12 @@ pub(super) fn collect_rust_source_paths(
     let mut discovered: BTreeSet<String> = BTreeSet::new();
     let mut logical_aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut shadowed_tool_namespaces: BTreeSet<String> = BTreeSet::new();
+    let mut proc_macro_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut proc_macro_files: BTreeSet<String> = BTreeSet::new();
+    let mut cargo_path_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut has_local_proc_macro = false;
     let mut has_unresolved_include = false;
+    let repo_has_non_ascii_path = tree_idx.all_paths().any(|p| !p.is_ascii());
 
     for rel in tree_idx.all_paths() {
         if rel.ends_with(".rs") {
@@ -177,6 +185,22 @@ pub(super) fn collect_rust_source_paths(
                 has_unresolved_include = true;
             }
             shadowed_tool_namespaces.extend(cargo::extract_cargo_tool_deps(toml_src));
+            let (is_pm, path_deps) = cargo::extract_cargo_proc_macro_info(toml_src);
+            if is_pm {
+                has_local_proc_macro = true;
+                proc_macro_dirs.insert(manifest_dir.to_owned());
+            }
+            if !path_deps.is_empty() {
+                let mut resolved_deps = Vec::new();
+                for dep in path_deps {
+                    if let Some(norm) = normalize_rel_dir(manifest_dir, &dep) {
+                        resolved_deps.push(norm);
+                    }
+                }
+                if !resolved_deps.is_empty() {
+                    cargo_path_deps.insert(manifest_dir.to_owned(), resolved_deps);
+                }
+            }
             for target_path in target_paths {
                 let raw = if manifest_dir.is_empty() {
                     target_path
@@ -186,6 +210,20 @@ pub(super) fn collect_rust_source_paths(
                 if let Some(res) = tree_idx.resolve_with_links(&raw)? {
                     record_alias(&mut logical_aliases, &res.target, &res.logical);
                     discovered.insert(res.target);
+                } else if !raw.is_ascii() && repo_has_non_ascii_path {
+                    has_unresolved_include = true;
+                }
+            }
+        }
+    }
+
+    // Transitively include local `path = "..."` dependencies of proc-macro crates.
+    let mut pm_queue: VecDeque<String> = proc_macro_dirs.iter().cloned().collect();
+    while let Some(dir) = pm_queue.pop_front() {
+        if let Some(deps) = cargo_path_deps.get(&dir) {
+            for dep in deps {
+                if proc_macro_dirs.insert(dep.clone()) {
+                    pm_queue.push_back(dep.clone());
                 }
             }
         }
@@ -212,6 +250,10 @@ pub(super) fn collect_rust_source_paths(
             has_dynamic_macro_alias = true;
             has_unresolved_include = true;
         }
+        if scan.has_local_proc_macro() {
+            has_local_proc_macro = true;
+        }
+        proc_macro_files.extend(scan.proc_macro_files().iter().cloned());
         shadowed_tool_namespaces.extend(scan.shadowed_tool_namespaces().iter().cloned());
         let (next_names, next_wrappers) = scan.include_dispatch_names();
         let (next_data_names, next_data_wrappers) = scan.data_include_dispatch_names();
@@ -241,6 +283,18 @@ pub(super) fn collect_rust_source_paths(
                 Ok(exts) => {
                     for ext in exts {
                         for bp in &base_paths {
+                            let has_non_ascii = !bp.is_ascii()
+                                || !ext.name.is_ascii()
+                                || ext.scope.iter().any(|s| !s.is_ascii())
+                                || ext.path_attrs.iter().any(|s| !s.is_ascii());
+                            if has_non_ascii && repo_has_non_ascii_path {
+                                // rustc NFC-normalizes non-ASCII module names
+                                // when resolving filesystem paths (e.g.
+                                // `cafe\u{301}` -> `café/`), so treat non-ASCII
+                                // module lookups as unresolved when the tree
+                                // contains non-ASCII paths.
+                                has_unresolved_include = true;
+                            }
                             match inline::external_mod_candidate_paths(bp, &ext) {
                                 Ok(cands) => {
                                     for cand in cands {
@@ -288,6 +342,8 @@ pub(super) fn collect_rust_source_paths(
                         if discovered.insert(res.target) {
                             added_any = true;
                         }
+                    } else if !raw.is_ascii() && repo_has_non_ascii_path {
+                        has_unresolved_include = true;
                     }
                 }
             }
@@ -313,9 +369,29 @@ pub(super) fn collect_rust_source_paths(
         extra_data_include_names,
         extra_data_wrapper_names,
         shadowed_tool_namespaces,
+        proc_macro_dirs,
+        proc_macro_files,
+        has_local_proc_macro,
         has_unresolved_include,
         has_dynamic_macro_alias,
     })
+}
+
+fn normalize_rel_dir(base_dir: &str, rel: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    if !base_dir.is_empty() {
+        parts.extend(base_dir.split('/').filter(|s| !s.is_empty()));
+    }
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    Some(parts.join("/"))
 }
 
 /// Transitively verify that no spliced `#[cfg(test)] mod`, copied test file
