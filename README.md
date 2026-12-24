@@ -55,9 +55,10 @@ The design, the platform it runs in and what's parked and why live in
 
 Conary provides the signed ledger (`cn init`/`sync`/`ingest`/`backfill`/`verify`),
 `cn why` (including from `refs/notes/conary` in a fresh clone), `cn search`,
-`cn class`, `cn policy`, `cn undo`, and `cn attest`.
+`cn class`, `cn policy`, `cn gate`, `cn undo`, and `cn attest`.
 
-Details of standalone Linux setup live in [docs/standalone.md](docs/standalone.md).
+Details of standalone Linux setup live in [docs/standalone.md](docs/standalone.md),
+and the zero-daemon GitHub PR merge gate lives in [docs/gate.md](docs/gate.md).
 
 ## Trying it
 
@@ -117,6 +118,12 @@ policy and labels, so asking again costs no more than reading the PR.
 `cn policy FILE` checks a policy file the way `cn class` reads it, refusing
 a key it doesn't know, so a machine that checks its file when it builds it
 can't pair a newer policy with an older cn.
+
+`cn gate` evaluates a PR's risk class, exact-tree attested CI and negative-run
+evidence, and R2 judgments/approvals directly from GitHub with no daemon or
+local ledger ([docs/gate.md](docs/gate.md)):
+
+    cn gate owner/repo 174 --repo-dir . --signer-workflow FieldmouseWorks/Conary/.github/workflows/attest.yml --human
 
 `cn undo` opens the PR that reverts a landed change and records it as the
 change's undo ([undo](docs/CANON.md#8-undo)); by session or time, one PR

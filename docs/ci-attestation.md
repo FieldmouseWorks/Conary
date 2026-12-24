@@ -195,30 +195,50 @@ record proving its new tests fail on the base code. `cn attest prepare-negative`
 `cn attest judge-negative`, and `cn attest ci` plan and attest negative runs
 using plain `git`.
 
-- **Test files and inline Rust tests.** A path is a test file when it matches
-  one of the patterns in [the trusted planner](../crates/conary-github/src/attest/ci.rs).
-  Modified non-test `.rs` files are also scanned for inline `#[cfg(test)]` /
-  `#[test]` items so inline Rust tests cannot bypass negative verification.
+- **Dedicated test files and compiler-backed Cargo verification.** A path is a
+  test file when it matches one of the patterns in
+  [the trusted planner](../crates/conary-github/src/attest/ci.rs) (`tests/`,
+  `**/tests.rs`, `**/tests/**`, `*_test.*`, `*.test.*`, `*.spec.*`, etc.).
   These rules are fixed in trusted code so a PR cannot choose its own judge.
+  For Cargo/Rust repositories, `cn attest judge-negative` runs compiler-backed
+  verification whenever `--cargo` is passed or when `--repo` is supplied and
+  `Cargo.toml` exists in `base_tree` or `head_tree`: it materializes
+  `base_tree`, deletion controls, `negative`, and `head_tree` directly from git
+  objects and queries `cargo metadata`, `cargo build`, `cargo test --no-run -v`, `rustc --emit=mir`, test
+  binary `--list` / `--list --ignored`, and workspace-unified `cargo test
+  --workspace --doc -- --list`. Any added or modified inline `#[cfg(test)]` /
+  `#[test]` item, doctest, custom `harness = false` target, or test-only
+  fixture outside dedicated test paths—or any test path that is also a
+  production input (`include!`, `include_str!`, symlink, path dependency, or
+  `build.rs` input/output)—fails closed rather than receiving `none` or a false
+  `fail`.
 - **Whether it needs one.** Comparing merge base to head (renames treated as
-  delete plus add): if the change adds or modifies a test file (or inline Rust
-  test item) and modifies non-test code too, it needs a negative run. Otherwise
-  (tests only, no tests, or test deletions only) it needs none, and attests `none`.
-  An added test path is a pure move when the same change deletes a test path
-  with the identical mode and blob ID (one deletion covers at most one
-  addition); git similarity scores never count. Pure moves and deletions alone
-  need no negative. Beside any other added or changed test file, moved paths
-  are included in the negative tree like the rest.
+  delete plus add): if the change adds or modifies a dedicated test file and
+  modifies non-test code too, it needs a negative run. Otherwise (tests only,
+  no tests, or test deletions/pure moves only) it needs none, and attests
+  `none` only after verifying `head_tree` passes and (for Cargo) no inline
+  tests, doctests, or custom-harness assertions changed. An added test path is
+  a pure move when the same change deletes a test path with the identical mode
+  and blob ID (one deletion covers at most one addition); git similarity scores
+  never count. Beside any other added or changed test file, moved paths are
+  included in the negative tree like the rest.
 - **The negative tree.** The merge base's tree with the head's version of each
-  test file the PR changes (added, changed, or deleted), and with head's inline
-  Rust test items spliced onto base's non-test code for modified `.rs` files.
-- **Running and judging.** Run the test suite on the negative tree without
-  `id-token: write` (`cn attest judge-negative` accepts repeatable
-  `--fail-exit-code` values, defaulting to `1`, e.g. `101` for `cargo test`;
-  unlisted nonzero codes fail closed as a broken runner). If a check fails and
-  the removal itself is not the cause ([below](#a-failure-the-negative-tree-made)),
-  the new tests caught the old code (`fail`). If every check passes and runs
-  every new test, the result is `pass`.
+  dedicated test file the PR changes (added, changed, or deleted).
+- **Running and judging.** Run the test suite on the planned trees without
+  `id-token: write`. `cn attest judge-negative` runs old-code controls
+  (`base_tree` and any deletion controls) BEFORE compiling or executing any
+  candidate tree, requires a passing `head_tree` control before attesting
+  `none` or `fail` (whereas a `pass` result on `negative` is reported directly
+  so the job fails without attesting passing evidence), and accepts repeatable
+  `--fail-exit-code` values (defaulting to `1`; exit `101` for `cargo test`
+  requires `--build` and `--repo`). For Cargo repositories,
+  `judge-negative` isolates per-process test and `rustdoc --test` runs over
+  anonymous pipes and a `SO_PEERCRED`-verified Unix socket, chains configured
+  `.cargo/config*` target runners, binds compiled and executed artifacts to
+  each tree's exact git blob hashes and compiler flags, and verifies full
+  target-qualified execution coverage and failure attribution. If the negative
+  tree fails because of the new tests and every control passes, the result is
+  `fail`. If every check passes on the negative tree, the result is `pass`.
 
 The subject is `conary negative v1\n<base>\n<head>\n`, named
 `conary-negative`, distinct from gate subjects so a negative can never be read

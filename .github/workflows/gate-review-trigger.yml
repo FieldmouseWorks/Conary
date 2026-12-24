@@ -1,0 +1,23 @@
+# Zero-privilege bridge for pull_request_review events.
+# GitHub runs `pull_request_review` from the PR merge ref (not the default
+# branch), so this workflow intentionally holds zero permissions, zero secrets,
+# and performs no checkout. Its completion triggers `.github/workflows/gate.yml`
+# via `workflow_run`, which GitHub always executes from the default branch.
+name: gate-review-trigger
+on:
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions: {}
+
+jobs:
+  signal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Signal gate re-evaluation
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REVIEW_ACTION: ${{ github.event.action }}
+        run: |
+          echo "Signaling default-branch gate re-evaluation for PR #${PR_NUMBER} (review ${REVIEW_ACTION})"
