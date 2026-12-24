@@ -33,7 +33,8 @@ pub(super) use doc::extract_doc_include_paths;
 pub(crate) use repo::RepoScan;
 pub(crate) use scan::{
     external_mod_candidate_paths, extract_data_include_paths, extract_external_mods,
-    extract_include_paths, file_mentions_macro_or_attr, scan_build_script_file,
+    extract_include_paths, extract_prod_data_include_paths, file_mentions_macro_or_attr,
+    scan_build_script_file,
 };
 pub(super) use util::{insert_all_exemptible_names, is_pure_expr_fragment, split_leading_prefix};
 

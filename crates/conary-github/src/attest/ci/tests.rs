@@ -7194,3 +7194,292 @@ fn round38_added_bin_examples_prod_include_harness_numeric_ed2015_list_doctests_
         }
     }
 }
+
+#[test]
+fn round39_inline_fixture_removed_include_dynamic_data_harness_helper_dual_target_bin_move_gated_move_and_macro_doctests()
+ {
+    // P1-2: inline `#[test]` reading `include_str!("../tests/support/expected.txt")`
+    // must keep head's updated fixture in the negative tree (not treat it as prod data).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::create_dir_all(r.join("tests/support")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> &'static str { \"same\" }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("tests/support/expected.txt"), "old\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> &'static str { let _ = 1; \"same\" }\n#[test]\nfn check() { assert_eq!(prod(), include_str!(\"../tests/support/expected.txt\").trim()); }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("tests/support/expected.txt"), "same\n").unwrap();
+        let h = commit(r);
+        let p = plan(r, &b, &h).unwrap();
+        let neg_fixture = git(
+            r,
+            &[
+                "show",
+                &format!("{}:tests/support/expected.txt", p.tree.unwrap()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            neg_fixture, "same\n",
+            "P1-2: inline test fixture under tests/ must take head's value in negative tree"
+        );
+    }
+
+    // P1-3: removed production `include_str!` on base must NOT copy head's modified
+    // `tests/support/val.txt` onto base's production code.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::create_dir_all(r.join("tests/support")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> &'static str { include_str!(\"../tests/support/val.txt\").trim() }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("tests/support/val.txt"), "1\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> &'static str { \"1\" }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("tests/support/val.txt"), "2\n").unwrap();
+        std::fs::write(
+            r.join("tests/it.rs"),
+            "#[test]\nfn check() { assert_eq!(app::prod(), \"1\"); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let p = plan(r, &b, &h).unwrap();
+        let neg_val = git(
+            r,
+            &[
+                "show",
+                &format!("{}:tests/support/val.txt", p.tree.unwrap()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            neg_val, "1\n",
+            "P1-3: negative tree must keep base's production input when head removed include_str!"
+        );
+    }
+
+    // P1-4: dynamic `include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/expected.txt"))`
+    // in production code + edit under `tests/` must fail closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::create_dir_all(r.join("tests/support")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> &'static str { include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/tests/support/expected.txt\")).trim() }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("tests/support/expected.txt"), "1\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("tests/support/expected.txt"), "2\n").unwrap();
+        std::fs::write(
+            r.join("tests/it.rs"),
+            "#[test]\nfn reg() { assert_eq!(app::prod(), \"2\"); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-4: dynamic production include_str! alongside test-path edits must fail closed"
+        );
+    }
+
+    // P1-5: helper module `checks/cases.rs` imported by custom `[[test]] harness = false`
+    // target `checks/basic.rs` must trigger a negative run when edited.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::create_dir_all(r.join("checks")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[[test]]\nname = \"basic\"\npath = \"checks/basic.rs\"\nharness = false\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            r.join("checks/basic.rs"),
+            "mod cases;\nfn main() { cases::run(); }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("checks/cases.rs"), "pub fn run() {}\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        std::fs::write(
+            r.join("checks/cases.rs"),
+            "pub fn run() { assert_eq!(app::prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let p = plan(r, &b, &h).unwrap();
+        assert!(
+            p.tree.is_some(),
+            "P1-5: editing helper module of explicit `[[test]]` harness must require a negative run"
+        );
+        assert!(p.tests.contains(&"checks/cases.rs".to_owned()));
+    }
+
+    // P1-6: dual target `[[test]] path = "src/lib.rs"` must fail closed when edited.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[[test]]\nname = \"dual\"\npath = \"src/lib.rs\"\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn added() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-6: dual target `[[test]] path = \"src/lib.rs\"` must fail closed"
+        );
+    }
+
+    // P1-7: byte-identical move from `tests/fixtures/template.rs` to `src/bin/tests.rs`
+    // must fail closed (never qualify as a pure move).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/bin")).unwrap();
+        std::fs::create_dir_all(r.join("tests/fixtures")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            r.join("tests/fixtures/template.rs"),
+            "fn main() {}\n#[test]\nfn ok() { assert_eq!(app::prod(), 2); }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        std::fs::rename(
+            r.join("tests/fixtures/template.rs"),
+            r.join("src/bin/tests.rs"),
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-7: moving dormant fixture into `src/bin/tests.rs` must fail closed"
+        );
+    }
+
+    // P1-8: moving a `required-features = ["extra"]` integration test into an
+    // ungated active integration-test path must require a negative run.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::create_dir_all(r.join("tests")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\nextra = []\n[[test]]\nname = \"gated\"\nrequired-features = [\"extra\"]\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            r.join("tests/gated.rs"),
+            "#[test]\nfn ok() { assert_eq!(app::prod(), 2); }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        std::fs::rename(r.join("tests/gated.rs"), r.join("tests/active.rs")).unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).unwrap().tree.is_some(),
+            "P1-8: moving `required-features`-gated test into active `tests/active.rs` must require a negative run"
+        );
+    }
+
+    // P1-9: added macro emitting indented `#[doc = "..."]` AND new invocation of
+    // existing macro emitting fenced doctest must both fail closed.
+    for variant in ["added_indented_macro", "invoked_existing_fenced_macro"] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        if variant == "added_indented_macro" {
+            std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+            let b = commit(r);
+            std::fs::write(
+                r.join("src/lib.rs"),
+                "pub fn prod() -> i32 { 2 }\nmacro_rules! gen { () => { #[doc = \"    assert_eq!(app::prod(), 2);\"] pub fn documented() {} }; }\ngen!();\n",
+            )
+            .unwrap();
+            let h = commit(r);
+            assert!(
+                plan(r, &b, &h).is_err(),
+                "P1-9a: added macro emitting indented doctest must fail closed"
+            );
+        } else {
+            std::fs::write(
+                r.join("src/lib.rs"),
+                "pub fn prod() -> i32 { 1 }\nmacro_rules! gen { ($f:ident) => { #[doc = \"```\\nassert_eq!(app::prod(), 2);\\n```\"] pub fn $f() {} }; }\n",
+            )
+            .unwrap();
+            let b = commit(r);
+            std::fs::write(
+                r.join("src/lib.rs"),
+                "pub fn prod() -> i32 { 2 }\nmacro_rules! gen { ($f:ident) => { #[doc = \"```\\nassert_eq!(app::prod(), 2);\\n```\"] pub fn $f() {} }; }\ngen!(activated);\n",
+            )
+            .unwrap();
+            let h = commit(r);
+            assert!(
+                plan(r, &b, &h).is_err(),
+                "P1-9b: new invocation of existing doctest-emitting macro must fail closed"
+            );
+        }
+    }
+}

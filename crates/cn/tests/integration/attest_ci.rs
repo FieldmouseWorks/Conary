@@ -366,8 +366,10 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
         "--head",
         &head,
     ]);
+    let plan_json = made(plan);
+    let head_tree = plan_json["head"].as_str().unwrap().to_owned();
     let plan_file = dir.path().join("plan.json");
-    std::fs::write(&plan_file, made(plan).to_string()).unwrap();
+    std::fs::write(&plan_file, plan_json.to_string()).unwrap();
 
     let bash = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|d| d.join("bash"))
@@ -377,7 +379,15 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
         dir.path(),
         "run-101",
         &format!(
-            "#!{}\necho 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'\nexit 101\n",
+            "#!{}\nif [ \"$1\" = \"{head_tree}\" ]; then exit 0; fi\necho 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'\nexit 101\n",
+            bash.display()
+        ),
+    );
+    let always_101 = crate::write_executable(
+        dir.path(),
+        "run-always-101",
+        &format!(
+            "#!{}\necho 'Test executable failed (exit status: 1).'\necho 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'\nexit 101\n",
             bash.display()
         ),
     );
@@ -392,7 +402,10 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
     let exit_2 = crate::write_executable(
         dir.path(),
         "run-2",
-        &format!("#!{}\nexit 2\n", bash.display()),
+        &format!(
+            "#!{}\nif [ \"$1\" = \"{head_tree}\" ]; then exit 0; fi\nexit 2\n",
+            bash.display()
+        ),
     );
 
     // Default rejects exit 101 (like cargo test) as a broken runner.
@@ -570,5 +583,23 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
     assert!(
         !rustdoc_runtool_rejected.status.success(),
         "broken rustdoc runner (`Couldn't run the test:`) must be refused"
+    );
+
+    // A broken runner (e.g. `RUSTDOCFLAGS="--test-runtool false"`) that ALSO
+    // fails on the candidate `head` tree must never manufacture a `fail`.
+    let always_fail_rejected = cn(&[
+        "judge-negative",
+        "--plan",
+        plan_file.to_str().unwrap(),
+        "--build",
+        build_ok.to_str().unwrap(),
+        "--run",
+        always_101.to_str().unwrap(),
+        "--fail-exit-code",
+        "101",
+    ]);
+    assert!(
+        !always_fail_rejected.status.success(),
+        "runner that also fails on candidate head tree must be refused"
     );
 }

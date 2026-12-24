@@ -11,7 +11,9 @@ pub(super) struct DiscoveredSources {
     pub(super) rust_sources: BTreeSet<String>,
     pub(super) prod_reachable_sources: BTreeSet<String>,
     pub(super) prod_data_inputs: BTreeSet<String>,
+    pub(super) has_unresolved_prod_data_include: bool,
     pub(super) explicit_cargo_test_targets: BTreeSet<String>,
+    pub(super) gated_or_disabled_test_paths: BTreeSet<String>,
     pub(super) doc_include_files: BTreeSet<String>,
     pub(super) manifest_dirs: BTreeSet<String>,
     pub(super) logical_aliases: BTreeMap<String, Vec<String>>,
@@ -153,7 +155,9 @@ pub(super) fn collect_rust_source_paths(
     let mut discovered: BTreeSet<String> = BTreeSet::new();
     let mut prod_reachable_sources: BTreeSet<String> = BTreeSet::new();
     let mut prod_data_inputs: BTreeSet<String> = BTreeSet::new();
+    let mut has_unresolved_prod_data_include = false;
     let mut explicit_cargo_test_targets: BTreeSet<String> = BTreeSet::new();
+    let mut gated_or_disabled_test_paths: BTreeSet<String> = BTreeSet::new();
     let mut doc_include_files: BTreeSet<String> = BTreeSet::new();
     let mut manifest_dirs: BTreeSet<String> = BTreeSet::new();
     let mut package_dirs: BTreeSet<String> = BTreeSet::new();
@@ -223,6 +227,17 @@ pub(super) fn collect_rust_source_paths(
                     explicit_cargo_test_targets.insert(res.logical);
                 }
             }
+            for gated in toml::extract_gated_or_disabled_test_targets(toml_src) {
+                let raw = if manifest_dir.is_empty() {
+                    gated
+                } else {
+                    format!("{manifest_dir}/{gated}")
+                };
+                if let Some(res) = tree_idx.resolve_with_links(&raw)? {
+                    gated_or_disabled_test_paths.insert(res.target);
+                    gated_or_disabled_test_paths.insert(res.logical);
+                }
+            }
             for target_path in target_paths {
                 let raw = if manifest_dir.is_empty() {
                     target_path
@@ -269,7 +284,7 @@ pub(super) fn collect_rust_source_paths(
             }
             false
         });
-        let is_non_test_src = !explicit_cargo_test_targets.contains(rel)
+        let is_non_test_src = package_dirs.is_empty()
             && !rel.starts_with("tests/")
             && !rel.contains("/tests/")
             && !rel.ends_with("/tests.rs")
@@ -277,7 +292,6 @@ pub(super) fn collect_rust_source_paths(
             && !rel.ends_with("_test.rs")
             && !rel.ends_with("_tests.rs");
         if (is_implicit_pkg_prod || is_non_test_src)
-            && !explicit_cargo_test_targets.contains(rel)
             && let Some(res) = tree_idx.resolve_with_links(rel)?
         {
             prod_reachable_sources.insert(res.target);
@@ -370,6 +384,12 @@ pub(super) fn collect_rust_source_paths(
                                             {
                                                 added_any = true;
                                             }
+                                            if explicit_cargo_test_targets.contains(&rel)
+                                                && explicit_cargo_test_targets
+                                                    .insert(res.target.clone())
+                                            {
+                                                added_any = true;
+                                            }
                                             if discovered.insert(res.target) {
                                                 added_any = true;
                                             }
@@ -408,6 +428,11 @@ pub(super) fn collect_rust_source_paths(
                         {
                             added_any = true;
                         }
+                        if explicit_cargo_test_targets.contains(&rel)
+                            && explicit_cargo_test_targets.insert(res.target.clone())
+                        {
+                            added_any = true;
+                        }
                         if discovered.insert(res.target) {
                             added_any = true;
                         }
@@ -442,11 +467,14 @@ pub(super) fn collect_rust_source_paths(
                 }
             }
             if prod_reachable_sources.contains(&rel) {
-                let (data_incs, _) = inline::extract_data_include_paths(
+                let (data_incs, data_unres) = inline::extract_prod_data_include_paths(
                     src,
                     &extra_data_include_names,
                     &extra_data_wrapper_names,
                 );
+                if data_unres {
+                    has_unresolved_prod_data_include = true;
+                }
                 for bp in &base_paths {
                     let base_dir = match bp.rsplit_once('/') {
                         Some((d, _)) => d,
@@ -481,7 +509,9 @@ pub(super) fn collect_rust_source_paths(
         rust_sources: discovered,
         prod_reachable_sources,
         prod_data_inputs,
+        has_unresolved_prod_data_include,
         explicit_cargo_test_targets,
+        gated_or_disabled_test_paths,
         doc_include_files,
         manifest_dirs,
         logical_aliases,

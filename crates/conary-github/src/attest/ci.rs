@@ -82,6 +82,9 @@ fn oid(id: &str) -> Result<()> {
 
 pub struct Plan {
     pub base: String,
+    /// Candidate `head^{tree}` OID so `judge-negative` can verify the runner
+    /// passes on `head` before trusting a failure on the negative tree.
+    pub head: Option<String>,
     pub tree: Option<String>,
     pub tests: Vec<String>,
     /// Where the PR deletes a test file, the trees a failure on `tree` is
@@ -140,24 +143,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         restored_tree: Option<String>,
     }
     let base_tree = tree::TreeIndex::load(repo, &base)?;
-    let mut base_manifest_dirs = std::collections::BTreeSet::new();
-    for rel in base_tree.all_paths() {
-        if rel == "Cargo.toml" || rel.ends_with("/Cargo.toml") {
-            let Ok(Some(resolved)) = base_tree.resolve(rel) else {
-                continue;
-            };
-            let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{base}:{resolved}")])
-            else {
-                continue;
-            };
-            if let Ok(src) = std::str::from_utf8(&bytes)
-                && toml::has_auto_integration_tests(src)
-            {
-                let dir = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-                base_manifest_dirs.insert(dir.to_owned());
-            }
-        }
-    }
+    let base_disc = discover::collect_rust_source_paths(repo, &base, &base_tree)?;
     let head_tree = tree::TreeIndex::load(repo, head)?;
     // Discover ALL Rust source files in `head` regardless of extension: every
     // `.rs` file (including symlinks) plus any non-`.rs` target referenced via
@@ -166,8 +152,10 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     let discover::DiscoveredSources {
         rust_sources,
         prod_reachable_sources,
-        prod_data_inputs,
-        explicit_cargo_test_targets,
+        mut prod_data_inputs,
+        has_unresolved_prod_data_include,
+        mut explicit_cargo_test_targets,
+        gated_or_disabled_test_paths: head_gated_tests,
         doc_include_files,
         manifest_dirs: head_manifest_dirs,
         logical_aliases,
@@ -181,10 +169,32 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         has_unresolved_include,
         has_dynamic_macro_alias,
     } = discover::collect_rust_source_paths(repo, head, &head_tree)?;
+    let base_manifest_dirs = base_disc.manifest_dirs;
+    let base_gated_tests = base_disc.gated_or_disabled_test_paths;
+    let base_prod_reachable = base_disc.prod_reachable_sources;
+    prod_data_inputs.extend(base_disc.prod_data_inputs);
+    explicit_cargo_test_targets.extend(base_disc.explicit_cargo_test_targets);
+    let any_unresolved_prod_data =
+        has_unresolved_prod_data_include || base_disc.has_unresolved_prod_data_include;
 
-    // Promote explicit Cargo `[[test]]` targets (e.g. `checks/basic.rs` with
-    // `harness = false`) into `changes` so edits to custom test harnesses count
-    // as test changes and are copied into the negative tree.
+    // A file that is BOTH a production root/module AND an explicit Cargo
+    // `[[test]]` target (e.g. `[[test]] path = "src/lib.rs"`) mixes roles and
+    // cannot be split cleanly; fail closed whenever edited.
+    for a in &all {
+        if explicit_cargo_test_targets.contains(&a.path)
+            && (prod_reachable_sources.contains(&a.path) || base_prod_reachable.contains(&a.path))
+        {
+            return Err(format!(
+                "{}: file is both a production Cargo target and an explicit `[[test]]` target; separate production code from custom test targets",
+                a.path
+            )
+            .into());
+        }
+    }
+
+    // Promote explicit Cargo `[[test]]` targets and their transitive `mod`/
+    // `include!` helper modules (e.g. `checks/basic.rs` and `checks/cases.rs`
+    // for a `harness = false` test) into `changes` so edits require a negative.
     for a in &all {
         if explicit_cargo_test_targets.contains(&a.path)
             && !changes.iter().any(|c| c.path == a.path)
@@ -196,23 +206,26 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     // Any path matching `is_test_path` that is actually compiled into
     // production (e.g. `src/tests.rs`, added/modified `src/bin/tests.rs`,
     // `examples/tests.rs`, `[lib] path = "tests/support/code.inc"`, or
-    // `include!`/`include_str!` production inputs under `tests/`) must be
-    // treated as a production source rather than copied wholesale from `head`
-    // or skipped as tests-only.
+    // `include!`/`include_str!` production inputs under `tests/` on base or
+    // head) must be treated as a production source rather than copied wholesale
+    // from `head` or skipped as tests-only.
     let mut prod_test_overrides = std::collections::BTreeSet::new();
     for c in &changes {
         if prod_data_inputs.contains(&c.path) {
             prod_test_overrides.insert(c.path.clone());
             continue;
         }
-        if !prod_reachable_sources.contains(&c.path) {
+        if !prod_reachable_sources.contains(&c.path) && !base_prod_reachable.contains(&c.path) {
             continue;
         }
         if c.added && (c.path.ends_with(".rs") || rust_sources.contains(&c.path)) {
-            let is_pure_move = changes
-                .iter()
-                .any(|d| d.deletes && d.was_mode == c.mode && d.was_id == c.id);
-            if !is_pure_move
+            let is_prod_to_prod_move = changes.iter().any(|d| {
+                d.deletes
+                    && d.was_mode == c.mode
+                    && d.was_id == c.id
+                    && base_prod_reachable.contains(&d.path)
+            });
+            if !is_prod_to_prod_move
                 && let Ok(head_bytes) = git_bytes(repo, &["cat-file", "blob", &c.id])
                 && let Ok(head_src) = std::str::from_utf8(&head_bytes)
             {
@@ -258,6 +271,11 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     }
     if !prod_test_overrides.is_empty() {
         changes.retain(|c| !prod_test_overrides.contains(&c.path));
+    }
+    if any_unresolved_prod_data && !changes.is_empty() {
+        return Err(
+            "production code uses a dynamic `include_str!`/`include_bytes!` whose target cannot be resolved while files under test paths changed; use a literal path or keep production inputs outside test paths".into(),
+        );
     }
 
     let mut pending_inline = Vec::new();
@@ -382,8 +400,13 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     // 3. Cargo manifest (`Cargo.toml`), `.cargo/config*` (and its `include`),
     //    and `build.rs` test/feature/cfg activation guard when claiming `none`.
     let base_tree = tree::TreeIndex::load(repo, &base)?;
-    let has_any_negative_test =
-        toml::adds_tests(&changes, &base_manifest_dirs, &head_manifest_dirs) || inline_adds_tests;
+    let has_any_negative_test = toml::adds_tests(
+        &changes,
+        &base_manifest_dirs,
+        &base_gated_tests,
+        &head_manifest_dirs,
+        &head_gated_tests,
+    ) || inline_adds_tests;
     let spliced_paths: std::collections::BTreeSet<&str> = pending_inline
         .iter()
         .map(|p| p.change.path.as_str())
@@ -415,7 +438,11 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                     (
                         c.was_mode.as_str(),
                         c.was_id.as_str(),
-                        toml::is_cargo_integration_test_root(&c.path, &base_manifest_dirs),
+                        toml::is_cargo_integration_test_root(
+                            &c.path,
+                            &base_manifest_dirs,
+                            &base_gated_tests,
+                        ),
                     )
                 })
                 .collect();
@@ -426,7 +453,11 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                         && deleted_test_blobs.contains(&(
                             c.mode.as_str(),
                             c.id.as_str(),
-                            toml::is_cargo_integration_test_root(&c.path, &head_manifest_dirs),
+                            toml::is_cargo_integration_test_root(
+                                &c.path,
+                                &head_manifest_dirs,
+                                &head_gated_tests,
+                            ),
                         ))
                 })
                 .map(|c| c.path.as_str())
@@ -748,6 +779,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     if !has_any_negative_test || !has_non_test_change {
         return Ok(Plan {
             base,
+            head: None,
             tree: None,
             tests: vec![],
             judging: None,
@@ -830,8 +862,12 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         &inline_removed_controls,
         &inline_restored_trees,
     )?;
+    let head_tree_oid = git(repo, &["rev-parse", &format!("{head}^{{tree}}")])?
+        .trim()
+        .to_owned();
     Ok(Plan {
         base,
+        head: Some(head_tree_oid),
         tree: Some(tree),
         tests,
         judging,

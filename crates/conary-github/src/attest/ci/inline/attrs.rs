@@ -736,7 +736,9 @@ pub(super) fn macro_def_may_emit_test_attr(
     aliases: &BTreeSet<String>,
 ) -> bool {
     let empty = BTreeSet::new();
-    if tokens_have_unresolved_include_ref(tokens, aliases, &empty) {
+    if tokens_have_unresolved_include_ref(tokens, aliases, &empty)
+        || super::doc::macro_tokens_may_emit_doctest(tokens)
+    {
         return true;
     }
     let mut tt_vars = BTreeSet::new();

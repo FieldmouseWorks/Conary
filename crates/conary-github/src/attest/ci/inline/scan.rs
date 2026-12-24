@@ -360,6 +360,100 @@ fn scan_data_include_tokens(
     }
 }
 
+/// Extract literal file paths from compile-time `include_str!`/`include_bytes!`
+/// appearing ONLY inside production (non-`#[cfg(test)]`, non-`#[test]`) items
+/// so inline test fixtures (`#[test] fn t() { include_str!("../tests/...") }`)
+/// are not misclassified as production data inputs. Falls back to token-stream
+/// scanning for expression fragments that don't parse as a full `syn::File`.
+pub(crate) fn extract_prod_data_include_paths(
+    src: &str,
+    extra_data_include_names: &BTreeSet<String>,
+    extra_data_wrapper_names: &BTreeSet<String>,
+) -> (Vec<String>, bool) {
+    let (_, _, clean) = split_leading_prefix(src);
+    let Ok(file) = syn::parse_file(clean) else {
+        return extract_data_include_paths(src, extra_data_include_names, extra_data_wrapper_names);
+    };
+    let mut aliases: BTreeSet<String> = ["include_str".to_owned(), "include_bytes".to_owned()]
+        .into_iter()
+        .chain(extra_data_include_names.iter().cloned())
+        .collect();
+    let mut wrappers = extra_data_wrapper_names.clone();
+    if let Ok(ts) = clean.parse::<proc_macro2::TokenStream>() {
+        let mut pairs = Vec::new();
+        collect_as_pairs(&ts, &mut pairs);
+        loop {
+            let mut changed = false;
+            for (orig, alias) in &pairs {
+                if matches_alias(orig, &aliases) && aliases.insert(alias.clone()) {
+                    changed = true;
+                }
+                if matches_alias(orig, &wrappers) && wrappers.insert(alias.clone()) {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    let empty = BTreeSet::new();
+    if matches!(
+        super::attrs::classify_attrs(&file.attrs, &empty, &empty),
+        Ok(super::attrs::ItemClass::TestOnly { .. })
+    ) {
+        return (Vec::new(), false);
+    }
+    struct ProdDataFinder<'a> {
+        names: &'a BTreeSet<String>,
+        wrappers: &'a BTreeSet<String>,
+        paths: Vec<String>,
+        unresolved: bool,
+    }
+    impl<'ast> Visit<'ast> for ProdDataFinder<'_> {
+        fn visit_item(&mut self, i: &'ast syn::Item) {
+            let empty = BTreeSet::new();
+            let attrs = super::util::outer_attrs(i);
+            if matches!(
+                super::attrs::classify_attrs(attrs, &empty, &empty),
+                Ok(super::attrs::ItemClass::TestOnly { .. })
+            ) {
+                return;
+            }
+            visit::visit_item(self, i);
+        }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            let name = path_last_segment(&mac.path);
+            if matches_alias(&name, self.wrappers) {
+                self.unresolved = true;
+            } else if matches_alias(&name, self.names) {
+                if let Ok(lit) = syn::parse2::<syn::LitStr>(mac.tokens.clone()) {
+                    self.paths.push(lit.value());
+                } else {
+                    self.unresolved = true;
+                }
+            } else {
+                scan_data_include_tokens(
+                    &mac.tokens,
+                    self.names,
+                    self.wrappers,
+                    &mut self.paths,
+                    &mut self.unresolved,
+                );
+            }
+            visit::visit_macro(self, mac);
+        }
+    }
+    let mut finder = ProdDataFinder {
+        names: &aliases,
+        wrappers: &wrappers,
+        paths: Vec::new(),
+        unresolved: false,
+    };
+    finder.visit_file(&file);
+    (finder.paths, finder.unresolved)
+}
+
 /// Extract literal file paths from `include!("...")` (including local and
 /// cross-file `use std::include as load;` aliases AND `macro_rules!` wrappers
 /// around `include!`), returning `(paths, unresolved_include, parse_ok)`.

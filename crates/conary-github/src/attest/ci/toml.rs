@@ -624,17 +624,67 @@ fn strip_safe_deps(deps: &mut BTreeMap<String, TomlValue>) {
     });
 }
 
+/// Extract `[[test]]` paths that are NOT unconditionally run by ordinary
+/// `cargo test` (i.e. carry non-empty `required-features`/`required_features`
+/// or set `test = false`), returning both explicit `path` and implicit
+/// `tests/<name>.rs` / `tests/<name>/main.rs` candidates.
+pub(super) fn extract_gated_or_disabled_test_targets(src: &str) -> Vec<String> {
+    let Ok(root) = parse_toml(src) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let Some(val) = root.get("test") else {
+        return out;
+    };
+    let tables: Vec<&BTreeMap<String, TomlValue>> = match val {
+        TomlValue::Table(t) => vec![t],
+        TomlValue::Array(arr) => arr
+            .iter()
+            .filter_map(|v| match v {
+                TomlValue::Table(t) => Some(t),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    for tbl in tables {
+        let disabled = matches!(tbl.get("test"), Some(TomlValue::Scalar(s)) if s == "false");
+        let gated = ["required-features", "required_features"]
+            .iter()
+            .any(|k| matches!(tbl.get(*k), Some(TomlValue::Array(items)) if !items.is_empty()));
+        if !disabled && !gated {
+            continue;
+        }
+        if let Some(TomlValue::Str(p)) = tbl.get("path")
+            && !p.is_empty()
+        {
+            out.push(p.clone());
+        } else if let Some(TomlValue::Str(name)) = tbl.get("name")
+            && !name.is_empty()
+        {
+            out.push(format!("tests/{name}.rs"));
+            out.push(format!("tests/{name}/main.rs"));
+        }
+    }
+    out
+}
+
 fn is_valid_cargo_target_stem(stem: &str) -> bool {
     !stem.is_empty() && !stem.starts_with('.')
 }
 
-/// Whether `path` is a Cargo auto-discovered integration-test binary root
-/// (`tests/<stem>.rs` or `tests/<stem>/main.rs` directly under a Cargo package
-/// root with `autotests` enabled, or repo root when no `Cargo.toml` exists).
+/// Whether `path` is a Cargo unconditionally active integration-test binary
+/// root (`tests/<stem>.rs` or `tests/<stem>/main.rs` directly under a Cargo
+/// package root with `autotests` enabled, or repo root when no `Cargo.toml`
+/// exists, and NOT gated by `required-features` or `test = false`).
 pub(super) fn is_cargo_integration_test_root(
     path: &str,
     manifest_dirs: &std::collections::BTreeSet<String>,
+    gated_test_paths: &std::collections::BTreeSet<String>,
 ) -> bool {
+    if gated_test_paths.contains(path) {
+        return false;
+    }
     let (prefix, after_tests) = if let Some(rest) = path.strip_prefix("tests/") {
         ("", rest)
     } else if let Some((pref, rest)) = path.rsplit_once("/tests/") {
@@ -667,7 +717,9 @@ pub(super) fn is_cargo_integration_test_root(
 pub(super) fn adds_tests(
     tests: &[super::removal::Change],
     base_manifest_dirs: &std::collections::BTreeSet<String>,
+    base_gated_tests: &std::collections::BTreeSet<String>,
     head_manifest_dirs: &std::collections::BTreeSet<String>,
+    head_gated_tests: &std::collections::BTreeSet<String>,
 ) -> bool {
     let mut deleted = std::collections::HashMap::<(&str, &str, bool), usize>::new();
     for change in tests.iter().filter(|c| c.deletes) {
@@ -675,7 +727,7 @@ pub(super) fn adds_tests(
             .entry((
                 &change.was_mode,
                 &change.was_id,
-                is_cargo_integration_test_root(&change.path, base_manifest_dirs),
+                is_cargo_integration_test_root(&change.path, base_manifest_dirs, base_gated_tests),
             ))
             .or_default() += 1;
     }
@@ -689,7 +741,7 @@ pub(super) fn adds_tests(
         match deleted.get_mut(&(
             change.mode.as_str(),
             change.id.as_str(),
-            is_cargo_integration_test_root(&change.path, head_manifest_dirs),
+            is_cargo_integration_test_root(&change.path, head_manifest_dirs, head_gated_tests),
         )) {
             Some(left) if *left > 0 => {
                 *left -= 1;

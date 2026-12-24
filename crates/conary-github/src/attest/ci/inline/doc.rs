@@ -351,6 +351,40 @@ fn collect_doc_attr_values(
     }
 }
 
+/// Return true if a `macro_rules!` body (or macro token stream) may emit an
+/// executable Rust doctest: contains keyword `doc` alongside either a string
+/// literal with a Markdown code fence or 4-column indented line, a dynamic
+/// `doc = $metavar`, or `include_str`.
+pub(super) fn macro_tokens_may_emit_doctest(tokens: &proc_macro2::TokenStream) -> bool {
+    if !super::tokens::tokens_contain_keyword(tokens, "doc") {
+        return false;
+    }
+    if macro_tokens_have_dynamic_doc(tokens)
+        || super::tokens::tokens_contain_keyword(tokens, "include_str")
+    {
+        return true;
+    }
+    tokens_have_doctest_literal(tokens)
+}
+
+fn tokens_have_doctest_literal(tokens: &proc_macro2::TokenStream) -> bool {
+    use proc_macro2::TokenTree;
+    for tt in tokens.clone() {
+        match tt {
+            TokenTree::Literal(lit) => {
+                if let Ok(s) = syn::parse2::<syn::LitStr>(TokenTree::Literal(lit).into())
+                    && s.value().lines().any(line_may_start_doctest)
+                {
+                    return true;
+                }
+            }
+            TokenTree::Group(g) if tokens_have_doctest_literal(&g.stream()) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Return true if `head_blocks` adds or modifies any potential doctest block
 /// compared to `base_blocks` (multiset containment).
 pub(super) fn has_added_or_changed_doctest(base_blocks: &[String], head_blocks: &[String]) -> bool {

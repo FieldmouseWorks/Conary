@@ -67,7 +67,7 @@ pub fn prepare(args: &RevisionArgs) -> Result<()> {
     let plan = ci::plan(&args.repo, &args.base, &args.head)?;
     println!(
         "{}",
-        json!({"base": plan.base, "tree": plan.tree, "tests": plan.tests, "judging": plan.judging})
+        json!({"base": plan.base, "head": plan.head, "tree": plan.tree, "tests": plan.tests, "judging": plan.judging})
     );
     Ok(())
 }
@@ -96,13 +96,19 @@ pub struct JudgeArgs {
 
 #[derive(serde::Deserialize)]
 struct Prepared {
+    #[serde(default)]
+    head: Option<String>,
     tree: String,
     judging: Option<removal::Judging>,
 }
 
 /// Run the negative command on the negative tree and, where a failure there
-/// can be the tree's own, on the trees that tell. Prints `pass` or `fail`;
-/// a failure the tests can't be told to have made attests nothing.
+/// can be the tree's own, on the trees that tell. Also verifies the same
+/// `--build` and `--run` commands pass on the candidate `head` tree when
+/// `plan.json` records it so broken test runners (e.g. failing `--test-runtool`
+/// or constant-failure scripts) can never manufacture a false `fail`.
+/// Prints `pass` or `fail`; a failure the tests can't be told to have made
+/// attests nothing.
 pub fn judge(args: &JudgeArgs) -> Result<()> {
     let fail_codes: &[i32] = if args.fail_exit_codes.is_empty() {
         &[1]
@@ -115,9 +121,9 @@ pub fn judge(args: &JudgeArgs) -> Result<()> {
         );
     }
     let plan: Prepared = serde_json::from_slice(&std::fs::read(&args.plan)?)?;
-    let outcome = removal::judge(&plan.tree, plan.judging.as_ref(), |tree| {
+    let run_tree = |tree: &str| -> Result<bool> {
         if let Some(build) = &args.build {
-            eprintln!("building negative tree {tree}");
+            eprintln!("building tree {tree}");
             let bstatus = std::process::Command::new(build)
                 .arg(tree)
                 .stdout(std::io::stderr())
@@ -165,10 +171,21 @@ pub fn judge(args: &JudgeArgs) -> Result<()> {
             Some(code) if fail_codes.contains(&code) => Ok(false),
             _ => Err(format!("the negative command's run broke on tree {tree}: {status}").into()),
         }
-    })?;
+    };
+    let outcome = removal::judge(&plan.tree, plan.judging.as_ref(), &run_tree)?;
     match outcome {
         removal::Outcome::Pass => println!("pass"),
-        removal::Outcome::Fail => println!("fail"),
+        removal::Outcome::Fail => {
+            if let Some(head_tree) = &plan.head
+                && !run_tree(head_tree)?
+            {
+                return Err(format!(
+                    "the negative command failed on the candidate head tree {head_tree}; a runner that does not pass on head cannot prove a negative failure"
+                )
+                .into());
+            }
+            println!("fail");
+        }
         removal::Outcome::Unsure(why) => return Err(format!("can't tell: {why}").into()),
     }
     Ok(())
