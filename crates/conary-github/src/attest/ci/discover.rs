@@ -14,6 +14,7 @@ pub(super) struct DiscoveredSources {
     pub(super) extra_include_wrappers: BTreeSet<String>,
     pub(super) extra_data_include_names: BTreeSet<String>,
     pub(super) extra_data_wrapper_names: BTreeSet<String>,
+    pub(super) shadowed_tool_namespaces: BTreeSet<String>,
     pub(super) has_unresolved_include: bool,
     pub(super) has_dynamic_macro_alias: bool,
 }
@@ -47,6 +48,7 @@ pub(super) fn check_newly_dangerous_reexports(
     head_logical_aliases: &BTreeMap<String, Vec<String>>,
     extra_include_names: &BTreeSet<String>,
     extra_include_wrappers: &BTreeSet<String>,
+    has_unresolved_include: bool,
 ) -> Result<()> {
     let mut head_scan = inline::RepoScan::default();
     for rel in head_rust_sources {
@@ -69,7 +71,7 @@ pub(super) fn check_newly_dangerous_reexports(
         }
     }
     let head_symbols = head_scan.dangerous_symbols();
-    if head_symbols.is_empty() && !head_scan.has_dynamic_macro_alias() {
+    if head_symbols.is_empty() && !head_scan.has_dynamic_macro_alias() && !has_unresolved_include {
         return Ok(());
     }
 
@@ -106,6 +108,11 @@ pub(super) fn check_newly_dangerous_reexports(
             "repository contains a macro synthesizing dynamic `use ... as $alias` re-exports alongside structural binding changes; move tests into a dedicated test file".into(),
         );
     }
+    if has_unresolved_include {
+        return Err(
+            "repository contains an unresolvable `include!(...)` or include wrapper alongside structural binding changes; move tests into a dedicated test file".into(),
+        );
+    }
 
     for rel in head_rust_sources {
         let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{head}:{rel}")]) else {
@@ -138,6 +145,7 @@ pub(super) fn collect_rust_source_paths(
 ) -> Result<DiscoveredSources> {
     let mut discovered: BTreeSet<String> = BTreeSet::new();
     let mut logical_aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut shadowed_tool_namespaces: BTreeSet<String> = BTreeSet::new();
     let mut has_unresolved_include = false;
 
     for rel in tree_idx.all_paths() {
@@ -168,6 +176,7 @@ pub(super) fn collect_rust_source_paths(
             if !ok {
                 has_unresolved_include = true;
             }
+            shadowed_tool_namespaces.extend(cargo::extract_cargo_tool_deps(toml_src));
             for target_path in target_paths {
                 let raw = if manifest_dir.is_empty() {
                     target_path
@@ -203,6 +212,7 @@ pub(super) fn collect_rust_source_paths(
             has_dynamic_macro_alias = true;
             has_unresolved_include = true;
         }
+        shadowed_tool_namespaces.extend(scan.shadowed_tool_namespaces().iter().cloned());
         let (next_names, next_wrappers) = scan.include_dispatch_names();
         let (next_data_names, next_data_wrappers) = scan.data_include_dispatch_names();
         let names_grew = next_names != extra_include_names
@@ -278,6 +288,14 @@ pub(super) fn collect_rust_source_paths(
         }
     }
 
+    if has_unresolved_include || has_dynamic_macro_alias {
+        // An unresolved `include!` or dynamic macro can emit `extern crate self
+        // as clippy;` (etc.), so never exempt tool namespaces as inert.
+        for tool in ["clippy", "rustfmt", "rust_analyzer", "diagnostic"] {
+            shadowed_tool_namespaces.insert(tool.to_owned());
+        }
+    }
+
     Ok(DiscoveredSources {
         rust_sources: discovered,
         logical_aliases,
@@ -285,6 +303,7 @@ pub(super) fn collect_rust_source_paths(
         extra_include_wrappers,
         extra_data_include_names,
         extra_data_wrapper_names,
+        shadowed_tool_namespaces,
         has_unresolved_include,
         has_dynamic_macro_alias,
     })

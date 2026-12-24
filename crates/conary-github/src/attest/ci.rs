@@ -180,6 +180,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         extra_include_wrappers,
         extra_data_include_names,
         extra_data_wrapper_names,
+        shadowed_tool_namespaces,
         has_unresolved_include,
         has_dynamic_macro_alias,
     } = discover::collect_rust_source_paths(repo, head, &head_tree)?;
@@ -202,7 +203,8 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             let head_bytes = git_bytes(repo, &["cat-file", "blob", &a.id])?;
             let head_src = std::str::from_utf8(&head_bytes)
                 .map_err(|e| format!("{}: non-UTF-8 Rust source: {e}", a.path))?;
-            let scan = inline::scan_added(head_src).map_err(|e| format!("{}: {e}", a.path))?;
+            let scan = inline::scan_added_with_namespaces(head_src, &shadowed_tool_namespaces)
+                .map_err(|e| format!("{}: {e}", a.path))?;
             if scan.has_inline_tests {
                 return Err(format!(
                     "added file {} contains inline Rust tests that cannot be transplanted onto base; move tests into a dedicated test file or an existing module",
@@ -226,7 +228,8 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             let head_src = std::str::from_utf8(&head_bytes)
                 .map_err(|e| format!("{}: non-UTF-8 Rust source: {e}", a.path))?;
             let Ok(base_src) = std::str::from_utf8(&base_bytes) else {
-                let scan = inline::scan_added(head_src).map_err(|e| format!("{}: {e}", a.path))?;
+                let scan = inline::scan_added_with_namespaces(head_src, &shadowed_tool_namespaces)
+                    .map_err(|e| format!("{}: {e}", a.path))?;
                 if scan.has_inline_tests {
                     return Err(format!(
                         "modified file {} replaced non-UTF-8 base with inline Rust tests that cannot be transplanted onto base; move tests into a dedicated test file",
@@ -245,7 +248,8 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                 continue;
             };
             let analysis =
-                inline::analyze(base_src, head_src).map_err(|e| format!("{}: {e}", a.path))?;
+                inline::analyze_with_namespaces(base_src, head_src, &shadowed_tool_namespaces)
+                    .map_err(|e| format!("{}: {e}", a.path))?;
             if analysis.changes_non_test {
                 has_non_test_change = true;
             }
@@ -426,7 +430,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                                 )
                                 .into());
                             };
-                            let scan = inline::scan_added(src).map_err(|e| {
+                            let scan = inline::scan_added_with_namespaces(src, &shadowed_tool_namespaces).map_err(|e| {
                                 format!(
                                     "{decl_file}: changed `mod {};` activates `{target}` which cannot be verified as test-free: {e}",
                                     ext.name
@@ -519,7 +523,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                         let Ok(src) = std::str::from_utf8(&bytes) else {
                             continue;
                         };
-                        let scan = inline::scan_added(src).map_err(|e| {
+                        let scan = inline::scan_added_with_namespaces(src, &shadowed_tool_namespaces).map_err(|e| {
                             format!(
                                 "{decl_file}: included file `{target}` inside activated module cannot be verified as test-free: {e}"
                             )
@@ -546,6 +550,11 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         }
 
         if !needed_macros.is_empty() || !needed_attrs.is_empty() {
+            if has_unresolved_include {
+                return Err(
+                    "repository contains an unresolvable `include!(...)` or include wrapper, so cross-file macros/attributes cannot be verified as test-free; move tests into a dedicated test file".into(),
+                );
+            }
             let mut repo_scan = inline::RepoScan::default();
             for rel in rust_sources.iter().chain(&extra_repo_files) {
                 let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{head}:{rel}")])
@@ -601,6 +610,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             &logical_aliases,
             &extra_include_names,
             &extra_include_wrappers,
+            has_unresolved_include,
         )?;
         cargo::check_cargo_and_config_manifests(
             repo,

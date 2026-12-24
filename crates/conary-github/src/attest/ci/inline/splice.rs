@@ -434,6 +434,7 @@ pub(super) fn build_deletion_controls(
     spliced_clean: &str,
     base_info: &ParsedFile,
     head_info: &ParsedFile,
+    extra_namespaces: &BTreeSet<String>,
 ) -> Result<(Option<String>, Option<String>), String> {
     let head_top_keys: BTreeSet<(&[String], &str, &str)> = head_info
         .test_items
@@ -544,7 +545,7 @@ pub(super) fn build_deletion_controls(
     }
     let removed_control = apply_edits(base_clean, ctrl_edits);
 
-    let spliced_info = parse_and_index(spliced_clean, None)?;
+    let spliced_info = parse_and_index(spliced_clean, None, extra_namespaces)?;
     let mut restore_edits: Vec<(usize, usize, String)> = Vec::new();
 
     for item in &removed_top {

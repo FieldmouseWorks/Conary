@@ -208,9 +208,17 @@ pub(super) struct ParsedFile {
 
 /// Scan an added `.rs` file for inline tests, external module declarations,
 /// ambiguous conditional test attributes, and cross-file references.
+#[cfg(test)]
 pub(crate) fn scan_added(src: &str) -> Result<AddedScan, String> {
+    scan_added_with_namespaces(src, &BTreeSet::new())
+}
+
+pub(crate) fn scan_added_with_namespaces(
+    src: &str,
+    extra_namespaces: &BTreeSet<String>,
+) -> Result<AddedScan, String> {
     let (_, shebang, clean) = split_leading_prefix(src);
-    let parsed = parse_and_index(clean, shebang)?;
+    let parsed = parse_and_index(clean, shebang, extra_namespaces)?;
     if !parsed.include_invocations.is_empty() {
         return Err(
             "added file uses item-level `include!(...)` which can pull in tests; move tests into a dedicated test file".into(),
@@ -242,7 +250,7 @@ pub(crate) fn scan_added(src: &str) -> Result<AddedScan, String> {
 /// for transitive external-module activation walking in `ci.rs`.
 pub(crate) fn extract_external_mods(src: &str) -> Result<Vec<ExternalModChange>, String> {
     let (_, shebang, clean) = split_leading_prefix(src);
-    let parsed = parse_and_index(clean, shebang)?;
+    let parsed = parse_and_index(clean, shebang, &BTreeSet::new())?;
     Ok(external_mods_list(&parsed.external_mods))
 }
 
@@ -264,7 +272,16 @@ fn external_mods_list(set: &BTreeSet<ExternalModDecl>) -> Vec<ExternalModChange>
 
 /// Analyze `base` and `head` of a modified non-test `.rs` file and splice
 /// `head`'s inline test items onto `base`'s non-test code when needed.
+#[cfg(test)]
 pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
+    analyze_with_namespaces(base, head, &BTreeSet::new())
+}
+
+pub(crate) fn analyze_with_namespaces(
+    base: &str,
+    head: &str,
+    extra_namespaces: &BTreeSet<String>,
+) -> Result<Analysis, String> {
     if base == head {
         return Ok(Analysis {
             changes_non_test: false,
@@ -281,8 +298,8 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
     let (base_prefix, base_shebang, base_clean) = split_leading_prefix(base);
     let (_, head_shebang, head_clean) = split_leading_prefix(head);
 
-    let base_info = parse_and_index(base_clean, base_shebang)?;
-    let head_info = parse_and_index(head_clean, head_shebang)?;
+    let base_info = parse_and_index(base_clean, base_shebang, extra_namespaces)?;
+    let head_info = parse_and_index(head_clean, head_shebang, extra_namespaces)?;
 
     if base_info.file_level_test || head_info.file_level_test {
         return Err(
@@ -397,8 +414,13 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
     let spliced_body = splice_scopes(base_clean, &base_info, &head_info)?;
     verify_parses(&spliced_body, "spliced negative tree")?;
 
-    let (removed_control, restored_tree) =
-        build_deletion_controls(base_clean, &spliced_body, &base_info, &head_info)?;
+    let (removed_control, restored_tree) = build_deletion_controls(
+        base_clean,
+        &spliced_body,
+        &base_info,
+        &head_info,
+        extra_namespaces,
+    )?;
     if let Some(ctrl) = removed_control.as_deref() {
         verify_parses(ctrl, "removal control tree")?;
     }
@@ -433,13 +455,18 @@ fn verify_parses(clean: &str, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn parse_and_index(clean: &str, shebang: Option<&str>) -> Result<ParsedFile, String> {
+pub(super) fn parse_and_index(
+    clean: &str,
+    shebang: Option<&str>,
+    extra_namespaces: &BTreeSet<String>,
+) -> Result<ParsedFile, String> {
     let file = syn::parse_file(clean)
         .map_err(|e| format!("failed to parse Rust file for inline test analysis: {e}"))?;
 
     let mut aliases = BTreeSet::new();
     let mut local_namespaces = BTreeSet::new();
     let has_glob_use = collect_file_bindings(&file, &mut aliases, &mut local_namespaces);
+    local_namespaces.extend(extra_namespaces.iter().cloned());
 
     let file_level_test = match classify_attrs(&file.attrs, &aliases, &local_namespaces)? {
         ItemClass::Production => false,

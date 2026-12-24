@@ -37,6 +37,50 @@ pub(super) fn extract_cargo_paths(src: &str) -> (Vec<String>, Vec<String>, bool)
     (target_paths, build_scripts, true)
 }
 
+/// Extract any Cargo dependency keys that shadow rustc's inert tool namespaces
+/// (`clippy`, `rustfmt`, `rust_analyzer`, `diagnostic`) in the extern prelude.
+pub(super) fn extract_cargo_tool_deps(src: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Ok(root) = parse_toml(src) else {
+        return out;
+    };
+    let mut scan_dep_table = |val: &TomlValue| {
+        if let TomlValue::Table(deps) = val {
+            for k in deps.keys() {
+                let norm = k.replace('-', "_");
+                if matches!(
+                    norm.as_str(),
+                    "clippy" | "rustfmt" | "rust_analyzer" | "diagnostic"
+                ) {
+                    out.insert(norm);
+                }
+            }
+        }
+    };
+    for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(v) = root.get(key) {
+            scan_dep_table(v);
+        }
+    }
+    if let Some(TomlValue::Table(ws)) = root.get("workspace")
+        && let Some(v) = ws.get("dependencies")
+    {
+        scan_dep_table(v);
+    }
+    if let Some(TomlValue::Table(targets)) = root.get("target") {
+        for cfg_val in targets.values() {
+            if let TomlValue::Table(cfg_tbl) = cfg_val {
+                for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                    if let Some(v) = cfg_tbl.get(key) {
+                        scan_dep_table(v);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn collect_table_path(val: &TomlValue, out: &mut Vec<String>) {
     match val {
         TomlValue::Table(map) => {

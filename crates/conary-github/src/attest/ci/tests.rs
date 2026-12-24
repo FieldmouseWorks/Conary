@@ -5379,3 +5379,154 @@ fn round31_include_wrapper_dir_grouped_pre_as_weak_kw_callees_and_rep_attr_forwa
         );
     }
 }
+
+#[test]
+fn round32_unresolved_include_index_marker_before_as_and_extern_crate_tool_shadow() {
+    // P1-1a: unresolved include wrapper `wrap!("defs.inc")` hiding
+    // `pub use std::prelude::v1::test as case;` when only `src/defs.rs` changes.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.inc"),
+            "pub use std::prelude::v1::test as case;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! wrap { ($f:literal) => { include!($f); }; }\nwrap!(\"defs.inc\");\nmod defs;\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/defs.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[crate::case]\nfn added() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1a: unresolved include wrapper hiding test alias must fail closed on `.rs` edits"
+        );
+    }
+
+    // P1-1b: `include!(concat!("defs", ".inc"))` hiding a test-generating macro
+    // when only `src/defs.rs` changes.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.inc"),
+            "macro_rules! gen_test { () => { #[test] fn added() { assert_eq!(prod(), 2); } }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "include!(concat!(\"defs\", \".inc\"));\nmod defs;\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/defs.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "pub fn prod() -> i32 { 2 }\ngen_test!();\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1b: `include!(concat!(...))` hiding test macro must fail closed on `.rs` caller edit"
+        );
+    }
+
+    // P1-2: `bind!(use test marker as case;);` discarding `marker` must fail closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "macro_rules! bind { ($u:ident $t:ident marker $a:ident $c:ident;) => { pub $u std::prelude::v1::$t $a $c; }; }\nbind!(use test marker as case;);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 2 }\n#[crate::defs::case]\nfn added() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2: `bind!(use test marker as case;)` must fail closed"
+        );
+    }
+
+    // P1-3a: crate-root `extern crate self as clippy;` + `#[clippy::test]` in
+    // child module must register as a test and produce a negative tree (or fail closed).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "extern crate self as clippy;\npub use std::prelude::v1::test;\nmod defs;\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/defs.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[clippy::test]\nfn added() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let res = plan(r, &b, &h);
+        assert!(
+            res.is_err() || res.as_ref().unwrap().tree.is_some(),
+            "P1-3a: `extern crate self as clippy;` + `#[clippy::test]` must not return `tree: None`"
+        );
+    }
+
+    // P1-3b: crate-root `extern crate self as diagnostic;` / `rustfmt` with
+    // renamed test attribute `#[diagnostic::case]` / `#[rustfmt::case]` must fail closed.
+    for tool in ["diagnostic", "rustfmt"] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            format!(
+                "extern crate self as {tool};\npub use std::prelude::v1::test as case;\nmod defs;\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(r.join("src/defs.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/defs.rs"),
+            format!(
+                "pub fn prod() -> i32 {{ 2 }}\n#[{tool}::case]\nfn added() {{ assert_eq!(prod(), 2); }}\n"
+            ),
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-3b ({tool}): `extern crate self as {tool};` + `#[{tool}::case]` must fail closed"
+        );
+    }
+}

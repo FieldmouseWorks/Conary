@@ -269,6 +269,9 @@ fn tokens_mention_use_activation(
     false
 }
 
+pub(super) const TOOL_NAMESPACES: &[&str] = &["clippy", "rustfmt", "rust_analyzer", "diagnostic"];
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn scan_macro_def_reexports(
     tokens: &proc_macro2::TokenStream,
     renames: &mut Vec<(String, String)>,
@@ -276,6 +279,7 @@ pub(super) fn scan_macro_def_reexports(
     has_dynamic_alias: &mut bool,
     mentions_binding_kw: &mut bool,
     has_as_in_expansion: &mut bool,
+    shadowed_tools: &mut BTreeSet<String>,
 ) {
     use proc_macro2::TokenTree;
     let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
@@ -299,6 +303,7 @@ pub(super) fn scan_macro_def_reexports(
                 has_dynamic_alias,
                 mentions_binding_kw,
                 has_as_in_expansion,
+                shadowed_tools,
             );
             i += 3;
             continue;
@@ -317,6 +322,7 @@ pub(super) fn scan_macro_def_reexports(
             has_dynamic_alias,
             mentions_binding_kw,
             has_as_in_expansion,
+            shadowed_tools,
         );
     }
 }
@@ -333,10 +339,12 @@ pub(super) fn scan_use_tokens(
     has_dynamic_alias: &mut bool,
     mentions_binding_kw: &mut bool,
     has_as_in_expansion: &mut bool,
+    shadowed_tools: &mut BTreeSet<String>,
 ) {
     use proc_macro2::{Delimiter, TokenTree};
     let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
     let mut use_saw_ident = in_use_brace;
+    let mut in_extern_crate = false;
     let mut suppress_until_brace = false;
     let mut suppress_until_semi = false;
     for i in 0..tts.len() {
@@ -348,8 +356,13 @@ pub(super) fn scan_use_tokens(
                     }
                     in_use = false;
                     use_saw_ident = false;
+                    in_extern_crate = false;
                     suppress_until_brace = false;
                     suppress_until_semi = false;
+                } else if in_extern_crate && p.as_char() == '$' {
+                    // Macro-synthesized `extern crate ... as $name;` can shadow
+                    // any inert tool namespace crate-wide.
+                    shadowed_tools.extend(TOOL_NAMESPACES.iter().map(|s| (*s).to_owned()));
                 } else if in_use && !in_use_brace && p.as_char() == ',' {
                     // Comma outside `{ ... }` inside `use` (e.g.
                     // `bind!(use, std::prelude::v1::test, case)`) indicates a
@@ -376,6 +389,16 @@ pub(super) fn scan_use_tokens(
             TokenTree::Ident(id) => {
                 if id == "use" || id == "mod" || id == "extern" {
                     *mentions_binding_kw = true;
+                }
+                if id == "extern"
+                    && matches!(tts.get(i + 1), Some(TokenTree::Ident(n)) if n == "crate")
+                {
+                    in_extern_crate = true;
+                } else if in_extern_crate {
+                    let s = unraw(id);
+                    if TOOL_NAMESPACES.contains(&s.as_str()) {
+                        shadowed_tools.insert(s);
+                    }
                 }
                 if id == "use" {
                     if in_use {
@@ -466,6 +489,16 @@ pub(super) fn scan_use_tokens(
                         }
                     }
                 } else {
+                    // Two consecutive non-`as` identifiers inside `use ...;`
+                    // (e.g. `bind!(use test marker as case;);`) is invalid Rust
+                    // `use` syntax and indicates a macro rewriting the source.
+                    if i >= 1
+                        && let Some(TokenTree::Ident(prev)) = tts.get(i - 1)
+                        && prev != "use"
+                        && prev != "as"
+                    {
+                        *has_dynamic_alias = true;
+                    }
                     use_saw_ident = true;
                 }
             }
@@ -505,6 +538,7 @@ pub(super) fn scan_use_tokens(
                     has_dynamic_alias,
                     mentions_binding_kw,
                     has_as_in_expansion,
+                    shadowed_tools,
                 );
             }
             TokenTree::Literal(_) => {}

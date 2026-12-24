@@ -26,9 +26,9 @@ use super::attrs::{
 };
 use super::scan::{external_mod_candidate_paths, extract_include_paths};
 use super::tokens::{
-    macro_def_may_forward_items, scan_macro_def_reexports, scan_use_tokens, tokens_contain_keyword,
-    tokens_contain_pound, tokens_have_attr_metavar, tokens_may_contain_test_or_activation,
-    tokens_mention_bare_test_attr,
+    TOOL_NAMESPACES, macro_def_may_forward_items, scan_macro_def_reexports, scan_use_tokens,
+    tokens_contain_keyword, tokens_contain_pound, tokens_have_attr_metavar,
+    tokens_may_contain_test_or_activation, tokens_mention_bare_test_attr,
 };
 use super::util::mod_header_sig;
 use super::{extract_external_mods, split_leading_prefix};
@@ -52,6 +52,7 @@ pub(crate) struct RepoScan {
     has_macro_use: bool,
     has_unresolved_include: bool,
     imported_idents: BTreeSet<String>,
+    shadowed_tool_namespaces: BTreeSet<String>,
     mod_children: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -182,6 +183,14 @@ impl RepoScan {
                 if has_macro_use_attr(&ec.attrs) {
                     self.scan.has_macro_use = true;
                 }
+                let bound = ec
+                    .rename
+                    .as_ref()
+                    .map(|(_, alias)| unraw(alias))
+                    .unwrap_or_else(|| unraw(&ec.ident));
+                if TOOL_NAMESPACES.contains(&bound.as_str()) {
+                    self.scan.shadowed_tool_namespaces.insert(bound);
+                }
                 let text = self.clean[span_with_attrs(ec.span(), &ec.attrs)].trim();
                 self.sig
                     .push(format!("extern_crate:{}:{text}", self.scope.join("::")));
@@ -207,6 +216,7 @@ impl RepoScan {
                         &mut self.scan.has_dynamic_macro_alias,
                         &mut mentions_binding_kw,
                         &mut has_as_in_expansion,
+                        &mut self.scan.shadowed_tool_namespaces,
                     );
                     for (orig, alias) in raw_renames {
                         self.scan.renames.push(UseRename { orig, alias });
@@ -249,6 +259,16 @@ impl RepoScan {
                     let text = self.clean[span_with_attrs(m.span(), &m.attrs)].trim();
                     self.sig
                         .push(format!("item_macro:{}:{text}", self.scope.join("::")));
+                    let has_use = tokens_contain_keyword(&m.mac.tokens, "use");
+                    if has_use
+                        && tokens_contain_keyword(&m.mac.tokens, "as")
+                        && syn::parse2::<syn::File>(m.mac.tokens.clone()).is_err()
+                    {
+                        // Non-Rust-grammar macro invocation containing both
+                        // `use` and `as` (e.g. `bind!(use test marker as case;);`)
+                        // can rewrite the alias source arbitrarily.
+                        self.scan.has_dynamic_macro_alias = true;
+                    }
                     let mut unused_wildcards = BTreeSet::new();
                     let mut unused_kw = false;
                     let mut has_item_level_as = false;
@@ -264,8 +284,9 @@ impl RepoScan {
                         &mut self.scan.has_dynamic_macro_alias,
                         &mut unused_kw,
                         &mut has_item_level_as,
+                        &mut self.scan.shadowed_tool_namespaces,
                     );
-                    if has_item_level_as && tokens_contain_keyword(&m.mac.tokens, "use") {
+                    if has_item_level_as && has_use {
                         // Split import supplying both `use` and an item-level
                         // `as` outside `use ...;` (e.g.
                         // `bind!(use std::prelude::v1::test; as case)`).
@@ -348,6 +369,10 @@ impl RepoScan {
     /// order, and `include!`), ignoring pure function-body/struct edits.
     pub(crate) fn structural_sig(&self) -> &BTreeMap<String, Vec<String>> {
         &self.structural_items
+    }
+
+    pub(crate) fn shadowed_tool_namespaces(&self) -> &BTreeSet<String> {
+        &self.shadowed_tool_namespaces
     }
 
     pub(crate) fn has_dynamic_macro_alias(&self) -> bool {
