@@ -1,0 +1,79 @@
+{
+  "conary": "note v1",
+  "change": "39169egqcf2rwhqcz8mz91tz7a",
+  "repo": {
+    "owner": "FieldmouseWorks",
+    "name": "Conary"
+  },
+  "pr": 848,
+  "url": "https://github.com/FieldmouseWorks/Conary/pull/848",
+  "summary": "workflows, docs: add exact-tree autonomous landing and pin attest signer",
+  "task": null,
+  "author": {
+    "kind": "agent",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": "t3:f4529f1c-3984-4459-95ba-26f409bacd5d"
+  },
+  "landing": {
+    "revision": "e912dcfba31d6abf3a7e34e1bb1e2834dcef62f698da8b9b0ce27c877ef5f2aa",
+    "before": "1e63ff7ca54aa4de6a1e1d4b732e1a349a575c83",
+    "after": "f9840314d2795dbc6e142c6b404b650b12974c3e",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1798154849000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "cargo",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/51685552561/job/159771334920"
+    },
+    {
+      "kind": "ci",
+      "check": "changes",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/51685552561/job/159771249335"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/51685552547/job/159771132937"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#848)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/51685552547"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#848)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/51685552547"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#848)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/51685552547"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#848)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/51685552547"
+    },
+    {
+      "kind": "ci",
+      "check": "conary/gate",
+      "result": "fail",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/51686160304"
+    }
+  ]
+}
