@@ -37,22 +37,38 @@ pub(super) fn extract_cargo_paths(src: &str) -> (Vec<String>, Vec<String>, bool)
     (target_paths, build_scripts, true)
 }
 
-/// Extract any Cargo dependency keys that shadow rustc's inert tool namespaces
-/// (`clippy`, `rustfmt`, `rust_analyzer`, `diagnostic`) in the extern prelude.
+/// Extract any Cargo package/lib names or dependency keys/packages that shadow
+/// rustc's inert tool namespaces (`clippy`, `rustfmt`, `rust_analyzer`,
+/// `diagnostic`) in the extern prelude.
 pub(super) fn extract_cargo_tool_deps(src: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let Ok(root) = parse_toml(src) else {
         return out;
     };
+    let mut record = |raw: &str| {
+        let norm = raw.replace('-', "_");
+        if matches!(
+            norm.as_str(),
+            "clippy" | "rustfmt" | "rust_analyzer" | "diagnostic"
+        ) {
+            out.insert(norm);
+        }
+    };
+    for pkg_key in ["package", "project", "lib"] {
+        if let Some(TomlValue::Table(tbl)) = root.get(pkg_key)
+            && let Some(TomlValue::Str(name)) = tbl.get("name")
+        {
+            record(name);
+        }
+    }
     let mut scan_dep_table = |val: &TomlValue| {
         if let TomlValue::Table(deps) = val {
-            for k in deps.keys() {
-                let norm = k.replace('-', "_");
-                if matches!(
-                    norm.as_str(),
-                    "clippy" | "rustfmt" | "rust_analyzer" | "diagnostic"
-                ) {
-                    out.insert(norm);
+            for (k, v) in deps {
+                record(k);
+                if let TomlValue::Table(dep_tbl) = v
+                    && let Some(TomlValue::Str(pkg)) = dep_tbl.get("package")
+                {
+                    record(pkg);
                 }
             }
         }

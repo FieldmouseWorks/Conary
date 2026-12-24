@@ -5530,3 +5530,221 @@ fn round32_unresolved_include_index_marker_before_as_and_extern_crate_tool_shado
         );
     }
 }
+
+#[test]
+fn round33_mod_discovery_valid_macro_use_rewrite_and_tool_namespace_shadowing() {
+    // P1-1: unchanged crate root with an aliased test attribute (`#[old]`) AND
+    // `#[path = "defs.inc"] pub mod defs;` must still discover `defs.inc` (or
+    // fail closed) when `defs.inc` changes production code and adds `#[test]`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "use std::prelude::v1::test as old;\n#[old]\nfn existing() {}\n#[path = \"defs.inc\"]\npub mod defs;\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/defs.inc"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/defs.inc"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn added() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let res = plan(r, &b, &h);
+        assert!(
+            res.is_err() || res.as_ref().unwrap().tree.is_some(),
+            "P1-1: `#[path = \"defs.inc\"]` under aliased-test root must discover `defs.inc` or fail closed"
+        );
+    }
+
+    // P1-2: syntactically valid Rust macro invocation `bind!(use test::marker as case;);`
+    // that discards `::marker` must fail closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "macro_rules! bind { ($u:ident $t:ident :: marker $a:ident $c:ident;) => { pub $u std::prelude::v1::$t $a $c; }; }\nbind!(use test::marker as case;);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 2 }\n#[crate::defs::case]\nfn added() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2: `bind!(use test::marker as case;)` must fail closed"
+        );
+    }
+
+    // P1-3a: path dependency `support` with `[lib] name = "clippy"` re-exporting
+    // `test as case` -> `#[clippy::case]` must fail closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::create_dir_all(r.join("support/src")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsupport = { path = \"support\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("support/Cargo.toml"),
+            "[package]\nname = \"support\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nname = \"clippy\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("support/src/lib.rs"),
+            "pub use std::prelude::v1::test as case;\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[clippy::case]\nfn added() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-3a: dependency `[lib] name = \"clippy\"` + `#[clippy::case]` must fail closed"
+        );
+    }
+
+    // P1-3b: `use crate::tools::clippy::{self};` binds `clippy` (not `self`);
+    // both `#[clippy::test]` and `#[clippy::case]` must be caught.
+    for attr in ["clippy::test", "clippy::case"] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/tools.rs"),
+            "pub mod clippy { pub use std::prelude::v1::test; pub use std::prelude::v1::test as case; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "use crate::tools::clippy::{self};\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub mod tools;\nmod defs;\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/defs.rs"),
+            format!(
+                "use crate::tools::clippy::{{self}};\npub fn prod() -> i32 {{ 2 }}\n#[{attr}]\nfn added() {{ assert_eq!(prod(), 2); }}\n"
+            ),
+        )
+        .unwrap();
+        let h = commit(r);
+        let res = plan(r, &b, &h);
+        assert!(
+            res.is_err() || res.as_ref().unwrap().tree.is_some(),
+            "P1-3b ({attr}): `use crate::tools::clippy::{{self}};` must shadow `clippy`"
+        );
+    }
+
+    // P1-3c: `macro_rules! bind { ($e:ident) => { $e crate self as clippy; }; }`
+    // + `bind!(extern);` + `#[::clippy::test]` in child module must be caught.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! bind { ($e:ident) => { $e crate self as clippy; }; }\nbind!(extern);\npub use std::prelude::v1::test;\nmod defs;\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/defs.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[::clippy::test]\nfn added() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let res = plan(r, &b, &h);
+        assert!(
+            res.is_err() || res.as_ref().unwrap().tree.is_some(),
+            "P1-3c: `bind!(extern);` + `#[::clippy::test]` must not return `tree: None`"
+        );
+    }
+
+    // P1-3d: glob import `use tools::*;` and macro-emitted `pub mod clippy` must
+    // also prevent `#[clippy::test]` from being exempted as inert.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/tools.rs"),
+            "pub mod clippy { pub use std::prelude::v1::test; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod tools;\nuse tools::*;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod tools;\nuse tools::*;\npub fn prod() -> i32 { 2 }\n#[clippy::test]\nfn added() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let res = plan(r, &b, &h);
+        assert!(
+            res.is_err() || res.as_ref().unwrap().tree.is_some(),
+            "P1-3d (glob): `use tools::*;` + `#[clippy::test]` must not return `tree: None`"
+        );
+    }
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "#[macro_export]\nmacro_rules! bind {\n    () => { pub mod clippy { pub use std::prelude::v1::test; } };\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\ncrate::bind!();\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\ncrate::bind!();\npub fn prod() -> i32 { 2 }\n#[clippy::test]\nfn added() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let res = plan(r, &b, &h);
+        assert!(
+            res.is_err() || res.as_ref().unwrap().tree.is_some(),
+            "P1-3d (macro mod): macro-emitted `pub mod clippy` must not return `tree: None`"
+        );
+    }
+}

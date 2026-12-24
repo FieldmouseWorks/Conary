@@ -30,22 +30,22 @@ mod util;
 
 pub(crate) use repo::RepoScan;
 pub(crate) use scan::{
-    external_mod_candidate_paths, extract_data_include_paths, extract_include_paths,
-    file_mentions_macro_or_attr, scan_build_script_file,
+    external_mod_candidate_paths, extract_data_include_paths, extract_external_mods,
+    extract_include_paths, file_mentions_macro_or_attr, scan_build_script_file,
 };
 pub(super) use util::split_leading_prefix;
 
 use attrs::{
-    ItemClass, classify_attrs, collect_file_bindings, collect_macro_callees,
-    collect_token_attr_names, collect_unknown_attr_names, enclosing_cfg_signature,
-    has_macro_use_attr, macro_def_may_emit_test_attr, macro_invocation_mentions_test,
-    matches_alias, mod_path_attrs, path_last_segment, tokens_declare_external_mod,
-    tokens_mention_mod_keyword, unraw,
+    ItemClass, classify_attrs, collect_file_bindings, collect_token_attr_names,
+    collect_unknown_attr_names, enclosing_cfg_signature, has_macro_use_attr,
+    macro_def_may_emit_test_attr, macro_invocation_mentions_test, matches_alias, mod_path_attrs,
+    path_last_segment, tokens_declare_external_mod, tokens_mention_mod_keyword, unraw,
 };
 use splice::{
     build_deletion_controls, diff_test_items, splice_scopes, validate_enclosing_and_file_cfg,
     validate_splice_safety,
 };
+use tokens::collect_macro_callees;
 use util::{
     collect_test_mod_inner, collect_use_bindings, is_macro_rules_item, item_byte_range, item_key,
     item_namespaces, mod_header_sig, nested_test_item_error, outer_attrs, test_use_bindings,
@@ -244,14 +244,6 @@ pub(crate) fn scan_added_with_namespaces(
         unknown_attrs: parsed.unknown_attrs,
         external_mods: external_mods_list(&parsed.external_mods),
     })
-}
-
-/// Extract all external `mod name;` declarations from an arbitrary `.rs` file
-/// for transitive external-module activation walking in `ci.rs`.
-pub(crate) fn extract_external_mods(src: &str) -> Result<Vec<ExternalModChange>, String> {
-    let (_, shebang, clean) = split_leading_prefix(src);
-    let parsed = parse_and_index(clean, shebang, &BTreeSet::new())?;
-    Ok(external_mods_list(&parsed.external_mods))
 }
 
 fn external_mods_list(set: &BTreeSet<ExternalModDecl>) -> Vec<ExternalModChange> {
@@ -467,6 +459,14 @@ pub(super) fn parse_and_index(
     let mut local_namespaces = BTreeSet::new();
     let has_glob_use = collect_file_bindings(&file, &mut aliases, &mut local_namespaces);
     local_namespaces.extend(extra_namespaces.iter().cloned());
+    if has_glob_use {
+        // A glob import (`use tools::*;`) can bring a module named `clippy`,
+        // `rustfmt`, `rust_analyzer`, or `diagnostic` into scope, so never
+        // exempt tool-namespace attributes in files with glob imports.
+        for tool in ["clippy", "rustfmt", "rust_analyzer", "diagnostic"] {
+            local_namespaces.insert(tool.to_owned());
+        }
+    }
 
     let file_level_test = match classify_attrs(&file.attrs, &aliases, &local_namespaces)? {
         ItemClass::Production => false,

@@ -10,12 +10,12 @@ use syn::Attribute;
 use syn::visit::{self, Visit};
 
 use super::attrs::{
-    collect_macro_callees, collect_token_attr_names, macro_def_may_emit_test_attr, matches_alias,
-    path_last_segment, tokens_declare_external_mod, unraw,
+    collect_token_attr_names, enclosing_cfg_signature, macro_def_may_emit_test_attr, matches_alias,
+    mod_path_attrs, path_last_segment, tokens_declare_external_mod, unraw,
 };
 use super::tokens::{
-    is_dynamic_macro_bang, tokens_contain_standalone_bang, tokens_contain_unresolved_include_ident,
-    tokens_have_unresolved_include_ref,
+    collect_macro_callees, is_dynamic_macro_bang, tokens_contain_standalone_bang,
+    tokens_contain_unresolved_include_ident, tokens_have_unresolved_include_ref,
 };
 use super::util::split_leading_prefix;
 
@@ -635,6 +635,79 @@ fn scan_macro_tokens_for_includes(
             );
         }
     }
+}
+
+/// Extract all external `mod name;` declarations from an arbitrary `.rs` file
+/// purely from its `Item::Mod` AST structure (independent of test-attribute
+/// classification, so files with aliased test attributes still discover all
+/// external modules). Returns `Err` if the file cannot be parsed or contains an
+/// unresolvable non-literal `#[path = ...]` attribute.
+pub(crate) fn extract_external_mods(src: &str) -> Result<Vec<super::ExternalModChange>, String> {
+    let (_, _, clean) = split_leading_prefix(src);
+    let Ok(file) = syn::parse_file(clean) else {
+        // Non-item Rust fragments (e.g. expression-position `include!` chunks)
+        // or non-Rust fixture files carrying a `.rs` extension: fall back to a
+        // token-stream scan and only fail closed if the tokens mention an
+        // external `mod ...;` declaration.
+        let Ok(ts) = clean.parse::<proc_macro2::TokenStream>() else {
+            return Ok(Vec::new());
+        };
+        if tokens_declare_external_mod(&ts) {
+            return Err("unparseable Rust source mentions an external `mod` declaration".into());
+        }
+        return Ok(Vec::new());
+    };
+    struct ModFinder {
+        scope: Vec<String>,
+        ancestor_path_dirs: Vec<Vec<String>>,
+        out: Vec<super::ExternalModChange>,
+        unresolved_path: bool,
+    }
+    impl<'ast> Visit<'ast> for ModFinder {
+        fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
+            let name = unraw(&m.ident);
+            let (path_attrs, unresolved) = mod_path_attrs(&m.attrs);
+            if unresolved {
+                self.unresolved_path = true;
+            }
+            if m.content.is_some() {
+                let mut seg_opts = vec![name.clone()];
+                for p in path_attrs {
+                    if !seg_opts.contains(&p) {
+                        seg_opts.push(p);
+                    }
+                }
+                self.scope.push(name);
+                self.ancestor_path_dirs.push(seg_opts);
+                visit::visit_item_mod(self, m);
+                self.ancestor_path_dirs.pop();
+                self.scope.pop();
+            } else {
+                self.out.push(super::ExternalModChange {
+                    scope: self.scope.clone(),
+                    ancestor_path_dirs: self.ancestor_path_dirs.clone(),
+                    name,
+                    effective_cfg: enclosing_cfg_signature(&m.attrs),
+                    path_attrs,
+                    has_unresolved_path: unresolved,
+                    is_test_only: false,
+                    is_pure_repath: false,
+                    was_path_attrs: None,
+                });
+            }
+        }
+    }
+    let mut finder = ModFinder {
+        scope: Vec::new(),
+        ancestor_path_dirs: Vec::new(),
+        out: Vec::new(),
+        unresolved_path: false,
+    };
+    finder.visit_file(&file);
+    if finder.unresolved_path {
+        return Err("external `mod` carries an unresolvable non-literal `#[path = ...]`".into());
+    }
+    Ok(finder.out)
 }
 
 /// Compute candidate raw paths (preserving `..` segments so `TreeIndex::resolve`

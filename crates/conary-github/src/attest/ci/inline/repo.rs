@@ -21,17 +21,17 @@ use syn::{Attribute, UseTree};
 
 use super::super::tree::TreeIndex;
 use super::attrs::{
-    collect_macro_callees, enclosing_cfg_signature, has_macro_export_attr, has_macro_use_attr,
+    enclosing_cfg_signature, has_macro_export_attr, has_macro_use_attr,
     macro_def_may_emit_test_attr, matches_alias, path_last_segment, unraw,
 };
-use super::scan::{external_mod_candidate_paths, extract_include_paths};
+use super::scan::{external_mod_candidate_paths, extract_external_mods, extract_include_paths};
+use super::split_leading_prefix;
 use super::tokens::{
-    TOOL_NAMESPACES, macro_def_may_forward_items, scan_macro_def_reexports, scan_use_tokens,
-    tokens_contain_keyword, tokens_contain_pound, tokens_have_attr_metavar,
+    TOOL_NAMESPACES, collect_macro_callees, macro_def_may_forward_items, scan_macro_def_reexports,
+    scan_use_tokens, tokens_contain_keyword, tokens_contain_pound, tokens_have_attr_metavar,
     tokens_may_contain_test_or_activation, tokens_mention_bare_test_attr,
 };
 use super::util::mod_header_sig;
-use super::{extract_external_mods, split_leading_prefix};
 
 struct UseRename {
     orig: String,
@@ -260,13 +260,12 @@ impl RepoScan {
                     self.sig
                         .push(format!("item_macro:{}:{text}", self.scope.join("::")));
                     let has_use = tokens_contain_keyword(&m.mac.tokens, "use");
-                    if has_use
-                        && tokens_contain_keyword(&m.mac.tokens, "as")
-                        && syn::parse2::<syn::File>(m.mac.tokens.clone()).is_err()
-                    {
-                        // Non-Rust-grammar macro invocation containing both
-                        // `use` and `as` (e.g. `bind!(use test marker as case;);`)
-                        // can rewrite the alias source arbitrarily.
+                    if has_use && tokens_contain_keyword(&m.mac.tokens, "as") {
+                        // Any macro invocation containing both `use` and `as`
+                        // (including syntactically valid Rust such as
+                        // `bind!(use test::marker as case;);` where `bind!`
+                        // rewrites the path) cannot have its expansion
+                        // established reliably without macro expansion.
                         self.scan.has_dynamic_macro_alias = true;
                     }
                     let mut unused_wildcards = BTreeSet::new();
@@ -320,20 +319,25 @@ impl RepoScan {
         let mut base_paths = vec![rel_path];
         base_paths.extend(logical_paths.iter().map(String::as_str));
 
-        if let Ok(exts) = extract_external_mods(src) {
-            for ext in exts {
-                for bp in &base_paths {
-                    if let Ok(cands) = external_mod_candidate_paths(bp, &ext) {
-                        for cand in cands {
-                            if let Ok(Some(resolved)) = tree_idx.resolve(&cand) {
-                                self.mod_children
-                                    .entry(rel_path.to_owned())
-                                    .or_default()
-                                    .insert(resolved);
+        match extract_external_mods(src) {
+            Ok(exts) => {
+                for ext in exts {
+                    for bp in &base_paths {
+                        if let Ok(cands) = external_mod_candidate_paths(bp, &ext) {
+                            for cand in cands {
+                                if let Ok(Some(resolved)) = tree_idx.resolve(&cand) {
+                                    self.mod_children
+                                        .entry(rel_path.to_owned())
+                                        .or_default()
+                                        .insert(resolved);
+                                }
                             }
                         }
                     }
                 }
+            }
+            Err(_) => {
+                self.has_unresolved_include = true;
             }
         }
         let (inc_paths, unresolved_inc, parse_ok) =

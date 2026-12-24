@@ -237,24 +237,33 @@ pub(super) fn collect_rust_source_paths(
             if let Some(aliases) = logical_aliases.get(&rel) {
                 base_paths.extend(aliases.iter().cloned());
             }
-            if let Ok(exts) = inline::extract_external_mods(src) {
-                for ext in exts {
-                    for bp in &base_paths {
-                        if let Ok(cands) = inline::external_mod_candidate_paths(bp, &ext) {
-                            for cand in cands {
-                                if let Some(res) = tree_idx.resolve_with_links(&cand)? {
-                                    if record_alias(&mut logical_aliases, &res.target, &res.logical)
-                                    {
-                                        added_any = true;
-                                    }
-                                    if discovered.insert(res.target) {
-                                        added_any = true;
+            match inline::extract_external_mods(src) {
+                Ok(exts) => {
+                    for ext in exts {
+                        for bp in &base_paths {
+                            match inline::external_mod_candidate_paths(bp, &ext) {
+                                Ok(cands) => {
+                                    for cand in cands {
+                                        if let Some(res) = tree_idx.resolve_with_links(&cand)? {
+                                            if record_alias(
+                                                &mut logical_aliases,
+                                                &res.target,
+                                                &res.logical,
+                                            ) {
+                                                added_any = true;
+                                            }
+                                            if discovered.insert(res.target) {
+                                                added_any = true;
+                                            }
+                                        }
                                     }
                                 }
+                                Err(_) => has_unresolved_include = true,
                             }
                         }
                     }
                 }
+                Err(_) => has_unresolved_include = true,
             }
             let (inc_paths, unresolved, _) =
                 inline::extract_include_paths(src, &extra_include_names, &extra_include_wrappers);

@@ -204,25 +204,52 @@ pub(super) fn collect_file_bindings(
             self.namespaces.insert(name);
             visit::visit_item_extern_crate(self, ec);
         }
-        fn visit_use_tree(&mut self, tree: &'ast UseTree) {
+        fn visit_item_use(&mut self, u: &'ast syn::ItemUse) {
+            let mut prefix = Vec::new();
+            self.walk_use_tree(&mut prefix, &u.tree);
+        }
+    }
+    impl BindingCollector {
+        fn walk_use_tree(&mut self, prefix: &mut Vec<String>, tree: &UseTree) {
             match tree {
+                UseTree::Path(p) => {
+                    prefix.push(unraw(&p.ident));
+                    self.walk_use_tree(prefix, &p.tree);
+                    prefix.pop();
+                }
+                UseTree::Group(g) => {
+                    for item in &g.items {
+                        self.walk_use_tree(prefix, item);
+                    }
+                }
                 UseTree::Rename(r) => {
                     let orig = unraw(&r.ident);
                     let alias = unraw(&r.rename);
                     if alias != "_" {
-                        self.renames.push((orig, alias.clone()));
+                        let resolved_orig = if orig == "self" {
+                            prefix.last().cloned().unwrap_or(orig)
+                        } else {
+                            orig
+                        };
+                        self.renames.push((resolved_orig, alias.clone()));
                         self.namespaces.insert(alias);
                     }
                 }
                 UseTree::Name(n) => {
-                    self.namespaces.insert(unraw(&n.ident));
+                    let name = unraw(&n.ident);
+                    if name != "_" {
+                        let bound = if name == "self" {
+                            prefix.last().cloned().unwrap_or(name)
+                        } else {
+                            name
+                        };
+                        self.namespaces.insert(bound);
+                    }
                 }
                 UseTree::Glob(_) => {
                     self.has_glob_use = true;
                 }
-                _ => {}
             }
-            visit::visit_use_tree(self, tree);
         }
     }
 
@@ -438,7 +465,8 @@ fn classify_meta(
 fn classify_test_path(path: &Path, local_namespaces: &BTreeSet<String>) -> AttrEffect {
     let segs: Vec<String> = path.segments.iter().map(|s| unraw(&s.ident)).collect();
     let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-    if refs.len() >= 2
+    if path.leading_colon.is_none()
+        && refs.len() >= 2
         && matches!(
             refs[0],
             "clippy" | "rustfmt" | "rust_analyzer" | "diagnostic"
@@ -595,7 +623,8 @@ fn collect_unknown_meta_names(
         );
     // Only exempt genuine built-in rustc inert tool namespaces, and only when
     // the file neither shadows that namespace nor imports via a glob `use *`.
-    let unshadowed_tool = segs.len() >= 2
+    let unshadowed_tool = path.leading_colon.is_none()
+        && segs.len() >= 2
         && !has_glob_use
         && !local_namespaces.contains(first)
         && matches!(first, "clippy" | "rustfmt" | "rust_analyzer" | "diagnostic");
@@ -696,118 +725,6 @@ fn macro_def_may_emit_test_attr_inner(
         }
     }
     false
-}
-
-/// Collect unqualified names of all `<ident>!(...)`, `<ident>!$args`, and
-/// (when the macro expansion contains `!` or accepts `:tt` metavariables
-/// capable of supplying `!`) any non-keyword expansion identifier — including
-/// raw identifiers like `r#type` and repetition-separated calls like
-/// `inner $(! ($n);)*` — for transitive macro call-graph propagation.
-pub(super) fn collect_macro_callees(tokens: &TokenStream, out: &mut BTreeSet<String>) {
-    let mut tt_vars = BTreeSet::new();
-    collect_tt_metavars(tokens, &mut tt_vars);
-    let has_tt = !tt_vars.is_empty();
-    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
-    let mut found_arrow = false;
-    let mut i = 0;
-    while i < tts.len() {
-        if let (TokenTree::Punct(eq), Some(TokenTree::Punct(gt)), Some(TokenTree::Group(expansion))) =
-            (&tts[i], tts.get(i + 1), tts.get(i + 2))
-            && eq.as_char() == '='
-            && gt.as_char() == '>'
-        {
-            found_arrow = true;
-            let arm_can_invoke = has_tt || tokens_contain_bang(&expansion.stream());
-            collect_macro_callees_inner(&expansion.stream(), arm_can_invoke, out);
-            i += 3;
-            continue;
-        }
-        i += 1;
-    }
-    if !found_arrow {
-        let can_invoke = has_tt || tokens_contain_bang(tokens);
-        collect_macro_callees_inner(tokens, can_invoke, out);
-    }
-}
-
-fn tokens_contain_bang(tokens: &TokenStream) -> bool {
-    for tt in tokens.clone() {
-        match tt {
-            TokenTree::Punct(p) if p.as_char() == '!' => return true,
-            TokenTree::Group(g) if tokens_contain_bang(&g.stream()) => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-fn collect_macro_callees_inner(tokens: &TokenStream, can_invoke: bool, out: &mut BTreeSet<String>) {
-    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
-    for i in 0..tts.len() {
-        if let (TokenTree::Ident(id), Some(TokenTree::Punct(bang)), Some(rhs)) =
-            (&tts[i], tts.get(i + 1), tts.get(i + 2))
-            && bang.as_char() == '!'
-            && (matches!(rhs, TokenTree::Group(_))
-                || matches!(rhs, TokenTree::Punct(d) if d.as_char() == '$'))
-        {
-            out.insert(unraw(id));
-        } else if can_invoke
-            && let TokenTree::Ident(id) = &tts[i]
-            && !(i > 0 && matches!(&tts[i - 1], TokenTree::Punct(d) if d.as_char() == '$'))
-        {
-            let is_nested_macro_def = id == "macro_rules"
-                && matches!(
-                    (tts.get(i + 1), tts.get(i + 2)),
-                    (Some(TokenTree::Punct(b)), Some(TokenTree::Ident(_))) if b.as_char() == '!'
-                );
-            if is_nested_macro_def {
-                continue;
-            }
-            // Check raw token text before unrawing so raw identifiers (`r#type`)
-            // and weak/contextual keywords (`union`, `macro_rules`, `raw`, etc.)
-            // that are valid unescaped macro names are preserved.
-            let raw = id.to_string();
-            if !matches!(
-                raw.as_str(),
-                "fn" | "struct"
-                    | "enum"
-                    | "impl"
-                    | "trait"
-                    | "mod"
-                    | "if"
-                    | "else"
-                    | "match"
-                    | "while"
-                    | "for"
-                    | "loop"
-                    | "let"
-                    | "return"
-                    | "pub"
-                    | "use"
-                    | "type"
-                    | "const"
-                    | "static"
-                    | "where"
-                    | "crate"
-                    | "super"
-                    | "self"
-                    | "Self"
-                    | "mut"
-                    | "ref"
-                    | "as"
-                    | "in"
-                    | "unsafe"
-                    | "extern"
-                    | "true"
-                    | "false"
-            ) {
-                out.insert(unraw(id));
-            }
-        }
-        if let TokenTree::Group(g) = &tts[i] {
-            collect_macro_callees_inner(&g.stream(), can_invoke, out);
-        }
-    }
 }
 
 /// Return true if any item attribute is `#[macro_use]` directly OR nested

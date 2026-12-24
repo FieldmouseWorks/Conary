@@ -390,9 +390,52 @@ pub(super) fn scan_use_tokens(
                 if id == "use" || id == "mod" || id == "extern" {
                     *mentions_binding_kw = true;
                 }
+                if id == "mod" {
+                    match tts.get(i + 1) {
+                        Some(TokenTree::Ident(n)) => {
+                            let s = unraw(n);
+                            if TOOL_NAMESPACES.contains(&s.as_str()) {
+                                shadowed_tools.insert(s);
+                            }
+                        }
+                        Some(TokenTree::Punct(d)) if d.as_char() == '$' => {
+                            shadowed_tools.extend(TOOL_NAMESPACES.iter().map(|s| (*s).to_owned()));
+                        }
+                        None | Some(TokenTree::Punct(_)) if !is_macro_def => {
+                            shadowed_tools.extend(TOOL_NAMESPACES.iter().map(|s| (*s).to_owned()));
+                        }
+                        _ => {}
+                    }
+                } else if in_use {
+                    let s = unraw(id);
+                    if TOOL_NAMESPACES.contains(&s.as_str()) {
+                        shadowed_tools.insert(s);
+                    }
+                }
                 if id == "extern"
                     && matches!(tts.get(i + 1), Some(TokenTree::Ident(n)) if n == "crate")
                 {
+                    in_extern_crate = true;
+                } else if id == "extern"
+                    && matches!(tts.get(i + 1), Some(TokenTree::Punct(d)) if d.as_char() == '$')
+                {
+                    // `extern $c self as clippy;` or `extern $($t)*;`
+                    shadowed_tools.extend(TOOL_NAMESPACES.iter().map(|s| (*s).to_owned()));
+                } else if !is_macro_def
+                    && id == "extern"
+                    && !matches!(tts.get(i + 1), Some(TokenTree::Literal(_)))
+                {
+                    // Invocation supplying `extern` (e.g. `bind!(extern);` for
+                    // `($e:ident) => { $e crate self as clippy; }`) can shadow
+                    // any tool namespace crate-wide.
+                    shadowed_tools.extend(TOOL_NAMESPACES.iter().map(|s| (*s).to_owned()));
+                } else if is_macro_def
+                    && !in_use
+                    && id == "crate"
+                    && !matches!(tts.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+                {
+                    // `$e crate self as clippy;` inside a macro expansion where
+                    // `extern` is forwarded via `$e`.
                     in_extern_crate = true;
                 } else if in_extern_crate {
                     let s = unraw(id);
@@ -518,6 +561,15 @@ pub(super) fn scan_use_tokens(
                 // suppress `as` inside them.
                 let is_macro_call_args =
                     i >= 1 && matches!(&tts[i - 1], TokenTree::Punct(p) if p.as_char() == '!');
+                if is_macro_call_args
+                    && tokens_contain_keyword(&g.stream(), "use")
+                    && tokens_contain_keyword(&g.stream(), "as")
+                {
+                    // Nested macro invocation containing both `use` and `as`
+                    // (e.g. `bind!(use test::marker as case;)`) can rewrite the
+                    // alias source arbitrarily.
+                    *has_dynamic_alias = true;
+                }
                 let child_is_macro_def = is_macro_def && !is_macro_call_args;
                 let child_suppress = if is_macro_call_args {
                     false
@@ -743,4 +795,120 @@ pub(super) fn tokens_contain_standalone_bang(tokens: &proc_macro2::TokenStream) 
         }
     }
     false
+}
+
+/// Collect unqualified names of all `<ident>!(...)`, `<ident>!$args`, and
+/// (when the macro expansion contains `!` or accepts `:tt` metavariables
+/// capable of supplying `!`) any non-keyword expansion identifier — including
+/// raw identifiers (`r#type`), weak keywords (`union`, `macro_rules`), and
+/// repetition-separated calls (`inner $(! ($n);)*`).
+pub(super) fn collect_macro_callees(tokens: &proc_macro2::TokenStream, out: &mut BTreeSet<String>) {
+    use proc_macro2::TokenTree;
+    let mut tt_vars = BTreeSet::new();
+    collect_tt_metavars(tokens, &mut tt_vars);
+    let has_tt = !tt_vars.is_empty();
+    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    let mut found_arrow = false;
+    let mut i = 0;
+    while i < tts.len() {
+        if let (TokenTree::Punct(eq), Some(TokenTree::Punct(gt)), Some(TokenTree::Group(expansion))) =
+            (&tts[i], tts.get(i + 1), tts.get(i + 2))
+            && eq.as_char() == '='
+            && gt.as_char() == '>'
+        {
+            found_arrow = true;
+            let arm_can_invoke = has_tt || tokens_contain_bang(&expansion.stream());
+            collect_macro_callees_inner(&expansion.stream(), arm_can_invoke, out);
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    if !found_arrow {
+        let can_invoke = has_tt || tokens_contain_bang(tokens);
+        collect_macro_callees_inner(tokens, can_invoke, out);
+    }
+}
+
+fn tokens_contain_bang(tokens: &proc_macro2::TokenStream) -> bool {
+    use proc_macro2::TokenTree;
+    for tt in tokens.clone() {
+        match tt {
+            TokenTree::Punct(p) if p.as_char() == '!' => return true,
+            TokenTree::Group(g) if tokens_contain_bang(&g.stream()) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn collect_macro_callees_inner(
+    tokens: &proc_macro2::TokenStream,
+    can_invoke: bool,
+    out: &mut BTreeSet<String>,
+) {
+    use proc_macro2::TokenTree;
+    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    for i in 0..tts.len() {
+        if let (TokenTree::Ident(id), Some(TokenTree::Punct(bang)), Some(rhs)) =
+            (&tts[i], tts.get(i + 1), tts.get(i + 2))
+            && bang.as_char() == '!'
+            && (matches!(rhs, TokenTree::Group(_))
+                || matches!(rhs, TokenTree::Punct(d) if d.as_char() == '$'))
+        {
+            out.insert(unraw(id));
+        } else if can_invoke
+            && let TokenTree::Ident(id) = &tts[i]
+            && !(i > 0 && matches!(&tts[i - 1], TokenTree::Punct(d) if d.as_char() == '$'))
+        {
+            let is_nested_macro_def = id == "macro_rules"
+                && matches!(
+                    (tts.get(i + 1), tts.get(i + 2)),
+                    (Some(TokenTree::Punct(b)), Some(TokenTree::Ident(_))) if b.as_char() == '!'
+                );
+            if is_nested_macro_def {
+                continue;
+            }
+            let raw = id.to_string();
+            if !matches!(
+                raw.as_str(),
+                "fn" | "struct"
+                    | "enum"
+                    | "impl"
+                    | "trait"
+                    | "mod"
+                    | "if"
+                    | "else"
+                    | "match"
+                    | "while"
+                    | "for"
+                    | "loop"
+                    | "let"
+                    | "return"
+                    | "pub"
+                    | "use"
+                    | "type"
+                    | "const"
+                    | "static"
+                    | "where"
+                    | "crate"
+                    | "super"
+                    | "self"
+                    | "Self"
+                    | "mut"
+                    | "ref"
+                    | "as"
+                    | "in"
+                    | "unsafe"
+                    | "extern"
+                    | "true"
+                    | "false"
+            ) {
+                out.insert(unraw(id));
+            }
+        }
+        if let TokenTree::Group(g) = &tts[i] {
+            collect_macro_callees_inner(&g.stream(), can_invoke, out);
+        }
+    }
 }
