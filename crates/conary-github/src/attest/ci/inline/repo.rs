@@ -385,6 +385,18 @@ impl RepoScan {
                     changed = true;
                 }
             }
+            for (file, scope, _, full_src) in &self.glob_uses {
+                if full_src
+                    .split("::")
+                    .any(|seg| matches_alias(seg, &dangerous_modules))
+                {
+                    let prev_len = dangerous_modules.len();
+                    record_mod_names(file, scope, &mut dangerous_modules);
+                    if dangerous_modules.len() > prev_len {
+                        changed = true;
+                    }
+                }
+            }
             if !changed {
                 break;
             }
@@ -422,8 +434,10 @@ impl RepoScan {
             }
         }
         for (file, scope, cfg_sig, full_src) in &self.glob_uses {
-            let last_seg = full_src.rsplit("::").next().unwrap_or(full_src.as_str());
-            if matches_alias(last_seg, &dangerous_modules) {
+            if full_src
+                .split("::")
+                .any(|seg| matches_alias(seg, &dangerous_modules))
+            {
                 for name in test_names.iter().chain(&derived_aliases) {
                     *out.entry((
                         file.clone(),
@@ -467,6 +481,21 @@ impl RepoScan {
     /// module prefixes like `pub use crate::alias::chosen::make as build;`)
     /// and wrapper macros (`macro_rules! wrap { () => { mid::make!(); }; }`).
     pub(crate) fn expand_newly_dangerous(&self, names: &mut BTreeSet<String>) {
+        let record_mod = |file: &str, scope: &[String], set: &mut BTreeSet<String>| {
+            for seg in scope {
+                set.insert(seg.clone());
+            }
+            let fname = file.rsplit('/').next().unwrap_or(file);
+            let stem = fname.strip_suffix(".rs").unwrap_or(fname);
+            if !matches!(stem, "lib" | "main" | "mod") {
+                set.insert(stem.to_owned());
+            } else if let Some((dir, _)) = file.rsplit_once('/')
+                && let Some(parent) = dir.rsplit('/').next()
+                && !parent.is_empty()
+            {
+                set.insert(parent.to_owned());
+            }
+        };
         loop {
             let mut changed = false;
             for b in self.renames.iter().chain(&self.direct_uses) {
@@ -474,6 +503,15 @@ impl RepoScan {
                     && names.insert(b.alias.clone())
                 {
                     changed = true;
+                }
+            }
+            for (file, scope, _, full_src) in &self.glob_uses {
+                if full_src.split("::").any(|seg| matches_alias(seg, names)) {
+                    let prev_len = names.len();
+                    record_mod(file, scope, names);
+                    if names.len() > prev_len {
+                        changed = true;
+                    }
                 }
             }
             for m in &self.macros {

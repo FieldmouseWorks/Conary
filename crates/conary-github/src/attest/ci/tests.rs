@@ -2931,3 +2931,248 @@ fn round17_unrun_mod_symlink_logical_reexport_shadow_macro_nfc_config_include_an
         assert!(p.tree.is_none());
     }
 }
+
+#[test]
+fn round18_repath_deletion_cargo_with_negative_added_root_kelvin_glob_wrapper_and_symlink_neg() {
+    // P1-2: changing `#[path="old.rs"] mod cases;` to `#[path="tests/new.rs"]`
+    // while deleting an UNRELATED `src/tests/spare.rs` and adding a failing
+    // inline regression must fail closed (not be exempted as a moved test).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/tests")).unwrap();
+        std::fs::write(r.join("src/old.rs"), "pub fn h() {}\n").unwrap();
+        std::fs::write(r.join("src/tests/spare.rs"), "#[test]\nfn spare() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[path = \"old.rs\"]\nmod cases;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::remove_file(r.join("src/tests/spare.rs")).unwrap();
+        std::fs::write(r.join("src/tests/new.rs"), "#[test]\nfn unrun() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[path = \"tests/new.rs\"]\nmod cases;\npub fn prod() -> i32 { 2 }\n#[test]\nfn reg() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2: unrelated test deletion must not exempt repath to newly activated test file"
+        );
+    }
+
+    // P1-3: enabling `#[cfg(extra)] #[test]` via `.cargo/flags.toml` alongside
+    // a new inline regression test must still fail closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join(".cargo")).unwrap();
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::write(r.join(".cargo/config.toml"), "include = [\"flags.toml\"]\n").unwrap();
+        std::fs::write(r.join(".cargo/flags.toml"), "[build]\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 1 }\n#[cfg(extra)]\n#[test]\nfn dormant() {}\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join(".cargo/flags.toml"),
+            "[build]\nrustflags = [\"--cfg\", \"extra\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[cfg(extra)]\n#[test]\nfn dormant() {}\n#[test]\nfn reg() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-3: Cargo config activation alongside another regression test must fail closed"
+        );
+    }
+
+    // P1-4: newly added `src/main.rs` with `#[cfg(test)] mod cases;` alongside
+    // an inline regression in `src/lib.rs` must fail closed because `src/main.rs`
+    // is NOT spliced onto base.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::write(r.join("src/cases.rs"), "#[test]\nfn pre_existing() {}\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/main.rs"),
+            "#[cfg(test)]\nmod cases;\nfn main() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn reg() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-4: #[cfg(test)] mod cases; in newly added src/main.rs must fail closed"
+        );
+    }
+
+    // P1-5: Kelvin sign `K` (U+212A -> ASCII `K`) in both attribute alias
+    // (`#[attrs::K]`) and external module (`mod K;` -> `src/K.rs`).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/attrs.rs"),
+            "pub use core::prelude::v1::test as K;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod attrs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod attrs;\npub fn prod() -> i32 { 2 }\n#[attrs::\u{212A}]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-5a: Kelvin sign U+212A attribute matching ASCII alias K must fail closed"
+        );
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let r2 = dir2.path();
+        run(r2, &["init", "-q"]);
+        std::fs::create_dir(r2.join("src")).unwrap();
+        std::fs::write(r2.join("src/K.rs"), "#[test]\nfn added() {}\n").unwrap();
+        std::fs::write(r2.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b2 = commit(r2);
+        std::fs::write(
+            r2.join("src/lib.rs"),
+            "mod \u{212A};\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h2 = commit(r2);
+        assert!(
+            plan(r2, &b2, &h2).is_err(),
+            "P1-5b: mod U+212A activating src/K.rs must fail closed"
+        );
+    }
+
+    // P1-6: glob re-export wrapper modules (`mod b { pub use super::yes::*; }`)
+    // propagate into `dangerous_modules` when swapped via `pub use defs::b as chosen;`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "pub mod no { #[macro_export] macro_rules! noop_m { () => {}; } pub use noop_m as make; }\n\
+             pub mod yes { #[macro_export] macro_rules! gen_m { () => { #[test] fn added() {} }; } pub use gen_m as make; }\n\
+             pub mod a { pub use super::no::*; }\n\
+             pub mod b { pub use super::yes::*; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/alias.rs"),
+            "pub use crate::defs::a as chosen;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\nmod alias;\nalias::chosen::make!();\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/alias.rs"),
+            "pub use crate::defs::b as chosen;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\nmod alias;\nalias::chosen::make!();\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-6: glob re-export wrapper swap must fail closed"
+        );
+    }
+
+    // P1-7: nested macro forwarding `outer!()` -> `inner!(mod cases {})`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/cases.rs"), "#[test]\nfn added() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! inner { ($kw:ident $n:ident {}) => { $kw $n; }; }\n\
+             macro_rules! outer { () => { inner!(mod cases {}); }; }\n\
+             pub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! inner { ($kw:ident $n:ident {}) => { $kw $n; }; }\n\
+             macro_rules! outer { () => { inner!(mod cases {}); }; }\n\
+             outer!();\n\
+             pub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-7: nested macro forwarding `inner!(mod cases {{}})` must fail closed"
+        );
+    }
+
+    // P2-8: negative-tree traversal preserves `(logical, target)` for symlinked
+    // `src/cases.rs -> ../real/cases.inc` including newly added `src/helper.inc`.
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::create_dir_all(r.join("real")).unwrap();
+        std::fs::write(
+            r.join("real/cases.inc"),
+            "include!(\"helper.inc\");\n#[test]\nfn ok() {}\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../real/cases.inc", r.join("src/cases.rs")).unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/helper.inc"), "pub fn h() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[cfg(test)]\nmod cases;\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P2-8: symlinked mod target including newly added logical-dir helper.inc must fail closed"
+        );
+    }
+}

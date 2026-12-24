@@ -142,10 +142,18 @@ impl Parse for CfgAttrArgs {
     }
 }
 
-/// Canonical identifier name with any `r#` raw-identifier prefix removed.
+/// Canonical identifier name with any `r#` raw-identifier prefix removed
+/// and the sole Unicode-NFC-to-ASCII identifier character (`U+212A` KELVIN
+/// SIGN `K` -> `K`) normalized so `#[attrs::K]` and `mod K;` match `K`
+/// identically to `rustc` under RFC 2457 NFC normalization.
 pub(super) fn unraw(ident: &Ident) -> String {
     let s = ident.to_string();
-    s.strip_prefix("r#").unwrap_or(&s).to_owned()
+    let raw = s.strip_prefix("r#").unwrap_or(&s);
+    if raw.contains('\u{212A}') {
+        raw.replace('\u{212A}', "K")
+    } else {
+        raw.to_owned()
+    }
 }
 
 /// NFC-safe set membership: exact match for ASCII identifiers, and fail-closed
@@ -665,7 +673,8 @@ pub(super) fn macro_def_may_emit_test_attr(
             if callee != "macro_rules"
                 && (callee == "include"
                     || matches_alias(&callee, aliases)
-                    || macro_invocation_mentions_test(&args.stream(), aliases))
+                    || macro_invocation_mentions_test(&args.stream(), aliases)
+                    || tokens_mention_mod_keyword(&args.stream()))
             {
                 return true;
             }

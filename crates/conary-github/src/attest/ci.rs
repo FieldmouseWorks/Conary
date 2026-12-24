@@ -273,10 +273,19 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     //    test-generating macro call graph across ALL discovered Rust sources.
     // 3. Cargo manifest (`Cargo.toml`), `.cargo/config*` (and its `include`),
     //    and `build.rs` test/feature/cfg activation guard when claiming `none`.
+    let base_tree = tree::TreeIndex::load(repo, &base)?;
     let has_any_negative_test = adds_tests(&changes) || inline_adds_tests;
+    let spliced_paths: std::collections::BTreeSet<&str> = pending_inline
+        .iter()
+        .map(|p| p.change.path.as_str())
+        .collect();
     let external_to_check: Vec<(String, inline::ExternalModChange)> = changed_external_mods
         .iter()
-        .filter(|(_, ext)| !has_any_negative_test || !ext.is_test_only)
+        .filter(|(decl_file, ext)| {
+            !(has_any_negative_test
+                && ext.is_test_only
+                && spliced_paths.contains(decl_file.as_str()))
+        })
         .cloned()
         .collect();
     let check_external = !external_to_check.is_empty();
@@ -285,7 +294,11 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
 
     if check_external || !needed_macros.is_empty() || !needed_attrs.is_empty() {
         if check_external {
-            let has_deleted_test = changes.iter().any(|c| c.deletes);
+            let deleted_test_paths: std::collections::BTreeSet<&str> = changes
+                .iter()
+                .filter(|c| c.deletes)
+                .map(|c| c.path.as_str())
+                .collect();
             let deleted_test_blobs: std::collections::BTreeSet<(&str, &str)> = changes
                 .iter()
                 .filter(|c| c.deletes)
@@ -319,12 +332,39 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                     if let Some(aliases) = ext_logical.get(&decl_file) {
                         base_paths.extend(aliases.iter().cloned());
                     }
+                    // Verify whether this repath's OWN previous base target was
+                    // deleted in `changes` (so an unrelated deletion cannot
+                    // exempt a newly activated test file).
+                    let mut own_old_target_deleted = false;
+                    if ext.is_pure_repath
+                        && let Some(old_paths) = &ext.was_path_attrs
+                    {
+                        let old_ext = inline::ExternalModChange {
+                            path_attrs: old_paths.clone(),
+                            ..ext.clone()
+                        };
+                        for bp in &base_paths {
+                            if let Ok(old_cands) =
+                                inline::external_mod_candidate_paths(bp, &old_ext)
+                            {
+                                for old_raw in old_cands {
+                                    if let Ok(Some(old_target)) = base_tree.resolve(&old_raw)
+                                        && deleted_test_paths.contains(old_target.as_str())
+                                    {
+                                        own_old_target_deleted = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut matched_any = false;
                     for bp in base_paths {
                         let candidates = inline::external_mod_candidate_paths(&bp, &ext)?;
                         for raw_target in candidates {
                             let Some(res) = head_tree.resolve_with_links(&raw_target)? else {
                                 continue;
                             };
+                            matched_any = true;
                             let target = res.target;
                             if res.logical != target {
                                 let entry = ext_logical.entry(target.clone()).or_default();
@@ -333,9 +373,9 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                                 }
                             }
                             let moved_test_repath = ext.is_pure_repath
+                                && own_old_target_deleted
                                 && (pure_moved_targets.contains(target.as_str())
                                     || (has_any_negative_test
-                                        && has_deleted_test
                                         && changes.iter().any(|c| !c.deletes && c.path == target)));
                             if moved_test_repath {
                                 continue;
@@ -403,6 +443,16 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                                 ext_inc_queue.push_back((target.clone(), inc));
                             }
                         }
+                    }
+                    if !matched_any
+                        && !ext.name.is_ascii()
+                        && head_tree.all_paths().any(|p| !p.is_ascii())
+                    {
+                        return Err(format!(
+                            "{decl_file}: changed non-ASCII `mod {};` cannot be Unicode-NFC matched against non-ASCII repository paths; use ASCII module names or a dedicated test file",
+                            ext.name
+                        )
+                        .into());
                     }
                 }
                 while let Some((decl_file, inc)) = ext_inc_queue.pop_front() {
@@ -482,14 +532,17 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         }
     }
 
-    if has_non_test_change && !has_any_negative_test {
-        // Adding, deleting, or retargeting any tracked git symlink (mode 120000)
-        // can redirect an unchanged `#[path]` / `include!` / Cargo entry point
-        // onto a test-bearing directory or file without changing the declaration.
-        if let Some(sym) = all
-            .iter()
-            .find(|a| a.mode == "120000" || a.was_mode == "120000")
-        {
+    if has_non_test_change {
+        // Adding, deleting, or retargeting any non-test tracked git symlink
+        // (mode 120000), modifying `.cargo/config*` / `build.rs` / activating
+        // `Cargo.toml` fields, or changing dangerous re-exports can activate
+        // tests on `head` that will go unrun on `base` even when another test
+        // triggers a negative tree (because these non-test changes are NOT in
+        // the negative tree).
+        if let Some(sym) = all.iter().find(|a| {
+            (a.mode == "120000" || a.was_mode == "120000")
+                && !changes.iter().any(|c| c.path == a.path)
+        }) {
             return Err(format!(
                 "{}: symlink additions, removals, or retargeting alongside non-test edits can activate tests without negative verification",
                 sym.path
@@ -531,14 +584,14 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             .iter()
             .map(|p| (p.change.path.as_str(), p.spliced.as_str()))
             .collect();
-        let base_tree = tree::TreeIndex::load(repo, &base)?;
         let copied_test_paths: std::collections::BTreeSet<&str> = changes
             .iter()
             .filter(|c| !c.deletes)
             .map(|c| c.path.as_str())
             .collect();
 
-        let mut visited: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut visited: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
         let mut queue: std::collections::VecDeque<(String, inline::ExternalModChange)> =
             std::collections::VecDeque::new();
         let mut inc_queue: std::collections::VecDeque<(String, String)> =
@@ -599,7 +652,8 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             }
         }
 
-        let enqueue_neg_children = |target: &str,
+        let enqueue_neg_children = |logical: &str,
+                                    target: &str,
                                     caller_file: &str,
                                     queue: &mut std::collections::VecDeque<(
             String,
@@ -622,10 +676,23 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                     .and_then(|b| String::from_utf8(b).ok())
             };
             if let Some(src) = neg_src {
+                let mut child_bases = vec![target.to_owned()];
+                if logical != target {
+                    child_bases.push(logical.to_owned());
+                }
+                if let Some(aliases) = logical_aliases.get(target) {
+                    for a in aliases {
+                        if !child_bases.contains(a) {
+                            child_bases.push(a.clone());
+                        }
+                    }
+                }
                 if let Ok(children) = inline::extract_external_mods(&src) {
                     for child in children {
-                        queue.push_back((target.to_owned(), child.clone()));
-                        if caller_file != target {
+                        for bp in &child_bases {
+                            queue.push_back((bp.clone(), child.clone()));
+                        }
+                        if caller_file != target && !child_bases.iter().any(|b| b == caller_file) {
                             queue.push_back((caller_file.to_owned(), child));
                         }
                     }
@@ -639,7 +706,9 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                         .into());
                 }
                 for inc in incs {
-                    inc_queue.push_back((target.to_owned(), inc));
+                    for bp in &child_bases {
+                        inc_queue.push_back((bp.clone(), inc.clone()));
+                    }
                 }
             }
             Ok(())
@@ -694,6 +763,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                     };
                     check_links_and_dirs_on_base(&decl_file, &res)?;
                     let target = res.target;
+                    let logical = res.logical;
                     if !base_tree.files.contains(target.as_str())
                         && !copied_test_paths.contains(target.as_str())
                     {
@@ -703,8 +773,14 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                         )
                         .into());
                     }
-                    if visited.insert(target.clone()) {
-                        enqueue_neg_children(&target, &target, &mut queue, &mut inc_queue)?;
+                    if visited.insert((logical.clone(), target.clone())) {
+                        enqueue_neg_children(
+                            &logical,
+                            &target,
+                            &target,
+                            &mut queue,
+                            &mut inc_queue,
+                        )?;
                     }
                 }
             }
@@ -723,6 +799,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                 };
                 check_links_and_dirs_on_base(&decl_file, &res)?;
                 let target = res.target;
+                let logical = res.logical;
                 if !base_tree.files.contains(target.as_str())
                     && !copied_test_paths.contains(target.as_str())
                 {
@@ -731,8 +808,14 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                     )
                     .into());
                 }
-                if visited.insert(target.clone()) {
-                    enqueue_neg_children(&target, &decl_file, &mut queue, &mut inc_queue)?;
+                if visited.insert((logical.clone(), target.clone())) {
+                    enqueue_neg_children(
+                        &logical,
+                        &target,
+                        &decl_file,
+                        &mut queue,
+                        &mut inc_queue,
+                    )?;
                 }
             }
         }

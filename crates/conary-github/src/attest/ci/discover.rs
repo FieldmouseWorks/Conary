@@ -227,9 +227,9 @@ pub(super) fn collect_rust_source_paths(
                     }
                 }
             }
-            let (inc_paths, unresolved, parse_ok) =
+            let (inc_paths, unresolved, _) =
                 inline::extract_include_paths(src, &extra_include_names);
-            if unresolved || !parse_ok {
+            if unresolved {
                 has_unresolved_include = true;
             }
             for bp in &base_paths {

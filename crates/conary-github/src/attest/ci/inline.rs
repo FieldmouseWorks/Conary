@@ -76,6 +76,11 @@ pub(crate) struct ExternalModChange {
     /// the same `(scope, name)` with the exact same effective `#[cfg]` and
     /// enclosing `#[path]` directories, and only its own `#[path]` changed.
     pub is_pure_repath: bool,
+    /// When `is_pure_repath` is true, the `base` declaration's `#[path]`
+    /// attributes so `ci.rs` can verify that the module's OWN previous target
+    /// file on `base` was actually deleted in `changes` (preventing an
+    /// unrelated test deletion from exempting a newly activated test file).
+    pub was_path_attrs: Option<Vec<String>>,
 }
 
 /// Result of comparing `base` and `head` versions of a non-test `.rs` file.
@@ -248,6 +253,7 @@ fn external_mods_list(set: &BTreeSet<ExternalModDecl>) -> Vec<ExternalModChange>
             has_unresolved_path: d.has_unresolved_path,
             is_test_only: d.is_test_only,
             is_pure_repath: false,
+            was_path_attrs: None,
         })
         .collect()
 }
@@ -332,6 +338,7 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
                 && base_same.len() == 1
                 && base_same[0].effective_cfg == decl.effective_cfg
                 && base_same[0].ancestor_path_dirs == decl.ancestor_path_dirs;
+            let was_path_attrs = is_pure_repath.then(|| base_same[0].path_attrs.clone());
             changed_external_mods.push(ExternalModChange {
                 scope: decl.scope.clone(),
                 ancestor_path_dirs: decl.ancestor_path_dirs.clone(),
@@ -340,6 +347,7 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
                 has_unresolved_path: decl.has_unresolved_path,
                 is_test_only: decl.is_test_only,
                 is_pure_repath,
+                was_path_attrs,
             });
         }
     }
