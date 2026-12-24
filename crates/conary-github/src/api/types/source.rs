@@ -16,7 +16,7 @@ use super::{
 pub struct Comparison {
     pub merge_base_commit: Parent,
     #[serde(default)]
-    pub files: Vec<ComparedFile>,
+    pub files: Option<Vec<ComparedFile>>,
 }
 
 /// One file a comparison changes, and where it started if it was renamed

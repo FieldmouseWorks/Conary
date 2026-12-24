@@ -409,6 +409,17 @@ fn signed_by(token: &str, signers: &[Signer]) -> bool {
         .is_some_and(|workflow| matching_signer(workflow, signers).is_some())
 }
 
+/// The GitHub-signed `sha` claim of a verified CI OIDC token (for PR runs,
+/// GitHub's synthetic candidate merge commit binding exact trunk and head).
+pub(crate) fn token_sha(attest: &Attest) -> Option<String> {
+    match attest {
+        Attest::GithubToken { token, .. } => {
+            kept_claims(token).and_then(|c| c.get("sha").and_then(Value::as_str).map(str::to_owned))
+        }
+        Attest::Service { .. } => None,
+    }
+}
+
 /// The trusted signer matching a token's `job_workflow_ref`, at some ref.
 fn matching_signer<'a>(workflow: &str, signers: &'a [Signer]) -> Option<&'a Signer> {
     signers.iter().find(|signer| asked_by(workflow, signer))
@@ -494,14 +505,30 @@ struct PredicateLog {
     sha256: Option<String>,
 }
 
+/// Deserialize a JSON field that MUST be present, distinguishing an explicit
+/// `null` (`Some(None)`) from a missing key (`None`).
+fn present_nullable<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
 /// A negative run's statement, in its predicate's line.
 #[derive(Debug, Deserialize)]
 struct NegativePredicate {
     result: String,
     revision: Revision,
+    #[serde(default, deserialize_with = "present_nullable")]
+    tree: Option<Option<String>>,
+    tests: Vec<String>,
+    checks: Vec<String>,
     skipped: Vec<String>,
     #[serde(default)]
-    error: Option<String>,
+    unrun: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present_nullable")]
+    error: Option<Option<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -830,14 +857,63 @@ fn negative(
     }
     if predicate.result == "error" {
         let outcome = negative_result(&predicate.result, run)?;
+        if let Some(Some(tree)) = predicate.tree.as_ref()
+            && !is_commit(tree)
+        {
+            return Err(format!("its negative tree {tree:?} isn't a tree id"));
+        }
         let why = predicate
             .error
+            .flatten()
             .filter(|w| !w.trim().is_empty() && !w.contains(['\n', '\r']))
             .ok_or("a negative error says why on one line")?;
         return Ok((outcome, Some(why)));
     }
     skipped_none(&predicate.skipped)?;
-    Ok((negative_result(&predicate.result, run)?, None))
+    let outcome = negative_result(&predicate.result, run)?;
+    if predicate.error.is_some() {
+        return Err("only a negative `error` predicate may carry an `error` field".into());
+    }
+    let Some(tree) = predicate.tree else {
+        return Err("its negative predicate omits `tree`".into());
+    };
+    let Some(unrun) = predicate.unrun else {
+        return Err("its negative predicate omits `unrun`".into());
+    };
+    match outcome {
+        Outcome::None => {
+            if tree.is_some()
+                || !predicate.tests.is_empty()
+                || !predicate.checks.is_empty()
+                || !unrun.is_empty()
+            {
+                return Err(
+                    "a negative result of `none` must have no tree, tests, checks, or unrun tests"
+                        .into(),
+                );
+            }
+            Ok((outcome, None))
+        }
+        Outcome::Fail | Outcome::Pass => {
+            if !unrun.is_empty() {
+                return Err(format!(
+                    "its negative run left unrun tests: {}",
+                    unrun.join(", ")
+                ));
+            }
+            if !tree.as_deref().is_some_and(is_commit) {
+                return Err("a negative run must name the tree it ran on".into());
+            }
+            if predicate.tests.is_empty() || predicate.tests.iter().any(|t| t.trim().is_empty()) {
+                return Err("a negative run must name the non-empty tests it judged".into());
+            }
+            if predicate.checks.is_empty() || predicate.checks.iter().any(|c| c.trim().is_empty()) {
+                return Err("a negative run must name the non-empty checks it ran".into());
+            }
+            Ok((outcome, None))
+        }
+        Outcome::Error => unreachable!("handled above"),
+    }
 }
 
 /// A negative's result, its check run's conclusion the one it says:

@@ -1,13 +1,15 @@
 //! Git-only planning for the reusable attestation workflow. No candidate
 //! hooks, filters or programs run while deriving the attested identities.
-use std::process::{Command, Stdio};
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
-mod inline;
+pub mod cargo_inspect;
 pub mod removal;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-fn git(repo: &std::path::Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(repo: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -24,48 +26,20 @@ fn git(repo: &std::path::Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-fn git_bytes(repo: &std::path::Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "git {} failed: {}",
-            args[0],
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into());
+/// Resolve `repo` to the git repository root (for non-bare repositories) so
+/// passing a subdirectory (e.g. `repo/src`) never narrows `diff-tree` or
+/// `ls-tree` pathspecs.
+pub(crate) fn repo_root(repo: &Path) -> Result<PathBuf> {
+    let bare = git(repo, &["rev-parse", "--is-bare-repository"])?;
+    if bare.trim() == "true" {
+        return Ok(repo.to_path_buf());
     }
-    Ok(output.stdout)
+    let top = git(repo, &["rev-parse", "--show-toplevel"])?;
+    Ok(PathBuf::from(top.trim()))
 }
 
-fn write_blob(repo: &std::path::Path, content: &[u8]) -> Result<String> {
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["hash-object", "-w", "--no-filters", "--stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        stdin.write_all(content)?;
-    }
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "git hash-object failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into());
-    }
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
-}
-
-fn oid(id: &str) -> Result<()> {
+/// Validate a full lowercase hex git object ID (SHA-1 or SHA-256).
+pub fn oid(id: &str) -> Result<()> {
     if !matches!(id.len(), 40 | 64)
         || !id
             .bytes()
@@ -76,17 +50,36 @@ fn oid(id: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct Plan {
+    /// Merge-base commit OID.
     pub base: String,
+    /// Merge-base git tree OID (`base^{tree}`), used as the mandatory old-code control.
+    pub base_tree: String,
+    /// Candidate head git tree OID (`head^{tree}`), used as the mandatory positive control.
+    pub head_tree: String,
+    /// Negative tree OID when dedicated test files were added or modified
+    /// alongside non-test changes; `None` otherwise.
     pub tree: Option<String>,
+    /// Dedicated test files added or modified in this revision (when `tree` is `Some`).
     pub tests: Vec<String>,
+    /// All dedicated test paths changed (added, modified, or deleted) between
+    /// `base` and `head`.
+    pub test_paths: Vec<String>,
+    /// All non-test paths changed (added, modified, or deleted) between `base`
+    /// and `head`.
+    pub non_test_paths: Vec<String>,
+    /// Byte-identical `(old_path, new_path)` dedicated test-file moves
+    /// (identical git mode and blob OID, 1-to-1 matched).
+    #[serde(default)]
+    pub moved_test_paths: Vec<(String, String)>,
     /// Where the PR deletes a test file, the trees a failure on `tree` is
     /// judged by. Never signed.
     pub judging: Option<removal::Judging>,
 }
 
-// These are the path rules documented in ci-attestation.md. Git's glob
-// pathspec implements them, including **, without a second glob engine.
+// Dedicated test-file path rules documented in docs/ci-attestation.md. Git's
+// glob pathspec implements them, including **, without a second glob engine.
 const TESTS: &[&str] = &[
     ":(glob)tests/**",
     ":(glob)**/tests.rs",
@@ -109,127 +102,107 @@ const TESTS: &[&str] = &[
     ":(glob)src/test/**",
 ];
 
-/// Whether the test changes add or change a test beyond pure moves. An
-/// added test path is a move only when the same revision deletes a test
-/// path with the identical mode and blob ID, each deletion accounting for
-/// one addition at most. No similarity score: a file edited as it moved,
-/// or moved in from a path that is no test path, still counts.
-fn adds_tests(tests: &[removal::Change]) -> bool {
-    let mut deleted = std::collections::HashMap::<(&str, &str), usize>::new();
+/// Match pure byte-identical test-file moves (identical mode and blob ID,
+/// 1-to-1) and report whether any dedicated test file was added or modified
+/// beyond those pure moves.
+fn match_test_moves(tests: &[removal::Change]) -> (bool, Vec<(String, String)>) {
+    let mut deleted = HashMap::<(&str, &str), Vec<&str>>::new();
     for change in tests.iter().filter(|c| c.deletes) {
-        *deleted
+        deleted
             .entry((&change.was_mode, &change.was_id))
-            .or_default() += 1;
+            .or_default()
+            .push(&change.path);
     }
-    tests.iter().any(|change| {
+    let mut moved = Vec::new();
+    let mut adds = false;
+    for change in tests {
         if change.deletes {
-            return false;
+            continue;
         }
         if !change.added {
-            return true;
+            adds = true;
+            continue;
         }
         match deleted.get_mut(&(change.mode.as_str(), change.id.as_str())) {
-            Some(left) if *left > 0 => {
-                *left -= 1;
-                false
+            Some(paths) if !paths.is_empty() => {
+                let old_path = paths.remove(0);
+                moved.push((old_path.to_owned(), change.path.clone()));
             }
-            _ => true,
+            _ => {
+                adds = true;
+            }
         }
-    })
+    }
+    (adds, moved)
 }
 
-pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
+pub fn plan(repo: &Path, base: &str, head: &str) -> Result<Plan> {
+    let root = repo_root(repo)?;
+    let repo = root.as_path();
     oid(base)?;
     oid(head)?;
     let base = git(repo, &["merge-base", base, head])?.trim().to_owned();
+    let base_tree = git(repo, &["rev-parse", &format!("{base}^{{tree}}")])?
+        .trim()
+        .to_owned();
+    let head_tree = git(repo, &["rev-parse", &format!("{head}^{{tree}}")])?
+        .trim()
+        .to_owned();
+    oid(&base_tree)?;
+    oid(&head_tree)?;
+
     let changes = removal::changes(repo, &base, head, true)?;
     let all = removal::changes(repo, &base, head, false)?;
 
-    struct PendingInline<'a> {
-        change: &'a removal::Change,
-        adds_tests: bool,
-        spliced: String,
-    }
-    let mut pending_inline = Vec::new();
-    let mut inline_adds_tests = false;
-    let mut has_non_test_change = false;
+    let test_path_set: BTreeSet<String> = changes.iter().map(|c| c.path.clone()).collect();
+    let test_paths: Vec<String> = test_path_set.iter().cloned().collect();
+    let non_test_paths: Vec<String> = all
+        .iter()
+        .filter(|a| !test_path_set.contains(&a.path))
+        .map(|a| a.path.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
 
-    for a in &all {
-        if changes.iter().any(|c| c.path == a.path) {
-            continue;
-        }
-        if !a.deletes && !a.added && a.path.ends_with(".rs") {
-            let base_bytes = git_bytes(repo, &["cat-file", "blob", &a.was_id])?;
-            let head_bytes = git_bytes(repo, &["cat-file", "blob", &a.id])?;
-            if let (Ok(base_src), Ok(head_src)) = (
-                std::str::from_utf8(&base_bytes),
-                std::str::from_utf8(&head_bytes),
-            ) {
-                let analysis = inline::analyze(base_src, head_src);
-                if analysis.changes_non_test {
-                    has_non_test_change = true;
-                }
-                if analysis.adds_tests {
-                    inline_adds_tests = true;
-                }
-                if let Some(spliced) = analysis.spliced {
-                    pending_inline.push(PendingInline {
-                        change: a,
-                        adds_tests: analysis.adds_tests,
-                        spliced,
-                    });
-                }
-                continue;
-            }
-        }
-        has_non_test_change = true;
-    }
-
-    if !(adds_tests(&changes) || inline_adds_tests) || !has_non_test_change {
+    let (adds, moved_test_paths) = match_test_moves(&changes);
+    if !adds || non_test_paths.is_empty() {
         return Ok(Plan {
             base,
+            base_tree,
+            head_tree,
             tree: None,
             tests: vec![],
+            test_paths,
+            non_test_paths,
+            moved_test_paths,
             judging: None,
         });
     }
 
-    let mut inline_changes = Vec::with_capacity(pending_inline.len());
-    let mut tests: Vec<String> = changes
+    let tests: Vec<String> = changes
         .iter()
         .filter(|c| !c.deletes)
         .map(|c| c.path.clone())
         .collect();
-    for item in pending_inline {
-        let spliced_id = write_blob(repo, item.spliced.as_bytes())?;
-        if item.adds_tests {
-            tests.push(item.change.path.clone());
-        }
-        inline_changes.push(removal::Change {
-            was_mode: item.change.was_mode.clone(),
-            was_id: item.change.was_id.clone(),
-            mode: item.change.mode.clone(),
-            id: spliced_id,
-            deletes: false,
-            added: false,
-            path: item.change.path.clone(),
-        });
-    }
-    tests.sort();
-
-    let combined: Vec<&removal::Change> = changes.iter().chain(&inline_changes).collect();
-    let tree = removal::tree_with(repo, &base, &combined)?;
-    let judging = removal::judging(repo, &base, &changes, &inline_changes)?;
+    let tree = removal::tree_with(repo, &base, &changes.iter().collect::<Vec<_>>())?;
+    let judging = removal::judging(repo, &base, &changes)?;
     Ok(Plan {
         base,
+        base_tree,
+        head_tree,
         tree: Some(tree),
         tests,
+        test_paths,
+        non_test_paths,
+        moved_test_paths,
         judging,
     })
 }
 
 /// Read the exact tested tree, rejecting a revision unrelated to its head.
-pub fn tree(repo: &std::path::Path, commit: &str, head: Option<&str>) -> Result<String> {
+pub fn tree(repo: &Path, commit: &str, head: Option<&str>) -> Result<String> {
+    let root = repo_root(repo)?;
+    let repo = root.as_path();
     oid(commit)?;
     if let Some(head) = head {
         oid(head)?;
@@ -246,8 +219,8 @@ struct Job {
 }
 
 /// Summarise only job names and conclusions, excluding arbitrary outputs.
-/// Empty, malformed and cancelled runs never
-/// produce evidence; skipped jobs cannot turn a gate green.
+/// Empty, malformed and cancelled runs never produce evidence; skipped jobs
+/// cannot turn a gate green.
 pub fn summary(jobs: &str) -> Result<(super::make::Gate, String)> {
     let jobs: std::collections::BTreeMap<String, Job> = serde_json::from_str(jobs)?;
     if jobs.is_empty()
@@ -277,12 +250,14 @@ pub fn summary(jobs: &str) -> Result<(super::make::Gate, String)> {
 /// The entire .github tree is protected, including local reusable workflows
 /// and actions that the caller can delegate to.
 pub fn trusted_caller(
-    repo: &std::path::Path,
+    repo: &Path,
     commit: &str,
     repository: &str,
     workflow_ref: &str,
     default_branch: &str,
 ) -> Result<()> {
+    let root = repo_root(repo)?;
+    let repo = root.as_path();
     oid(commit)?;
     let path = workflow_ref
         .strip_prefix(&format!("{repository}/"))

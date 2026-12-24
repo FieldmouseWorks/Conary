@@ -530,6 +530,35 @@ fn a_negative_counts_only_for_its_own_revision_and_never_as_a_push() {
     )
     .unwrap_err();
     assert!(wrong_run.contains("check run"), "{wrong_run}");
+
+    // Astra Round-4 P1 #3: negative predicates must satisfy structural
+    // invariants (`fail` requires tree, tests, checks, and empty `unrun`;
+    // `none` requires null tree and empty lists).
+    let bad_fail_cases = [
+        json!({"result": "fail", "revision": {"base": BASE, "head": HEAD}, "tree": null, "tests": ["tests/new.rs"], "checks": ["crates"], "skipped": [], "unrun": [], "log": {"sha256": "0".repeat(64), "artifact": "l"}}),
+        json!({"result": "fail", "revision": {"base": BASE, "head": HEAD}, "tree": "7".repeat(40), "tests": [], "checks": ["crates"], "skipped": [], "unrun": [], "log": {"sha256": "0".repeat(64), "artifact": "l"}}),
+        json!({"result": "fail", "revision": {"base": BASE, "head": HEAD}, "tree": "7".repeat(40), "tests": ["tests/new.rs"], "checks": [], "skipped": [], "unrun": [], "log": {"sha256": "0".repeat(64), "artifact": "l"}}),
+        json!({"result": "fail", "revision": {"base": BASE, "head": HEAD}, "tree": "7".repeat(40), "tests": ["tests/new.rs"], "checks": ["crates"], "skipped": [], "unrun": ["tests/new.rs"], "log": {"sha256": "0".repeat(64), "artifact": "l"}}),
+        json!({"result": "fail", "revision": {"base": BASE, "head": HEAD}, "tree": null, "tests": [], "checks": [], "skipped": [], "unrun": ["tests/new.rs"], "log": {"sha256": "0".repeat(64), "artifact": "l"}}),
+        json!({"result": "none", "revision": {"base": BASE, "head": HEAD}, "tree": "7".repeat(40), "tests": [], "checks": [], "skipped": [], "unrun": [], "log": {"sha256": "0".repeat(64), "artifact": "l"}}),
+        json!({"result": "none", "revision": {"base": BASE, "head": HEAD}, "tree": null, "tests": ["tests/new.rs"], "checks": [], "skipped": [], "unrun": [], "log": {"sha256": "0".repeat(64), "artifact": "l"}}),
+        // Astra Round-5 P1 #3: missing schema fields or extraneous `error` on `none`/`fail`.
+        json!({"result": "none", "revision": {"base": BASE, "head": HEAD}, "skipped": [], "error": "could not plan"}),
+        json!({"result": "none", "revision": {"base": BASE, "head": HEAD}, "tree": null, "tests": [], "checks": [], "skipped": [], "unrun": [], "error": "could not plan"}),
+        json!({"result": "none", "revision": {"base": BASE, "head": HEAD}, "tests": [], "checks": [], "skipped": [], "unrun": []}),
+        json!({"result": "none", "revision": {"base": BASE, "head": HEAD}, "tree": null, "tests": [], "checks": [], "skipped": []}),
+        // Astra Round-6 P1 #4 & P2 #12: blank test/check names and explicit `"error": null`.
+        json!({"result": "fail", "revision": {"base": BASE, "head": HEAD}, "tree": "7".repeat(40), "tests": [""], "checks": ["crates"], "skipped": [], "unrun": [], "log": {"sha256": "0".repeat(64), "artifact": "l"}}),
+        json!({"result": "fail", "revision": {"base": BASE, "head": HEAD}, "tree": "7".repeat(40), "tests": ["tests/new.rs"], "checks": ["  "], "skipped": [], "unrun": [], "log": {"sha256": "0".repeat(64), "artifact": "l"}}),
+        json!({"result": "none", "revision": {"base": BASE, "head": HEAD}, "tree": null, "tests": [], "checks": [], "skipped": [], "unrun": [], "error": null, "log": {"sha256": "0".repeat(64), "artifact": "l"}}),
+    ];
+    for pred in bad_fail_cases {
+        let stmt = format!("conary negative v1\n{BASE}\n{HEAD}\n{pred}\n");
+        assert!(
+            negative_says(&stmt, &run("success")).is_err(),
+            "malformed negative predicate must be refused: {pred}"
+        );
+    }
 }
 
 #[test]

@@ -85,10 +85,13 @@ pub(crate) fn revision_statement(base: &str, head: &str, tree: &str, result: &st
 /// The statement of a PR's negative run on `head`, whose merge base is
 /// `base`.
 pub(crate) fn negative_statement(base: &str, head: &str, result: &str) -> String {
-    let tree = (result != "none").then(|| "7".repeat(40));
+    let is_none = result == "none";
+    let tree = (!is_none).then(|| "7".repeat(40));
+    let tests: &[&str] = if is_none { &[] } else { &["tests/new.rs"] };
+    let checks: &[&str] = if is_none { &[] } else { &["crates"] };
     let predicate = json!({"result": result, "revision": {"base": base, "head": head},
-                           "tree": tree, "tests": ["tests/new.rs"], "checks": ["crates"],
-                           "skipped": [],
+                           "tree": tree, "tests": tests, "checks": checks,
+                           "skipped": [], "unrun": [],
                            "log": {"sha256": "0".repeat(64), "artifact": "negative-log-1"}});
     format!("conary negative v1\n{base}\n{head}\n{predicate}\n")
 }

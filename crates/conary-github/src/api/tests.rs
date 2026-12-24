@@ -616,6 +616,96 @@ fn a_comparison_listing_as_many_files_as_github_lists_may_be_cut_short() {
 }
 
 #[test]
+fn comparison_omitting_files_and_incomplete_check_runs_fail_closed() {
+    let (base, _) = github(vec![answer(r#"{"merge_base_commit":{"sha":"b"}}"#.into())]);
+    let err = Api::new(&base, Tokens::given("t"))
+        .files("o/r", "b", "h")
+        .unwrap_err();
+    assert!(err.to_string().contains("omitted `files`"), "{err}");
+
+    let (base2, _) = github(vec![answer(r#"{"total_count":1,"check_runs":[]}"#.into())]);
+    let err2 = Api::new(&base2, Tokens::given("t"))
+        .check_runs("o/r", "h")
+        .unwrap_err();
+    assert!(err2.to_string().contains("incomplete check-runs"), "{err2}");
+
+    // Duplicate check-run IDs across pages must not satisfy `total_count`.
+    let page1_runs: Vec<String> = (1..=100)
+        .map(|id| format!(r#"{{"id":{id},"name":"c{id}","status":"completed"}}"#))
+        .collect();
+    let page1 = format!(
+        r#"{{"total_count":101,"check_runs":[{}]}}"#,
+        page1_runs.join(",")
+    );
+    let page2 = r#"{"total_count":101,"check_runs":[{"id":1,"name":"c1","status":"completed"}]}"#
+        .to_owned();
+    let (base3, _) = github(vec![answer(page1), answer(page2)]);
+    let err3 = Api::new(&base3, Tokens::given("t"))
+        .check_runs("o/r", "h")
+        .unwrap_err();
+    assert!(err3.to_string().contains("incomplete check-runs"), "{err3}");
+
+    // Astra Round-6 P1 #2: conflicting payload for a duplicate check-run ID
+    // across pages (e.g. run 100 transitions from `success` on page 1 to
+    // `failure` on page 2) must fail closed instead of keeping stale success.
+    let conflict_p1 = serde_json::json!({
+        "total_count": 2,
+        "check_runs": [
+            {"id": 100, "name": "cargo", "status": "completed", "conclusion": "success"},
+        ],
+    })
+    .to_string();
+    let conflict_p2 = serde_json::json!({
+        "total_count": 2,
+        "check_runs": [
+            {"id": 100, "name": "cargo", "status": "completed", "conclusion": "failure"},
+            {"id": 101, "name": "lint", "status": "completed", "conclusion": "success"},
+        ],
+    })
+    .to_string();
+    let (base4, _h4) = github(vec![
+        whole("200 OK", &conflict_p1).leak(),
+        whole("200 OK", &conflict_p2).leak(),
+    ]);
+    let api4 = Api::new(&base4, Tokens::given("t"));
+    let err4 = api4
+        .check_runs("o/r", "1111111111111111111111111111111111111111")
+        .unwrap_err();
+    assert!(
+        err4.to_string().contains("conflicting check-run payload"),
+        "{err4}"
+    );
+
+    // Astra Round-7 P2 #9: shrinking `total_count` across check-run pagination
+    // pages must fail closed instead of accepting an inconsistent snapshot.
+    let shrink_p1 = serde_json::json!({
+        "total_count": 2,
+        "check_runs": [
+            {"id": 100, "name": "cargo", "status": "completed", "conclusion": "success"},
+        ],
+    })
+    .to_string();
+    let shrink_p2 = serde_json::json!({
+        "total_count": 1,
+        "check_runs": [],
+    })
+    .to_string();
+    let (base5, _h5) = github(vec![
+        whole("200 OK", &shrink_p1).leak(),
+        whole("200 OK", &shrink_p2).leak(),
+    ]);
+    let api5 = Api::new(&base5, Tokens::given("t"));
+    let err5 = api5
+        .check_runs("o/r", "1111111111111111111111111111111111111111")
+        .unwrap_err();
+    assert!(
+        err5.to_string()
+            .contains("inconsistent check-runs total_count"),
+        "{err5}"
+    );
+}
+
+#[test]
 fn delete_branch_only_ignores_422_for_missing_reference() {
     use crate::branches::Branches;
 

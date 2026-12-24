@@ -51,11 +51,11 @@ All logic lives in the two libraries; the binaries remain thin layers over them:
   (`mcp.rs`).
 - **`crates/conary-github`** — GitHub REST client (`api.rs`), multi-owner
   tokens (`tokens.rs`), account matching by numeric ID (`account.rs`), ETag &
-  ETag & merge-base cache (`cache.rs`), anchor management (`anchor.rs`),
-  two-phase ingest (`ingest.rs`), class evaluation (`class.rs`), stateless
-  PR merge gate (`gate.rs`), review protocol adapters (`reviews.rs`), undo PR
-  creation (`undo.rs`), note publishing (`notes.rs`), and CI / service
-  attestation planning & verification (`attest.rs`).
+  merge-base cache (`cache.rs`), anchor management (`anchor.rs`), two-phase
+  ingest (`ingest.rs`), class evaluation (`class.rs`), stateless PR merge gate
+  (`gate.rs`), review protocol adapters (`reviews.rs`), undo PR creation
+  (`undo.rs`), note publishing (`notes.rs`), and CI / service attestation
+  planning & verification (`attest.rs`).
 - **`crates/conaryd`** — hardened read-only Unix-socket JSON-RPC daemon serving
   `conary_core::rpc` over `/run/conary/conaryd.sock`. It executes no `git`
   commands.

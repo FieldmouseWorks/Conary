@@ -1,14 +1,15 @@
 //! Whether a failure on the negative tree is the new tests', or the tree's
-//! own, made by taking away a test file the old code names (#569). The
-//! negative tree is what's signed and stays as it is; the trees here are
-//! only to judge a failure on it by, so a move is judged consistently.
+//! own, made by taking away a test file the old code names (#569) or by an
+//! already-failing base tree. The negative tree is what's signed and stays as
+//! it is; the trees here are only to judge a failure on it by, so a move is
+//! judged consistently.
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use super::{Result, TESTS, git};
+use super::{Result, TESTS, git, oid};
 
-/// A test file's change, from the merge base to the head.
+/// A file's change, from the merge base to the head.
 #[derive(Clone)]
 pub(super) struct Change {
     pub(super) was_mode: String,
@@ -184,12 +185,7 @@ enum Away {
     Directories,
 }
 
-pub(super) fn judging(
-    repo: &Path,
-    base: &str,
-    changes: &[Change],
-    inline: &[Change],
-) -> Result<Option<Judging>> {
+pub(super) fn judging(repo: &Path, base: &str, changes: &[Change]) -> Result<Option<Judging>> {
     let deleted: Vec<_> = changes.iter().filter(|c| c.deletes).collect();
     if deleted.is_empty() {
         return Ok(None);
@@ -216,21 +212,22 @@ pub(super) fn judging(
         })
         .collect();
     let control = |away: &[&Change]| {
-        let changes: Vec<&Change> = away.iter().copied().chain(&standing).collect();
-        tree_with(repo, base, &changes)
+        let list: Vec<&Change> = away.iter().copied().chain(&standing).collect();
+        tree_with(repo, base, &list)
     };
     let removed = control(&away(Away::Deleted))?;
+    let base_tree = git(repo, &["rev-parse", &format!("{base}^{{tree}}")])?
+        .trim()
+        .to_owned();
     let mut restored: Vec<Trial> = vec![];
     for kind in [Away::Replaced, Away::Directories] {
         let left = away(kind);
-        // All of them away is the removal, which is already judged.
         if left.len() == deleted.len() {
             continue;
         }
         let applied: Vec<&Change> = changes
             .iter()
             .filter(|c| !c.deletes || left.iter().any(|l| l.path == c.path))
-            .chain(inline.iter())
             .collect();
         let trial = Trial {
             control: control(&left)?,
@@ -241,9 +238,7 @@ pub(super) fn judging(
         }
     }
     Ok(Some(Judging {
-        base: git(repo, &["rev-parse", &format!("{base}^{{tree}}")])?
-            .trim()
-            .to_owned(),
+        base: base_tree,
         removed,
         restored,
     }))
@@ -256,11 +251,13 @@ pub enum Outcome {
     Pass,
     /// It failed, and the new tests are what fail it.
     Fail,
-    /// It failed where the tree's removal of a test file can be the cause:
-    /// nothing is attested, and this says why.
+    /// It failed where the base tree itself does not pass or the tree's
+    /// removal of a test file can be the cause: nothing is attested, and this
+    /// says why.
     Unsure(&'static str),
 }
 
+const BASE_FAILED: &str = "the command failed on the unmodified base tree: a failure on the negative tree cannot be attributed to new tests when base itself does not pass";
 const TREE_MADE: &str = "the command fails with the test files the old code names taken away, and not with them put back: the tree made that failure, not the new tests. A new test has to fail where the old code runs it: one in a file that moved isn't run there, so leave that file where it was, or fail a test in a file that stayed";
 const NEITHER: &str = "the command isn't seen to pass on the base with a test file the PR replaced away, nor with it beside what replaced it: a failure can be the tree's, not the new tests'. Leave that file where it was";
 
@@ -277,20 +274,36 @@ enum Old<'a> {
     Neither,
 }
 
-/// Judge the negative tree by running the command on it and, where the PR
-/// deletes test files, on the judging trees, each at most once. `run` says
-/// whether the command passed on a tree.
+/// Judge the negative tree by running the command on the unmodified `base_tree`
+/// first, then any deletion control trees, then `negative`, and finally any
+/// restored trial tree, each at most once. `run` says whether the command
+/// passed on a tree.
 ///
-/// The trees of old code alone run first, as far as a failure on the
-/// negative tree would need them: when they run, no new test has run on
-/// the machine, so nothing one leaves behind (a process, a file) can make
-/// one pass. Every tree run after the negative tree holds all the new tests
-/// it does, so what's left behind there the tests could do themselves.
+/// The trees of old code alone (`base_tree`, `removed`, `restored[*].control`)
+/// ALWAYS run first: when they run, no new test has run on the machine, so
+/// nothing a new test leaves behind (a process, a file) can make an old-code
+/// control pass. Every tree run after `negative` holds all the new tests it
+/// does, so what's left behind there the tests could do themselves.
 pub fn judge(
+    base_tree: &str,
     negative: &str,
     judging: Option<&Judging>,
     mut run: impl FnMut(&str) -> Result<bool>,
 ) -> Result<Outcome> {
+    oid(base_tree)?;
+    oid(negative)?;
+    if let Some(j) = judging {
+        oid(&j.base)?;
+        oid(&j.removed)?;
+        if j.base != base_tree {
+            return Err("judging base tree does not match plan base_tree".into());
+        }
+        for t in &j.restored {
+            oid(&t.control)?;
+            oid(&t.tree)?;
+        }
+    }
+
     let mut seen = BTreeMap::new();
     let mut passes = |tree: &str| -> Result<bool> {
         if let Some(&passed) = seen.get(tree) {
@@ -300,6 +313,14 @@ pub fn judge(
         seen.insert(tree.to_owned(), passed);
         Ok(passed)
     };
+
+    // Always verify unmodified base passes BEFORE running any new test so an
+    // existing failing test or broken runner on a deleted doctest/test can
+    // never manufacture a false `fail`.
+    if !passes(base_tree)? {
+        return Ok(Outcome::Unsure(BASE_FAILED));
+    }
+
     let old = match judging {
         None => Old::Untouched,
         Some(j) if passes(&j.removed)? => Old::PassesWithout,
@@ -318,7 +339,8 @@ pub fn judge(
         return Ok(Outcome::Pass);
     }
     Ok(match old {
-        // The removal alone doesn't break it: the new tests do.
+        // Unmodified base passed (and removal alone passed when applicable):
+        // the new tests are what fail the negative tree.
         Old::Untouched | Old::PassesWithout => Outcome::Fail,
         Old::Neither => Outcome::Unsure(NEITHER),
         // No new test is in the base, nor in a control that passed.

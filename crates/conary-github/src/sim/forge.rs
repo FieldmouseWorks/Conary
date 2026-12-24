@@ -194,7 +194,9 @@ impl Source for Hub {
                     }))
                     .collect::<Vec<_>>()
             );
-            Ok(compared(parse::<Comparison>(&v).files))
+            Ok(compared(parse::<Comparison>(&v).files.ok_or_else(
+                || ApiError::new("comparison omitted `files`"),
+            )?))
         })
     }
 }

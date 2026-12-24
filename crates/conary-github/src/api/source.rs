@@ -4,7 +4,7 @@
 use super::conditional::Media;
 use super::{
     Annotation, Api, ApiCause, ApiError, CheckRun, Comment, Commit, Comparison, Event, History,
-    PER_PAGE, Page, PullNumber, PullRequest, Pulls, Review, Source, Status, compared, paged,
+    Page, PullNumber, PullRequest, Pulls, Review, Source, Status, compared, paged,
 };
 use conary_core::policy::Paths;
 use serde::Deserialize;
@@ -52,18 +52,49 @@ impl Source for Api {
 
     fn check_runs(&self, repo: &str, sha: &str) -> Result<Vec<CheckRun>, ApiError> {
         // Every run, reruns included, not only each check's latest; the runs
-        // come wrapped with their count rather than as a bare page.
+        // come wrapped with their count rather than as a bare page. Track
+        // unique run IDs across pages and fail closed if a page yields no new
+        // runs while `total_count` still indicates unread entries.
         let path = format!("/repos/{repo}/commits/{sha}/check-runs?filter=all");
-        let mut read = 0;
+        let mut seen: std::collections::HashMap<u64, CheckRun> = std::collections::HashMap::new();
+        let mut expected_total: Option<usize> = None;
         paged(&path, self.read_for, |page, left| {
             let got: CheckRuns =
                 self.get_within(&format!("{path}&per_page=100&page={page}"), left)?;
-            read += got.check_runs.len();
-            let more = got.check_runs.len() == PER_PAGE && read < got.total_count;
-            Ok(Page {
-                items: got.check_runs,
-                more,
-            })
+            match expected_total {
+                None => expected_total = Some(got.total_count),
+                Some(prev_total) if got.total_count != prev_total => {
+                    return Err(ApiError::new(format!(
+                        "{}{path}: inconsistent check-runs total_count across pagination pages (was {prev_total}, now {})",
+                        self.base, got.total_count
+                    )));
+                }
+                Some(_) => {}
+            }
+            let total = expected_total.unwrap_or(got.total_count);
+            let mut fresh = Vec::with_capacity(got.check_runs.len());
+            for run in got.check_runs {
+                if let Some(prev) = seen.get(&run.id) {
+                    if prev != &run {
+                        return Err(ApiError::new(format!(
+                            "{}{path}: conflicting check-run payload for id {} across pagination pages",
+                            self.base, run.id
+                        )));
+                    }
+                    continue;
+                }
+                seen.insert(run.id, run.clone());
+                fresh.push(run);
+            }
+            if fresh.is_empty() && seen.len() < total {
+                return Err(ApiError::new(format!(
+                    "{}{path}: incomplete check-runs response ({} unique of {total} read)",
+                    self.base,
+                    seen.len(),
+                )));
+            }
+            let more = seen.len() < total;
+            Ok(Page { items: fresh, more })
         })
     }
 
@@ -100,9 +131,13 @@ impl Source for Api {
 
     fn files(&self, repo: &str, base: &str, head: &str) -> Result<Paths, ApiError> {
         // Page one of a comparison lists its files, all of them up to
-        // GitHub's cap, whatever the page size of its commits.
-        let c: Comparison =
-            self.get(&format!("/repos/{repo}/compare/{base}...{head}?per_page=1"))?;
-        Ok(compared(c.files))
+        // GitHub's cap, whatever the page size of its commits. Fail closed
+        // when GitHub omits the `files` array rather than treating it as empty.
+        let path = format!("/repos/{repo}/compare/{base}...{head}?per_page=1");
+        let c: Comparison = self.get(&path)?;
+        let files = c.files.ok_or_else(|| {
+            ApiError::new(format!("{}{path}: comparison omitted `files`", self.base))
+        })?;
+        Ok(compared(files))
     }
 }

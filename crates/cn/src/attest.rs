@@ -4,7 +4,7 @@
 //! verifier reads. And `cn attest job`, a door's side: whether a job's own
 //! token, on its own, may hand it something.
 
-mod ci;
+pub(crate) mod ci;
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};

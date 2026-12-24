@@ -84,7 +84,7 @@ impl PullRequest {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct CheckRun {
     /// GitHub's id for the run. A rerun is a new run, with a higher id.
     pub id: u64,
@@ -117,18 +117,18 @@ impl CheckRun {
 }
 
 /// The App that made a check run.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct CheckApp {
     pub slug: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct CheckOutput {
     #[serde(default)]
     pub text: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct CheckSuite {
     pub id: u64,
 }
@@ -211,6 +211,8 @@ pub struct CommitDetail {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Identity {
     pub email: Option<String>,
+    #[serde(default)]
+    pub date: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
