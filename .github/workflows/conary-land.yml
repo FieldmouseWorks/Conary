@@ -475,10 +475,17 @@ jobs:
             fi
             if ! jq -e \
               --arg base "$DEFAULT_BRANCH" \
+              --arg trunk "$expected_trunk" \
               --arg head "$expected_head" \
-              '.state == "open" and .draft == false and .base.ref == $base and .head.sha == $head' \
+              --arg verdict "$verdict" \
+              '.state == "open"
+               and .draft == false
+               and .base.ref == $base
+               and .base.sha == $trunk
+               and .head.sha == $head
+               and ($verdict != "allow-auto" or all((.labels // [])[]; ((.name // "") | ascii_downcase) | (. != "r2" and . != "review")))' \
               <<< "$pr_json" >/dev/null; then
-              echo "- PR #${pr} (${class}/${verdict}): skipped (live PR is closed, draft, retargeted, or moved)" >> "$GITHUB_STEP_SUMMARY"
+              echo "- PR #${pr} (${class}/${verdict}): skipped (live PR is closed, draft, retargeted, behind moved base, moved head, or raised by r2/review label)" >> "$GITHUB_STEP_SUMMARY"
               printf '%s\n' "$pr" >> "$skipped_file"
               continue
             fi
@@ -513,6 +520,17 @@ jobs:
                and $s.state == "success"
                and $s.description == $desc' <<< "$statuses_json" >/dev/null; then
               echo "- PR #${pr} (${class}/${verdict}): skipped (latest ${STATUS_CONTEXT} status no longer matches exact publication #${expected_status_id} '${expected_desc}')" >> "$GITHUB_STEP_SUMMARY"
+              printf '%s\n' "$pr" >> "$skipped_file"
+              continue
+            fi
+            if ! jq -e \
+              --arg ctx "$STATUS_CONTEXT" \
+              --arg ignore "$IGNORE_STATUSES" \
+              '(($ignore | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) + [$ctx]) as $skip
+               | (reduce .[] as $s ({}; ($s.context // "") as $k | if has($k) then . else .[$k] = $s end) | [to_entries[].value])
+               | [.[] | select((.context | type != "string") or (.context as $c | ($skip | index($c) | not)))]
+               | all(.[]; .state == "success")' <<< "$statuses_json" >/dev/null; then
+              echo "- PR #${pr} (${class}/${verdict}): skipped (a non-ignored commit status is failing or pending)" >> "$GITHUB_STEP_SUMMARY"
               printf '%s\n' "$pr" >> "$skipped_file"
               continue
             fi

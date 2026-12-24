@@ -118,17 +118,18 @@ a downstream job gated on `vars.CONARY_AUTO_MERGE == 'true'`:
   verified against live trunk by `cn gate`), refuses to run off
   `refs/heads/<default-branch>`, and serializes landings per repository default
   branch via job-level concurrency (`cancel-in-progress: false`).
-- **Server-side exact-tree enforcement.** Before merging any PR,
+- **Server-side strict up-to-date enforcement.** Before merging any PR,
   `conary-land.yml` affirmatively verifies an active GitHub Branch Ruleset on
   the default branch with `strict_required_status_checks_policy: true`
   requiring `conary/gate` (case-insensitive) **and**
   `current_user_can_bypass == "never"` for the landing token (failing closed on
-  missing `administration: read` permission, API errors, classic-only
-  protection, or bypass-capable tokens), and requires the PR branch to have
-  `behind_by == 0` relative to the exact evaluated `trunk`. Because GitHub
-  enforces strict up-to-date ruleset checks atomically on
-  `PUT /pulls/{pr}/merge`, any concurrent trunk move is rejected server-side
-  rather than landing an unevaluated merged tree.
+  missing ruleset read permission, API errors, classic-only protection, or
+  bypass-capable tokens), and requires the PR branch to have `behind_by == 0`
+  and `.base.sha == <trunk>` relative to the exact evaluated `trunk`. Because
+  GitHub enforces strict up-to-date ruleset checks on `PUT /pulls/{pr}/merge`
+  (while the REST `sha` parameter pins the PR head), any concurrent trunk move
+  makes the PR out of date so GitHub rejects the merge rather than landing an
+  untested merge on a newer trunk.
 - **Live `cn gate` re-verification before landing.** Immediately before calling
   `PUT /repos/{owner}/{repo}/pulls/{pr}/merge` with `sha=<head>`,
   `conary-land.yml` re-checks that:
@@ -156,10 +157,11 @@ a downstream job gated on `vars.CONARY_AUTO_MERGE == 'true'`:
   `GITHUB_TOKEN`, and GitHub Actions retains at most one pending job per
   concurrency group. Pass a **non-bypass** GitHub App installation token (with
   `contents: write`, `pull-requests: write`, `actions: read`, `statuses: read`,
-  `checks: read`, and `administration: read` so `current_user_can_bypass ==
-  "never"` can be verified affirmatively) via `secrets.CONARY_LAND_TOKEN` so
-  every landing verifies non-bypass enforcement and triggers `push`-based trunk
-  invalidation and re-evaluation of remaining open PRs.
+  `checks: read`, and repository ruleset read access—e.g. `administration: read`
+  or Rulesets/Metadata read access—so `current_user_can_bypass == "never"` can
+  be verified affirmatively) via `secrets.CONARY_LAND_TOKEN` so every landing
+  verifies non-bypass enforcement and triggers `push`-based trunk invalidation
+  and re-evaluation of remaining open PRs.
 
 ### Required GitHub Ruleset on `main` for autonomous landing
 
