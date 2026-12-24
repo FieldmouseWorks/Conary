@@ -1,13 +1,15 @@
 # Tamper-proof reusable exact-tree autonomous landing workflow.
 # Never checks out or executes candidate code: runs strictly from the
 # repository's default branch, prevalidates exact {pr, head, trunk,
-# candidate_tree, verdict, class, status_id, events_digest, reviews_digest}
-# targets from `conary-gate.yml`, requires active server-side strict required
-# status checks (and refuses active Merge Queues until merge_group gating is
-# implemented), re-verifies live trunk, behind_by == 0, PR state, exclusive
-# head ownership, exact status publication ID (case-insensitive context), and
-# unchanged PR label-event/review digests immediately before executing an
-# exact-head merge (`PUT /pulls/{pr}/merge` with `sha`).
+# candidate_tree, verdict, class, status_id, events_digest, reviews_digest,
+# statuses_digest, checks_digest} targets from `conary-gate.yml`, requires an
+# active GitHub Branch Ruleset enforcing strict required status checks with
+# affirmative `current_user_can_bypass == "never"` (and refuses active Merge
+# Queues until merge_group gating is implemented), re-verifies live trunk,
+# behind_by == 0, PR state, exclusive head ownership, exact status publication
+# ID (case-insensitive context), and unchanged pre-gate digests for PR events,
+# reviews, non-gate commit statuses, and non-ignored check runs immediately
+# before executing an exact-head merge (`PUT /pulls/{pr}/merge` with `sha`).
 name: conary-land
 on:
   workflow_call:
@@ -27,20 +29,30 @@ on:
         type: boolean
         default: false
       status-context:
-        description: "Required commit status context enforced server-side with strict up-to-date checks and verified by exact status ID"
+        description: "Required commit status context enforced server-side with strict up-to-date ruleset checks and verified by exact status ID"
+        required: false
+        type: string
+        default: "conary/gate"
+      ignore-checks:
+        description: "Comma-separated check-run names excluded from the pre-gate check-runs digest (must match conary-gate.yml ignore-checks)"
+        required: false
+        type: string
+        default: ""
+      ignore-statuses:
+        description: "Comma-separated commit status contexts excluded from the pre-gate statuses digest (must match conary-gate.yml ignore-statuses)"
         required: false
         type: string
         default: "conary/gate"
     secrets:
       land-token:
-        description: "Optional non-bypass GitHub App installation token or fine-grained PAT (contents:write, pull-requests:write, statuses:read, checks:read) so merges trigger downstream push workflows; defaults to github.token"
+        description: "Optional non-bypass GitHub App installation token or fine-grained PAT (contents:write, pull-requests:write, statuses:read, checks:read, administration:read) so merges verify non-bypass ruleset enforcement and trigger downstream push workflows; defaults to github.token"
         required: false
     outputs:
       landed:
         description: "JSON array of PR numbers merged"
         value: ${{ jobs.land.outputs.landed }}
       skipped:
-        description: "JSON array of PR numbers skipped because trunk, head, ownership, status, events, or policy changed"
+        description: "JSON array of PR numbers skipped because trunk, head, ownership, status, events, reviews, statuses, checks, or policy changed"
         value: ${{ jobs.land.outputs.skipped }}
 
 permissions:
@@ -76,6 +88,8 @@ jobs:
           MERGE_METHOD: ${{ inputs.merge-method }}
           ALLOW_APPROVED: ${{ inputs.allow-approved }}
           STATUS_CONTEXT: ${{ inputs.status-context }}
+          IGNORE_CHECKS: ${{ inputs.ignore-checks }}
+          IGNORE_STATUSES: ${{ inputs.ignore-statuses }}
         run: |
           set -euo pipefail
 
@@ -99,7 +113,7 @@ jobs:
 
           # Strictly validate single-document JSON array with unique PRs,
           # exact 40/64-hex OIDs, positive integer status_id, and 64-hex
-          # pre-gate event/review digests before making any GitHub API call.
+          # pre-gate digests before making any GitHub API call.
           # Defensively forbid `allow-auto` on R2 targets even if caller erred.
           jq -se '
             length == 1
@@ -117,6 +131,8 @@ jobs:
                 and (.status_id | type == "number" and . >= 1 and floor == .)
                 and (.events_digest | type == "string" and test("\\A[0-9a-f]{64}\\z"))
                 and (.reviews_digest | type == "string" and test("\\A[0-9a-f]{64}\\z"))
+                and (.statuses_digest | type == "string" and test("\\A[0-9a-f]{64}\\z"))
+                and (.checks_digest | type == "string" and test("\\A[0-9a-f]{64}\\z"))
               )
             )
           ' <<< "$INPUT_TARGETS" >/dev/null
@@ -134,7 +150,9 @@ jobs:
             .class,
             (.status_id | tostring),
             .events_digest,
-            .reviews_digest
+            .reviews_digest,
+            .statuses_digest,
+            .checks_digest
           ] | @tsv' <<< "$INPUT_TARGETS" > "$targets_tsv"
 
           if [ ! -s "$targets_tsv" ]; then
@@ -172,65 +190,46 @@ jobs:
             exit 1
           fi
 
-          # 0b. Require enforceable server-side strict required status checks
-          # including STATUS_CONTEXT (case-insensitive) on DEFAULT_BRANCH so
-          # GitHub atomically rejects PUT /pulls/{pr}/merge if trunk moves
-          # between our live checks and the merge request.
-          strict_enforced="false"
-          if branch_rules="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/rules/branches/${DEFAULT_BRANCH}?per_page=100" | jq -cs 'add // []')"; then
-            matching_rule_ids="$(jq -r --arg ctx "$STATUS_CONTEXT" '
-              [.[]
-                | select(.type == "required_status_checks"
-                  and .parameters.strict_required_status_checks_policy == true
-                  and any((.parameters.required_status_checks // [])[];
-                    (.context | type == "string") and ((.context | ascii_downcase) == ($ctx | ascii_downcase))
-                  ))
-                | .ruleset_id // empty
-              ] | unique | .[]' <<< "$branch_rules")"
-            if [ -n "$matching_rule_ids" ]; then
-              strict_enforced="true"
-              # If the ruleset detail endpoint is readable, verify this token
-              # cannot bypass the strict required_status_checks ruleset.
-              while IFS= read -r rid; do
-                [ -z "$rid" ] && continue
-                if rs_json="$(gh api "repos/${GITHUB_REPOSITORY}/rulesets/${rid}" 2>/dev/null)"; then
-                  bypass="$(jq -r '.current_user_can_bypass // "unknown"' <<< "$rs_json")"
-                  if [ "$bypass" != "never" ]; then
-                    echo "landing token can bypass strict ruleset #${rid} (current_user_can_bypass=${bypass}); configure a non-bypass token before enabling autonomous landing" >&2
-                    exit 1
-                  fi
-                fi
-              done <<< "$matching_rule_ids"
-            fi
-          else
+          # 0b. Affirmatively verify an active GitHub Branch Ruleset on
+          # DEFAULT_BRANCH enforces strict required status checks including
+          # STATUS_CONTEXT (case-insensitive) AND that GitHub reports
+          # `current_user_can_bypass == "never"` for the landing token (fails
+          # closed on missing permission, API errors, or bypass-capable tokens).
+          strict_nonbypass_verified="false"
+          if ! branch_rules="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/rules/branches/${DEFAULT_BRANCH}?per_page=100" | jq -cs 'add // []')"; then
             echo "failed to query branch rules for ${DEFAULT_BRANCH}" >&2
             exit 1
           fi
-
-          if [ "$strict_enforced" != "true" ]; then
-            if prot_json="$(gh api "repos/${GITHUB_REPOSITORY}/branches/${DEFAULT_BRANCH}/protection" 2>/dev/null)"; then
-              if jq -e --arg ctx "$STATUS_CONTEXT" '
-                .required_status_checks.strict == true
-                and (
-                  any((.required_status_checks.contexts // [])[]; (type == "string") and (ascii_downcase == ($ctx | ascii_downcase)))
-                  or any((.required_status_checks.checks // [])[]; (.context | type == "string") and ((.context | ascii_downcase) == ($ctx | ascii_downcase)))
-                )
-              ' <<< "$prot_json" >/dev/null; then
-                enforce_admins="$(jq -r 'if .enforce_admins.enabled == true then "true" else "false" end' <<< "$prot_json")"
-                if [ "$enforce_admins" != "true" ]; then
-                  # Verify actor is not an admin who would bypass classic protection.
-                  if repo_perm="$(gh api "repos/${GITHUB_REPOSITORY}" --jq 'if .permissions.admin == true then "true" else "false" end' 2>/dev/null)" && [ "$repo_perm" = "true" ]; then
-                    echo "landing token has admin bypass over classic branch protection on ${DEFAULT_BRANCH} (enforce_admins=false)" >&2
-                    exit 1
-                  fi
-                fi
-                strict_enforced="true"
-              fi
-            fi
+          matching_rule_ids="$(jq -r --arg ctx "$STATUS_CONTEXT" '
+            [.[]
+              | select(.type == "required_status_checks"
+                and .parameters.strict_required_status_checks_policy == true
+                and any((.parameters.required_status_checks // [])[];
+                  (.context | type == "string") and ((.context | ascii_downcase) == ($ctx | ascii_downcase))
+                ))
+              | .ruleset_id | select(type == "number" and . >= 1 and floor == .) | tostring
+            ] | unique | .[]' <<< "$branch_rules")"
+          if [ -z "$matching_rule_ids" ]; then
+            echo "direct auto-land requires an active GitHub Branch Ruleset on '${DEFAULT_BRANCH}' with strict_required_status_checks_policy=true including '${STATUS_CONTEXT}'" >&2
+            exit 1
           fi
+          while IFS= read -r rid; do
+            [ -z "$rid" ] && continue
+            if rs_json="$(gh api "repos/${GITHUB_REPOSITORY}/rulesets/${rid}" 2>/dev/null)"; then
+              bypass="$(jq -r '.current_user_can_bypass // ""' <<< "$rs_json")"
+              if [ "$bypass" = "never" ]; then
+                strict_nonbypass_verified="true"
+                break
+              else
+                echo "strict ruleset #${rid} allows bypass for landing token (current_user_can_bypass=${bypass:-missing})" >&2
+              fi
+            else
+              echo "unable to affirmatively verify current_user_can_bypass on strict ruleset #${rid} (ensure landing token has administration:read)" >&2
+            fi
+          done <<< "$matching_rule_ids"
 
-          if [ "$strict_enforced" != "true" ]; then
-            echo "direct auto-land requires active server-side strict required status checks including '${STATUS_CONTEXT}' on '${DEFAULT_BRANCH}' so GitHub atomically rejects trunk-move races" >&2
+          if [ "$strict_nonbypass_verified" != "true" ]; then
+            echo "failed to affirmatively verify a non-bypassable strict required_status_checks ruleset for '${STATUS_CONTEXT}' on '${DEFAULT_BRANCH}'" >&2
             exit 1
           fi
 
@@ -246,7 +245,7 @@ jobs:
 
           echo "### Conary Auto-Land" >> "$GITHUB_STEP_SUMMARY"
 
-          while IFS=$'\t' read -r pr expected_head expected_trunk expected_tree verdict class expected_status_id expected_events_digest expected_reviews_digest; do
+          while IFS=$'\t' read -r pr expected_head expected_trunk expected_tree verdict class expected_status_id expected_events_digest expected_reviews_digest expected_statuses_digest expected_checks_digest; do
             if [ "$verdict" = "allow-approved" ] && [ "$ALLOW_APPROVED" != "true" ]; then
               echo "- PR #${pr} (${class}/${verdict}): skipped (allow-approved is disabled)" >> "$GITHUB_STEP_SUMMARY"
               printf '%s\n' "$pr" >> "$skipped_file"
@@ -334,8 +333,8 @@ jobs:
 
             # 4. Re-verify latest commit status for STATUS_CONTEXT (case-insensitive)
             # matches the EXACT status publication ID, state == success, and
-            # exact class/verdict description (so a superseded status can never
-            # bypass allow-approved gating or hide a newer block).
+            # exact class/verdict description, AND that non-gate commit statuses
+            # match the pre-gate digest.
             if ! statuses_json="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${expected_head}/statuses?per_page=100" | jq -cs 'add // []')"; then
               echo "failed to read live statuses for PR #${pr} (${expected_head})" >&2
               land_errors=$((land_errors + 1))
@@ -355,18 +354,49 @@ jobs:
               printf '%s\n' "$pr" >> "$skipped_file"
               continue
             fi
+            live_statuses_digest="$(jq -c \
+              --arg ctx "$STATUS_CONTEXT" \
+              --arg ignore "$IGNORE_STATUSES" \
+              '(($ignore | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) + [$ctx] | map(ascii_downcase)) as $skip
+               | [.[]
+                 | select((.context | type != "string") or ((.context | ascii_downcase) as $c | ($skip | index($c) | not)))
+                 | {id, context: (.context // ""), state: (.state // ""), description: (.description // ""), target_url: (.target_url // "")}
+               ] | sort_by(.id // 0)' <<< "$statuses_json" | sha256sum | awk '{print $1}')"
+            if [ "$live_statuses_digest" != "$expected_statuses_digest" ]; then
+              echo "- PR #${pr} (${class}/${verdict}): skipped (non-gate commit statuses changed since gate evaluation; re-evaluation required)" >> "$GITHUB_STEP_SUMMARY"
+              printf '%s\n' "$pr" >> "$skipped_file"
+              continue
+            fi
 
-            # 5. Re-verify live PR label-event and review digests match the
-            # pre-gate snapshot (rejects any label raise or approval revocation
-            # that arrived after cn gate evaluated the PR).
+            # 5. Re-verify live non-ignored check runs match the pre-gate digest.
+            if ! checks_json="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${expected_head}/check-runs?per_page=100" | jq -cs '[.[] | .check_runs[]?]')" ; then
+              echo "failed to read live check runs for PR #${pr} (${expected_head})" >&2
+              land_errors=$((land_errors + 1))
+              continue
+            fi
+            live_checks_digest="$(jq -c \
+              --arg ignore "$IGNORE_CHECKS" \
+              '($ignore | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $skip
+               | [.[]
+                 | select((.name | type != "string") or (.name as $n | ($skip | index($n) | not)))
+                 | {id, name: (.name // ""), status: (.status // ""), conclusion: (.conclusion // ""), completed_at: (.completed_at // "")}
+               ] | sort_by(.id // 0)' <<< "$checks_json" | sha256sum | awk '{print $1}')"
+            if [ "$live_checks_digest" != "$expected_checks_digest" ]; then
+              echo "- PR #${pr} (${class}/${verdict}): skipped (check runs changed since gate evaluation; re-evaluation required)" >> "$GITHUB_STEP_SUMMARY"
+              printf '%s\n' "$pr" >> "$skipped_file"
+              continue
+            fi
+
+            # 6. Re-verify live PR events (including labels, base_ref_changed,
+            # close/reopen, force-pushes) and reviews match pre-gate snapshots.
             if ! live_events="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${pr}/events?per_page=100" | jq -cs 'add // []')"; then
               echo "failed to read live issue events for PR #${pr}" >&2
               land_errors=$((land_errors + 1))
               continue
             fi
-            live_events_digest="$(jq -c '[.[] | select(.event == "labeled" or .event == "unlabeled") | {id, event, label: (.label.name // "")}] | sort_by(.id // 0)' <<< "$live_events" | sha256sum | awk '{print $1}')"
+            live_events_digest="$(jq -c '[.[] | select(.event != "subscribed" and .event != "mentioned") | {id, event: (.event // ""), label: (.label.name // "")}] | sort_by(.id // 0)' <<< "$live_events" | sha256sum | awk '{print $1}')"
             if [ "$live_events_digest" != "$expected_events_digest" ]; then
-              echo "- PR #${pr} (${class}/${verdict}): skipped (PR label events changed since gate evaluation; re-evaluation required)" >> "$GITHUB_STEP_SUMMARY"
+              echo "- PR #${pr} (${class}/${verdict}): skipped (PR events changed since gate evaluation; re-evaluation required)" >> "$GITHUB_STEP_SUMMARY"
               printf '%s\n' "$pr" >> "$skipped_file"
               continue
             fi
@@ -376,14 +406,14 @@ jobs:
               land_errors=$((land_errors + 1))
               continue
             fi
-            live_reviews_digest="$(jq -c '[.[] | {id, state, submitted_at: (.submitted_at // ""), commit_id: (.commit_id // ""), user_id: (.user.id // null), body: (.body // "")}] | sort_by(.id // 0)' <<< "$live_reviews" | sha256sum | awk '{print $1}')"
+            live_reviews_digest="$(jq -c '[.[] | {id, state: (.state // ""), submitted_at: (.submitted_at // ""), commit_id: (.commit_id // ""), user_id: (.user.id // null), body: (.body // "")}] | sort_by(.id // 0)' <<< "$live_reviews" | sha256sum | awk '{print $1}')"
             if [ "$live_reviews_digest" != "$expected_reviews_digest" ]; then
               echo "- PR #${pr} (${class}/${verdict}): skipped (PR reviews changed since gate evaluation; re-evaluation required)" >> "$GITHUB_STEP_SUMMARY"
               printf '%s\n' "$pr" >> "$skipped_file"
               continue
             fi
 
-            # 6. Execute exact-head REST merge (server-side strict required
+            # 7. Execute exact-head REST merge (server-side strict required
             # status checks atomically reject any concurrent trunk advance).
             err_file="$work/merge-${pr}.err"
             out_file="$work/merge-${pr}.json"

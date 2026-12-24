@@ -165,5 +165,7 @@ jobs:
       allow-approved: ${{ vars.CONARY_AUTO_MERGE_APPROVED == 'true' }}
       merge-method: ${{ vars.CONARY_MERGE_METHOD || 'squash' }}
       status-context: "conary/gate"
+      ignore-checks: "gate / gate,gate / land,gate / resolve,gate-review-trigger / signal"
+      ignore-statuses: "conary/gate"
     secrets:
       land-token: ${{ secrets.CONARY_LAND_TOKEN }}
