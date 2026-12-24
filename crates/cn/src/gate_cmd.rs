@@ -49,16 +49,14 @@ pub(crate) struct GateArgs {
     #[arg(long = "approver", env = "CONARY_APPROVERS")]
     approvers: Vec<Accounts>,
     /// Trusted `conary service v1` check names required as passing judgment on
-    /// `(merge_commit, candidate_tree)` for `R2` changes.
+    /// `(merge_commit, candidate_tree)` for `R2` changes. Without any, `R2`
+    /// changes fail closed.
     #[arg(
         long = "judgment-check",
         env = "CONARY_JUDGMENT_CHECKS",
         value_delimiter = ','
     )]
     judgment_checks: Vec<String>,
-    /// Do not require an attested negative run (not recommended).
-    #[arg(long)]
-    no_negative: bool,
     /// GitHub Actions check-run names to ignore when inspecting failing/pending
     /// checks (repeatable, e.g. `--ignore-check "gate / gate"`).
     #[arg(long = "ignore-check")]
@@ -118,7 +116,6 @@ pub(crate) fn run(cli: &Cli, args: &GateArgs) -> Result<()> {
     let authorized_approvers: Accounts = args.approvers.iter().collect();
     let options = gate::Options {
         expected_head: args.head.clone(),
-        require_negative: !args.no_negative,
         authorized_approvers,
         judgment_checks: args
             .judgment_checks
@@ -207,8 +204,9 @@ struct LoadedPolicy {
 }
 
 /// Load policy from `--policy`, from `origin/<default-branch>:.conary/policy.json`
-/// in `--repo-dir` (using `git ls-tree` to distinguish confirmed absence from
-/// git errors), or from `{}` when `--default-policy` is explicitly passed.
+/// in `--repo-dir` (using `git ls-tree --full-tree` so nested subdirectories
+/// still resolve the repository root), or from `{}` when `--default-policy` is
+/// explicitly passed.
 fn load_policy(
     explicit: Option<&Path>,
     repo_dir: Option<&Path>,
@@ -252,7 +250,14 @@ fn load_policy(
         let ls = Command::new("git")
             .arg("-C")
             .arg(dir)
-            .args(["ls-tree", "-z", &commit, "--", IN_REPO_POLICY])
+            .args([
+                "ls-tree",
+                "-z",
+                "--full-tree",
+                &commit,
+                "--",
+                IN_REPO_POLICY,
+            ])
             .output()?;
         if !ls.status.success() {
             return Err(format!(
@@ -295,103 +300,4 @@ fn load_policy(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use conary_core::policy::{Class, Paths, Touched};
-
-    fn git(repo: &Path, args: &[&str]) {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    fn commit(repo: &Path) {
-        git(repo, &["add", "-A"]);
-        git(
-            repo,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.invalid",
-                "commit",
-                "-qm",
-                "c",
-            ],
-        );
-    }
-
-    #[test]
-    fn load_policy_requires_source_reads_default_branch_and_fails_closed() {
-        // Omitting all of --policy, --repo-dir, and --default-policy must fail closed.
-        assert!(load_policy(None, None, false, "main").is_err());
-        assert!(load_policy(None, None, true, "main").is_ok());
-
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path();
-        git(repo, &["init", "-q"]);
-        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
-        commit(repo);
-
-        // Missing refs/remotes/origin/main must fail closed rather than silently
-        // falling back to `{}` and dropping custom R2 rules.
-        assert!(load_policy(None, Some(repo), false, "main").is_err());
-
-        // Fetch HEAD to refs/remotes/origin/main without `.conary/policy.json`:
-        // confirmed absence via `git ls-tree` falls back cleanly with commit bound.
-        git(repo, &["fetch", ".", "HEAD:refs/remotes/origin/main"]);
-        let fallback = load_policy(None, Some(repo), false, "main").unwrap();
-        assert!(fallback.commit.is_some());
-        let gh = fallback.policy.classify(
-            &"o/r".parse().unwrap(),
-            &Paths {
-                files: vec![Touched {
-                    path: ".github/workflows/ci.yml".into(),
-                    from: None,
-                }],
-                cut: false,
-            },
-        );
-        assert_eq!(gh.class, Class::R2);
-
-        // Add `.conary/policy.json` on default branch and verify it is loaded
-        // from origin/main (ignoring uncommitted/PR edits in the working tree).
-        std::fs::create_dir_all(repo.join(".conary")).unwrap();
-        std::fs::write(
-            repo.join(".conary/policy.json"),
-            r#"{"r2": ["^migrations/"], "live": true}"#,
-        )
-        .unwrap();
-        commit(repo);
-        git(repo, &["fetch", ".", "HEAD:refs/remotes/origin/main"]);
-        std::fs::write(repo.join(".conary/policy.json"), r#"{}"#).unwrap();
-
-        let trusted = load_policy(None, Some(repo), false, "main").unwrap();
-        let mig = trusted.policy.classify(
-            &"o/r".parse().unwrap(),
-            &Paths {
-                files: vec![Touched {
-                    path: "migrations/001.sql".into(),
-                    from: None,
-                }],
-                cut: false,
-            },
-        );
-        assert_eq!(mig.class, Class::R2);
-
-        // Malformed `.conary/policy.json` on origin/main must fail closed.
-        std::fs::write(repo.join(".conary/policy.json"), "not json").unwrap();
-        commit(repo);
-        git(repo, &["fetch", ".", "HEAD:refs/remotes/origin/main"]);
-        assert!(load_policy(None, Some(repo), false, "main").is_err());
-    }
-}
+mod tests;

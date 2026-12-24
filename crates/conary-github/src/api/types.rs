@@ -211,6 +211,8 @@ pub struct CommitDetail {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Identity {
     pub email: Option<String>,
+    #[serde(default)]
+    pub date: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

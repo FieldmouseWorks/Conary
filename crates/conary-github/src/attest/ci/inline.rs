@@ -2,8 +2,9 @@
 //!
 //! Pure lexical scanning over git blob bytes: no candidate code, macros, or
 //! external parsers run. Extracts inline test items (`#[cfg(test)]`,
-//! `#[cfg(all(..., test, ...))]`, `#[test]`, `#[*::test]`) while leaving
-//! external `mod foo;` declarations untouched for `removal.rs`.
+//! `#[cfg(all(..., test, ...))]`, `#[cfg_attr(test, test)]`, `#[test]`,
+//! `#[*::test]`) while leaving external `mod foo;` declarations untouched for
+//! `removal.rs`.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -14,15 +15,20 @@ pub(super) struct Analysis {
     /// Whether `head` adds or modifies at least one inline test item compared
     /// to `base` (pure deletions and identical items do not count).
     pub(super) adds_tests: bool,
-    /// Whether `head` removed all inline test items that existed in `base`,
-    /// which could break old code referencing a test helper.
-    pub(super) removes_all_tests: bool,
     /// Whether any non-test code in the file changed.
     pub(super) changes_non_test: bool,
     /// When inline test items changed (added, edited, or deleted), the file
     /// formed from `base`'s non-test code spliced with `head`'s inline test
     /// items. `None` when inline tests are unchanged.
     pub(super) spliced: Option<String>,
+    /// When at least one named `base` inline test item was removed (even
+    /// partially, while other inline tests remained), `base` with ONLY those
+    /// removed inline items stripped and ZERO new tests—for `removal.rs`
+    /// deletion control.
+    pub(super) removed_control: Option<String>,
+    /// Paired with `removed_control`: `spliced` with the removed `base` inline
+    /// items put back beside `head`'s inline tests.
+    pub(super) restored_tree: Option<String>,
 }
 
 /// Whether `src` contains at least one inline test item.
@@ -34,6 +40,7 @@ pub(super) fn has_inline_tests(src: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InlineItem {
     scope: Vec<String>,
+    identity: Option<(String, String)>,
     span: Range<usize>,
 }
 
@@ -47,7 +54,7 @@ struct ModBlock {
 
 /// Compare `base` and `head` versions of a non-test `.rs` file.
 /// Fails closed if `head` places inline tests inside a nested module scope
-/// that did not exist in `base`.
+/// that did not exist in `base` or is ambiguous due to duplicate modules.
 pub(super) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
     let base_scan = scan_file(base);
     let head_scan = scan_file(head);
@@ -70,9 +77,10 @@ pub(super) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
     if base_items == head_items {
         return Ok(Analysis {
             adds_tests: false,
-            removes_all_tests: false,
             changes_non_test,
             spliced: None,
+            removed_control: None,
+            restored_tree: None,
         });
     }
 
@@ -93,51 +101,94 @@ pub(super) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
         }
     }
 
-    let removes_all_tests = !base_items.is_empty() && head_items.is_empty();
-    let spliced = splice(base, &base_scan, head, &head_scan)?;
+    // Track individual base inline items removed without a matching replacement
+    // (same scope and `(kind, name)`) in `head`, so partial helper deletions
+    // cannot manufacture compile failures on the negative tree.
+    let deleted_base: Vec<&InlineItem> = base_scan
+        .items
+        .iter()
+        .filter(|b| match &b.identity {
+            Some(id) => !head_scan
+                .items
+                .iter()
+                .any(|h| h.scope == b.scope && h.identity.as_ref() == Some(id)),
+            None => !head_scan
+                .items
+                .iter()
+                .any(|h| h.scope == b.scope && head[h.span.clone()] == base[b.span.clone()]),
+        })
+        .collect();
+
+    let spliced = splice(base, &base_scan, head, &head_scan, &[])?;
+    let (removed_control, restored_tree) = if deleted_base.is_empty() {
+        (None, None)
+    } else {
+        let removed_spans: Vec<Range<usize>> =
+            deleted_base.iter().map(|i| i.span.clone()).collect();
+        let removed_ctrl = strip_ranges(base, &removed_spans);
+        let restored = splice(base, &base_scan, head, &head_scan, &deleted_base)?;
+        (Some(removed_ctrl), Some(restored))
+    };
+
     Ok(Analysis {
         adds_tests,
-        removes_all_tests,
         changes_non_test,
         spliced: Some(spliced),
+        removed_control,
+        restored_tree,
     })
 }
 
-/// Build `base`'s non-test code with `head`'s inline test items inserted into
-/// their matching module scopes. Refuses if `head` places an inline test in a
-/// nested module scope that did not exist in `base` (never relocates it to the
-/// file root where `super::` would resolve to the wrong module).
-fn splice(base: &str, base_scan: &Scan, head: &str, head_scan: &Scan) -> Result<String, String> {
-    // Map each scope to the closing-brace offset in `base`.
-    let scope_close: HashMap<&[String], usize> = base_scan
-        .mods
-        .iter()
-        .map(|m| (m.scope.as_slice(), m.close_brace))
-        .collect();
+/// Build `base`'s non-test code with `head`'s inline test items (plus optional
+/// `extra_from_base` restored items) inserted into their matching module
+/// scopes. Refuses missing or duplicate/ambiguous nested module scopes.
+fn splice(
+    base: &str,
+    base_scan: &Scan,
+    head: &str,
+    head_scan: &Scan,
+    extra_from_base: &[&InlineItem],
+) -> Result<String, String> {
+    let mut scope_counts: HashMap<&[String], usize> = HashMap::new();
+    let mut scope_close: HashMap<&[String], usize> = HashMap::new();
+    for m in &base_scan.mods {
+        *scope_counts.entry(m.scope.as_slice()).or_default() += 1;
+        scope_close.insert(m.scope.as_slice(), m.close_brace);
+    }
 
-    // Group head inline test snippets by their target insertion offset in `base`.
+    let resolve_pos = |scope: &[String]| -> Result<usize, String> {
+        if scope.is_empty() {
+            return Ok(base.len());
+        }
+        match scope_counts.get(scope).copied().unwrap_or(0) {
+            0 => Err(format!(
+                "inline test in new nested module `{}` cannot be safely spliced onto base",
+                scope.join("::")
+            )),
+            1 => Ok(scope_close[scope]),
+            _ => Err(format!(
+                "inline test in ambiguous duplicate nested module `{}` cannot be safely spliced onto base",
+                scope.join("::")
+            )),
+        }
+    };
+
     let mut insertions: HashMap<usize, Vec<&str>> = HashMap::new();
+    for item in extra_from_base {
+        let pos = resolve_pos(&item.scope)?;
+        insertions
+            .entry(pos)
+            .or_default()
+            .push(&base[item.span.clone()]);
+    }
     for item in &head_scan.items {
-        let pos =
-            if item.scope.is_empty() {
-                base.len()
-            } else {
-                scope_close.get(item.scope.as_slice()).copied().ok_or_else(|| {
-                format!(
-                    "inline test in new nested module `{}` cannot be safely spliced onto base",
-                    item.scope.join("::")
-                )
-            })?
-            };
+        let pos = resolve_pos(&item.scope)?;
         insertions
             .entry(pos)
             .or_default()
             .push(&head[item.span.clone()]);
     }
 
-    // Collect edits: remove base inline test spans, and insert head inline test
-    // items at their target offsets. Because removals are non-overlapping and
-    // never contain a module's own closing brace, we can walk `base` linearly.
     let mut removed: Vec<Range<usize>> = base_scan.items.iter().map(|i| i.span.clone()).collect();
     removed.sort_by_key(|r| r.start);
 
@@ -150,7 +201,6 @@ fn splice(base: &str, base_scan: &Scan, head: &str, head_scan: &Scan) -> Result<
     let mut ins_idx = 0usize;
 
     while cursor <= base.len() {
-        // Emit any insertions scheduled at `cursor`.
         if ins_idx < insert_points.len() && insert_points[ins_idx] == cursor {
             if !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
@@ -167,13 +217,11 @@ fn splice(base: &str, base_scan: &Scan, head: &str, head_scan: &Scan) -> Result<
         if cursor == base.len() {
             break;
         }
-        // Skip over a removed base inline test span starting at `cursor`.
         if rem_idx < removed.len() && removed[rem_idx].start == cursor {
             cursor = removed[rem_idx].end;
             rem_idx += 1;
             continue;
         }
-        // Advance up to the next removal start or insertion point.
         let mut next = base.len();
         if rem_idx < removed.len() && removed[rem_idx].start < next {
             next = removed[rem_idx].start;
@@ -189,10 +237,15 @@ fn splice(base: &str, base_scan: &Scan, head: &str, head_scan: &Scan) -> Result<
 }
 
 fn strip_spans(src: &str, items: &[InlineItem]) -> String {
-    if items.is_empty() {
+    let ranges: Vec<Range<usize>> = items.iter().map(|i| i.span.clone()).collect();
+    strip_ranges(src, &ranges)
+}
+
+fn strip_ranges(src: &str, ranges: &[Range<usize>]) -> String {
+    if ranges.is_empty() {
         return src.to_owned();
     }
-    let mut spans: Vec<Range<usize>> = items.iter().map(|i| i.span.clone()).collect();
+    let mut spans = ranges.to_vec();
     spans.sort_by_key(|r| r.start);
     let mut out = String::with_capacity(src.len());
     let mut cursor = 0;
@@ -219,6 +272,31 @@ fn scan_file(src: &str) -> Scan {
     scan
 }
 
+/// If `src[i..end]` starts an inner (`#! [ ... ]`) or outer (`# [ ... ]`)
+/// attribute (allowing whitespace/comments between `#`, `!`, and `[`), returns
+/// `Some((is_inner, open_bracket_offset))`.
+fn match_attribute_start(src: &str, i: usize, end: usize) -> Option<(bool, usize)> {
+    let bytes = src.as_bytes();
+    if i >= end || bytes[i] != b'#' {
+        return None;
+    }
+    let after_hash = skip_ws_and_any_comments(src, i + 1, end);
+    if after_hash >= end {
+        return None;
+    }
+    if bytes[after_hash] == b'!' {
+        let after_bang = skip_ws_and_any_comments(src, after_hash + 1, end);
+        if after_bang < end && bytes[after_bang] == b'[' {
+            return Some((true, after_bang));
+        }
+        return None;
+    }
+    if bytes[after_hash] == b'[' {
+        return Some((false, after_hash));
+    }
+    None
+}
+
 /// Scan items inside `src[start..end]` (either the file root or inside an
 /// inline `mod foo { ... }` body).
 fn scan_module_body(src: &str, start: usize, end: usize, scope: &mut Vec<String>, scan: &mut Scan) {
@@ -231,15 +309,15 @@ fn scan_module_body(src: &str, start: usize, end: usize, scope: &mut Vec<String>
             break;
         }
 
-        // Inner attribute `#![...]` belongs to the enclosing module, never the
-        // following item.
-        if bytes[i] == b'#' && i + 2 < end && bytes[i + 1] == b'!' && bytes[i + 2] == b'[' {
-            i = skip_delimited(src, i + 2, end, b'[', b']');
+        // Inner attribute `#![...]` (including `# ! [...]`) belongs to the
+        // enclosing module, never the following item.
+        if let Some((true, bracket)) = match_attribute_start(src, i, end) {
+            i = skip_delimited(src, bracket, end, b'[', b']');
             continue;
         }
 
-        // Collect contiguous outer attributes (`#[...]`) and outer doc comments
-        // (`///`, `/**...*/`) attached to the next item.
+        // Collect contiguous outer attributes (`#[...]` / `# [...]`) and outer
+        // doc comments (`///`, `/**...*/`) attached to the next item.
         let item_start = i;
         let mut is_test = false;
         loop {
@@ -248,10 +326,10 @@ fn scan_module_body(src: &str, start: usize, end: usize, scope: &mut Vec<String>
                 i = j;
                 break;
             }
-            if bytes[j] == b'#' && j + 1 < end && bytes[j + 1] == b'[' {
-                let close = skip_delimited(src, j + 1, end, b'[', b']');
-                if close > j + 2 {
-                    let inner = &src[j + 2..close - 1];
+            if let Some((false, bracket)) = match_attribute_start(src, j, end) {
+                let close = skip_delimited(src, bracket, end, b'[', b']');
+                if close > bracket + 1 {
+                    let inner = &src[bracket + 1..close - 1];
                     if is_test_attr(inner) {
                         is_test = true;
                     }
@@ -293,7 +371,7 @@ fn scan_module_body(src: &str, start: usize, end: usize, scope: &mut Vec<String>
                 i = skip_string(bytes, i, end);
             } else if b == b'\'' {
                 i = skip_char_or_lifetime(src, i, end);
-            } else if is_ident_start(b) {
+            } else if is_ident_start_at(src, i, end) {
                 i = skip_ident_or_prefixed_literal(src, i, end);
             } else if b == b'(' {
                 i = skip_delimited(src, i, end, b'(', b')');
@@ -304,9 +382,6 @@ fn scan_module_body(src: &str, start: usize, end: usize, scope: &mut Vec<String>
                 let close = skip_delimited(src, i, end, b'{', b'}');
                 item_end = close;
                 i = close;
-                // A macro invocation like `macro_rules! foo { ... }` or
-                // `mod tests { ... }` ends at `}`; a trailing `;` after `}`
-                // (e.g. `const X: T = T { ... };`) is handled below.
                 break;
             } else if b == b';' {
                 ended_with_semi = true;
@@ -314,14 +389,10 @@ fn scan_module_body(src: &str, start: usize, end: usize, scope: &mut Vec<String>
                 i += 1;
                 break;
             } else {
-                i += 1;
+                i += next_char_len(src, i, end);
             }
         }
 
-        // Handle items where `{ ... }` appears before the terminating `;`:
-        // grouped imports (`use crate::{A, B};`) and `const`/`static`/`type`
-        // items with `=` before `{`. Excludes `struct S<T = u8> { ... }` and
-        // `const fn` items.
         let header_end = open_brace.unwrap_or_else(|| {
             if ended_with_semi {
                 item_end.saturating_sub(1)
@@ -331,7 +402,6 @@ fn scan_module_body(src: &str, start: usize, end: usize, scope: &mut Vec<String>
         });
         let header = &src[header_start..header_end];
         if open_brace.is_some() && continues_past_brace(header) {
-            // Continue scanning to the terminating `;`.
             while i < end {
                 let b = bytes[i];
                 if b == b';' {
@@ -347,7 +417,7 @@ fn scan_module_body(src: &str, start: usize, end: usize, scope: &mut Vec<String>
                     i = skip_string(bytes, i, end);
                 } else if b == b'\'' {
                     i = skip_char_or_lifetime(src, i, end);
-                } else if is_ident_start(b) {
+                } else if is_ident_start_at(src, i, end) {
                     i = skip_ident_or_prefixed_literal(src, i, end);
                 } else if b == b'(' {
                     i = skip_delimited(src, i, end, b'(', b')');
@@ -356,7 +426,7 @@ fn scan_module_body(src: &str, start: usize, end: usize, scope: &mut Vec<String>
                 } else if b == b'{' {
                     i = skip_delimited(src, i, end, b'{', b'}');
                 } else {
-                    i += 1;
+                    i += next_char_len(src, i, end);
                 }
             }
         }
@@ -365,8 +435,6 @@ fn scan_module_body(src: &str, start: usize, end: usize, scope: &mut Vec<String>
         let is_external_mod_decl = ended_with_semi && open_brace.is_none() && mod_name.is_some();
 
         if is_test && !is_external_mod_decl {
-            // Include a single trailing newline if present so stripping leaves
-            // clean spacing.
             let span_end = if item_end < end && bytes[item_end] == b'\n' {
                 item_end + 1
             } else if item_end + 1 < end && bytes[item_end] == b'\r' && bytes[item_end + 1] == b'\n'
@@ -377,6 +445,7 @@ fn scan_module_body(src: &str, start: usize, end: usize, scope: &mut Vec<String>
             };
             scan.items.push(InlineItem {
                 scope: scope.clone(),
+                identity: parse_item_identity(header),
                 span: item_start..span_end,
             });
             i = span_end;
@@ -384,8 +453,6 @@ fn scan_module_body(src: &str, start: usize, end: usize, scope: &mut Vec<String>
             && !ended_with_semi
             && item_end > brace + 1
         {
-            // Recurse into non-test inline `mod <name> { ... }` blocks so
-            // nested `#[cfg(test)]` modules are also detected and spliced.
             let close_brace = item_end - 1;
             scope.push(name);
             scan.mods.push(ModBlock {
@@ -398,39 +465,48 @@ fn scan_module_body(src: &str, start: usize, end: usize, scope: &mut Vec<String>
     }
 }
 
+fn strip_raw(tok: &str) -> &str {
+    tok.strip_prefix("r#").unwrap_or(tok)
+}
+
 /// Whether `attr` (the text inside `#[...]`) marks a test-only item:
-/// `cfg(test)`, `cfg(all(..., test, ...))`, `test`, or `<path>::test(...)`.
+/// `cfg(test)`, `cfg(all(..., test, ...))`, `test`, `<path>::test(...)`,
+/// or `cfg_attr(P, A...)` where `P` guarantees `test` AND an applied `A` is
+/// itself a test-only attribute (so `#[cfg_attr(test, allow(dead_code))]`
+/// preserves production functions).
 fn is_test_attr(attr: &str) -> bool {
     let tokens = attr_tokens(attr);
+    is_test_attr_tokens(&tokens)
+}
+
+fn is_test_attr_tokens(tokens: &[String]) -> bool {
     if tokens.is_empty() {
         return false;
     }
-    // `#[test]` or `#[path::to::test]` (optionally followed by `(...)`).
-    if is_test_path_attr(&tokens) {
+    if is_test_path_attr(tokens) {
         return true;
     }
-    // `#[cfg(...)]`
-    if tokens.first().map(String::as_str) == Some("cfg")
+    let head = strip_raw(&tokens[0]);
+    if head == "cfg"
         && tokens.get(1).map(String::as_str) == Some("(")
         && tokens.last().map(String::as_str) == Some(")")
     {
         return cfg_implies_test(&tokens[2..tokens.len() - 1]);
     }
-    // `#[cfg_attr(test, ...)]` or `#[cfg_attr(all(..., test, ...), ...)]`
-    if tokens.first().map(String::as_str) == Some("cfg_attr")
+    if head == "cfg_attr"
         && tokens.get(1).map(String::as_str) == Some("(")
         && tokens.last().map(String::as_str) == Some(")")
     {
         let inner = &tokens[2..tokens.len() - 1];
-        if let Some(pred) = split_top_level_commas(inner).first() {
-            return cfg_implies_test(pred);
+        let parts = split_top_level_commas(inner);
+        if parts.len() >= 2 && cfg_implies_test(parts[0]) {
+            return parts[1..].iter().any(|attr| is_test_attr_tokens(attr));
         }
     }
     false
 }
 
 fn is_test_path_attr(tokens: &[String]) -> bool {
-    // Walk `ident (:: ident)*` optionally followed by `(...)` at end.
     let mut i = 0;
     let mut last_ident: Option<&str> = None;
     while i < tokens.len() {
@@ -439,7 +515,7 @@ fn is_test_path_attr(tokens: &[String]) -> bool {
             continue;
         }
         if is_ident(&tokens[i]) {
-            last_ident = Some(&tokens[i]);
+            last_ident = Some(strip_raw(&tokens[i]));
             i += 1;
             if i < tokens.len() && tokens[i] == "::" {
                 continue;
@@ -460,10 +536,10 @@ fn is_test_path_attr(tokens: &[String]) -> bool {
 /// either `test` directly, or `all(...)` containing a sub-predicate that
 /// guarantees `test`. `not(...)` and `any(...)` never guarantee `test`.
 fn cfg_implies_test(tokens: &[String]) -> bool {
-    if tokens.len() == 1 && tokens[0] == "test" {
+    if tokens.len() == 1 && strip_raw(&tokens[0]) == "test" {
         return true;
     }
-    if tokens.first().map(String::as_str) == Some("all")
+    if tokens.first().map(|s| strip_raw(s)) == Some("all")
         && tokens.get(1).map(String::as_str) == Some("(")
         && tokens.last().map(String::as_str) == Some(")")
     {
@@ -524,25 +600,25 @@ fn attr_tokens(s: &str) -> Vec<String> {
             let next = skip_string(bytes, i, end);
             out.push(s[i..next].to_owned());
             i = next;
-        } else if is_ident_start(b) {
+        } else if is_ident_start_at(s, i, end) {
             let next = skip_ident_or_prefixed_literal(s, i, end);
             out.push(s[i..next].to_owned());
             i = next;
         } else {
-            out.push((b as char).to_string());
-            i += 1;
+            let len = next_char_len(s, i, end);
+            out.push(s[i..i + len].to_owned());
+            i += len;
         }
     }
     out
 }
 
-/// If `header` is `[pub[(...)]] mod <ident>`, return `<ident>`.
+/// If `header` is `[pub[(...)]] [unsafe] mod <ident>`, return `<ident>`.
 fn parse_mod_header(header: &str) -> Option<String> {
     let tokens = header_words(header);
     let mut i = 0;
     if tokens.get(i).map(String::as_str) == Some("pub") {
         i += 1;
-        // `header_words` skips `(...)` groups like `pub(crate)`.
     }
     if tokens.get(i).map(String::as_str) == Some("unsafe") {
         i += 1;
@@ -553,6 +629,38 @@ fn parse_mod_header(header: &str) -> Option<String> {
         && i + 2 == tokens.len()
     {
         return Some(name.clone());
+    }
+    None
+}
+
+/// Best-effort `(kind, name)` for named items (`fn`, `mod`, `const`, `static`,
+/// `struct`, `enum`, `union`, `trait`, `type`) so per-item deletion tracking
+/// distinguishes editing an existing item from removing a helper item.
+fn parse_item_identity(header: &str) -> Option<(String, String)> {
+    let words = header_words(header);
+    let mut i = 0;
+    while let Some(w) = words.get(i).map(String::as_str) {
+        if matches!(w, "pub" | "default" | "async" | "unsafe" | "extern") {
+            i += 1;
+            if w == "extern" && words.get(i).is_some_and(|s| s.starts_with('"')) {
+                i += 1;
+            }
+            continue;
+        }
+        if w == "const" && words.get(i + 1).map(String::as_str) == Some("fn") {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    let kind = words.get(i)?.as_str();
+    if matches!(
+        kind,
+        "fn" | "mod" | "const" | "static" | "struct" | "enum" | "union" | "trait" | "type"
+    ) && let Some(name) = words.get(i + 1)
+        && is_ident(name)
+    {
+        return Some((kind.to_owned(), name.clone()));
     }
     None
 }
@@ -591,7 +699,7 @@ fn has_assignment_before_brace(header: &str) -> bool {
             i = skip_string(bytes, i, end);
         } else if b == b'\'' {
             i = skip_char_or_lifetime(header, i, end);
-        } else if is_ident_start(b) {
+        } else if is_ident_start_at(header, i, end) {
             i = skip_ident_or_prefixed_literal(header, i, end);
         } else if b == b'(' {
             i = skip_delimited(header, i, end, b'(', b')');
@@ -600,7 +708,7 @@ fn has_assignment_before_brace(header: &str) -> bool {
         } else if b == b'=' {
             return true;
         } else {
-            i += 1;
+            i += next_char_len(header, i, end);
         }
     }
     false
@@ -625,30 +733,43 @@ fn header_words(s: &str) -> Vec<String> {
             i = skip_delimited(s, i, end, b'(', b')');
         } else if b == b'[' {
             i = skip_delimited(s, i, end, b'[', b']');
-        } else if is_ident_start(b) {
+        } else if b == b'"' {
+            let next = skip_string(bytes, i, end);
+            out.push(s[i..next].to_owned());
+            i = next;
+        } else if is_ident_start_at(s, i, end) {
             let next = skip_ident_or_prefixed_literal(s, i, end);
             out.push(s[i..next].to_owned());
             i = next;
         } else {
-            out.push((b as char).to_string());
-            i += 1;
+            let len = next_char_len(s, i, end);
+            out.push(s[i..i + len].to_owned());
+            i += len;
         }
     }
     out
 }
 
 fn is_ident(s: &str) -> bool {
-    let s = s.strip_prefix("r#").unwrap_or(s);
-    let mut bytes = s.bytes();
-    bytes.next().is_some_and(is_ident_start) && bytes.all(is_ident_continue)
+    let s = strip_raw(s);
+    let mut chars = s.chars();
+    chars.next().is_some_and(is_ident_start_char) && chars.all(is_ident_continue_char)
 }
 
-fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
+fn is_ident_start_char(c: char) -> bool {
+    c == '_' || c.is_alphabetic()
 }
 
-fn is_ident_continue(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+fn is_ident_continue_char(c: char) -> bool {
+    c == '_' || c.is_alphanumeric()
+}
+
+fn is_ident_start_at(src: &str, i: usize, end: usize) -> bool {
+    src[i..end].chars().next().is_some_and(is_ident_start_char)
+}
+
+fn next_char_len(src: &str, i: usize, end: usize) -> usize {
+    src[i..end].chars().next().map_or(1, char::len_utf8)
 }
 
 fn is_outer_doc_line(bytes: &[u8], i: usize, end: usize) -> bool {
@@ -683,6 +804,23 @@ fn skip_ws_and_plain_comments(src: &str, mut i: usize, end: usize) -> usize {
             if is_outer_doc_block(bytes, i, end) {
                 break;
             }
+            i = skip_block_comment(bytes, i, end);
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Skip whitespace and any comments (used inside `# [ ... ]` / `# ! [ ... ]`).
+fn skip_ws_and_any_comments(src: &str, mut i: usize, end: usize) -> usize {
+    let bytes = src.as_bytes();
+    while i < end {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'/' && i + 1 < end && bytes[i + 1] == b'/' {
+            i = skip_line(bytes, i, end);
+        } else if bytes[i] == b'/' && i + 1 < end && bytes[i + 1] == b'*' {
             i = skip_block_comment(bytes, i, end);
         } else {
             break;
@@ -764,7 +902,6 @@ fn skip_char_or_lifetime(src: &str, i: usize, end: usize) -> usize {
         return end;
     }
     if bytes[j] == b'\\' {
-        // Escaped char literal (`'\''`, `'\n'`, `'\x7f'`, `'\u{1234}'`).
         j += 1;
         if j < end {
             j += 1;
@@ -778,7 +915,6 @@ fn skip_char_or_lifetime(src: &str, i: usize, end: usize) -> usize {
             j
         };
     }
-    // Single-character literal (`'a'`, `'é'`) vs lifetime (`'a`, `'static`).
     if let Some(ch) = src[j..end].chars().next()
         && ch != '\''
         && ch != '\n'
@@ -789,18 +925,21 @@ fn skip_char_or_lifetime(src: &str, i: usize, end: usize) -> usize {
             return after + 1;
         }
     }
-    // Lifetime: consume identifier continuation chars.
-    while j < end && is_ident_continue(bytes[j]) {
-        j += 1;
+    while let Some(ch) = src[j..end].chars().next()
+        && is_ident_continue_char(ch)
+    {
+        j += ch.len_utf8();
     }
     j
 }
 
 fn skip_ident_or_prefixed_literal(src: &str, i: usize, end: usize) -> usize {
     let bytes = src.as_bytes();
-    let mut j = i + 1;
-    while j < end && is_ident_continue(bytes[j]) {
-        j += 1;
+    let mut j = i;
+    while let Some(ch) = src[j..end].chars().next()
+        && is_ident_continue_char(ch)
+    {
+        j += ch.len_utf8();
     }
     let word = &src[i..j];
     if matches!(word, "r" | "br" | "cr")
@@ -814,11 +953,13 @@ fn skip_ident_or_prefixed_literal(src: &str, i: usize, end: usize) -> usize {
     if word == "b" && j < end && bytes[j] == b'\'' {
         return skip_char_or_lifetime(src, j, end);
     }
-    // Raw identifier (`r#type`)
+    // Raw identifier (`r#type`, `r#test`, `r#café`)
     if word == "r" && j < end && bytes[j] == b'#' {
         j += 1;
-        while j < end && is_ident_continue(bytes[j]) {
-            j += 1;
+        while let Some(ch) = src[j..end].chars().next()
+            && is_ident_continue_char(ch)
+        {
+            j += ch.len_utf8();
         }
     }
     j
@@ -838,7 +979,7 @@ fn skip_delimited(src: &str, i: usize, end: usize, open: u8, close: u8) -> usize
             j = skip_string(bytes, j, end);
         } else if b == b'\'' {
             j = skip_char_or_lifetime(src, j, end);
-        } else if is_ident_start(b) {
+        } else if is_ident_start_at(src, j, end) {
             j = skip_ident_or_prefixed_literal(src, j, end);
         } else if b == open {
             depth += 1;
@@ -847,154 +988,11 @@ fn skip_delimited(src: &str, i: usize, end: usize, open: u8, close: u8) -> usize
             depth -= 1;
             j += 1;
         } else {
-            j += 1;
+            j += next_char_len(src, j, end);
         }
     }
     j
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn splices_head_inline_cfg_test_onto_base_non_test_code() {
-        let base = "pub fn f() -> u32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn old() { assert_eq!(super::f(), 1); }\n}\n";
-        let head = "pub fn f() -> u32 { 2 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn new() { assert_eq!(super::f(), 2); }\n}\n";
-        let got = analyze(base, head).unwrap();
-        assert!(got.adds_tests);
-        assert!(!got.removes_all_tests);
-        assert!(got.changes_non_test);
-        let spliced = got.spliced.unwrap();
-        assert!(spliced.contains("pub fn f() -> u32 { 1 }"));
-        assert!(!spliced.contains("pub fn f() -> u32 { 2 }"));
-        assert!(spliced.contains("fn new()"));
-        assert!(!spliced.contains("fn old()"));
-    }
-
-    #[test]
-    fn detects_added_inline_cfg_test_when_base_had_none() {
-        let base = "pub fn ok() -> bool { false }\n";
-        let head = "pub fn ok() -> bool { true }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn catches() { assert!(super::ok()); }\n}\n";
-        let got = analyze(base, head).unwrap();
-        assert!(got.adds_tests);
-        assert!(got.changes_non_test);
-        let spliced = got.spliced.unwrap();
-        assert!(spliced.contains("pub fn ok() -> bool { false }"));
-        assert!(spliced.contains("fn catches()"));
-    }
-
-    #[test]
-    fn pure_inline_test_edit_marks_changes_non_test_false() {
-        let base = "pub fn f() -> u32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn a() {} }\n";
-        let head = "pub fn f() -> u32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn b() {} }\n";
-        let got = analyze(base, head).unwrap();
-        assert!(got.adds_tests);
-        assert!(!got.changes_non_test);
-    }
-
-    #[test]
-    fn pure_inline_test_deletion_marks_removes_all_tests_and_does_not_add_tests() {
-        let base = "pub fn f() -> u32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn a() {} }\n";
-        let head = "pub fn f() -> u32 { 2 }\n";
-        let got = analyze(base, head).unwrap();
-        assert!(!got.adds_tests);
-        assert!(got.removes_all_tests);
-        assert!(got.changes_non_test);
-        assert_eq!(got.spliced.as_deref(), Some("pub fn f() -> u32 { 1 }\n"));
-    }
-
-    #[test]
-    fn external_mod_tests_declaration_is_not_treated_as_inline() {
-        let base = "pub fn f() {}\n#[cfg(test)]\nmod tests;\n";
-        let head = "pub fn f() {}\n#[cfg(test)]\n#[path = \"other.rs\"]\nmod tests;\n";
-        let got = analyze(base, head).unwrap();
-        assert!(!got.adds_tests);
-        assert!(got.changes_non_test);
-        assert!(got.spliced.is_none());
-    }
-
-    #[test]
-    fn handles_raw_strings_lifetimes_comments_cfg_all_cfg_attr_and_grouped_use() {
-        let base = r##"
-pub fn f<'a>(s: &'a str) -> &'a str {
-    let _ = r#"#[cfg(test)] mod fake { }"#;
-    let _ = '\'';
-    /* nested /* #[cfg(test)] */ comment */
-    s
-}
-"##;
-        let head = r##"
-pub fn f<'a>(s: &'a str) -> &'a str {
-    let _ = r#"#[cfg(test)] mod fake { }"#;
-    let _ = '\'';
-    /* nested /* #[cfg(test)] */ comment */
-    s.trim()
-}
-
-#[cfg(test)]
-use std::collections::{HashMap, HashSet};
-
-#[cfg(all(unix, test))]
-fn unix_helper() {}
-
-#[cfg_attr(test, test)]
-fn attr_test() { assert!(true); }
-
-#[test]
-fn standalone_cheat() { assert!(true); }
-
-#[cfg(not(test))]
-pub fn prod_only() {}
-"##;
-        let got = analyze(base, head).unwrap();
-        assert!(got.adds_tests);
-        assert!(got.changes_non_test);
-        let spliced = got.spliced.unwrap();
-        assert!(!spliced.contains("s.trim()"));
-        assert!(!spliced.contains("pub fn prod_only()"));
-        assert!(spliced.contains("use std::collections::{HashMap, HashSet};"));
-        assert!(spliced.contains("fn unix_helper()"));
-        assert!(spliced.contains("fn attr_test()"));
-        assert!(spliced.contains("fn standalone_cheat()"));
-    }
-
-    #[test]
-    fn splices_nested_inline_cfg_test_including_raw_ident_and_refuses_new_nested_scope() {
-        let base = "mod r#match {\n    pub fn f() -> u32 { 1 }\n}\n";
-        let head = "mod r#match {\n    pub fn f() -> u32 { 2 }\n    #[cfg(test)]\n    mod t { #[test] fn k() { assert_eq!(super::f(), 2); } }\n}\n";
-        let got = analyze(base, head).unwrap();
-        assert!(got.adds_tests);
-        assert!(got.changes_non_test);
-        let spliced = got.spliced.unwrap();
-        assert!(spliced.contains("pub fn f() -> u32 { 1 }"));
-        assert!(!spliced.contains("pub fn f() -> u32 { 2 }"));
-        let mod_end = spliced.rfind('}').unwrap();
-        let test_pos = spliced.find("fn k()").unwrap();
-        assert!(
-            test_pos < mod_end,
-            "nested test must stay inside mod r#match"
-        );
-
-        // New nested module absent in base must fail closed rather than dumping
-        // the inline test at file root.
-        let base_no_mod = "pub fn root() {}\n";
-        let head_new_mod =
-            "pub fn root() {}\nmod fresh {\n    #[cfg(test)]\n    mod t { #[test] fn k() {} }\n}\n";
-        let err = analyze(base_no_mod, head_new_mod).unwrap_err();
-        assert!(err.contains("new nested module"), "{err}");
-    }
-
-    #[test]
-    fn default_generic_type_parameter_on_struct_does_not_swallow_following_test_mod() {
-        let base = "pub struct Boxed<T = u8> { pub inner: T }\n";
-        let head = "pub struct Boxed<T = u16> { pub inner: T }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn check() { let _ = super::Boxed { inner: 1u16 }; }\n}\n";
-        let got = analyze(base, head).unwrap();
-        assert!(got.adds_tests);
-        assert!(got.changes_non_test);
-        let spliced = got.spliced.unwrap();
-        assert!(spliced.contains("pub struct Boxed<T = u8>"));
-        assert!(!spliced.contains("pub struct Boxed<T = u16>"));
-        assert!(spliced.contains("fn check()"));
-    }
-}
+mod tests;

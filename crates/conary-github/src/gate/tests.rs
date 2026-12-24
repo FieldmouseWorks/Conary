@@ -49,6 +49,10 @@ fn default_policy() -> Policy {
 }
 
 fn actions_check(id: u64, name: &str, conclusion: &str) -> Value {
+    actions_check_in_suite(id, 1000, name, conclusion)
+}
+
+fn actions_check_in_suite(id: u64, suite_id: u64, name: &str, conclusion: &str) -> Value {
     json!({
         "id": id,
         "name": name,
@@ -56,6 +60,7 @@ fn actions_check(id: u64, name: &str, conclusion: &str) -> Value {
         "conclusion": conclusion,
         "html_url": format!("https://github.com/{REPO}/actions/runs/{id}"),
         "started_at": "2026-10-27T11:10:00Z",
+        "check_suite": {"id": suite_id},
         "app": {"slug": "github-actions"},
         "output": {"text": null},
     })
@@ -327,17 +332,12 @@ fn r2_requires_authorized_approver_and_optional_judgment_bound_to_candidate_tree
     assert_eq!(no_cfg.verdict, Verdict::Blocked);
     assert!(no_cfg.approvals.is_empty());
 
-    // With authorized approvers `alice:300,bob:301`: outsider 999 still ignored.
-    let opts = Options {
+    // With authorized approvers `alice:300,bob:301` and NO judgment_checks
+    // configured: R2 must still refuse (judgment is mandatory for R2).
+    let no_judgment_opts = Options {
         authorized_approvers: approvers("alice:300,bob:301"),
-        judgment_checks: vec!["conary/judgment".into()],
         ..Options::default()
     };
-    let outsider_only = evaluate(&f, &f, &default_policy(), &trust(), &repo(), 9, &opts).unwrap();
-    assert_eq!(outsider_only.verdict, Verdict::Blocked);
-    assert!(outsider_only.approvals.is_empty());
-
-    // Alice approves exact HEAD, but required judgment is still missing -> Blocked.
     f.put_reviews(
         REPO,
         9,
@@ -346,17 +346,38 @@ fn r2_requires_authorized_approver_and_optional_judgment_bound_to_candidate_tree
                 "id": 7,
                 "state": "APPROVED",
                 "user": {"login": "alice", "id": 300, "type": "User"},
+                "body": format!("approved on trunk {BASE}"),
                 "commit_id": HEAD,
                 "submitted_at": "2026-10-27T11:26:00Z",
             },
         ]),
     );
-    let missing_judgment =
-        evaluate(&f, &f, &default_policy(), &trust(), &repo(), 9, &opts).unwrap();
-    assert_eq!(missing_judgment.verdict, Verdict::Blocked);
-    assert_eq!(missing_judgment.approvals.len(), 1);
+    let no_judgment = evaluate(
+        &f,
+        &f,
+        &default_policy(),
+        &trust(),
+        &repo(),
+        9,
+        &no_judgment_opts,
+    )
+    .unwrap();
+    assert_eq!(no_judgment.verdict, Verdict::Blocked);
+    assert!(
+        no_judgment
+            .reasons
+            .iter()
+            .any(|r| r.contains("--judgment-check"))
+    );
 
-    // Add trusted service judgment bound to exact (MERGE, merge_tree) -> AllowApproved!
+    // With configured judgment_checks + authorized approvers:
+    // an approval WITHOUT trunk binding (when commit date is absent and body
+    // does not name live trunk) does NOT qualify.
+    let opts = Options {
+        authorized_approvers: approvers("alice:300,bob:301"),
+        judgment_checks: vec!["conary/judgment".into()],
+        ..Options::default()
+    };
     let jstmt =
         testing::service_statement(REPO, MERGE, &merge_tree, "conary/judgment", &"0".repeat(64));
     let jsigned = service::sign(&jstmt, &testing::producer_key());
@@ -371,6 +392,7 @@ fn r2_requires_authorized_approver_and_optional_judgment_bound_to_candidate_tree
                 "status": "completed",
                 "conclusion": "success",
                 "started_at": "2026-10-27T11:11:00Z",
+                "check_suite": {"id": 2000},
                 "app": {"slug": "remi-judge"},
                 "output": {"text": jsigned},
             },
@@ -378,10 +400,78 @@ fn r2_requires_authorized_approver_and_optional_judgment_bound_to_candidate_tree
     );
     let mut t = trust();
     t.producers = testing::producers(&["conary/judgment"]);
+
+    // 1. Trunk commit without a committer date: an approval whose body does
+    //    NOT cite live trunk stays NeedsHuman; citing live trunk unlocks R2.
+    f.commit_response(
+        BASE,
+        json!({
+            "sha": BASE,
+            "parents": [],
+            "commit": {"committer": {"email": "t@example.invalid"}},
+        }),
+    );
+    f.put_reviews(
+        REPO,
+        9,
+        json!([
+            {
+                "id": 8,
+                "state": "APPROVED",
+                "user": {"login": "alice", "id": 300, "type": "User"},
+                "body": "lgtm",
+                "commit_id": HEAD,
+                "submitted_at": "2026-10-27T11:26:00Z",
+            },
+        ]),
+    );
+    let unbound = evaluate(&f, &f, &default_policy(), &t, &repo(), 9, &opts).unwrap();
+    assert_eq!(unbound.verdict, Verdict::NeedsHuman);
+    assert!(unbound.approvals.is_empty());
+
+    f.put_reviews(
+        REPO,
+        9,
+        json!([
+            {
+                "id": 9,
+                "state": "APPROVED",
+                "user": {"login": "alice", "id": 300, "type": "User"},
+                "body": format!("approved on {BASE}"),
+                "commit_id": HEAD,
+                "submitted_at": "2026-10-27T11:27:00Z",
+            },
+        ]),
+    );
     let approved = evaluate(&f, &f, &default_policy(), &t, &repo(), 9, &opts).unwrap();
     assert_eq!(approved.verdict, Verdict::AllowApproved);
     assert_eq!(approved.judgments.len(), 1);
     assert_eq!(approved.approvals[0].login, "alice");
+
+    // 2. Trunk commit with a committer date strictly before approval -> AllowApproved;
+    //    advancing trunk's committer date past the approval invalidates it!
+    f.commit_response(
+        BASE,
+        json!({
+            "sha": BASE,
+            "parents": [],
+            "commit": {"committer": {"email": "t@example.invalid", "date": "2026-10-27T11:00:00Z"}},
+        }),
+    );
+    let approved_by_date = evaluate(&f, &f, &default_policy(), &t, &repo(), 9, &opts).unwrap();
+    assert_eq!(approved_by_date.verdict, Verdict::AllowApproved);
+
+    f.commit_response(
+        BASE,
+        json!({
+            "sha": BASE,
+            "parents": [],
+            "commit": {"committer": {"email": "t@example.invalid", "date": "2026-10-27T12:00:00Z"}},
+        }),
+    );
+    let stale_trunk_approval = evaluate(&f, &f, &default_policy(), &t, &repo(), 9, &opts).unwrap();
+    assert_eq!(stale_trunk_approval.verdict, Verdict::NeedsHuman);
+    assert!(stale_trunk_approval.approvals.is_empty());
 }
 
 /// Regression for Astra P1 #5: documentation never bypasses evidence
@@ -451,6 +541,7 @@ fn protected_paths_and_removed_r2_timeline_label_stay_r2() {
     let empty_policy = Policy::parse(b"{}").unwrap();
     let opts = Options {
         authorized_approvers: approvers("alice:300"),
+        judgment_checks: vec!["conary/judgment".into()],
         ..Options::default()
     };
     for path in [
@@ -463,7 +554,7 @@ fn protected_paths_and_removed_r2_timeline_label_stay_r2() {
         let (f, _) = setup_green_r1(&[path]);
         let got = evaluate(&f, &f, &empty_policy, &trust(), &repo(), 9, &opts).unwrap();
         assert_eq!(got.classified.class, Class::R2, "{path}");
-        assert_eq!(got.verdict, Verdict::NeedsHuman, "{path}");
+        assert_eq!(got.verdict, Verdict::Blocked, "{path}");
     }
 
     let (f, _) = setup_green_r1(&["src/lib.rs"]);
@@ -477,7 +568,7 @@ fn protected_paths_and_removed_r2_timeline_label_stay_r2() {
     );
     let downgraded = evaluate(&f, &f, &default_policy(), &trust(), &repo(), 9, &opts).unwrap();
     assert_eq!(downgraded.classified.class, Class::R2);
-    assert_eq!(downgraded.verdict, Verdict::NeedsHuman);
+    assert_eq!(downgraded.verdict, Verdict::Blocked);
 }
 
 /// Regression for Astra P1 #9: cross-app check-name collisions cannot mask a
@@ -559,8 +650,9 @@ fn check_inspection_prevents_cross_app_masking_status_inversion_and_superseded_e
             .any(|c| c.contains("house/title (#9)"))
     );
 
-    // 3. A skipped rerun of `attest / positive` with a higher id supersedes
-    //    the earlier passing run 41; the old run's attestation must NOT count.
+    // 3. A skipped rerun of `attest / positive` with a higher id in the same
+    //    check suite supersedes the earlier passing run 41; the old run's
+    //    attestation must NOT count.
     let (f3, _) = setup_green_r1(&["src/lib.rs"]);
     f3.put_checks(
         HEAD,
@@ -582,6 +674,37 @@ fn check_inspection_prevents_cross_app_masking_status_inversion_and_superseded_e
     .unwrap();
     assert_eq!(superseded.verdict, Verdict::Blocked);
     assert!(superseded.positive.is_empty());
+
+    // 4. Two independent GitHub Actions suites with the same job name ("cargo")
+    //    must NOT collapse: a higher-id success in suite 2002 cannot mask a
+    //    failure in suite 2001.
+    let (f4, _) = setup_green_r1(&["src/lib.rs"]);
+    f4.put_checks(
+        HEAD,
+        json!([
+            actions_check(41, "attest / positive", "success"),
+            actions_check(42, "attest / negative", "success"),
+            actions_check_in_suite(50, 2001, "cargo", "failure"),
+            actions_check_in_suite(99, 2002, "cargo", "success"),
+        ]),
+    );
+    let cross_suite = evaluate(
+        &f4,
+        &f4,
+        &default_policy(),
+        &trust(),
+        &repo(),
+        9,
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(cross_suite.verdict, Verdict::Blocked);
+    assert!(
+        cross_suite
+            .failing_checks
+            .iter()
+            .any(|c| c.contains("github-actions/cargo"))
+    );
 }
 
 /// Regression for Astra P1 #10: same-second retarget ambiguity fails closed,
@@ -620,12 +743,59 @@ fn retarget_same_second_undated_queued_checks_and_stale_trunk_parents_fail_close
         9,
         &Options {
             authorized_approvers: approvers("alice:300"),
+            judgment_checks: vec!["conary/judgment".into()],
             ..Options::default()
         },
     )
     .unwrap();
-    assert_eq!(same_sec.verdict, Verdict::NeedsHuman);
+    assert_eq!(same_sec.verdict, Verdict::Blocked);
     assert!(same_sec.approvals.is_empty());
+
+    // 1b. A failing check started in the exact same second as a retarget must
+    //     NOT disappear—ambiguous failures still block.
+    let (f_ambig, _) = setup_green_r1(&["src/lib.rs"]);
+    f_ambig.put_timeline_events(
+        REPO,
+        9,
+        json!([
+            {"event": "base_ref_changed", "created_at": "2026-10-27T11:05:00Z"},
+        ]),
+    );
+    f_ambig.put_checks(
+        HEAD,
+        json!([
+            actions_check(41, "attest / positive", "success"),
+            actions_check(42, "attest / negative", "success"),
+            {
+                "id": 61,
+                "name": "![img](https://evil.invalid/x.png)",
+                "status": "completed",
+                "conclusion": "failure",
+                "started_at": "2026-10-27T11:05:00Z",
+                "check_suite": {"id": 3000},
+                "app": {"slug": "github-actions"},
+            },
+        ]),
+    );
+    let ambig_fail = evaluate(
+        &f_ambig,
+        &f_ambig,
+        &default_policy(),
+        &trust(),
+        &repo(),
+        9,
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(ambig_fail.verdict, Verdict::Blocked);
+    assert!(!ambig_fail.failing_checks.is_empty());
+    // Markdown image syntax in failing check names must be escaped.
+    let md = ambig_fail.markdown();
+    assert!(!md.contains("![img]("), "unescaped markdown image: {md}");
+    assert!(
+        md.contains("\\!\\[img\\]\\("),
+        "missing escaped image: {md}"
+    );
 
     // 2. Undated queued check after a retarget must stay pending (Blocked).
     let (f2, _) = setup_green_r1(&["src/lib.rs"]);
@@ -669,8 +839,8 @@ fn retarget_same_second_undated_queued_checks_and_stale_trunk_parents_fail_close
             .any(|c| c.contains("slow-suite"))
     );
 
-    // 3. Candidate merge commit whose parent is OLD_TRUNK instead of live BASE
-    //    must fail closed as stale behind trunk.
+    // 3. Candidate merge commit whose parent is OLD_TRUNK instead of live BASE,
+    //    or whose parents are reversed `[HEAD, BASE]`, must fail closed.
     let (f3, _) = setup_green_r1(&["src/lib.rs"]);
     f3.put_commit(MERGE, &[OLD_TRUNK, HEAD], true);
     let stale_parent = evaluate(
@@ -689,8 +859,23 @@ fn retarget_same_second_undated_queued_checks_and_stale_trunk_parents_fail_close
         stale_parent
             .reasons
             .iter()
-            .any(|r| r.contains("stale or does not bind live trunk"))
+            .any(|r| r.contains("ordered parents"))
     );
+
+    let (f4, _) = setup_green_r1(&["src/lib.rs"]);
+    f4.put_commit(MERGE, &[HEAD, BASE], true);
+    let reversed_parents = evaluate(
+        &f4,
+        &f4,
+        &default_policy(),
+        &trust(),
+        &repo(),
+        9,
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(reversed_parents.verdict, Verdict::Blocked);
+    assert!(reversed_parents.candidate_tree.is_none());
 }
 
 #[test]
@@ -760,4 +945,106 @@ fn stale_tree_skipped_checks_and_moved_head_fail_closed() {
     )
     .unwrap_err();
     assert!(matches!(moved, GateError::Moved { pr: 9, .. }));
+}
+
+/// Regression for Astra P1 #2: final PR re-read must catch concurrent PR close,
+/// base branch rename, or `r2` label addition even when all SHAs stay identical.
+#[test]
+fn final_pr_reread_catches_concurrent_close_retarget_and_r2_label() {
+    use std::cell::Cell;
+    struct MutateOnSecondPull {
+        hub: Hub,
+        pulls: Cell<usize>,
+        on_second: Box<dyn Fn(&Hub)>,
+    }
+    impl crate::api::Source for MutateOnSecondPull {
+        fn diff(&self, r: &str, b: &str, h: &str) -> Result<String, ApiError> {
+            self.hub.diff(r, b, h)
+        }
+        fn comments(&self, r: &str, p: u64) -> Result<Vec<crate::api::Comment>, ApiError> {
+            self.hub.comments(r, p)
+        }
+        fn compare_commits(
+            &self,
+            r: &str,
+            b: &str,
+            h: &str,
+        ) -> Result<crate::api::History, ApiError> {
+            self.hub.compare_commits(r, b, h)
+        }
+        fn pull(&self, r: &str, n: u64) -> Result<PullRequest, ApiError> {
+            let count = self.pulls.get() + 1;
+            self.pulls.set(count);
+            if count == 2 {
+                (self.on_second)(&self.hub);
+            }
+            self.hub.pull(r, n)
+        }
+        fn pulls(&self, r: &str, w: crate::api::Pulls) -> Result<Vec<PullRequest>, ApiError> {
+            self.hub.pulls(r, w)
+        }
+        fn check_runs(&self, r: &str, s: &str) -> Result<Vec<CheckRun>, ApiError> {
+            self.hub.check_runs(r, s)
+        }
+        fn annotations(&self, r: &str, id: u64) -> Result<Vec<crate::api::Annotation>, ApiError> {
+            self.hub.annotations(r, id)
+        }
+        fn statuses(&self, r: &str, s: &str) -> Result<Vec<Status>, ApiError> {
+            self.hub.statuses(r, s)
+        }
+        fn reviews(&self, r: &str, n: u64) -> Result<Vec<Review>, ApiError> {
+            self.hub.reviews(r, n)
+        }
+        fn commit(&self, r: &str, s: &str) -> Result<crate::api::Commit, ApiError> {
+            self.hub.commit(r, s)
+        }
+        fn commit_pulls(&self, r: &str, s: &str) -> Result<Vec<u64>, ApiError> {
+            self.hub.commit_pulls(r, s)
+        }
+        fn timeline(&self, r: &str, n: u64) -> Result<Vec<Event>, ApiError> {
+            self.hub.timeline(r, n)
+        }
+        fn merge_base(&self, r: &str, a: &str, b: &str) -> Result<String, ApiError> {
+            self.hub.merge_base(r, a, b)
+        }
+        fn files(&self, r: &str, b: &str, h: &str) -> Result<conary_core::policy::Paths, ApiError> {
+            self.hub.files(r, b, h)
+        }
+    }
+
+    type Mutation = (&'static str, Box<dyn Fn(&Hub)>);
+    let mutations: [Mutation; 3] = [
+        ("closed PR", Box::new(|h| h.close(REPO, 9))),
+        (
+            "changed target branch name",
+            Box::new(|h| h.edit_pull(REPO, 9, |p| p["base"]["ref"] = json!("release"))),
+        ),
+        (
+            "concurrent r2 label",
+            Box::new(|h| h.label(REPO, 9, &["r2"])),
+        ),
+    ];
+
+    for (case, mutate) in mutations {
+        let (hub, _) = setup_green_r1(&["src/lib.rs"]);
+        let wrapped = MutateOnSecondPull {
+            hub,
+            pulls: Cell::new(0),
+            on_second: mutate,
+        };
+        let err = evaluate(
+            &wrapped,
+            &wrapped.hub,
+            &default_policy(),
+            &trust(),
+            &repo(),
+            9,
+            &Options::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, GateError::Moved { pr: 9, .. }),
+            "{case}: {err}"
+        );
+    }
 }

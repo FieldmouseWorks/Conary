@@ -1,9 +1,8 @@
 //! Stateless PR merge gate (`docs/CANON.md`): evaluates a pull request's risk
 //! class, monotonic label raises (from immutable GitHub timeline history),
-//! live trunk & candidate merge-parent binding, attested exact-tree CI and
-//! negative-run evidence, and authorized non-author human approvals (plus
-//! optional service judgments) for `R2` / `review` changes—without requiring a
-//! local ledger.
+//! live trunk & ordered candidate merge-parent binding, attested exact-tree CI
+//! and negative-run evidence, and authorized non-author human approvals plus
+//! candidate-bound judgments for `R2` changes—without requiring a local ledger.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,7 +20,8 @@ use crate::ingest;
 pub enum GateError {
     Api(ApiError),
     InvalidCommit(String),
-    /// The PR's head, base, merge commit, or trunk tip moved during evaluation.
+    /// The PR's head, base, state, merge commit, raises, or trunk tip moved
+    /// during evaluation.
     Moved {
         pr: u64,
         expected: String,
@@ -65,12 +65,13 @@ pub enum Verdict {
     /// `R0`/`R1` (and not `review`-raised) with all required exact-tree
     /// attested evidence: eligible to merge automatically without human approval.
     AllowAuto,
-    /// `R2` or `review`-raised with all required exact-tree evidence, any
-    /// required judgment, and at least one authorized non-author human approval
-    /// bound to the exact candidate head and trunk.
+    /// `R2` or `review`-raised with all required exact-tree evidence, required
+    /// candidate-bound judgment (for `R2`), and at least one authorized
+    /// non-author human approval bound to exact candidate head and live trunk.
     AllowApproved,
-    /// `R2` or `review`-raised change whose automated checks/evidence are clean
-    /// (no blocking failures), waiting on authorized non-author human approval.
+    /// `R2` or `review`-raised change whose automated checks/evidence/judgments
+    /// are clean, waiting on authorized non-author human approval bound to head
+    /// and live trunk.
     NeedsHuman,
     /// Missing/invalid exact-tree attested evidence, missing required judgment,
     /// failing/pending check, stale/unmergeable candidate tree, closed PR, or
@@ -103,7 +104,7 @@ pub struct VerifiedEvidence {
     pub url: Option<String>,
 }
 
-/// An authorized non-author human approval bound to the exact candidate `head`.
+/// An authorized non-author human approval bound to exact `head` and live `trunk`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approval {
     pub login: String,
@@ -114,19 +115,18 @@ pub struct Approval {
 }
 
 /// Inputs controlling stateless gate evaluation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Options {
     /// If set, refuse when the PR's current head differs from this SHA.
     pub expected_head: Option<String>,
-    /// Require an attested negative run (`fail` or `none`). Defaults to `true`.
-    pub require_negative: bool,
     /// Authorized human reviewer accounts (matched by numeric ID) whose
     /// approvals may satisfy `R2` or `review` requirements. When empty, no
     /// human review qualifies (fail closed for `R2` / `review`).
     pub authorized_approvers: Accounts,
-    /// Optional trusted `conary service v1` check names whose passing
-    /// attestation bound to `(merge_commit, candidate_tree)` is required for
-    /// `R2` changes.
+    /// Trusted `conary service v1` check names whose passing attestation bound
+    /// to `(merge_commit, candidate_tree)` is required for `R2` changes. When
+    /// empty, `R2` changes fail closed (every `R2` landing requires a passing
+    /// candidate-bound judgment).
     pub judgment_checks: Vec<String>,
     /// GitHub Actions check-run names to ignore when inspecting failing/pending
     /// checks (strictly scoped to `github-actions`, e.g. the running gate job).
@@ -134,19 +134,6 @@ pub struct Options {
     /// Commit status contexts to ignore when inspecting failing/pending
     /// statuses (e.g. `conary/gate` itself when posted as a commit status).
     pub ignore_statuses: Vec<String>,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            expected_head: None,
-            require_negative: true,
-            authorized_approvers: Accounts::default(),
-            judgment_checks: Vec::new(),
-            ignore_checks: Vec::new(),
-            ignore_statuses: Vec::new(),
-        }
-    }
 }
 
 /// Full stateless evaluation report for a pull request.
@@ -259,17 +246,34 @@ fn format_evidence_list(list: &[VerifiedEvidence]) -> String {
     }
 }
 
-/// Escape inline text for Markdown table cells and bullets, neutralizing
-/// mentions and control/table characters.
+/// Escape inline text for Markdown table cells and bullets so externally
+/// supplied check names, paths, and reasons render strictly as literal text.
 fn md_text(s: &str) -> String {
-    s.replace(['\r', '\n'], " ")
-        .replace('|', "\\|")
-        .replace('`', "'")
-        .replace('@', "@\u{200b}")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            '\\' | '|' | '`' | '[' | ']' | '(' | ')' | '<' | '>' | '!' | '*' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '@' => {
+                out.push('@');
+                out.push('\u{200b}');
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn md_code(s: &str) -> String {
-    format!("`{}`", md_text(s))
+    let clean = s
+        .replace(['\r', '\n'], " ")
+        .replace('|', "\\|")
+        .replace('`', "'")
+        .replace('@', "@\u{200b}");
+    format!("`{clean}`")
 }
 
 /// Evaluate `repo#pr` statelessly against `policy`, `trust`, and `options`.
@@ -315,7 +319,7 @@ pub fn evaluate(
     // Monotonic label persistence: any `r2` or `review` label currently on the
     // PR OR ever added in its immutable GitHub timeline permanently raises it.
     let raised = monotonic_raises(&pr, &timeline);
-    let classified = policy.classify(repo, &files).raise(raised);
+    let classified = policy.classify(repo, &files).raise(raised.clone());
     let needs_human_approval =
         classified.class == Class::R2 || classified.raised.iter().any(|l| l == REVIEW_LABEL);
 
@@ -341,9 +345,9 @@ pub fn evaluate(
         ));
     }
 
-    // Bind candidate merge commit strictly to live `[trunk, head]` parents and
-    // resolve its exact tree. A stale merge commit built on an older trunk tip
-    // never counts as exact-tree evidence.
+    // Bind candidate merge commit strictly to ordered live `[trunk, head]`
+    // parents and resolve its exact tree. A stale or reversed-parent merge
+    // commit never counts as exact-tree evidence.
     let candidate_tree = match pr.merge_commit_sha.as_deref() {
         Some(merge_sha) => {
             let merge_commit = source.commit(&full, merge_sha)?;
@@ -352,12 +356,10 @@ pub fn evaluate(
                 .iter()
                 .map(|p| p.sha.as_str())
                 .collect();
-            let valid_parents = parents.len() == 2
-                && parents.contains(&trunk_id.as_str())
-                && parents.contains(&head.as_str());
+            let valid_parents = parents.as_slice() == [trunk_id.as_str(), head.as_str()];
             if !valid_parents {
                 blocking_reasons.push(format!(
-                    "candidate merge commit {} is stale or does not bind live trunk {} and head {}",
+                    "candidate merge commit {} is stale or does not bind ordered parents [trunk {}, head {}]",
                     &merge_sha[..merge_sha.len().min(12)],
                     &trunk[..trunk.len().min(12)],
                     &pr.head.sha[..pr.head.sha.len().min(12)],
@@ -389,11 +391,14 @@ pub fn evaluate(
     let mut negative = Vec::new();
     let mut judgments = Vec::new();
 
-    // Collect verified evidence EXCLUSIVELY from the same authoritative latest
-    // run selection used for failure/pending enforcement (superseded runs from
-    // earlier reruns never count).
+    // Collect verified evidence EXCLUSIVELY from the authoritative latest run
+    // selection, and ONLY when the run started strictly after the last retarget
+    // (same-second ambiguous runs may block as failures above, but never count
+    // as positive/negative/judgment evidence).
     for run in latest.values() {
-        if run.status != "completed" {
+        if run.status != "completed"
+            || !strictly_after_retarget(run.started_at.as_deref(), since.as_deref())
+        {
             continue;
         }
         if let Some(text) = service::carried(run) {
@@ -416,9 +421,6 @@ pub fn evaluate(
                 && let (Some(merge_sha), Some(tree)) =
                     (pr.merge_commit_sha.as_deref(), candidate_tree.as_deref())
             {
-                // Service statements count for candidate CI or R2 judgment ONLY
-                // when bound to the exact candidate merge commit and tree (never
-                // a head-only tree that diverges from the landing candidate).
                 let subject = Subject::Commit {
                     commit: merge_sha,
                     tree,
@@ -489,8 +491,7 @@ pub fn evaluate(
     }
 
     // Every change—including documentation and R2—requires exact-tree attested
-    // positive CI evidence and (when enabled) a verified negative proof (`fail`
-    // or `none`). Never exempt docs or R2 from evidence requirements.
+    // positive CI evidence and a verified negative proof (`fail` or `none`).
     if positive.is_empty() {
         if fork {
             blocking_reasons.push(
@@ -501,30 +502,52 @@ pub fn evaluate(
                 .push("missing attested CI gate evidence for the exact candidate tree".into());
         }
     }
-    if options.require_negative && negative.is_empty() {
+    if negative.is_empty() {
         blocking_reasons.push(
             "missing attested negative-run proof (`fail` or `none`) for this revision".into(),
         );
     }
 
-    // For R2 with configured judgment checks, require every named judgment
-    // check to have a verified passing service attestation on the exact
-    // candidate merge commit and tree.
-    if classified.class == Class::R2 && !options.judgment_checks.is_empty() {
-        let passed_judgments: BTreeSet<&str> = judgments.iter().map(|j| j.check.as_str()).collect();
-        for required in &options.judgment_checks {
-            if !passed_judgments.contains(required.as_str()) {
-                blocking_reasons.push(format!(
-                    "class R2 missing attested judgment `{required}` for exact candidate tree"
-                ));
+    // R2 always requires a configured passing judgment bound to exact
+    // `(merge_commit, candidate_tree)`.
+    if classified.class == Class::R2 {
+        if options.judgment_checks.is_empty() {
+            blocking_reasons.push(
+                "class R2 requires at least one configured judgment check (`--judgment-check`) bound to candidate tree and trunk".into(),
+            );
+        } else {
+            let passed_judgments: BTreeSet<&str> =
+                judgments.iter().map(|j| j.check.as_str()).collect();
+            for required in &options.judgment_checks {
+                if !passed_judgments.contains(required.as_str()) {
+                    blocking_reasons.push(format!(
+                        "class R2 missing attested judgment `{required}` for exact candidate tree"
+                    ));
+                }
             }
         }
     }
+
+    // Bind human approvals for R2/review to live trunk as well as exact `head`:
+    // require the review timestamp to be strictly after the live trunk commit's
+    // committer date (or, if unavailable, an explicit trunk SHA citation in the
+    // review body) so trunk advancement invalidates stale approvals.
+    let trunk_commit_date = if needs_human_approval {
+        source
+            .commit(&full, trunk_id.as_str())?
+            .commit
+            .and_then(|c| c.committer)
+            .and_then(|id| id.date)
+    } else {
+        None
+    };
 
     let approvals = valid_authorized_approvals(
         &pr,
         &reviews,
         since.as_deref(),
+        trunk_id.as_str(),
+        trunk_commit_date.as_deref(),
         &options.authorized_approvers,
     );
     if needs_human_approval && approvals.is_empty() {
@@ -532,13 +555,15 @@ pub fn evaluate(
             "no authorized human approvers configured (`--approver LOGIN:ID`); refusing R2/review landing".into()
         } else if classified.class == Class::R2 {
             match &classified.because {
-                Some(b) => {
-                    format!("class R2 ({b}) requires authorized non-author human approval on head")
+                Some(b) => format!(
+                    "class R2 ({b}) requires authorized non-author human approval bound to head and live trunk"
+                ),
+                None => {
+                    "class R2 requires authorized non-author human approval bound to head and live trunk".into()
                 }
-                None => "class R2 requires authorized non-author human approval on head".into(),
             }
         } else {
-            "label `review` requires authorized non-author human approval on head".into()
+            "label `review` requires authorized non-author human approval bound to head and live trunk".into()
         };
         if options.authorized_approvers.is_empty() {
             blocking_reasons.push(why);
@@ -547,8 +572,8 @@ pub fn evaluate(
         }
     }
 
-    // Re-read PR and live trunk before issuing a decision to catch a push,
-    // retarget, or trunk movement race during evaluation.
+    // Re-read PR, timeline, and live trunk before issuing a decision to catch
+    // any concurrent push, retarget, close, label raise, or trunk movement.
     let pr_after = source.pull(&full, pr_number)?;
     if pr_after.head.sha != pr.head.sha {
         return Err(GateError::Moved {
@@ -557,13 +582,36 @@ pub fn evaluate(
             actual: pr_after.head.sha,
         });
     }
-    if pr_after.base.sha != pr.base.sha || pr_after.merge_commit_sha != pr.merge_commit_sha {
+    if pr_after.base.sha != pr.base.sha
+        || pr_after.base.name != pr.base.name
+        || pr_after.state != pr.state
+        || pr_after.merge_commit_sha != pr.merge_commit_sha
+    {
         return Err(GateError::Moved {
             pr: pr_number,
-            expected: pr.merge_commit_sha.unwrap_or_else(|| pr.base.sha.clone()),
-            actual: pr_after
-                .merge_commit_sha
-                .unwrap_or_else(|| pr_after.base.sha.clone()),
+            expected: format!(
+                "state={} base={}:{} merge={}",
+                pr.state,
+                pr.base.name,
+                pr.base.sha,
+                pr.merge_commit_sha.as_deref().unwrap_or("none")
+            ),
+            actual: format!(
+                "state={} base={}:{} merge={}",
+                pr_after.state,
+                pr_after.base.name,
+                pr_after.base.sha,
+                pr_after.merge_commit_sha.as_deref().unwrap_or("none")
+            ),
+        });
+    }
+    let timeline_after = source.timeline(&full, pr_number)?;
+    let raised_after = monotonic_raises(&pr_after, &timeline_after);
+    if raised_after != raised {
+        return Err(GateError::Moved {
+            pr: pr_number,
+            expected: format!("raised={raised:?}"),
+            actual: format!("raised={raised_after:?}"),
         });
     }
     let trunk_after = forge.branch(&full, &default_branch)?.ok_or_else(|| {
@@ -619,9 +667,17 @@ fn parse_commit(sha: &str) -> Result<CommitId, GateError> {
 }
 
 /// Strictly greater than `since` so ambiguous same-second timestamps on
-/// GitHub's 1-second-granularity API fail closed after a retarget.
+/// GitHub's 1-second-granularity API never count as positive evidence or
+/// approvals after a retarget.
 fn strictly_after_retarget(at: Option<&str>, since: Option<&str>) -> bool {
     since.is_none_or(|s| at.is_some_and(|t| t > s))
+}
+
+/// Strictly before `since`: only events strictly before a retarget are
+/// discarded as obsolete; same-second ambiguous failures still block while
+/// same-second passes cannot count as evidence.
+fn strictly_before_retarget(at: Option<&str>, since: Option<&str>) -> bool {
+    since.is_some_and(|s| at.is_some_and(|t| t < s))
 }
 
 /// Collect current raise labels plus any raise label ever added in the PR's
@@ -641,30 +697,27 @@ fn monotonic_raises(pr: &PullRequest, timeline: &[Event]) -> Vec<String> {
     )
 }
 
-/// Select the authoritative latest check run per `(producer_app_slug, name)`.
+type RunKey<'a> = (String, Option<u64>, &'a str);
+
+/// Select the authoritative latest check run per `(producer_app_slug,
+/// check_suite_id, name)`.
 ///
-/// Keying by producer app prevents one app from masking a failure from another
-/// app with the same check name. Undated non-completed (queued) runs are always
-/// retained after retargeting so they remain pending rather than disappearing.
+/// Keying by both producer app and check suite prevents one app or independent
+/// workflow suite from masking a failure from another with the same job name,
+/// while reruns within the same suite cleanly supersede earlier runs. Same-
+/// second retarget runs and undated non-completed (queued) runs are retained so
+/// ambiguous failures and pending work never vanish silently.
 fn select_latest_runs<'a>(
     check_runs: &'a [CheckRun],
     since: Option<&str>,
     ignored_checks: &BTreeSet<&str>,
-) -> BTreeMap<(String, &'a str), &'a CheckRun> {
-    let mut latest: BTreeMap<(String, &'a str), &'a CheckRun> = BTreeMap::new();
+) -> BTreeMap<RunKey<'a>, &'a CheckRun> {
+    let mut latest: BTreeMap<RunKey<'a>, &'a CheckRun> = BTreeMap::new();
     for run in check_runs {
         if run.by_actions() && ignored_checks.contains(run.name.as_str()) {
             continue;
         }
-        // Keep undated non-completed (queued/in_progress) runs even after a
-        // retarget so pending work cannot vanish silently.
-        if run.status == "completed" && !strictly_after_retarget(run.started_at.as_deref(), since) {
-            continue;
-        }
-        if run.status != "completed"
-            && run.started_at.is_some()
-            && !strictly_after_retarget(run.started_at.as_deref(), since)
-        {
+        if strictly_before_retarget(run.started_at.as_deref(), since) {
             continue;
         }
         let producer = run
@@ -672,8 +725,9 @@ fn select_latest_runs<'a>(
             .as_ref()
             .map(|a| a.slug.to_lowercase())
             .unwrap_or_default();
+        let suite = run.check_suite.as_ref().map(|s| s.id);
         latest
-            .entry((producer, run.name.as_str()))
+            .entry((producer, suite, run.name.as_str()))
             .and_modify(|prev| {
                 if run.id > prev.id {
                     *prev = run;
@@ -687,7 +741,7 @@ fn select_latest_runs<'a>(
 /// Inspect authoritative latest check runs and latest commit statuses (newest
 /// first on equal timestamps, matching GitHub's `/statuses` ordering).
 fn inspect_latest(
-    latest_runs: &BTreeMap<(String, &str), &CheckRun>,
+    latest_runs: &BTreeMap<RunKey<'_>, &CheckRun>,
     statuses: &[Status],
     since: Option<&str>,
     ignored_statuses: &BTreeSet<&str>,
@@ -697,17 +751,9 @@ fn inspect_latest(
         if ignored_statuses.contains(st.context.as_str()) {
             continue;
         }
-        if st.state != "pending" && !strictly_after_retarget(st.created_at.as_deref(), since) {
+        if strictly_before_retarget(st.created_at.as_deref(), since) {
             continue;
         }
-        if st.state == "pending"
-            && st.created_at.is_some()
-            && !strictly_after_retarget(st.created_at.as_deref(), since)
-        {
-            continue;
-        }
-        // GitHub returns statuses newest first: strictly greater `>` keeps the
-        // first (newest) entry when two statuses share a 1-second timestamp.
         latest_statuses
             .entry(st.context.as_str())
             .and_modify(|prev| {
@@ -721,7 +767,7 @@ fn inspect_latest(
     let mut failing = Vec::new();
     let mut pending = Vec::new();
 
-    for ((producer, name), run) in latest_runs {
+    for ((producer, _suite, name), run) in latest_runs {
         let label = if producer.is_empty() {
             (*name).to_owned()
         } else {
@@ -749,17 +795,22 @@ fn inspect_latest(
     (failing, pending)
 }
 
-/// Authorized non-author human approvals bound to the exact candidate `head`.
+/// Authorized non-author human approvals bound to both exact candidate `head`
+/// and live `trunk`.
 ///
 /// Only human accounts (`type == "User"`) explicitly listed in `authorized`
 /// (matched by numeric ID) and distinct from the PR author count. For each
 /// reviewer, only their latest decisive review (`APPROVED`,
 /// `CHANGES_REQUESTED`, or `DISMISSED`) strictly after the last retarget
-/// counts.
+/// counts, and it must be bound to live `trunk` (either submitted strictly
+/// after the trunk commit's committer date, or—when unavailable—citing the
+/// live trunk SHA explicitly in the review body).
 fn valid_authorized_approvals(
     pr: &PullRequest,
     reviews: &[Review],
     since: Option<&str>,
+    trunk: &str,
+    trunk_commit_date: Option<&str>,
     authorized: &Accounts,
 ) -> Vec<Approval> {
     if authorized.is_empty() {
@@ -806,6 +857,13 @@ fn valid_authorized_approvals(
             }
             let commit_id = r.commit_id.as_deref()?;
             if commit_id != pr.head.sha {
+                return None;
+            }
+            let trunk_bound = match trunk_commit_date {
+                Some(d) => r.submitted_at.as_deref().is_some_and(|t| t > d),
+                None => r.body.as_deref().is_some_and(|b| b.contains(trunk)),
+            };
+            if !trunk_bound {
                 return None;
             }
             let user = r.user.as_ref()?;

@@ -628,6 +628,22 @@ fn comparison_omitting_files_and_incomplete_check_runs_fail_closed() {
         .check_runs("o/r", "h")
         .unwrap_err();
     assert!(err2.to_string().contains("incomplete check-runs"), "{err2}");
+
+    // Duplicate check-run IDs across pages must not satisfy `total_count`.
+    let page1_runs: Vec<String> = (1..=100)
+        .map(|id| format!(r#"{{"id":{id},"name":"c{id}","status":"completed"}}"#))
+        .collect();
+    let page1 = format!(
+        r#"{{"total_count":101,"check_runs":[{}]}}"#,
+        page1_runs.join(",")
+    );
+    let page2 = r#"{"total_count":101,"check_runs":[{"id":1,"name":"c1","status":"completed"}]}"#
+        .to_owned();
+    let (base3, _) = github(vec![answer(page1), answer(page2)]);
+    let err3 = Api::new(&base3, Tokens::given("t"))
+        .check_runs("o/r", "h")
+        .unwrap_err();
+    assert!(err3.to_string().contains("incomplete check-runs"), "{err3}");
 }
 
 #[test]

@@ -52,26 +52,30 @@ impl Source for Api {
 
     fn check_runs(&self, repo: &str, sha: &str) -> Result<Vec<CheckRun>, ApiError> {
         // Every run, reruns included, not only each check's latest; the runs
-        // come wrapped with their count rather than as a bare page. Fail
-        // closed if GitHub returns an empty page while `total_count` still
-        // indicates unread runs.
+        // come wrapped with their count rather than as a bare page. Track
+        // unique run IDs across pages and fail closed if a page yields no new
+        // runs while `total_count` still indicates unread entries.
         let path = format!("/repos/{repo}/commits/{sha}/check-runs?filter=all");
-        let mut read = 0;
+        let mut seen = std::collections::HashSet::new();
         paged(&path, self.read_for, |page, left| {
             let got: CheckRuns =
                 self.get_within(&format!("{path}&per_page=100&page={page}"), left)?;
-            if got.check_runs.is_empty() && read < got.total_count {
+            let mut fresh = Vec::with_capacity(got.check_runs.len());
+            for run in got.check_runs {
+                if seen.insert(run.id) {
+                    fresh.push(run);
+                }
+            }
+            if fresh.is_empty() && seen.len() < got.total_count {
                 return Err(ApiError::new(format!(
-                    "{}{path}: incomplete check-runs response ({read} of {} read)",
-                    self.base, got.total_count
+                    "{}{path}: incomplete check-runs response ({} unique of {} read)",
+                    self.base,
+                    seen.len(),
+                    got.total_count
                 )));
             }
-            read += got.check_runs.len();
-            let more = read < got.total_count;
-            Ok(Page {
-                items: got.check_runs,
-                more,
-            })
+            let more = seen.len() < got.total_count;
+            Ok(Page { items: fresh, more })
         })
     }
 

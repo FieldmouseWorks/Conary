@@ -148,8 +148,9 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     struct PendingInline<'a> {
         change: &'a removal::Change,
         adds_tests: bool,
-        removes_all_tests: bool,
         spliced: String,
+        removed_control: Option<String>,
+        restored_tree: Option<String>,
     }
     let mut pending_inline = Vec::new();
     let mut inline_adds_tests = false;
@@ -192,8 +193,9 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                     pending_inline.push(PendingInline {
                         change: a,
                         adds_tests: analysis.adds_tests,
-                        removes_all_tests: analysis.removes_all_tests,
                         spliced,
+                        removed_control: analysis.removed_control,
+                        restored_tree: analysis.restored_tree,
                     });
                 }
                 continue;
@@ -212,7 +214,8 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     }
 
     let mut inline_changes = Vec::with_capacity(pending_inline.len());
-    let mut inline_removals = Vec::new();
+    let mut inline_removed_controls = Vec::new();
+    let mut inline_restored_trees = Vec::new();
     let mut tests: Vec<String> = changes
         .iter()
         .filter(|c| !c.deletes)
@@ -232,8 +235,17 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             added: false,
             path: item.change.path.clone(),
         };
-        if item.removes_all_tests {
-            inline_removals.push(change.clone());
+        if let (Some(ctrl), Some(restored)) = (item.removed_control, item.restored_tree) {
+            let ctrl_id = write_blob(repo, ctrl.as_bytes())?;
+            let restored_id = write_blob(repo, restored.as_bytes())?;
+            inline_removed_controls.push(removal::Change {
+                id: ctrl_id,
+                ..change.clone()
+            });
+            inline_restored_trees.push(removal::Change {
+                id: restored_id,
+                ..change.clone()
+            });
         }
         inline_changes.push(change);
     }
@@ -241,7 +253,14 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
 
     let combined: Vec<&removal::Change> = changes.iter().chain(&inline_changes).collect();
     let tree = removal::tree_with(repo, &base, &combined)?;
-    let judging = removal::judging(repo, &base, &changes, &inline_changes, &inline_removals)?;
+    let judging = removal::judging(
+        repo,
+        &base,
+        &changes,
+        &inline_changes,
+        &inline_removed_controls,
+        &inline_restored_trees,
+    )?;
     Ok(Plan {
         base,
         tree: Some(tree),

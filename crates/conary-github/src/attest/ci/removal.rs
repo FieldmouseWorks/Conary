@@ -189,10 +189,11 @@ pub(super) fn judging(
     base: &str,
     changes: &[Change],
     inline: &[Change],
-    inline_removals: &[Change],
+    inline_removed_controls: &[Change],
+    inline_restored_trees: &[Change],
 ) -> Result<Option<Judging>> {
     let deleted: Vec<_> = changes.iter().filter(|c| c.deletes).collect();
-    if deleted.is_empty() && inline_removals.is_empty() {
+    if deleted.is_empty() && inline_removed_controls.is_empty() {
         return Ok(None);
     }
     let away = |away: Away| -> Vec<&Change> {
@@ -219,7 +220,7 @@ pub(super) fn judging(
     let control = |away: &[&Change], with_inline_removals: bool| {
         let mut list: Vec<&Change> = away.iter().copied().chain(&standing).collect();
         if with_inline_removals {
-            list.extend(inline_removals.iter());
+            list.extend(inline_removed_controls.iter());
         }
         tree_with(repo, base, &list)
     };
@@ -230,19 +231,18 @@ pub(super) fn judging(
     let mut restored: Vec<Trial> = vec![];
     for kind in [Away::Replaced, Away::Directories] {
         let left = away(kind);
-        // All of them away is the removal, which is already judged (unless
-        // inline removals are being restored too).
-        if left.len() == deleted.len() && inline_removals.is_empty() {
+        if left.len() == deleted.len() && inline_removed_controls.is_empty() {
             continue;
         }
         let applied: Vec<&Change> = changes
             .iter()
             .filter(|c| !c.deletes || left.iter().any(|l| l.path == c.path))
-            .chain(
-                inline
+            .chain(inline.iter().map(|c| {
+                inline_restored_trees
                     .iter()
-                    .filter(|c| !inline_removals.iter().any(|r| r.path == c.path)),
-            )
+                    .find(|r| r.path == c.path)
+                    .unwrap_or(c)
+            }))
             .collect();
         let trial = Trial {
             control: control(&left, false)?,
