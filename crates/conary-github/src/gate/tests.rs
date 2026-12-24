@@ -1816,6 +1816,62 @@ fn final_pr_reread_catches_concurrent_close_retarget_and_r2_label() {
         assert!(got.approvals.is_empty(), "{case}");
     }
 
+    // Astra Round-8 P1 #1: undated/blank (`null`, `""`, `" "`) revocations
+    // with a LOWER review ID (8 < 9) must STILL override an approved review in
+    // either input order; numeric ID tie-breaking applies only when two
+    // present timestamps are equal.
+    for (ts_label, bad_ts) in [
+        ("null", json!(null)),
+        ("empty", json!("")),
+        ("spaces", json!(" ")),
+    ] {
+        let approval = json!({
+            "id": 9,
+            "state": "APPROVED",
+            "user": {"login": "alice", "id": 300, "type": "User"},
+            "body": format!("conary-approve: trunk={BASE}"),
+            "commit_id": HEAD,
+            "submitted_at": "2026-10-27T11:20:00Z",
+        });
+        let revocation = json!({
+            "id": 8,
+            "state": "CHANGES_REQUESTED",
+            "user": {"login": "alice", "id": 300, "type": "User"},
+            "body": "hold",
+            "commit_id": HEAD,
+            "submitted_at": bad_ts,
+        });
+        for (order, list) in [
+            (
+                "approval-first",
+                json!([approval.clone(), revocation.clone()]),
+            ),
+            ("revocation-first", json!([revocation, approval])),
+        ] {
+            let hub_rev = make_approved_r2();
+            hub_rev.put_reviews(REPO, 9, list);
+            let got = evaluate(
+                &hub_rev,
+                &hub_rev,
+                &default_policy(),
+                &t_r2,
+                &repo(),
+                9,
+                &r2_opts,
+            )
+            .unwrap();
+            assert_eq!(
+                got.verdict,
+                Verdict::NeedsHuman,
+                "lower-id undated revocation ({ts_label}, {order})"
+            );
+            assert!(
+                got.approvals.is_empty(),
+                "lower-id undated revocation ({ts_label}, {order})"
+            );
+        }
+    }
+
     // Astra Round-7 P1 #2: undated (`null` or `""`) failing commit status ahead
     // of an older dated `"success"` in newest-first order must stay `Blocked`.
     for bad_ts in [json!(null), json!(""), json!(" ")] {

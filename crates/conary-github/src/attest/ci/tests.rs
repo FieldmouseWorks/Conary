@@ -564,7 +564,7 @@ fn cross_file_test_attribute_alias_and_macro_use_macro_fail_closed() {
     let err4 = plan(r4, &b4, &h4)
         .err()
         .expect("flipping external mod cfg activating unchanged test file must fail closed");
-    assert!(err4.to_string().contains("activates unchanged"), "{err4}");
+    assert!(err4.to_string().contains("activates file"), "{err4}");
 
     // Astra Round-7 P2 #10: local non-test `macro_rules! make` in `lib.rs` must
     // NOT be rejected because an unrelated unreferenced sibling file defines a
@@ -594,4 +594,297 @@ fn cross_file_test_attribute_alias_and_macro_use_macro_fail_closed() {
         plan(r5, &b5, &h5).unwrap().tree.is_none(),
         "local non-test macro should not collide with unrelated sibling file"
     );
+}
+
+#[test]
+fn round8_cross_file_regressions_shadowed_attrs_macros_external_mods_include_and_inert_clippy() {
+    // P1-2: `src/tokio.rs` exporting `test as check` + `mod tokio; #[tokio::check]` fails closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/tokio.rs"),
+            "pub use core::prelude::v1::test as check;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod tokio;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod tokio;\npub fn prod() -> i32 { 2 }\n#[tokio::check]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "shadowed #[tokio::check] must fail closed"
+        );
+    }
+
+    // P1-3: imported test generator invoked BEFORE a later local `macro_rules! make`
+    // AND invoked via a local wrapper `wrap!() => make!(added)` both fail closed.
+    for head_lib in [
+        "#[macro_use]\nmod macros;\nmake!(added);\nmacro_rules! make { () => {}; }\npub fn prod() -> i32 { 2 }\n",
+        "#[macro_use]\nmod macros;\nmacro_rules! wrap { () => { make!(added); }; }\nwrap!();\npub fn prod() -> i32 { 2 }\n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/macros.rs"),
+            "macro_rules! make { ($n:ident) => { #[test] fn $n() {} }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[macro_use]\nmod macros;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/lib.rs"), head_lib).unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "macro bypass must fail closed: {head_lib}"
+        );
+    }
+
+    // P1-4a: renamed exported macro `use crate::make as build; build!(added);` fails closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/macros.rs"),
+            "#[macro_export]\nmacro_rules! make { ($n:ident) => { #[test] fn $n() {} }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod macros;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod macros;\nuse crate::make as build;\npub fn prod() -> i32 { 2 }\nbuild!(added);\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "renamed test macro must fail closed"
+        );
+    }
+
+    // P1-4b: parent-to-child lexical macro inheritance (`src/lib.rs` defines
+    // `macro_rules! make` before `mod child;`, `src/child.rs` calls `make!(added);`).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! make { ($n:ident) => { #[test] fn $n() {} }; }\nmod child;\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/child.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/child.rs"),
+            "pub fn prod() -> i32 { 2 }\nmake!(added);\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "parent-inherited test macro in child module must fail closed"
+        );
+    }
+
+    // P1-5a: flip `#[cfg(windows)] mod cases;` -> `#[cfg(unix)] mod cases;` AND
+    // add a comment to `cases.rs`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/cases.rs"), "#[test]\nfn added() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[cfg(windows)]\nmod cases;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/cases.rs"), "// touch\n#[test]\nfn added() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[cfg(unix)]\nmod cases;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "comment-edited activated mod must fail closed"
+        );
+    }
+
+    // P1-5b: transitive activation `lib.rs` -> `suite.rs` -> `suite/cases.rs`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/suite")).unwrap();
+        std::fs::write(r.join("src/suite.rs"), "mod cases;\n").unwrap();
+        std::fs::write(r.join("src/suite/cases.rs"), "#[test]\nfn added() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[cfg(windows)]\nmod suite;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[cfg(unix)]\nmod suite;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "transitive external mod activation must fail closed"
+        );
+    }
+
+    // P1-5c: activating an enclosing inline `mod` containing unchanged `mod cases;`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/inner")).unwrap();
+        std::fs::write(r.join("src/inner/cases.rs"), "#[test]\nfn added() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[cfg(windows)]\nmod inner { mod cases; }\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[cfg(unix)]\nmod inner { mod cases; }\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "enclosing inline mod cfg flip must fail closed"
+        );
+    }
+
+    // P1-5d: newly added `src/suite.rs` declaring an existing test-bearing child.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/suite")).unwrap();
+        std::fs::write(r.join("src/suite/cases.rs"), "#[test]\nfn added() {}\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/suite.rs"), "mod cases;\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod suite;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "added suite declaring existing test mod must fail closed"
+        );
+    }
+
+    // P1-5e: `#[cfg_attr(unix, path = "cases.rs")]` and `#[path = "../cases.rs"]`.
+    for (sub_path, mod_decl) in [
+        (
+            "src/lib.rs",
+            "#[cfg_attr(unix, path = \"cases.rs\")]\nmod c;\npub fn prod() -> i32 { 2 }\n",
+        ),
+        (
+            "src/sub/mod.rs",
+            "#[path = \"../cases.rs\"]\nmod c;\npub fn prod() -> i32 { 2 }\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/sub")).unwrap();
+        std::fs::write(r.join("src/cases.rs"), "#[test]\nfn added() {}\n").unwrap();
+        std::fs::write(r.join(sub_path), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join(sub_path), mod_decl).unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "path-attr activation must fail closed: {mod_decl}"
+        );
+    }
+
+    // P1-6: adding `include!("cases.rs");` pulls in unchanged test file -> fails closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/cases.rs"), "#[test]\nfn added() {}\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 2 }\ninclude!(\"cases.rs\");\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "item-level include! must fail closed"
+        );
+    }
+
+    // P2-10: production-only edit using inert `#[clippy::check]` alongside an
+    // unreferenced `src/unrelated.rs` exporting `test as check` must NOT fail.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/unrelated.rs"),
+            "pub use core::prelude::v1::test as check;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[clippy::check]\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[clippy::check]\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).unwrap().tree.is_none(),
+            "inert #[clippy::check] must not collide with unreferenced src/unrelated.rs"
+        );
+    }
 }

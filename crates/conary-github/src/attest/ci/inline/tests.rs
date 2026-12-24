@@ -416,3 +416,67 @@ fn round7_regressions_bidi_shebang_indirect_macro_macro_use_and_namespace_collis
     let head_ns = "#[test]\nfn added() {}\npub fn prod() -> i32 { 2 }\n";
     assert!(analyze(base_ns, head_ns).is_err());
 }
+
+#[test]
+fn round8_regressions_lexical_macros_include_cfg_macro_use_imports_unicode_and_anon_const() {
+    // P1-3a: invocation BEFORE a later local `macro_rules! make` keeps `"make"`
+    // in `item_macros` so RepoScan checks imported generators.
+    let base_lex = "pub fn prod() -> i32 { 1 }\n";
+    let head_lex = "make!(added);\nmacro_rules! make { () => {}; }\npub fn prod() -> i32 { 2 }\n";
+    let got_lex = analyze(base_lex, head_lex).unwrap();
+    assert!(got_lex.item_macros.contains("make"));
+
+    // P1-3b: local wrapper `wrap!() => make!(added)` propagates unresolved
+    // callee `"make"` into `item_macros`.
+    let head_wrap =
+        "macro_rules! wrap { () => { make!(added); }; }\nwrap!();\npub fn prod() -> i32 { 2 }\n";
+    let got_wrap = analyze(base_lex, head_wrap).unwrap();
+    assert!(got_wrap.item_macros.contains("make"));
+
+    // P1-6: added, cfg-activated, or aliased item-level `include!(...)` fails closed.
+    let head_inc = "pub fn prod() -> i32 { 2 }\ninclude!(\"cases.rs\");\n";
+    assert!(analyze(base_lex, head_inc).is_err());
+    let base_inc_cfg =
+        "#[cfg(windows)]\nmod inner { include!(\"cases.rs\"); }\npub fn prod() -> i32 { 1 }\n";
+    let head_inc_cfg =
+        "#[cfg(unix)]\nmod inner { include!(\"cases.rs\"); }\npub fn prod() -> i32 { 2 }\n";
+    assert!(analyze(base_inc_cfg, head_inc_cfg).is_err());
+    let head_inc_alias =
+        "use core::include as pull;\npub fn prod() -> i32 { 2 }\npull!(\"cases.rs\");\n";
+    assert!(analyze(base_lex, head_inc_alias).is_err());
+
+    // P1-7: conditional `#[cfg_attr(test, macro_use)]` blocks inline splicing.
+    let base_cmu = "#[cfg_attr(test, macro_use)]\nmod a;\n#[cfg_attr(test, macro_use)]\nmod b;\npub fn prod() -> i32 { 1 }\n";
+    let head_cmu = "#[cfg_attr(test, macro_use)]\nmod a;\n#[test]\nfn added() { check!(); }\n#[cfg_attr(test, macro_use)]\nmod b;\npub fn prod() -> i32 { 2 }\n";
+    assert!(analyze(base_cmu, head_cmu).is_err());
+
+    // P1-8a: imported binding `use other::added;` colliding with `#[test] fn added()` fails closed.
+    let base_use = "use other::added;\npub fn prod() -> i32 { 1 }\n";
+    let head_use = "#[test]\nfn added() {}\npub fn prod() -> i32 { 2 }\n";
+    assert!(analyze(base_use, head_use).is_err());
+
+    // P1-8b: glob import `use other::*;` in a spliced scope fails closed.
+    let base_glob = "use other::*;\npub fn prod() -> i32 { 1 }\n";
+    let head_glob = "use other::*;\n#[test]\nfn added() {}\npub fn prod() -> i32 { 2 }\n";
+    assert!(analyze(base_glob, head_glob).is_err());
+
+    // P1-8c: NFC/NFD Unicode collision (`fn café()` vs `#[test] fn cafe\u{301}()`) fails closed.
+    let base_nfc = "fn caf\u{00e9}() {}\npub fn prod() -> i32 { 1 }\n";
+    let head_nfd = "#[test]\nfn cafe\u{0301}() {}\npub fn prod() -> i32 { 2 }\n";
+    assert!(analyze(base_nfc, head_nfd).is_err());
+
+    // P2-9: anonymous `const _: () = ();` produces NO false collision alongside
+    // production `const _: () = ();` or inside a `#[cfg(test)] mod`.
+    let base_anon = "const _: () = ();\npub fn prod() -> i32 { 1 }\n";
+    let head_anon = "const _: () = ();\n#[cfg(test)]\nconst _: () = ();\n#[test]\nfn added() { assert_eq!(prod(), 2); }\npub fn prod() -> i32 { 2 }\n";
+    let got_anon = analyze(base_anon, head_anon).unwrap();
+    assert!(got_anon.changes_non_test && got_anon.adds_tests && got_anon.spliced.is_some());
+
+    let base_anon_mod =
+        "pub fn prod() -> i32 { 1 }\n#[cfg(test)]\nmod t {\n    const _: () = ();\n}\n";
+    let head_anon_mod = "pub fn prod() -> i32 { 2 }\n#[cfg(test)]\nmod t {\n    const _: () = ();\n    const _: () = ();\n    #[test]\n    fn added() {}\n}\n";
+    let got_anon_mod = analyze(base_anon_mod, head_anon_mod).unwrap();
+    assert!(
+        got_anon_mod.changes_non_test && got_anon_mod.adds_tests && got_anon_mod.spliced.is_some()
+    );
+}

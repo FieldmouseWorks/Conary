@@ -215,16 +215,29 @@ pub(super) fn validate_splice_safety(base: &ParsedFile, head: &ParsedFile) -> Re
     }
 
     // Refuse if ANY head test item collides in Rust's `(scope, Namespace, name)`
-    // with a `base` production item (e.g. `const added` vs `#[test] fn added`
-    // in the Value namespace, or `type t` vs `#[cfg(test)] mod t` in Type).
+    // with a `base` production item or import (e.g. `const added`, `use other::added`),
+    // if the scope has a production glob import (`use other::*;`), or if a
+    // non-ASCII test identifier is spliced into a scope with non-ASCII
+    // production identifiers (preventing Unicode NFC collisions like `café` vs
+    // `cafe\u{301}`).
     for h in &head.test_items {
+        if base.glob_use_scopes.contains(&h.scope) {
+            return Err(
+                "cannot safely splice inline tests into a scope containing a glob import (`use ...::*;`); move tests into a dedicated test file".into(),
+            );
+        }
         for (ns, name) in &h.namespaces {
+            if !name.is_ascii() && base.non_ascii_prod_scopes.contains(&h.scope) {
+                return Err(format!(
+                    "non-ASCII inline test identifier `{name}` in a scope with non-ASCII production identifiers cannot be safely spliced without NFC collision risk; move tests into a dedicated test file"
+                ));
+            }
             if base
                 .prod_namespaces
                 .contains(&(h.scope.clone(), *ns, name.clone()))
             {
                 return Err(format!(
-                    "inline test item `{name}` collides in Rust's {ns:?} namespace with an existing base production item; move tests into a dedicated test file"
+                    "inline test item `{name}` collides in Rust's {ns:?} namespace with an existing base production item or import; move tests into a dedicated test file"
                 ));
             }
         }

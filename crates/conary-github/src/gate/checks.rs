@@ -343,13 +343,17 @@ pub(super) fn valid_authorized_approvals(
                     non_blank(prev.submitted_at.as_deref()),
                 ) {
                     (Some(a), Some(b)) if a != b => a > b,
-                    // Same-second or missing/blank timestamps: compare
-                    // monotonic GitHub review IDs; if either ID is missing,
-                    // fail closed so a revocation always beats an approval.
-                    _ => match (review.id, prev.id) {
+                    // Two present, equal timestamps: break ties by GitHub's
+                    // monotonic review ID, failing closed if either ID is
+                    // missing so a revocation always beats an approval.
+                    (Some(_), Some(_)) => match (review.id, prev.id) {
                         (Some(a), Some(b)) if a != b => a > b,
                         _ => !cur_is_approval && prev_is_approval,
                     },
+                    // Missing/blank timestamp on either review: chronology is
+                    // unverifiable, so fail closed—a conflicting revocation
+                    // ALWAYS overrides an approval regardless of review ID.
+                    _ => !cur_is_approval && prev_is_approval,
                 };
                 if newer {
                     *prev = review;
