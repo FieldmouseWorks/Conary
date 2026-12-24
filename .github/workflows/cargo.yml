@@ -6,6 +6,8 @@ name: cargo
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
+  merge_group:
+    types: [checks_requested]
   push:
     branches: [main]
 concurrency:
@@ -15,7 +17,7 @@ permissions:
   contents: read
 jobs:
   changes:
-    if: github.event_name == 'push' || (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base))
+    if: github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -189,14 +191,15 @@ jobs:
 
   attest:
     needs: [changes, cargo]
-    if: always() && needs.cargo.result == 'success' && (github.event_name == 'push' || needs.changes.outputs.ci != 'true')
+    if: always() && needs.cargo.result == 'success' && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.ci != 'true')
     permissions:
       contents: read
       id-token: write
       attestations: write
-    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@9d14f651927c06f7cbe202e33fa6f46725e78e09
+    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@1e63ff7ca54aa4de6a1e1d4b732e1a349a575c83
     with:
       jobs: ${{ toJSON(needs) }}
+      from-pinned-source: true
 
   attest-negative:
     needs: [changes, negative]
@@ -205,8 +208,9 @@ jobs:
       contents: read
       id-token: write
       attestations: write
-    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@9d14f651927c06f7cbe202e33fa6f46725e78e09
+    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@1e63ff7ca54aa4de6a1e1d4b732e1a349a575c83
     with:
       jobs: ${{ toJSON(needs) }}
       negative-result: ${{ needs.negative.outputs.result }}
       negative-check: "cargo test --workspace --locked --no-fail-fast"
+      from-pinned-source: true

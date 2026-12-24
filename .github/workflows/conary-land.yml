@@ -1,0 +1,338 @@
+# Tamper-proof reusable exact-tree autonomous landing workflow.
+# Never checks out or executes candidate code: runs strictly from the
+# repository's default branch, prevalidates exact {pr, head, trunk,
+# candidate_tree, verdict, class} targets from `conary-gate.yml`, re-verifies
+# live trunk, PR state, exclusive head ownership, and `conary/gate` status
+# immediately before landing, and either enqueues into GitHub's Merge Queue
+# (`enqueuePullRequest` with `expectedHeadOid`) or performs an exact-head
+# merge (`PUT /pulls/{pr}/merge` with `sha`).
+name: conary-land
+on:
+  workflow_call:
+    inputs:
+      targets:
+        description: "JSON array of landable {pr, head, trunk, candidate_tree, verdict, class} targets from conary-gate.yml"
+        required: true
+        type: string
+      merge-method:
+        description: "Merge method for direct exact-head merges: squash, merge, or rebase"
+        required: false
+        type: string
+        default: "squash"
+      allow-approved:
+        description: "Also land allow-approved (R2/review-raised with authorized human approval) PRs; when false, only allow-auto (R0/R1) PRs auto-land"
+        required: false
+        type: boolean
+        default: false
+      status-context:
+        description: "Required commit status context that must currently be success on the PR head SHA (empty disables status recheck)"
+        required: false
+        type: string
+        default: "conary/gate"
+      use-merge-queue:
+        description: "Merge queue mode: auto (use when active on default branch), always (fail if absent), or never (direct exact-head merge)"
+        required: false
+        type: string
+        default: "auto"
+    secrets:
+      land-token:
+        description: "Optional GitHub App installation token or PAT (contents:write, pull-requests:write) so direct merges trigger downstream push workflows; defaults to github.token"
+        required: false
+    outputs:
+      landed:
+        description: "JSON array of PR numbers merged or enqueued"
+        value: ${{ jobs.land.outputs.landed }}
+      skipped:
+        description: "JSON array of PR numbers skipped because trunk, head, ownership, or policy changed"
+        value: ${{ jobs.land.outputs.skipped }}
+
+permissions:
+  contents: read
+
+jobs:
+  land:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: conary-land-${{ github.repository }}-${{ github.event.repository.default_branch }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      statuses: read
+    outputs:
+      landed: ${{ steps.land.outputs.landed }}
+      skipped: ${{ steps.land.outputs.skipped }}
+    steps:
+      - name: Re-verify and land exact-tree targets
+        id: land
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.land-token || github.token }}
+          USING_DEFAULT_TOKEN: ${{ secrets.land-token == '' }}
+          GITHUB_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          INPUT_TARGETS: ${{ inputs.targets }}
+          MERGE_METHOD: ${{ inputs.merge-method }}
+          ALLOW_APPROVED: ${{ inputs.allow-approved }}
+          STATUS_CONTEXT: ${{ inputs.status-context }}
+          USE_MERGE_QUEUE: ${{ inputs.use-merge-queue }}
+        run: |
+          set -euo pipefail
+
+          if [ "$GITHUB_REF" != "refs/heads/${DEFAULT_BRANCH}" ]; then
+            echo "conary-land must run on refs/heads/${DEFAULT_BRANCH} (got ${GITHUB_REF})" >&2
+            exit 1
+          fi
+
+          case "$MERGE_METHOD" in
+            squash|merge|rebase) ;;
+            *)
+              echo "invalid merge-method: '$MERGE_METHOD' (expected squash, merge, or rebase)" >&2
+              exit 1
+              ;;
+          esac
+
+          case "$USE_MERGE_QUEUE" in
+            auto|always|never) ;;
+            *)
+              echo "invalid use-merge-queue: '$USE_MERGE_QUEUE' (expected auto, always, or never)" >&2
+              exit 1
+              ;;
+          esac
+
+          # Strictly validate single-document JSON array with unique PRs and
+          # exact 40/64-hex OIDs before making any GitHub API call.
+          # Defensively forbid `allow-auto` on R2 targets even if caller erred.
+          jq -se '
+            length == 1
+            and (.[0] | type == "array"
+              and (([.[].pr] | length) == ([.[].pr] | unique | length))
+              and all(.[];
+                type == "object"
+                and (.pr | type == "number" and . >= 1 and floor == .)
+                and (.head | type == "string" and test("\\A([0-9a-f]{40}|[0-9a-f]{64})\\z"))
+                and (.trunk | type == "string" and test("\\A([0-9a-f]{40}|[0-9a-f]{64})\\z"))
+                and (.candidate_tree | type == "string" and test("\\A([0-9a-f]{40}|[0-9a-f]{64})\\z"))
+                and (.class | type == "string" and (. == "R0" or . == "R1" or . == "R2"))
+                and (.verdict | type == "string" and (. == "allow-auto" or . == "allow-approved"))
+                and (.verdict != "allow-auto" or .class != "R2")
+              )
+            )
+          ' <<< "$INPUT_TARGETS" >/dev/null
+
+          work="$RUNNER_TEMP/conary-land"
+          rm -rf "$work"
+          mkdir -p "$work"
+          targets_tsv="$work/targets.tsv"
+          jq -sr '.[0][] | [(.pr | tostring), .head, .trunk, .candidate_tree, .verdict, .class] | @tsv' \
+            <<< "$INPUT_TARGETS" > "$targets_tsv"
+
+          if [ ! -s "$targets_tsv" ]; then
+            {
+              echo "landed=[]"
+              echo "skipped=[]"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Detect whether GitHub Merge Queue is active on the default branch.
+          mq_json="$(gh api graphql \
+            -f query='query($owner:String!, $name:String!, $branch:String!) {
+              repository(owner:$owner, name:$name) {
+                mergeQueue(branch:$branch) { id }
+              }
+            }' \
+            -f owner="$REPO_OWNER" \
+            -f name="$REPO_NAME" \
+            -f branch="$DEFAULT_BRANCH")"
+          jq -e '(.errors // []) | length == 0' <<< "$mq_json" >/dev/null
+          mq_id="$(jq -r '.data.repository.mergeQueue.id // empty' <<< "$mq_json")"
+          use_mq="false"
+          if [ "$USE_MERGE_QUEUE" = "always" ]; then
+            if [ -z "$mq_id" ]; then
+              echo "use-merge-queue=always requested, but no merge queue is active on ${DEFAULT_BRANCH}" >&2
+              exit 1
+            fi
+            use_mq="true"
+          elif [ "$USE_MERGE_QUEUE" = "auto" ] && [ -n "$mq_id" ]; then
+            use_mq="true"
+          fi
+
+          if [ "$use_mq" = "false" ] && [ "$USING_DEFAULT_TOKEN" = "true" ]; then
+            echo "::notice::conary-land is performing direct exact-head merges with GITHUB_TOKEN; GitHub suppresses downstream push-triggered workflows for GITHUB_TOKEN pushes. Configure a Merge Queue or pass secrets.land-token to trigger push workflows automatically."
+          fi
+
+          landed_file="$work/landed.jsonl"
+          skipped_file="$work/skipped.jsonl"
+          : > "$landed_file"
+          : > "$skipped_file"
+          land_errors=0
+
+          echo "### Conary Auto-Land" >> "$GITHUB_STEP_SUMMARY"
+
+          while IFS=$'\t' read -r pr expected_head expected_trunk expected_tree verdict class; do
+            if [ "$verdict" = "allow-approved" ] && [ "$ALLOW_APPROVED" != "true" ]; then
+              echo "- PR #${pr} (${class}/${verdict}): skipped (allow-approved is disabled)" >> "$GITHUB_STEP_SUMMARY"
+              printf '%s\n' "$pr" >> "$skipped_file"
+              continue
+            fi
+
+            # 1. Re-verify live trunk SHA matches the exact evaluated trunk.
+            if ! live_trunk="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${DEFAULT_BRANCH}" --jq '.object.sha')"; then
+              echo "failed to read live trunk ref heads/${DEFAULT_BRANCH} for PR #${pr}" >&2
+              land_errors=$((land_errors + 1))
+              continue
+            fi
+            if [ "$live_trunk" != "$expected_trunk" ]; then
+              echo "- PR #${pr} (${class}/${verdict}): skipped (live trunk ${live_trunk:0:12} moved past evaluated ${expected_trunk:0:12}; push-triggered gate will re-evaluate)" >> "$GITHUB_STEP_SUMMARY"
+              printf '%s\n' "$pr" >> "$skipped_file"
+              continue
+            fi
+
+            # 2. Re-verify live PR state, draft flag, base branch, head SHA, and queue state.
+            if ! pr_json="$(gh api graphql \
+              -f query='query($owner:String!, $name:String!, $number:Int!) {
+                repository(owner:$owner, name:$name) {
+                  pullRequest(number:$number) {
+                    id
+                    state
+                    isDraft
+                    baseRefName
+                    headRefOid
+                    mergeQueueEntry { id }
+                  }
+                }
+              }' \
+              -f owner="$REPO_OWNER" \
+              -f name="$REPO_NAME" \
+              -F number="$pr")"; then
+              echo "failed to query live PR #${pr}" >&2
+              land_errors=$((land_errors + 1))
+              continue
+            fi
+            if ! jq -e '(.errors // []) | length == 0' <<< "$pr_json" >/dev/null; then
+              echo "GraphQL errors querying live PR #${pr}" >&2
+              land_errors=$((land_errors + 1))
+              continue
+            fi
+            pr_id="$(jq -r '.data.repository.pullRequest.id // empty' <<< "$pr_json")"
+            pr_state="$(jq -r '.data.repository.pullRequest.state // empty' <<< "$pr_json")"
+            pr_draft="$(jq -r 'if .data.repository.pullRequest.isDraft == false then "false" else "true" end' <<< "$pr_json")"
+            pr_base="$(jq -r '.data.repository.pullRequest.baseRefName // empty' <<< "$pr_json")"
+            pr_head="$(jq -r '.data.repository.pullRequest.headRefOid // empty' <<< "$pr_json")"
+            pr_queued="$(jq -r '.data.repository.pullRequest.mergeQueueEntry.id // empty' <<< "$pr_json")"
+
+            if [ -z "$pr_id" ] || [ "$pr_state" != "OPEN" ] || [ "$pr_draft" = "true" ] || [ "$pr_base" != "$DEFAULT_BRANCH" ] || [ "$pr_head" != "$expected_head" ]; then
+              echo "- PR #${pr} (${class}/${verdict}): skipped (live PR state/head/base changed: state=${pr_state:-missing}, draft=${pr_draft}, base=${pr_base:-missing}, head=${pr_head:0:12})" >> "$GITHUB_STEP_SUMMARY"
+              printf '%s\n' "$pr" >> "$skipped_file"
+              continue
+            fi
+            if [ -n "$pr_queued" ]; then
+              echo "- PR #${pr} (${class}/${verdict}): already queued in merge queue (${pr_queued})" >> "$GITHUB_STEP_SUMMARY"
+              printf '%s\n' "$pr" >> "$skipped_file"
+              continue
+            fi
+
+            # 3. Re-verify live exclusive PR ownership of expected_head.
+            if ! shared_prs="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${expected_head}/pulls?per_page=100" | jq -cs 'add // []')"; then
+              echo "failed to verify live head ownership for PR #${pr} (${expected_head})" >&2
+              land_errors=$((land_errors + 1))
+              continue
+            fi
+            sole_owner="$(jq -r --arg base "$DEFAULT_BRANCH" --arg sha "$expected_head" --argjson pr "$pr" \
+              '([.[] | select(.state == "open" and .base.ref == $base and .head.sha == $sha) | .number] | unique) as $m | ($m | length == 1 and .[0] == $pr)' \
+              <<< "$shared_prs")"
+            if [ "$sole_owner" != "true" ]; then
+              echo "- PR #${pr} (${class}/${verdict}): skipped (head ${expected_head:0:12} is no longer exclusively owned by PR #${pr})" >> "$GITHUB_STEP_SUMMARY"
+              printf '%s\n' "$pr" >> "$skipped_file"
+              continue
+            fi
+
+            # 4. Re-verify latest commit status for STATUS_CONTEXT is still success.
+            if [ -n "$STATUS_CONTEXT" ]; then
+              if ! statuses_json="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${expected_head}/statuses?per_page=100" | jq -cs 'add // []')"; then
+                echo "failed to read live statuses for PR #${pr} (${expected_head})" >&2
+                land_errors=$((land_errors + 1))
+                continue
+              fi
+              latest_state="$(jq -r --arg ctx "$STATUS_CONTEXT" \
+                '[.[] | select(.context == $ctx)][0].state // empty' <<< "$statuses_json")"
+              if [ "$latest_state" != "success" ]; then
+                echo "- PR #${pr} (${class}/${verdict}): skipped (live status ${STATUS_CONTEXT} is '${latest_state:-missing}', expected 'success')" >> "$GITHUB_STEP_SUMMARY"
+                printf '%s\n' "$pr" >> "$skipped_file"
+                continue
+              fi
+            fi
+
+            # 5. Execute exact-head landing (Merge Queue enqueue or direct REST merge).
+            if [ "$use_mq" = "true" ]; then
+              err_file="$work/enqueue-${pr}.err"
+              if gh api graphql \
+                -f query='mutation($id:ID!, $head:GitObjectID!) {
+                  enqueuePullRequest(input: { pullRequestId: $id, expectedHeadOid: $head }) {
+                    mergeQueueEntry { id position }
+                  }
+                }' \
+                -f id="$pr_id" \
+                -f head="$expected_head" > "$work/enqueue-${pr}.json" 2> "$err_file" \
+                && jq -e '((.errors // []) | length == 0) and (.data.enqueuePullRequest.mergeQueueEntry.id | type == "string" and length > 0)' "$work/enqueue-${pr}.json" >/dev/null; then
+                pos="$(jq -r '.data.enqueuePullRequest.mergeQueueEntry.position // "?"' "$work/enqueue-${pr}.json")"
+                echo "- PR #${pr} (${class}/${verdict}): enqueued in merge queue (position ${pos}, head ${expected_head:0:12}, tree ${expected_tree:0:12})" >> "$GITHUB_STEP_SUMMARY"
+                printf '%s\n' "$pr" >> "$landed_file"
+              else
+                err_msg="$(tr '\r\n' ' ' < "$err_file")"
+                if [ -z "$err_msg" ] && [ -s "$work/enqueue-${pr}.json" ]; then
+                  err_msg="$(jq -c '.errors // .' "$work/enqueue-${pr}.json" 2>/dev/null || true)"
+                fi
+                echo "failed to enqueue PR #${pr}: ${err_msg}" >&2
+                echo "- PR #${pr} (${class}/${verdict}): failed to enqueue (${err_msg})" >> "$GITHUB_STEP_SUMMARY"
+                land_errors=$((land_errors + 1))
+              fi
+            else
+              err_file="$work/merge-${pr}.err"
+              out_file="$work/merge-${pr}.json"
+              set +e
+              gh api --method PUT "repos/${GITHUB_REPOSITORY}/pulls/${pr}/merge" \
+                -f sha="$expected_head" \
+                -f merge_method="$MERGE_METHOD" > "$out_file" 2> "$err_file"
+              mrc=$?
+              set -e
+              if [ "$mrc" -eq 0 ] && jq -e '.merged == true' "$out_file" >/dev/null; then
+                merge_sha="$(jq -r '.sha // ""' "$out_file")"
+                echo "- PR #${pr} (${class}/${verdict}): landed via ${MERGE_METHOD} (commit ${merge_sha:0:12}, head ${expected_head:0:12}, tree ${expected_tree:0:12})" >> "$GITHUB_STEP_SUMMARY"
+                printf '%s\n' "$pr" >> "$landed_file"
+              else
+                err_msg="$(tr '\r\n' ' ' < "$err_file")"
+                if [ -z "$err_msg" ] && [ -s "$out_file" ]; then
+                  err_msg="$(jq -r '.message // "merge did not complete"' "$out_file" 2>/dev/null || true)"
+                fi
+                # 405/409/422 indicate concurrent trunk move, head change, or
+                # branch protection condition not yet satisfied; skip cleanly
+                # rather than failing the workflow.
+                if [ "$mrc" -ne 0 ] && grep -Eq 'HTTP (405|409|422)' "$err_file"; then
+                  echo "- PR #${pr} (${class}/${verdict}): skipped on merge precondition (${err_msg})" >> "$GITHUB_STEP_SUMMARY"
+                  printf '%s\n' "$pr" >> "$skipped_file"
+                else
+                  echo "failed to merge PR #${pr}: ${err_msg}" >&2
+                  echo "- PR #${pr} (${class}/${verdict}): merge API error (${err_msg})" >> "$GITHUB_STEP_SUMMARY"
+                  land_errors=$((land_errors + 1))
+                fi
+              fi
+            fi
+          done < "$targets_tsv"
+
+          landed_json="$(jq -cs 'map(tonumber)' "$landed_file")"
+          skipped_json="$(jq -cs 'map(tonumber)' "$skipped_file")"
+          {
+            echo "landed=$landed_json"
+            echo "skipped=$skipped_json"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$land_errors" -ne 0 ]; then
+            echo "Conary auto-land encountered ${land_errors} error(s)" >&2
+            exit 1
+          fi
