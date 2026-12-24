@@ -81,8 +81,9 @@ cannot modify the gate workflow that judges it:
   zero-privilege `pull_request_review` bridge workflow (`submitted`, `edited`,
   `dismissed`) completes (never run a privileged gate directly on
   `pull_request_review`, which GitHub executes from the PR merge ref)
-- `pull_request_target` on label/reopen events (without ever checking out PR
-  head code)
+- `pull_request_target` on `opened`, `synchronize`, `edited`, `labeled`,
+  `unlabeled`, and `reopened` events (without ever checking out PR head code),
+  ensuring shared-head conflicts and label raises are evaluated immediately
 - `push` to the default branch (re-evaluating open PRs so stale green statuses
   are invalidated when trunk advances)
 - `workflow_dispatch` restricted to `refs/heads/<default-branch>`

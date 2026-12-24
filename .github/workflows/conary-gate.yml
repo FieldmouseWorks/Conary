@@ -277,7 +277,7 @@ jobs:
             base_args+=(--ignore-status "$STATUS_CONTEXT")
           fi
 
-          # Build target list: either explicit JSON batch `inputs.targets` or single PR.
+          # Build and strictly validate target list (fails closed on empty/malformed JSON).
           if [ -n "$INPUT_TARGETS" ]; then
             targets_json="$INPUT_TARGETS"
           else
@@ -296,19 +296,25 @@ jobs:
             fi
             targets_json="$(jq -cn --argjson pr "$pr" --arg head "$head_sha" '[{pr: $pr, head: $head}]')"
           fi
+          jq -e '
+            type == "array" and length > 0 and all(.[];
+              type == "object"
+              and (.pr | type == "number" and . >= 1 and floor == .)
+              and ((.head // "") | type == "string" and (. == "" or test("^[0-9a-f]{40,64}$")))
+            )
+          ' <<< "$targets_json" >/dev/null
+          targets_tsv="$out_dir/targets.tsv"
+          jq -r '.[] | [(.pr | tostring), (.head // "")] | @tsv' <<< "$targets_json" > "$targets_tsv"
 
-          # Fetch all open PRs targeting the default branch once so we detect
-          # ambiguous shared head SHAs before publishing any commit status.
-          open_prs_json="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=${DEFAULT_BRANCH}&per_page=100" | jq -cs 'add')"
-
-          last_rc=0
-          last_verdict="blocked"
-          last_class=""
-          last_allows="false"
-          last_head=""
-          last_trunk=""
-          last_tree=""
+          agg_rc=0
+          agg_verdict=""
+          agg_class=""
+          agg_allows="true"
+          agg_head=""
+          agg_trunk=""
+          agg_tree=""
           any_failed=0
+          pub_errors=0
 
           while IFS=$'\t' read -r pr head_sha; do
             if [[ ! "$pr" =~ ^[1-9][0-9]*$ ]]; then
@@ -359,16 +365,27 @@ jobs:
               allows_merge="true"
             fi
 
-            # Fail closed on ambiguous shared head SHAs: if multiple open PRs
-            # targeting the default branch share the same commit SHA, one PR's
-            # `allow-auto` must never overwrite another PR's R2/blocked status.
+            # Live per-head shared-PR recheck immediately before publishing status:
+            # if >1 open PR targeting the default branch shares `dec_head`, fail
+            # closed so a lower-risk PR never overwrites another PR's block/R2 gate.
+            shared_count=0
             if [ -n "$dec_head" ]; then
-              shared_count="$(jq -r --arg sha "$dec_head" '[.[] | select(.head.sha == $sha)] | length' <<< "$open_prs_json")"
-              if [ "$shared_count" -gt 1 ]; then
+              if shared_prs="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${dec_head}/pulls?per_page=100" | jq -cs 'add // []')"; then
+                shared_count="$(jq -r --arg base "$DEFAULT_BRANCH" --arg sha "$dec_head" \
+                  '[.[] | select(.state == "open" and .base.ref == $base and .head.sha == $sha)] | length' <<< "$shared_prs")"
+                if [ "$shared_count" -gt 1 ]; then
+                  verdict="blocked"
+                  allows_merge="false"
+                  rc=65
+                  reason="ambiguous shared head SHA across ${shared_count} open PRs targeting ${DEFAULT_BRANCH}"
+                fi
+              else
+                echo "failed to verify live shared-head PR ownership for ${dec_head}" >&2
                 verdict="blocked"
                 allows_merge="false"
-                rc=65
-                reason="ambiguous shared head SHA across ${shared_count} open PRs targeting ${DEFAULT_BRANCH}"
+                rc=75
+                reason="failed to verify live shared-head PR ownership"
+                pub_errors=$((pub_errors + 1))
               fi
             fi
 
@@ -384,56 +401,84 @@ jobs:
                 desc="${class:-gate}: ${verdict}${reason:+ — $reason}"
               fi
               desc="$(printf '%s' "${desc:0:140}" | tr '\r\n' '  ')"
-              gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${dec_head}" \
+              if ! gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${dec_head}" \
                 -f state="$state" \
                 -f context="$STATUS_CONTEXT" \
                 -f description="$desc" \
-                -f target_url="$RUN_URL" >/dev/null
+                -f target_url="$RUN_URL" >/dev/null; then
+                echo "failed to publish commit status for PR #${pr} (${dec_head})" >&2
+                pub_errors=$((pub_errors + 1))
+              fi
             fi
 
             if [ "$POST_COMMENT" = "true" ] && [ -s "$md_out" ]; then
               body_file="$out_dir/comment-${pr}.md"
               {
                 printf '<!-- conary-gate -->\n'
-                if [ -n "$dec_head" ] && [ "${shared_count:-0}" -gt 1 ]; then
+                if [ -n "$dec_head" ] && [ "$shared_count" -gt 1 ]; then
                   printf '> **Blocked:** %s\n\n' "$reason"
                 fi
                 cat "$md_out"
               } > "$body_file"
-              comments_json="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${pr}/comments?per_page=100" | jq -cs 'add')"
-              existing_id="$(jq -r '[.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- conary-gate -->")))][0].id // empty' <<< "$comments_json")"
-              if [ -n "$existing_id" ]; then
-                gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing_id}" \
-                  -F "body=@${body_file}" >/dev/null
+              if comments_json="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${pr}/comments?per_page=100" | jq -cs 'add // []')"; then
+                existing_id="$(jq -r '[.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- conary-gate -->")))][0].id // empty' <<< "$comments_json")"
+                if [ -n "$existing_id" ]; then
+                  if ! gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing_id}" \
+                    -F "body=@${body_file}" >/dev/null; then
+                    echo "failed to update gate comment for PR #${pr}" >&2
+                    pub_errors=$((pub_errors + 1))
+                  fi
+                else
+                  if ! gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${pr}/comments" \
+                    -F "body=@${body_file}" >/dev/null; then
+                    echo "failed to create gate comment for PR #${pr}" >&2
+                    pub_errors=$((pub_errors + 1))
+                  fi
+                fi
               else
-                gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${pr}/comments" \
-                  -F "body=@${body_file}" >/dev/null
+                echo "failed to list comments for PR #${pr}" >&2
+                pub_errors=$((pub_errors + 1))
               fi
             fi
 
-            last_rc="$rc"
-            last_verdict="$verdict"
-            last_class="$class"
-            last_allows="$allows_merge"
-            last_head="$dec_head"
-            last_trunk="$trunk"
-            last_tree="$cand_tree"
-
             if [ "$allows_merge" != "true" ] || [ "$rc" -ne 0 ]; then
               any_failed=1
+              agg_allows="false"
+              if [ "$agg_rc" -eq 0 ]; then
+                agg_rc="$rc"
+                [ "$agg_rc" -eq 0 ] && agg_rc=65
+              fi
+              if [ "$agg_verdict" != "blocked" ]; then
+                agg_verdict="$verdict"
+              fi
+            elif [ -z "$agg_verdict" ]; then
+              agg_verdict="$verdict"
             fi
-          done < <(jq -r '.[] | [(.pr | tostring), (.head // "")] | @tsv' <<< "$targets_json")
+            agg_class="$class"
+            agg_head="$dec_head"
+            agg_trunk="$trunk"
+            agg_tree="$cand_tree"
+          done < "$targets_tsv"
+
+          if [ "$pub_errors" -ne 0 ]; then
+            agg_allows="false"
+            agg_verdict="blocked"
+          fi
 
           {
-            echo "verdict=$last_verdict"
-            echo "class=$last_class"
-            echo "allows-merge=$last_allows"
-            echo "head=$last_head"
-            echo "trunk=$last_trunk"
-            echo "candidate-tree=$last_tree"
+            echo "verdict=${agg_verdict:-blocked}"
+            echo "class=$agg_class"
+            echo "allows-merge=$agg_allows"
+            echo "head=$agg_head"
+            echo "trunk=$agg_trunk"
+            echo "candidate-tree=$agg_tree"
           } >> "$GITHUB_OUTPUT"
 
+          if [ "$pub_errors" -ne 0 ]; then
+            echo "Conary gate encountered ${pub_errors} publication/lookup error(s)" >&2
+            exit 1
+          fi
           if [ "$FAIL_ON_BLOCK" = "true" ] && [ "$any_failed" -ne 0 ]; then
-            echo "Conary gate did not allow merge (verdict=$last_verdict, exit=$last_rc)" >&2
-            exit "${last_rc:-65}"
+            echo "Conary gate did not allow merge (verdict=${agg_verdict:-blocked}, exit=${agg_rc:-65})" >&2
+            exit "${agg_rc:-65}"
           fi

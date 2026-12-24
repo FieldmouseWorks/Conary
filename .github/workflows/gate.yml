@@ -1,7 +1,7 @@
 # Dogfooded Conary PR merge gate on FieldmouseWorks/Conary.
 # Runs STRICTLY from the default branch via:
 # - workflow_run (after `cargo` CI or zero-privilege `gate-review-trigger` completes)
-# - pull_request_target (label/reopen events; never checks out PR code)
+# - pull_request_target (opened/synchronize/edited/label/reopen events; never checks out PR code)
 # - push to main (re-evaluates EVERY open PR in batches when trunk advances so
 #   no stale green status can survive a trunk move)
 # - workflow_dispatch (refuses non-default branch refs)
@@ -11,7 +11,7 @@ on:
     workflows: ["cargo", "gate-review-trigger"]
     types: [completed]
   pull_request_target:
-    types: [labeled, unlabeled, reopened]
+    types: [opened, synchronize, edited, labeled, unlabeled, reopened]
   push:
     branches: [main]
   workflow_dispatch:
@@ -95,8 +95,8 @@ jobs:
               ;;
           esac
 
-          # Partition into batches of up to 20 PRs (supports up to 5,120 open
-          # PRs within GitHub Actions' 256-entry matrix limit, zero truncation).
+          # Partition open PRs into batches of 20 (subject to GitHub Actions'
+          # 256-entry matrix limit and REST API rate budgets).
           batches="$(jq -c '[range(0; length; 20) as $i | .[$i:$i+20] | tojson]' <<< "$targets")"
           batch_count="$(jq -r 'length' <<< "$batches")"
           if [ "$batch_count" -gt 256 ]; then
