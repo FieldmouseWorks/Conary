@@ -1,20 +1,24 @@
 //! Rust attribute and token classification for inline negative planning.
 //!
 //! Uses `syn` AST parsing and 3-valued Kleene logic (`True`, `False`, `Unknown`)
-//! over `#[cfg(...)]` / `#[cfg_attr(...)]` predicates so:
+//! over `#[cfg(...)]` / `#[cfg_attr(...)]` predicates (including Rust boolean
+//! literals `true`/`false` and trailing commas) so:
 //! - Only items provably absent in all non-test builds are stripped as test-only.
 //! - Conditional test attributes like `#[cfg_attr(windows, test)]` or
-//!   `#[cfg_attr(test, test)]` (which compile in production when their predicate
-//!   is false) are NEVER stripped from production and fail closed when edited.
-//! - Aliased test/cfg attributes (`use core::prelude::v1::test as check; #[check]`)
-//!   and non-test macros containing `#[test]` / `#[cfg(test)]` fail closed.
+//!   `#[cfg_attr(test, test)]` are NEVER stripped from production and fail closed
+//!   when edited or conditionally activated.
+//! - Transitive aliases (`use core::prelude::v1::test as a; use a as b;`),
+//!   locally shadowed tool namespaces (`mod clippy { ... }`), non-test macros
+//!   generating `#[test]` / `#[$meta]`, and cross-file re-exports/macros fail
+//!   closed.
 
 use std::collections::BTreeSet;
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
-use syn::{Attribute, Ident, Meta, MetaList, Path, Token, UseTree};
+use syn::{Attribute, Ident, Item, LitBool, Meta, MetaList, Path, Token, UseTree};
 
 /// Classification of a Rust item with respect to test vs. production builds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,17 +26,14 @@ pub(super) enum ItemClass {
     /// Compiled in non-test builds (production code).
     Production,
     /// Provably absent in all non-test builds (`#[cfg(test)]`, `#[test]`,
-    /// `#[*::test]`, `#[cfg_attr(all(), test)]`, etc.).
+    /// `#[tokio::test]`, `#[cfg_attr(all(), test)]`, `#[cfg_attr(true, test)]`).
     TestOnly {
-        /// True when the item itself carries a test entry-point attribute
-        /// (`#[test]`, `#[*::test]`, etc.), rather than being a support item
-        /// inside `#[cfg(test)]`.
+        /// True when the item itself carries a test entry-point attribute.
         is_test_entry: bool,
     },
     /// Compiles in production under at least some configurations AND may act as
-    /// a test under `--test` (e.g. `#[cfg_attr(windows, test)]`,
-    /// `#[cfg_attr(test, test)]`). Never stripped from production; refuses if
-    /// added or modified.
+    /// a test under `--test`, or uses an ambiguous qualified test attribute.
+    /// Never stripped from production; refuses if added, modified, or activated.
     AmbiguousMixed(String),
 }
 
@@ -51,6 +52,96 @@ enum AttrEffect {
     AmbiguousMixed(String),
 }
 
+/// Rust `cfg(...)` predicate expression supporting `true`, `false`, bare
+/// identifiers (`test`, `unix`), `key = value`, and `all`/`any`/`not` with
+/// optional trailing commas.
+enum CfgExpr {
+    Bool(bool),
+    Ident(String),
+    Other,
+    List {
+        name: String,
+        args: Vec<CfgExpr>,
+        raw_tokens: TokenStream,
+    },
+}
+
+impl Parse for CfgExpr {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        if input.peek(LitBool) {
+            let b: LitBool = input.parse()?;
+            return Ok(Self::Bool(b.value));
+        }
+        let path: Path = input.parse()?;
+        if input.peek(syn::token::Paren) {
+            let content;
+            syn::parenthesized!(content in input);
+            let raw_tokens: TokenStream = content.fork().parse()?;
+            let name = path_last_segment(&path);
+            if matches!(name.as_str(), "all" | "any" | "not") {
+                let args: Punctuated<CfgExpr, Token![,]> =
+                    content.parse_terminated(CfgExpr::parse, Token![,])?;
+                Ok(Self::List {
+                    name,
+                    args: args.into_iter().collect(),
+                    raw_tokens,
+                })
+            } else {
+                let _: TokenStream = content.parse()?;
+                Ok(Self::List {
+                    name,
+                    args: Vec::new(),
+                    raw_tokens,
+                })
+            }
+        } else if input.peek(Token![=]) {
+            let _: Token![=] = input.parse()?;
+            let _: syn::Expr = input.parse()?;
+            Ok(Self::Other)
+        } else if let Some(ident) = path.get_ident() {
+            Ok(Self::Ident(unraw(ident)))
+        } else {
+            Ok(Self::Other)
+        }
+    }
+}
+
+struct SingleCfgArg(CfgExpr);
+
+impl Parse for SingleCfgArg {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let expr: CfgExpr = input.parse()?;
+        let _ = input.parse::<Option<Token![,]>>()?;
+        if !input.is_empty() {
+            return Err(input.error("expected a single cfg predicate"));
+        }
+        Ok(Self(expr))
+    }
+}
+
+struct CfgAttrArgs {
+    pred: CfgExpr,
+    applied: Vec<Meta>,
+}
+
+impl Parse for CfgAttrArgs {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let pred: CfgExpr = input.parse()?;
+        let mut applied = Vec::new();
+        while input.peek(Token![,]) {
+            let _: Token![,] = input.parse()?;
+            if input.is_empty() {
+                break;
+            }
+            applied.push(input.parse()?);
+        }
+        if !input.is_empty() {
+            return Err(input.error("unexpected token in cfg_attr"));
+        }
+        Ok(Self { pred, applied })
+    }
+}
+
 /// Canonical identifier name with any `r#` raw-identifier prefix removed.
 pub(super) fn unraw(ident: &Ident) -> String {
     let s = ident.to_string();
@@ -65,25 +156,57 @@ fn is_test_attr_name(name: &str) -> bool {
 }
 
 /// Collect all identifiers transitively bound via `use ...::<test|cfg|...> as
-/// <alias>` (including chains like `use core::prelude::v1::test as first;
-/// use first as second;`) anywhere in the file, including inside blocks.
-pub(super) fn collect_suspicious_aliases(file: &syn::File, out: &mut BTreeSet<String>) {
-    struct RenameCollector(Vec<(String, String)>);
-    impl<'ast> Visit<'ast> for RenameCollector {
+/// <alias>` (including chains and aliases targeting names already in the seed
+/// set such as `use core::prelude::v1::test as quickcheck;`) AND all locally
+/// declared/imported namespace names (`mod clippy`, `use ... as clippy`, etc.).
+pub(super) fn collect_file_bindings(
+    file: &syn::File,
+    aliases: &mut BTreeSet<String>,
+    local_namespaces: &mut BTreeSet<String>,
+) {
+    struct BindingCollector {
+        renames: Vec<(String, String)>,
+        namespaces: BTreeSet<String>,
+    }
+    impl<'ast> Visit<'ast> for BindingCollector {
+        fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
+            self.namespaces.insert(unraw(&m.ident));
+            visit::visit_item_mod(self, m);
+        }
+        fn visit_item_extern_crate(&mut self, ec: &'ast syn::ItemExternCrate) {
+            let name = ec
+                .rename
+                .as_ref()
+                .map(|(_, id)| unraw(id))
+                .unwrap_or_else(|| unraw(&ec.ident));
+            self.namespaces.insert(name);
+            visit::visit_item_extern_crate(self, ec);
+        }
         fn visit_use_tree(&mut self, tree: &'ast UseTree) {
-            if let UseTree::Rename(r) = tree {
-                let orig = unraw(&r.ident);
-                let alias = unraw(&r.rename);
-                if alias != "_" {
-                    self.0.push((orig, alias));
+            match tree {
+                UseTree::Rename(r) => {
+                    let orig = unraw(&r.ident);
+                    let alias = unraw(&r.rename);
+                    if alias != "_" {
+                        self.renames.push((orig, alias.clone()));
+                        self.namespaces.insert(alias);
+                    }
                 }
+                UseTree::Name(n) => {
+                    self.namespaces.insert(unraw(&n.ident));
+                }
+                _ => {}
             }
             visit::visit_use_tree(self, tree);
         }
     }
 
-    let mut collector = RenameCollector(Vec::new());
+    let mut collector = BindingCollector {
+        renames: Vec::new(),
+        namespaces: BTreeSet::new(),
+    };
     collector.visit_file(file);
+    local_namespaces.extend(collector.namespaces);
 
     let mut tainted: BTreeSet<String> = [
         "test",
@@ -101,10 +224,14 @@ pub(super) fn collect_suspicious_aliases(file: &syn::File, out: &mut BTreeSet<St
 
     loop {
         let mut changed = false;
-        for (orig, alias) in &collector.0 {
-            if tainted.contains(orig) && tainted.insert(alias.clone()) {
-                out.insert(alias.clone());
-                changed = true;
+        for (orig, alias) in &collector.renames {
+            if tainted.contains(orig) {
+                if aliases.insert(alias.clone()) {
+                    changed = true;
+                }
+                if tainted.insert(alias.clone()) {
+                    changed = true;
+                }
             }
         }
         if !changed {
@@ -113,95 +240,77 @@ pub(super) fn collect_suspicious_aliases(file: &syn::File, out: &mut BTreeSet<St
     }
 }
 
-/// Parse a single `Meta` argument inside `cfg(...)` or `not(...)`, accepting
-/// Rust's optional trailing comma (e.g. `#[cfg(test,)]`, `#[cfg(not(windows,))]`)
-/// while rejecting zero or multiple predicates.
-fn parse_single_meta(list: &MetaList, ctx: &str) -> Result<Meta, String> {
-    let args = list
-        .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-        .map_err(|e| format!("cannot parse {ctx}: {e}"))?;
-    let mut iter = args.into_iter();
-    let Some(first) = iter.next() else {
-        return Err(format!("expected a predicate inside {ctx}"));
-    };
-    if iter.next().is_some() {
-        return Err(format!("expected a single predicate inside {ctx}"));
-    }
-    Ok(first)
-}
-
-/// Evaluate a `cfg(...)` predicate under 3-valued Kleene logic where `test` is
-/// fixed to `test_val` and all other predicates (OS, arch, features, etc.) are
-/// `Unknown`.
-fn eval_cfg(meta: &Meta, test_val: bool) -> Result<Tri, String> {
-    match meta {
-        Meta::Path(path) => {
-            if let Some(ident) = path.get_ident()
-                && unraw(ident) == "test"
-            {
-                return Ok(if test_val { Tri::True } else { Tri::False });
-            }
-            Ok(Tri::Unknown)
-        }
-        Meta::NameValue(_) => Ok(Tri::Unknown),
-        Meta::List(list) => {
-            let name = list
-                .path
-                .get_ident()
-                .map(unraw)
-                .unwrap_or_else(|| path_last_segment(&list.path));
-            match name.as_str() {
-                "all" => {
-                    let args = list
-                        .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-                        .map_err(|e| format!("cannot parse cfg(all(...)): {e}"))?;
-                    let mut acc = Tri::True;
-                    for arg in &args {
-                        match eval_cfg(arg, test_val)? {
-                            Tri::False => return Ok(Tri::False),
-                            Tri::Unknown => acc = Tri::Unknown,
-                            Tri::True => {}
-                        }
-                    }
-                    Ok(acc)
-                }
-                "any" => {
-                    let args = list
-                        .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-                        .map_err(|e| format!("cannot parse cfg(any(...)): {e}"))?;
-                    let mut acc = Tri::False;
-                    for arg in &args {
-                        match eval_cfg(arg, test_val)? {
-                            Tri::True => return Ok(Tri::True),
-                            Tri::Unknown => acc = Tri::Unknown,
-                            Tri::False => {}
-                        }
-                    }
-                    Ok(acc)
-                }
-                "not" => {
-                    let arg = parse_single_meta(list, "cfg(not(...))")?;
-                    Ok(match eval_cfg(&arg, test_val)? {
-                        Tri::True => Tri::False,
-                        Tri::False => Tri::True,
-                        Tri::Unknown => Tri::Unknown,
-                    })
-                }
-                _ => {
-                    if tokens_mention_ident(&list.tokens, "test") {
-                        Err(format!(
-                            "unsupported cfg predicate `{name}(...)` mentioning `test`"
-                        ))
-                    } else {
-                        Ok(Tri::Unknown)
-                    }
-                }
+/// Evaluate a `CfgExpr` under 3-valued Kleene logic where `test` is fixed to
+/// `test_val` and all other non-boolean predicates are `Unknown`.
+fn eval_cfg(expr: &CfgExpr, test_val: bool) -> Result<Tri, String> {
+    match expr {
+        CfgExpr::Bool(true) => Ok(Tri::True),
+        CfgExpr::Bool(false) => Ok(Tri::False),
+        CfgExpr::Ident(name) => {
+            if name == "test" {
+                Ok(if test_val { Tri::True } else { Tri::False })
+            } else {
+                Ok(Tri::Unknown)
             }
         }
+        CfgExpr::Other => Ok(Tri::Unknown),
+        CfgExpr::List {
+            name,
+            args,
+            raw_tokens,
+        } => match name.as_str() {
+            "all" => {
+                let mut acc = Tri::True;
+                for arg in args {
+                    match eval_cfg(arg, test_val)? {
+                        Tri::False => return Ok(Tri::False),
+                        Tri::Unknown => acc = Tri::Unknown,
+                        Tri::True => {}
+                    }
+                }
+                Ok(acc)
+            }
+            "any" => {
+                let mut acc = Tri::False;
+                for arg in args {
+                    match eval_cfg(arg, test_val)? {
+                        Tri::True => return Ok(Tri::True),
+                        Tri::Unknown => acc = Tri::Unknown,
+                        Tri::False => {}
+                    }
+                }
+                Ok(acc)
+            }
+            "not" => {
+                if args.len() != 1 {
+                    return Err("expected a single predicate inside cfg(not(...))".into());
+                }
+                Ok(match eval_cfg(&args[0], test_val)? {
+                    Tri::True => Tri::False,
+                    Tri::False => Tri::True,
+                    Tri::Unknown => Tri::Unknown,
+                })
+            }
+            _ => {
+                if tokens_mention_ident(raw_tokens, "test") {
+                    Err(format!(
+                        "unsupported cfg predicate `{name}(...)` mentioning `test`"
+                    ))
+                } else {
+                    Ok(Tri::Unknown)
+                }
+            }
+        },
     }
 }
 
-fn path_last_segment(path: &Path) -> String {
+fn parse_cfg_list(list: &MetaList, ctx: &str) -> Result<CfgExpr, String> {
+    list.parse_args::<SingleCfgArg>()
+        .map(|s| s.0)
+        .map_err(|e| format!("cannot parse {ctx}: {e}"))
+}
+
+pub(super) fn path_last_segment(path: &Path) -> String {
     path.segments
         .last()
         .map(|s| unraw(&s.ident))
@@ -214,7 +323,11 @@ fn is_single_ident(path: &Path, expected: &str) -> bool {
         && unraw(&path.segments[0].ident) == expected
 }
 
-fn classify_meta(meta: &Meta, aliases: &BTreeSet<String>) -> Result<AttrEffect, String> {
+fn classify_meta(
+    meta: &Meta,
+    aliases: &BTreeSet<String>,
+    local_namespaces: &BTreeSet<String>,
+) -> Result<AttrEffect, String> {
     let path = meta.path();
     let last = path_last_segment(path);
     if aliases.contains(&last) {
@@ -226,7 +339,7 @@ fn classify_meta(meta: &Meta, aliases: &BTreeSet<String>) -> Result<AttrEffect, 
     if is_single_ident(path, "cfg")
         && let Meta::List(list) = meta
     {
-        let pred = parse_single_meta(list, "#[cfg(...)]")?;
+        let pred = parse_cfg_list(list, "#[cfg(...)]")?;
         let in_prod = eval_cfg(&pred, false)?;
         let in_test = eval_cfg(&pred, true)?;
         if in_prod == Tri::False && in_test != Tri::False {
@@ -238,22 +351,18 @@ fn classify_meta(meta: &Meta, aliases: &BTreeSet<String>) -> Result<AttrEffect, 
     if is_single_ident(path, "cfg_attr")
         && let Meta::List(list) = meta
     {
-        let args = list
-            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+        let parsed: CfgAttrArgs = list
+            .parse_args()
             .map_err(|e| format!("cannot parse #[cfg_attr(...)]: {e}"))?;
-        let mut iter = args.iter();
-        let Some(pred) = iter.next() else {
-            return Ok(AttrEffect::None);
-        };
-        let p_prod = eval_cfg(pred, false)?;
-        let p_test = eval_cfg(pred, true)?;
+        let p_prod = eval_cfg(&parsed.pred, false)?;
+        let p_test = eval_cfg(&parsed.pred, true)?;
 
         let mut effect = AttrEffect::None;
-        for applied in iter {
+        for applied in &parsed.applied {
             if is_single_ident(applied.path(), "cfg")
                 && let Meta::List(inner_cfg) = applied
             {
-                let q = parse_single_meta(inner_cfg, "nested cfg inside cfg_attr")?;
+                let q = parse_cfg_list(inner_cfg, "nested cfg inside cfg_attr")?;
                 let q_prod = eval_cfg(&q, false)?;
                 let q_test = eval_cfg(&q, true)?;
                 if p_prod == Tri::True && q_prod == Tri::False && q_test != Tri::False {
@@ -261,7 +370,7 @@ fn classify_meta(meta: &Meta, aliases: &BTreeSet<String>) -> Result<AttrEffect, 
                 }
                 continue;
             }
-            match classify_meta(applied, aliases)? {
+            match classify_meta(applied, aliases, local_namespaces)? {
                 AttrEffect::None => {}
                 AttrEffect::CfgTestOnly => {
                     if p_prod == Tri::True && p_test == Tri::True {
@@ -272,7 +381,7 @@ fn classify_meta(meta: &Meta, aliases: &BTreeSet<String>) -> Result<AttrEffect, 
                     if p_prod == Tri::True && p_test == Tri::True {
                         return Ok(AttrEffect::UnconditionalTestEntry);
                     } else if p_prod == Tri::False && p_test == Tri::False {
-                        // Predicate is never true in any build (e.g. `not(all())`).
+                        // Predicate is never true in any build (e.g. `false` or `not(all())`).
                     } else {
                         effect = AttrEffect::AmbiguousMixed(format!(
                             "conditional test attribute `#[cfg_attr({}, ...)]` mixes production and test semantics; separate tests from production code",
@@ -290,17 +399,15 @@ fn classify_meta(meta: &Meta, aliases: &BTreeSet<String>) -> Result<AttrEffect, 
         return Ok(effect);
     }
 
-    Ok(classify_test_path(path))
+    Ok(classify_test_path(path, local_namespaces))
 }
 
 /// Classify a non-`cfg`/`cfg_attr` attribute path by exact identity.
 ///
 /// Known inert tool prefixes (`clippy::*`, `rustfmt::*`, `rust_analyzer::*`,
-/// `diagnostic::*`) are always production attributes so `#[clippy::test]` can
-/// never hide a production edit. Only established test attribute paths are
-/// classified as `UnconditionalTestEntry`; any other qualified path ending in
-/// a test attribute name (e.g. `#[p::test]`) fails closed as `AmbiguousMixed`.
-fn classify_test_path(path: &Path) -> AttrEffect {
+/// `diagnostic::*`) are treated as inert ONLY when no local module or `use`
+/// shadows that namespace in the file.
+fn classify_test_path(path: &Path, local_namespaces: &BTreeSet<String>) -> AttrEffect {
     let segs: Vec<String> = path.segments.iter().map(|s| unraw(&s.ident)).collect();
     let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
     if refs.len() >= 2
@@ -308,6 +415,7 @@ fn classify_test_path(path: &Path) -> AttrEffect {
             refs[0],
             "clippy" | "rustfmt" | "rust_analyzer" | "diagnostic"
         )
+        && !local_namespaces.contains(refs[0])
     {
         return AttrEffect::None;
     }
@@ -320,7 +428,9 @@ fn classify_test_path(path: &Path) -> AttrEffect {
             | ["wasm_bindgen_test", "wasm_bindgen_test"]
             | ["test_case"]
             | ["test_case", "test_case"]
+            | ["quickcheck"]
             | ["quickcheck", "quickcheck"]
+            | ["proptest"]
             | ["proptest", "proptest"]
             | [
                 "core" | "std",
@@ -349,13 +459,14 @@ fn classify_test_path(path: &Path) -> AttrEffect {
 pub(super) fn classify_attrs(
     attrs: &[Attribute],
     aliases: &BTreeSet<String>,
+    local_namespaces: &BTreeSet<String>,
 ) -> Result<ItemClass, String> {
     let mut has_cfg_test = false;
     let mut has_unconditional_test = false;
     let mut ambiguous: Option<String> = None;
 
     for attr in attrs {
-        match classify_meta(&attr.meta, aliases)? {
+        match classify_meta(&attr.meta, aliases, local_namespaces)? {
             AttrEffect::None => {}
             AttrEffect::CfgTestOnly => has_cfg_test = true,
             AttrEffect::UnconditionalTestEntry => has_unconditional_test = true,
@@ -382,9 +493,63 @@ pub(super) fn classify_attrs(
     }
 }
 
+/// Record any unrecognized attribute names on an item (e.g. `#[attrs::check]`
+/// or `#[check]`) so `ci.rs` can verify whether any `.rs` file in `head`
+/// re-exports `test` under that name.
+pub(super) fn collect_unknown_attr_names(attrs: &[Attribute], out: &mut BTreeSet<String>) {
+    for attr in attrs {
+        let path = attr.meta.path();
+        let segs: Vec<String> = path.segments.iter().map(|s| unraw(&s.ident)).collect();
+        let Some(first) = segs.first().map(String::as_str) else {
+            continue;
+        };
+        let Some(last) = segs.last().map(String::as_str) else {
+            continue;
+        };
+        if matches!(
+            first,
+            "allow"
+                | "warn"
+                | "deny"
+                | "forbid"
+                | "expect"
+                | "cfg"
+                | "cfg_attr"
+                | "doc"
+                | "derive"
+                | "inline"
+                | "must_use"
+                | "cold"
+                | "deprecated"
+                | "repr"
+                | "no_mangle"
+                | "export_name"
+                | "link_section"
+                | "track_caller"
+                | "automatically_derived"
+                | "non_exhaustive"
+                | "macro_export"
+                | "macro_use"
+                | "path"
+                | "serde"
+                | "clap"
+                | "arg"
+                | "command"
+                | "value"
+                | "tokio"
+                | "tracing"
+                | "rustfmt"
+                | "rust_analyzer"
+                | "diagnostic"
+        ) {
+            continue;
+        }
+        out.insert(last.to_owned());
+    }
+}
+
 /// Normalized signature of all `#[cfg(...)]` and `#[cfg_attr(...)]` attributes
-/// on a non-test enclosing module, used to detect conditional-compilation
-/// changes between `base` and `head`.
+/// on a module, item, or file.
 pub(super) fn enclosing_cfg_signature(attrs: &[Attribute]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for attr in attrs {
@@ -398,10 +563,10 @@ pub(super) fn enclosing_cfg_signature(attrs: &[Attribute]) -> Vec<(String, Strin
     out
 }
 
-/// Return true if a non-test `Item::Macro` token stream contains an attribute
-/// invoking `#[test]`, `#[*::test]`, `#[cfg(...test...)]`, or any aliased
-/// test/cfg identifier (catching macro-generated tests outside `#[cfg(test)]`).
-pub(super) fn macro_tokens_contain_test_attr(
+/// Return true if a non-test `macro_rules!` body contains `#[test]`,
+/// `#[cfg(test)]`, an aliased test/cfg attribute, OR a metavariable attribute
+/// `#[$meta]` (which can expand to `#[test]` when invoked as `make!(test)`).
+pub(super) fn macro_def_may_emit_test_attr(
     tokens: &TokenStream,
     aliases: &BTreeSet<String>,
 ) -> bool {
@@ -419,13 +584,13 @@ pub(super) fn macro_tokens_contain_test_attr(
             }
             if let Some(TokenTree::Group(g)) = tts.get(next)
                 && g.delimiter() == Delimiter::Bracket
-                && bracket_tokens_mention_test(&g.stream(), aliases)
+                && bracket_tokens_may_be_test(&g.stream(), aliases)
             {
                 return true;
             }
         }
         if let TokenTree::Group(g) = &tts[i]
-            && macro_tokens_contain_test_attr(&g.stream(), aliases)
+            && macro_def_may_emit_test_attr(&g.stream(), aliases)
         {
             return true;
         }
@@ -434,7 +599,12 @@ pub(super) fn macro_tokens_contain_test_attr(
     false
 }
 
-fn bracket_tokens_mention_test(tokens: &TokenStream, aliases: &BTreeSet<String>) -> bool {
+/// Return true if a non-test item-level macro invocation (e.g. `make!(test)`)
+/// passes `test` or any test alias, or carries `# [... test ...]`.
+pub(super) fn macro_invocation_mentions_test(
+    tokens: &TokenStream,
+    aliases: &BTreeSet<String>,
+) -> bool {
     for tt in tokens.clone() {
         match tt {
             TokenTree::Ident(id) => {
@@ -443,7 +613,96 @@ fn bracket_tokens_mention_test(tokens: &TokenStream, aliases: &BTreeSet<String>)
                     return true;
                 }
             }
-            TokenTree::Group(g) if bracket_tokens_mention_test(&g.stream(), aliases) => {
+            TokenTree::Group(g) if macro_invocation_mentions_test(&g.stream(), aliases) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Inspect a sibling `.rs` file in the repository to detect:
+/// - any `macro_rules! <name>` (matching `needed_macros`) that may emit a test
+///   attribute (catches cross-file `#[macro_use] mod macros; make!(added);`), or
+/// - any transitive `use ...::test as <alias>` matching `needed_attrs` (catches
+///   cross-file `mod attrs { pub use core::prelude::v1::test as check; }` + `#[attrs::check]`).
+pub(crate) fn sibling_file_exposes_test_helper(
+    src: &str,
+    needed_macros: &BTreeSet<String>,
+    needed_attrs: &BTreeSet<String>,
+) -> Option<String> {
+    let (_, _, clean) = super::split_leading_prefix(src);
+    let Ok(file) = syn::parse_file(clean) else {
+        return None;
+    };
+    let mut aliases = BTreeSet::new();
+    let mut namespaces = BTreeSet::new();
+    collect_file_bindings(&file, &mut aliases, &mut namespaces);
+
+    for attr in needed_attrs {
+        if aliases.contains(attr) {
+            return Some(format!(
+                "attribute `#[{attr}]` resolves to a cross-file test/cfg alias"
+            ));
+        }
+    }
+
+    if !needed_macros.is_empty() {
+        struct MacroFinder<'a> {
+            needed: &'a BTreeSet<String>,
+            aliases: &'a BTreeSet<String>,
+            hit: Option<String>,
+        }
+        impl<'ast> Visit<'ast> for MacroFinder<'_> {
+            fn visit_item_macro(&mut self, m: &'ast syn::ItemMacro) {
+                if self.hit.is_some() {
+                    return;
+                }
+                if m.mac.path.is_ident("macro_rules")
+                    && let Some(id) = &m.ident
+                {
+                    let name = unraw(id);
+                    if self.needed.contains(&name)
+                        && macro_def_may_emit_test_attr(&m.mac.tokens, self.aliases)
+                    {
+                        self.hit = Some(format!(
+                            "macro `{name}!` defined in another file can generate `#[test]` items"
+                        ));
+                        return;
+                    }
+                }
+                visit::visit_item_macro(self, m);
+            }
+        }
+        let mut finder = MacroFinder {
+            needed: needed_macros,
+            aliases: &aliases,
+            hit: None,
+        };
+        finder.visit_file(&file);
+        if finder.hit.is_some() {
+            return finder.hit;
+        }
+    }
+
+    // Also detect `pub use ...::test;` inside a module whose name matches a
+    // shadowed tool namespace or attribute prefix (e.g. `mod attrs { pub use core::prelude::v1::test as check; }`
+    // already caught above, or `pub use core::prelude::v1::test;` caught by `#[attrs::test]` via `AmbiguousMixed`).
+    let _ = Item::Verbatim;
+    None
+}
+
+fn bracket_tokens_may_be_test(tokens: &TokenStream, aliases: &BTreeSet<String>) -> bool {
+    for tt in tokens.clone() {
+        match tt {
+            TokenTree::Ident(id) => {
+                let name = unraw(&id);
+                if is_test_attr_name(&name) || aliases.contains(&name) {
+                    return true;
+                }
+            }
+            TokenTree::Group(g) if bracket_tokens_may_be_test(&g.stream(), aliases) => {
                 return true;
             }
             _ => {}

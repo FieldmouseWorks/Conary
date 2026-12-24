@@ -547,6 +547,10 @@ fn a_negative_counts_only_for_its_own_revision_and_never_as_a_push() {
         json!({"result": "none", "revision": {"base": BASE, "head": HEAD}, "tree": null, "tests": [], "checks": [], "skipped": [], "unrun": [], "error": "could not plan"}),
         json!({"result": "none", "revision": {"base": BASE, "head": HEAD}, "tests": [], "checks": [], "skipped": [], "unrun": []}),
         json!({"result": "none", "revision": {"base": BASE, "head": HEAD}, "tree": null, "tests": [], "checks": [], "skipped": []}),
+        // Astra Round-6 P1 #4 & P2 #12: blank test/check names and explicit `"error": null`.
+        json!({"result": "fail", "revision": {"base": BASE, "head": HEAD}, "tree": "7".repeat(40), "tests": [""], "checks": ["crates"], "skipped": [], "unrun": [], "log": {"sha256": "0".repeat(64), "artifact": "l"}}),
+        json!({"result": "fail", "revision": {"base": BASE, "head": HEAD}, "tree": "7".repeat(40), "tests": ["tests/new.rs"], "checks": ["  "], "skipped": [], "unrun": [], "log": {"sha256": "0".repeat(64), "artifact": "l"}}),
+        json!({"result": "none", "revision": {"base": BASE, "head": HEAD}, "tree": null, "tests": [], "checks": [], "skipped": [], "unrun": [], "error": null, "log": {"sha256": "0".repeat(64), "artifact": "l"}}),
     ];
     for pred in bad_fail_cases {
         let stmt = format!("conary negative v1\n{BASE}\n{HEAD}\n{pred}\n");

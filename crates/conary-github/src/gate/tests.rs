@@ -1627,4 +1627,165 @@ fn final_pr_reread_catches_concurrent_close_retarget_and_r2_label() {
     )
     .unwrap_err();
     assert!(matches!(err_default, GateError::Moved { pr: 9, .. }));
+
+    // Astra Round-6 P1 #1: adding `r2` label during the second `check_runs()`
+    // call (after the first final PR check) must STILL be caught as `Moved`,
+    // never returning `AllowAuto`.
+    struct MutateOnSecondCheckRuns {
+        hub: Hub,
+        calls: Cell<usize>,
+        on_second: Box<dyn Fn(&Hub)>,
+    }
+    impl crate::api::Source for MutateOnSecondCheckRuns {
+        fn diff(&self, r: &str, b: &str, h: &str) -> Result<String, ApiError> {
+            self.hub.diff(r, b, h)
+        }
+        fn comments(&self, r: &str, p: u64) -> Result<Vec<crate::api::Comment>, ApiError> {
+            self.hub.comments(r, p)
+        }
+        fn compare_commits(
+            &self,
+            r: &str,
+            b: &str,
+            h: &str,
+        ) -> Result<crate::api::History, ApiError> {
+            self.hub.compare_commits(r, b, h)
+        }
+        fn pull(&self, r: &str, n: u64) -> Result<PullRequest, ApiError> {
+            self.hub.pull(r, n)
+        }
+        fn pulls(&self, r: &str, w: crate::api::Pulls) -> Result<Vec<PullRequest>, ApiError> {
+            self.hub.pulls(r, w)
+        }
+        fn check_runs(&self, r: &str, s: &str) -> Result<Vec<CheckRun>, ApiError> {
+            let count = self.calls.get() + 1;
+            self.calls.set(count);
+            if count == 2 {
+                (self.on_second)(&self.hub);
+            }
+            self.hub.check_runs(r, s)
+        }
+        fn annotations(&self, r: &str, id: u64) -> Result<Vec<crate::api::Annotation>, ApiError> {
+            self.hub.annotations(r, id)
+        }
+        fn statuses(&self, r: &str, s: &str) -> Result<Vec<Status>, ApiError> {
+            self.hub.statuses(r, s)
+        }
+        fn reviews(&self, r: &str, n: u64) -> Result<Vec<Review>, ApiError> {
+            self.hub.reviews(r, n)
+        }
+        fn commit(&self, r: &str, s: &str) -> Result<crate::api::Commit, ApiError> {
+            self.hub.commit(r, s)
+        }
+        fn commit_pulls(&self, r: &str, s: &str) -> Result<Vec<u64>, ApiError> {
+            self.hub.commit_pulls(r, s)
+        }
+        fn timeline(&self, r: &str, n: u64) -> Result<Vec<Event>, ApiError> {
+            self.hub.timeline(r, n)
+        }
+        fn merge_base(&self, r: &str, a: &str, b: &str) -> Result<String, ApiError> {
+            self.hub.merge_base(r, a, b)
+        }
+        fn files(&self, r: &str, b: &str, h: &str) -> Result<conary_core::policy::Paths, ApiError> {
+            self.hub.files(r, b, h)
+        }
+    }
+
+    let (hub_race, _) = setup_green_r1(&["src/lib.rs"]);
+    let race_checks = MutateOnSecondCheckRuns {
+        hub: hub_race,
+        calls: Cell::new(0),
+        on_second: Box::new(|h| h.label(REPO, 9, &["r2"])),
+    };
+    let err_race = evaluate(
+        &race_checks,
+        &race_checks.hub,
+        &default_policy(),
+        &trust(),
+        &repo(),
+        9,
+        &Options::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err_race, GateError::Moved { pr: 9, .. }));
+
+    // Astra Round-6 P1 #3: missing timestamps on `CHANGES_REQUESTED` must
+    // still revoke an earlier approval, and an undated `base_ref_changed`
+    // timeline event must fail closed (`Blocked`, never `AllowAuto`).
+    let hub_undated_rev = make_approved_r2();
+    hub_undated_rev.put_reviews(
+        REPO,
+        9,
+        json!([
+            {
+                "id": 9,
+                "state": "APPROVED",
+                "user": {"login": "alice", "id": 300, "type": "User"},
+                "body": format!("conary-approve: trunk={BASE}"),
+                "commit_id": HEAD,
+                "submitted_at": "2026-10-27T11:20:00Z",
+            },
+            {
+                "id": 10,
+                "state": "CHANGES_REQUESTED",
+                "user": {"login": "alice", "id": 300, "type": "User"},
+                "body": "hold on",
+                "commit_id": HEAD,
+                "submitted_at": null,
+            },
+        ]),
+    );
+    let revoked_undated = evaluate(
+        &hub_undated_rev,
+        &hub_undated_rev,
+        &default_policy(),
+        &t_r2,
+        &repo(),
+        9,
+        &r2_opts,
+    )
+    .unwrap();
+    assert_eq!(revoked_undated.verdict, Verdict::NeedsHuman);
+    assert!(revoked_undated.approvals.is_empty());
+
+    let (hub_undated_retarget, _) = setup_green_r1(&["src/lib.rs"]);
+    hub_undated_retarget.put_timeline_events(
+        REPO,
+        9,
+        json!([{"event": "base_ref_changed", "created_at": null}]),
+    );
+    let undated_retarget = evaluate(
+        &hub_undated_retarget,
+        &hub_undated_retarget,
+        &default_policy(),
+        &trust(),
+        &repo(),
+        9,
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(undated_retarget.verdict, Verdict::Blocked);
+
+    // Astra Round-6 P2 #14: a stable PR consistently targeting `release` while
+    // default branch stays `main` must return `Ok(Decision { Blocked })`, not
+    // `GateError::Moved`.
+    let (hub_non_trunk, _) = setup_green_r1(&["src/lib.rs"]);
+    hub_non_trunk.edit_pull(REPO, 9, |p| p["base"]["ref"] = json!("release"));
+    let non_trunk = evaluate(
+        &hub_non_trunk,
+        &hub_non_trunk,
+        &default_policy(),
+        &trust(),
+        &repo(),
+        9,
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(non_trunk.verdict, Verdict::Blocked);
+    assert!(
+        non_trunk
+            .reasons
+            .iter()
+            .any(|r| r.contains("not the default branch"))
+    );
 }

@@ -527,8 +527,8 @@ struct NegativePredicate {
     skipped: Vec<String>,
     #[serde(default)]
     unrun: Option<Vec<String>>,
-    #[serde(default)]
-    error: Option<String>,
+    #[serde(default, deserialize_with = "present_nullable")]
+    error: Option<Option<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -864,6 +864,7 @@ fn negative(
         }
         let why = predicate
             .error
+            .flatten()
             .filter(|w| !w.trim().is_empty() && !w.contains(['\n', '\r']))
             .ok_or("a negative error says why on one line")?;
         return Ok((outcome, Some(why)));
@@ -903,11 +904,11 @@ fn negative(
             if !tree.as_deref().is_some_and(is_commit) {
                 return Err("a negative run must name the tree it ran on".into());
             }
-            if predicate.tests.is_empty() {
-                return Err("a negative run must name the tests it judged".into());
+            if predicate.tests.is_empty() || predicate.tests.iter().any(|t| t.trim().is_empty()) {
+                return Err("a negative run must name the non-empty tests it judged".into());
             }
-            if predicate.checks.is_empty() {
-                return Err("a negative run must name the checks it ran".into());
+            if predicate.checks.is_empty() || predicate.checks.iter().any(|c| c.trim().is_empty()) {
+                return Err("a negative run must name the non-empty checks it ran".into());
             }
             Ok((outcome, None))
         }

@@ -132,6 +132,16 @@ fn strictly_before_retarget(at: Option<&str>, since: Option<&str>) -> bool {
     since.is_some_and(|s| at.is_some_and(|t| t < s))
 }
 
+/// Return true if the timeline contains any `base_ref_changed` retarget event
+/// whose timestamp is missing or blank (making post-retarget chronology
+/// impossible to verify).
+pub(super) fn has_undated_retarget(timeline: &[Event]) -> bool {
+    timeline.iter().any(|e| {
+        e.event.as_deref() == Some("base_ref_changed")
+            && e.created_at.as_deref().is_none_or(|t| t.trim().is_empty())
+    })
+}
+
 /// Collect current raise labels plus any raise label ever added in the PR's
 /// immutable timeline so removing `r2` or `review` can never downgrade it.
 pub(super) fn monotonic_raises(pr: &PullRequest, timeline: &[Event]) -> Vec<String> {
@@ -291,7 +301,22 @@ pub(super) fn valid_authorized_approvals(
         if !matches!(state, "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED") {
             continue;
         }
-        if !strictly_after_retarget(review.submitted_at.as_deref(), since) {
+        // Only discard a review as pre-retarget when its timestamp is present
+        // and strictly before or equal to `since` for `APPROVED`, or strictly
+        // before `since` for revocations (`CHANGES_REQUESTED`/`DISMISSED`).
+        // Undated `APPROVED` reviews never qualify below, while undated
+        // revocations are retained so missing timestamps cannot hide a
+        // higher-ID revocation.
+        if state == "APPROVED" {
+            if review
+                .submitted_at
+                .as_deref()
+                .is_none_or(|t| t.trim().is_empty())
+                || !strictly_after_retarget(review.submitted_at.as_deref(), since)
+            {
+                continue;
+            }
+        } else if strictly_before_retarget(review.submitted_at.as_deref(), since) {
             continue;
         }
         latest_by_user
@@ -299,9 +324,13 @@ pub(super) fn valid_authorized_approvals(
             .and_modify(|prev| {
                 let newer = match (review.submitted_at.as_deref(), prev.submitted_at.as_deref()) {
                     (Some(a), Some(b)) => a > b || (a == b && review.id > prev.id),
-                    (Some(_), None) => true,
-                    (None, Some(_)) => false,
-                    (None, None) => review.id > prev.id,
+                    // When either review lacks a timestamp, compare by GitHub's
+                    // monotonic review ID (and fail closed if IDs are missing
+                    // and the candidate is a revocation).
+                    _ => match (review.id, prev.id) {
+                        (Some(a), Some(b)) => a > b,
+                        _ => state != "APPROVED",
+                    },
                 };
                 if newer {
                     *prev = review;

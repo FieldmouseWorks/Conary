@@ -1,5 +1,9 @@
 use super::*;
 
+fn has_inline_tests(src: &str) -> Result<bool, String> {
+    scan_added(src).map(|s| s.has_inline_tests)
+}
+
 #[test]
 fn splices_head_inline_cfg_test_onto_base_non_test_code() {
     let base = "pub fn f() -> u32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn old() { assert_eq!(super::f(), 1); }\n}\n";
@@ -168,29 +172,17 @@ fn partial_helper_deletion_top_level_single_and_deeply_nested_emits_control_tree
 }
 
 #[test]
-fn existing_and_newly_added_macro_rules_stay_above_their_callers() {
-    // Astra Round-3 P1 #7: unchanged `#[cfg(test)] macro_rules!` stays above callers.
+fn refuses_inline_test_splicing_when_file_defines_macro_rules() {
+    // Textual `macro_rules!` lexical scoping/shadowing cannot be safely
+    // preserved across arbitrary inline splices or restorations: fail closed.
     let base = "#[cfg(test)]\nmacro_rules! check_val { ($x:expr) => { assert_eq!($x, 1); }; }\n\npub fn f() -> u32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() { check_val!(super::f()); }\n}\n";
     let head = "#[cfg(test)]\nmacro_rules! check_val { ($x:expr) => { assert_eq!($x, 1); }; }\n\npub fn f() -> u32 { 2 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() { check_val!(super::f()); }\n    #[test]\n    fn b() { assert_eq!(super::f(), 2); }\n}\n";
-    let got = analyze(base, head).unwrap();
-    let spliced = got.spliced.unwrap();
-    assert!(
-        spliced.find("macro_rules! check_val").unwrap()
-            < spliced.find("check_val!(super::f())").unwrap()
-    );
+    assert!(analyze(base, head).is_err());
 
-    // Astra Round-4 P1 #9: NEW `#[cfg(test)] macro_rules! check` added BEFORE
-    // an edited existing test MUST stay before that test in `spliced`.
     let base_new_mac =
         "pub fn prod() -> u32 { 1 }\n\n#[test]\nfn existing() { assert_eq!(prod(), 1); }\n";
     let head_new_mac = "pub fn prod() -> u32 { 2 }\n\n#[cfg(test)]\nmacro_rules! check { ($e:expr) => { assert_eq!($e, 2); }; }\n\n#[test]\nfn existing() { check!(prod()); }\n";
-    let got_new = analyze(base_new_mac, head_new_mac).unwrap();
-    let spliced_new = got_new.spliced.unwrap();
-    assert!(
-        spliced_new.find("macro_rules! check").unwrap()
-            < spliced_new.find("check!(prod())").unwrap(),
-        "new macro_rules! must precede its caller:\n{spliced_new}"
-    );
+    assert!(analyze(base_new_mac, head_new_mac).is_err());
 }
 
 #[test]
@@ -322,17 +314,12 @@ fn round5_regressions_tool_attrs_transitive_aliases_macros_shebang_cfg_and_resto
     let head_dup_h = "pub fn prod() {}\n#[test]\nfn old() { prod(); }\n#[cfg(test)]\nmod fixtures {\n    #[cfg(windows)] pub fn helper() {}\n    #[test] fn added() {}\n}\n";
     assert!(analyze(base_dup_h, head_dup_h).is_err());
 
-    // P1-12: restoring a deleted `macro_rules!` in a file with `#![allow(dead_code)]`
-    // places the macro AFTER `#![allow(dead_code)]` and stays syntactically valid.
+    // P1-12 (Round 5 & Round 6): file with `#![allow(dead_code)]` and deleted
+    // `#[cfg(test)] macro_rules! old` fails closed rather than risking broken
+    // lexical restoration.
     let base_inner = "#![allow(dead_code)]\n#[cfg(test)]\nmacro_rules! old { () => {} }\npub fn prod() { #[cfg(test)] old!(); }\n";
     let head_inner = "#![allow(dead_code)]\npub fn prod() {}\n#[test]\nfn added() {}\n";
-    let got_inner = analyze(base_inner, head_inner).unwrap();
-    let restored = got_inner.restored_tree.expect("must emit restored_tree");
-    assert!(
-        restored.find("#![allow(dead_code)]").unwrap() < restored.find("macro_rules! old").unwrap(),
-        "restored macro must come after file-level inner attributes:\n{restored}"
-    );
-    syn::parse_file(&restored).expect("restored tree must parse cleanly");
+    assert!(analyze(base_inner, head_inner).is_err());
 
     // P2-2: valid trailing-comma `cfg(test,)` and `cfg(not(windows,))` are accepted.
     assert!(has_inline_tests("#[cfg(test,)]\nmod t { #[test] fn a() {} }\n").unwrap());
@@ -340,4 +327,67 @@ fn round5_regressions_tool_attrs_transitive_aliases_macros_shebang_cfg_and_resto
     let head_tc = "#[cfg(not(windows,))]\npub fn prod() -> u32 { 2 }\n#[cfg(test,)]\n#[test]\nfn added() {}\n";
     let got_tc = analyze(base_tc, head_tc).unwrap();
     assert!(got_tc.changes_non_test && got_tc.adds_tests);
+}
+
+#[test]
+fn round6_regressions_comment_shebang_shadowed_tool_metavar_macro_cfg_flip_and_bool_cfg() {
+    // P1-5: `#! /* ok */ [allow(unused)]` is an inner attribute, NOT a shebang.
+    let base_ca = "pub fn prod() -> i32 { 1 }\n";
+    let head_ca = "#! /* ok */ [allow(unused)] #[test] fn added() {}\npub fn prod() -> i32 { 2 }\n";
+    let got_ca = analyze(base_ca, head_ca).unwrap();
+    assert!(got_ca.changes_non_test && got_ca.adds_tests);
+
+    // P1-6a: aliasing `test` to a seed name (`quickcheck`) still fails closed.
+    let head_qc = "use core::prelude::v1::test as quickcheck;\npub fn prod() -> i32 { 2 }\n#[quickcheck]\nfn added() {}\n";
+    assert!(analyze(base_ca, head_qc).is_err());
+
+    // P1-6b: locally shadowed `mod clippy` re-exporting `test` fails closed.
+    let head_mod_clippy = "mod clippy { pub use core::prelude::v1::test; }\npub fn prod() -> i32 { 2 }\n#[clippy::test]\nfn added() {}\n";
+    assert!(analyze(base_ca, head_mod_clippy).is_err());
+
+    // P1-7a: metavariable attribute `#[$a]` in `macro_rules!` + `make!(test)` fails closed.
+    let base_mv =
+        "macro_rules! make { ($a:meta) => { #[$a] fn added() {} }; }\npub fn prod() -> i32 { 1 }\n";
+    let head_mv = "macro_rules! make { ($a:meta) => { #[$a] fn added() {} }; }\npub fn prod() -> i32 { 2 }\nmake!(test);\n";
+    assert!(analyze(base_mv, head_mv).is_err());
+
+    // P1-8: activating an unchanged `#[cfg_attr(test, test)]` via enclosing or file-level cfg flip fails closed.
+    let base_amb_mod = "pub fn prod() -> i32 { 1 }\n#[cfg(windows)]\nmod inner { #[cfg_attr(test, test)] fn added() {} }\n";
+    let head_amb_mod = "pub fn prod() -> i32 { 2 }\n#[cfg(unix)]\nmod inner { #[cfg_attr(test, test)] fn added() {} }\n";
+    assert!(analyze(base_amb_mod, head_amb_mod).is_err());
+
+    let base_amb_file =
+        "#![cfg(windows)]\npub fn prod() -> i32 { 1 }\n#[cfg_attr(test, test)]\nfn added() {}\n";
+    let head_amb_file =
+        "#![cfg(unix)]\npub fn prod() -> i32 { 2 }\n#[cfg_attr(test, test)]\nfn added() {}\n";
+    assert!(analyze(base_amb_file, head_amb_file).is_err());
+
+    // P1-9: inserting `#[test]` between two production `macro_rules! v` fails closed.
+    let base_v = "macro_rules! v { () => { 1 } }\nmacro_rules! v { () => { 2 } }\npub fn prod() -> i32 { 1 }\n";
+    let head_v = "macro_rules! v { () => { 1 } }\n#[test]\nfn added() { assert_eq!(v!(), 1); }\nmacro_rules! v { () => { 2 } }\npub fn prod() -> i32 { 2 }\n";
+    assert!(analyze(base_v, head_v).is_err());
+
+    // P1-10: top-level helper/mod cfg change or prod->test conversion fails closed.
+    let base_h = "#[cfg(test)]\nfn helper() {}\npub fn prod() { #[cfg(test)] helper(); }\n";
+    let head_h =
+        "#[cfg(all(test, windows))]\nfn helper() {}\npub fn prod() {}\n#[test]\nfn added() {}\n";
+    assert!(analyze(base_h, head_h).is_err());
+
+    let base_conv = "fn helper() {}\npub fn prod() -> i32 { 1 }\n";
+    let head_conv =
+        "#[cfg(test)]\nfn helper() {}\npub fn prod() -> i32 { 2 }\n#[test]\nfn added() {}\n";
+    assert!(analyze(base_conv, head_conv).is_err());
+
+    // P1-11: deleted `macro_rules! m` inside retained `#[cfg(test)] mod t` fails closed.
+    let base_rm_mac = "#[cfg(test)]\nmod t { macro_rules! m { () => { 1 } } pub fn f() -> i32 { m!() } }\npub fn prod() -> i32 { 1 }\n";
+    let head_rm_mac = "macro_rules! m { () => { 1 } }\n#[cfg(test)]\nmod t { pub fn f() -> i32 { m!() } #[test] fn added() {} }\npub fn prod() -> i32 { 2 }\n";
+    assert!(analyze(base_rm_mac, head_rm_mac).is_err());
+
+    // P2-13: boolean `cfg(true)`, `cfg(all(test, true))`, `cfg_attr(true, test)` work cleanly.
+    assert!(has_inline_tests("#[cfg(all(test, true))]\nfn t() {}\n").unwrap());
+    assert!(has_inline_tests("#[cfg_attr(true, test)]\nfn t() {}\n").unwrap());
+    let base_bool = "#[cfg(true)]\npub fn prod() -> i32 { 1 }\n";
+    let head_bool = "#[cfg(true)]\npub fn prod() -> i32 { 2 }\n#[cfg(all(test, true))]\n#[cfg_attr(true, test)]\nfn added() { assert_eq!(prod(), 2); }\n";
+    let got_bool = analyze(base_bool, head_bool).unwrap();
+    assert!(got_bool.changes_non_test && got_bool.adds_tests);
 }

@@ -155,6 +155,8 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     let mut pending_inline = Vec::new();
     let mut inline_adds_tests = false;
     let mut has_non_test_change = false;
+    let mut needed_macros = std::collections::BTreeSet::new();
+    let mut needed_attrs = std::collections::BTreeSet::new();
 
     for a in &all {
         if changes.iter().any(|c| c.path == a.path) {
@@ -164,13 +166,16 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             let head_bytes = git_bytes(repo, &["cat-file", "blob", &a.id])?;
             let head_src = std::str::from_utf8(&head_bytes)
                 .map_err(|e| format!("{}: non-UTF-8 Rust source: {e}", a.path))?;
-            if inline::has_inline_tests(head_src).map_err(|e| format!("{}: {e}", a.path))? {
+            let scan = inline::scan_added(head_src).map_err(|e| format!("{}: {e}", a.path))?;
+            if scan.has_inline_tests {
                 return Err(format!(
                     "added file {} contains inline Rust tests that cannot be transplanted onto base; move tests into a dedicated test file or an existing module",
                     a.path
                 )
                 .into());
             }
+            needed_macros.extend(scan.item_macros);
+            needed_attrs.extend(scan.unknown_attrs);
             has_non_test_change = true;
             continue;
         }
@@ -180,13 +185,16 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             let head_src = std::str::from_utf8(&head_bytes)
                 .map_err(|e| format!("{}: non-UTF-8 Rust source: {e}", a.path))?;
             let Ok(base_src) = std::str::from_utf8(&base_bytes) else {
-                if inline::has_inline_tests(head_src).map_err(|e| format!("{}: {e}", a.path))? {
+                let scan = inline::scan_added(head_src).map_err(|e| format!("{}: {e}", a.path))?;
+                if scan.has_inline_tests {
                     return Err(format!(
                         "modified file {} replaced non-UTF-8 base with inline Rust tests that cannot be transplanted onto base; move tests into a dedicated test file",
                         a.path
                     )
                     .into());
                 }
+                needed_macros.extend(scan.item_macros);
+                needed_attrs.extend(scan.unknown_attrs);
                 has_non_test_change = true;
                 continue;
             };
@@ -198,6 +206,8 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             if analysis.adds_tests {
                 inline_adds_tests = true;
             }
+            needed_macros.extend(analysis.item_macros);
+            needed_attrs.extend(analysis.unknown_attrs);
             if let Some(spliced) = analysis.spliced {
                 pending_inline.push(PendingInline {
                     change: a,
@@ -210,6 +220,28 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             continue;
         }
         has_non_test_change = true;
+    }
+
+    // Cross-file check: if any added/modified non-test `.rs` file invokes an
+    // item-level macro (e.g. `make!(added);`) or an unrecognized attribute
+    // (e.g. `#[attrs::check]`), scan `.rs` files in `head` so cross-file
+    // `#[macro_use]` test-generating macros and `pub use ...::test as check`
+    // re-exports fail closed instead of returning `tree: null`.
+    if !needed_macros.is_empty() || !needed_attrs.is_empty() {
+        let ls = git(repo, &["ls-tree", "-r", "-z", "--name-only", head])?;
+        for rel in ls.split('\0').filter(|p| p.ends_with(".rs")) {
+            let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{head}:{rel}")]) else {
+                continue;
+            };
+            let Ok(src) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            if let Some(why) =
+                inline::sibling_file_exposes_test_helper(src, &needed_macros, &needed_attrs)
+            {
+                return Err(format!("{rel}: {why}; move tests into a dedicated test file").into());
+            }
+        }
     }
 
     if !(adds_tests(&changes) || inline_adds_tests) || !has_non_test_change {

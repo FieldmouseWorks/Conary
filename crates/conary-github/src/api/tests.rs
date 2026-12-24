@@ -644,6 +644,37 @@ fn comparison_omitting_files_and_incomplete_check_runs_fail_closed() {
         .check_runs("o/r", "h")
         .unwrap_err();
     assert!(err3.to_string().contains("incomplete check-runs"), "{err3}");
+
+    // Astra Round-6 P1 #2: conflicting payload for a duplicate check-run ID
+    // across pages (e.g. run 100 transitions from `success` on page 1 to
+    // `failure` on page 2) must fail closed instead of keeping stale success.
+    let conflict_p1 = serde_json::json!({
+        "total_count": 2,
+        "check_runs": [
+            {"id": 100, "name": "cargo", "status": "completed", "conclusion": "success"},
+        ],
+    })
+    .to_string();
+    let conflict_p2 = serde_json::json!({
+        "total_count": 2,
+        "check_runs": [
+            {"id": 100, "name": "cargo", "status": "completed", "conclusion": "failure"},
+            {"id": 101, "name": "lint", "status": "completed", "conclusion": "success"},
+        ],
+    })
+    .to_string();
+    let (base4, _h4) = github(vec![
+        whole("200 OK", &conflict_p1).leak(),
+        whole("200 OK", &conflict_p2).leak(),
+    ]);
+    let api4 = Api::new(&base4, Tokens::given("t"));
+    let err4 = api4
+        .check_runs("o/r", "1111111111111111111111111111111111111111")
+        .unwrap_err();
+    assert!(
+        err4.to_string().contains("conflicting check-run payload"),
+        "{err4}"
+    );
 }
 
 #[test]

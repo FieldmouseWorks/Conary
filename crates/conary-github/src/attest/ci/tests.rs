@@ -426,3 +426,66 @@ fn modified_non_utf8_rust_file_replaced_with_inline_tests_fails_closed() {
         .expect("replacing non-UTF-8 .rs base with inline tests must fail closed");
     assert!(err.to_string().contains("non-UTF-8 base"), "{err}");
 }
+
+#[test]
+fn cross_file_test_attribute_alias_and_macro_use_macro_fail_closed() {
+    // Astra Round-6 P1 #6c: cross-file `#[attrs::check]` re-exporting `test`.
+    let dir1 = tempfile::tempdir().unwrap();
+    let r1 = dir1.path();
+    run(r1, &["init", "-q"]);
+    std::fs::create_dir(r1.join("src")).unwrap();
+    std::fs::write(
+        r1.join("src/attrs.rs"),
+        "pub use core::prelude::v1::test as check;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        r1.join("src/lib.rs"),
+        "mod attrs;\npub fn prod() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    let base1 = commit(r1);
+    std::fs::write(
+        r1.join("src/lib.rs"),
+        "mod attrs;\npub fn prod() -> i32 { 2 }\n#[attrs::check]\nfn added() {}\n",
+    )
+    .unwrap();
+    let head1 = commit(r1);
+    let err1 = plan(r1, &base1, &head1)
+        .err()
+        .expect("cross-file #[attrs::check] alias must fail closed");
+    assert!(
+        err1.to_string().contains("cross-file test/cfg alias"),
+        "{err1}"
+    );
+
+    // Astra Round-6 P1 #7b: cross-file `#[macro_use] mod macros; make!(added);`.
+    let dir2 = tempfile::tempdir().unwrap();
+    let r2 = dir2.path();
+    run(r2, &["init", "-q"]);
+    std::fs::create_dir(r2.join("src")).unwrap();
+    std::fs::write(
+        r2.join("src/macros.rs"),
+        "macro_rules! make { ($n:ident) => { #[test] fn $n() {} }; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        r2.join("src/lib.rs"),
+        "#[macro_use]\nmod macros;\npub fn prod() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    let base2 = commit(r2);
+    std::fs::write(
+        r2.join("src/lib.rs"),
+        "#[macro_use]\nmod macros;\npub fn prod() -> i32 { 2 }\nmake!(added);\n",
+    )
+    .unwrap();
+    let head2 = commit(r2);
+    let err2 = plan(r2, &base2, &head2)
+        .err()
+        .expect("cross-file #[macro_use] test macro must fail closed");
+    assert!(
+        err2.to_string().contains("can generate `#[test]`"),
+        "{err2}"
+    );
+}

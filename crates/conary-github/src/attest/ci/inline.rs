@@ -25,11 +25,16 @@ use syn::{Attribute, Item};
 mod attrs;
 mod splice;
 
+pub(crate) use attrs::sibling_file_exposes_test_helper;
 use attrs::{
-    ItemClass, classify_attrs, collect_suspicious_aliases, enclosing_cfg_signature,
-    macro_tokens_contain_test_attr, unraw,
+    ItemClass, classify_attrs, collect_file_bindings, collect_unknown_attr_names,
+    enclosing_cfg_signature, macro_def_may_emit_test_attr, macro_invocation_mentions_test,
+    path_last_segment, unraw,
 };
-use splice::{build_deletion_controls, diff_test_items, splice_scopes, validate_splice_safety};
+use splice::{
+    build_deletion_controls, diff_test_items, splice_scopes, validate_enclosing_and_file_cfg,
+    validate_splice_safety,
+};
 
 /// Result of comparing `base` and `head` versions of a non-test `.rs` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +54,21 @@ pub(crate) struct Analysis {
     /// restored so `removal::judge` can verify whether a failure is caused by
     /// the removal or by `head`'s new tests.
     pub restored_tree: Option<String>,
+    /// Unqualified names of non-test item-level macro invocations in `head`
+    /// (e.g. `make` from `make!(added);`) to verify against sibling `.rs` files.
+    pub item_macros: BTreeSet<String>,
+    /// Unrecognized attribute last-segments on items in `head` (e.g. `check`
+    /// from `#[attrs::check]`) to verify against sibling `.rs` files.
+    pub unknown_attrs: BTreeSet<String>,
+}
+
+/// Result of scanning an added `.rs` file for inline tests and cross-file
+/// test-macro / test-attribute references.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AddedScan {
+    pub has_inline_tests: bool,
+    pub item_macros: BTreeSet<String>,
+    pub unknown_attrs: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -57,7 +77,7 @@ pub(super) struct TestItem {
     pub(super) span: Range<usize>,
     pub(super) text: String,
     pub(super) key: Option<(String, String)>,
-    pub(super) is_macro_rules: bool,
+    pub(super) cfg_sig: Vec<(String, String)>,
     /// For `#[cfg(test)] mod name { ... }`: normalized module header (attrs +
     /// visibility + inner attrs) and recursively collected inner items.
     pub(super) test_mod: Option<TestModInfo>,
@@ -88,10 +108,6 @@ pub(super) struct InnerTestItem {
 
 #[derive(Debug, Clone)]
 pub(super) struct NonTestScope {
-    /// Byte offset immediately after any `#![...]` inner attributes inside
-    /// this module (or right after `{` when none exist), where restored
-    /// `macro_rules!` items are lexically valid.
-    pub(super) first_item_start: usize,
     pub(super) close_brace: usize,
     pub(super) cfg_sig: Vec<(String, String)>,
 }
@@ -100,9 +116,6 @@ pub(super) struct ParsedFile {
     pub(super) file_level_test: bool,
     /// Normalized `#![cfg]` / `#![cfg_attr]` inner attributes at file root.
     pub(super) file_cfg_sig: Vec<(String, String)>,
-    /// Byte offset immediately after all `#![...]` file-level inner attributes
-    /// (so restoring a deleted `macro_rules!` never lands before `#![...]`).
-    pub(super) first_item_start: usize,
     pub(super) test_items: Vec<TestItem>,
     /// Exact byte offsets and normalized `#[cfg]`/`#[cfg_attr]` signature for
     /// each non-test inline `mod` scope.
@@ -110,33 +123,50 @@ pub(super) struct ParsedFile {
     /// Count of ALL inline modules (both non-test and test-only) per
     /// `(parent_scope, unraw_name)` to detect duplicate module declarations.
     pub(super) mod_counts: BTreeMap<(Vec<String>, String), usize>,
-    /// Scopes containing at least one production `macro_rules!` definition.
-    pub(super) prod_macro_scopes: BTreeSet<Vec<String>>,
+    /// True if ANY `macro_rules!` definition appears anywhere in the file
+    /// (production, top-level test, or inside a `#[cfg(test)] mod`).
+    pub(super) has_any_macro_rules: bool,
+    /// `(scope, kind, name)` of every keyed production item in the file, used
+    /// to detect production->test conversions that would collide (`E0428`) on
+    /// splice.
+    pub(super) prod_item_keys: BTreeSet<(Vec<String>, String, String)>,
     /// Canonical production-only AST signature for exact `changes_non_test`.
     pub(super) non_test_sig: Vec<String>,
     /// Items with `AmbiguousMixed` attributes (`#[cfg_attr(windows, test)]`,
     /// `#[cfg_attr(test, test)]`, etc.), keyed by `(scope, trimmed_text)` with
     /// their error message.
     pub(super) ambiguous_items: Vec<(Vec<String>, String, String)>,
-    /// Non-test items containing a macro with `#[test]`/`#[cfg(test)]` or a
-    /// nested `#[test]`/`#[cfg(test)]` item inside a `fn`/`const`/`static`/`impl`.
+    /// Non-test items containing a macro with `#[test]`/`#[cfg(test)]`/`#[$meta]`
+    /// or a nested `#[test]`/`#[cfg(test)]` item inside a `fn`/`const`/`static`/`impl`.
     pub(super) suspicious_prod_items: Vec<(Vec<String>, String, String)>,
+    /// Unqualified names of non-test item-level macro invocations (excluding
+    /// `macro_rules!`).
+    pub(super) item_macros: BTreeSet<String>,
+    /// Unrecognized attribute last-segments on items in this file.
+    pub(super) unknown_attrs: BTreeSet<String>,
 }
 
-/// Return true if an added `.rs` file contains any inline tests or ambiguous
-/// conditional test attributes; returns `Err` on unparseable Rust or aliased
-/// test/cfg attributes so added files fail closed.
-pub(crate) fn has_inline_tests(src: &str) -> Result<bool, String> {
+/// Scan an added `.rs` file for inline tests, ambiguous conditional test
+/// attributes, and cross-file macro/attribute references.
+pub(crate) fn scan_added(src: &str) -> Result<AddedScan, String> {
     let (_, shebang, clean) = split_leading_prefix(src);
     let parsed = parse_and_index(clean, shebang)?;
     if parsed.file_level_test || !parsed.test_items.is_empty() || !parsed.ambiguous_items.is_empty()
     {
-        return Ok(true);
+        return Ok(AddedScan {
+            has_inline_tests: true,
+            item_macros: parsed.item_macros,
+            unknown_attrs: parsed.unknown_attrs,
+        });
     }
     if let Some((_, _, why)) = parsed.suspicious_prod_items.first() {
         return Err(why.clone());
     }
-    Ok(false)
+    Ok(AddedScan {
+        has_inline_tests: false,
+        item_macros: parsed.item_macros,
+        unknown_attrs: parsed.unknown_attrs,
+    })
 }
 
 /// Analyze `base` and `head` of a modified non-test `.rs` file and splice
@@ -149,6 +179,8 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
             spliced: None,
             removed_control: None,
             restored_tree: None,
+            item_macros: BTreeSet::new(),
+            unknown_attrs: BTreeSet::new(),
         });
     }
 
@@ -177,8 +209,8 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
         }
     }
 
-    // Never exempt non-test macros containing `#[test]`/`#[cfg(test)]` even if
-    // the macro definition itself is unchanged: a new invocation of an
+    // Never exempt non-test macros containing `#[test]`/`#[cfg(test)]`/`#[$meta]`
+    // even if the macro definition itself is unchanged: a new invocation of an
     // unchanged test-generating macro would otherwise escape detection.
     if let Some((_, _, why)) = head_info
         .suspicious_prod_items
@@ -190,6 +222,18 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
 
     let changes_non_test = base_info.non_test_sig != head_info.non_test_sig;
 
+    // If either revision has ANY inline tests OR ambiguous conditional test
+    // items, check file-level and enclosing module `#[cfg]`/`#[cfg_attr]`
+    // stability BEFORE any fast path (catches flipping `#[cfg(windows)]` to
+    // `#[cfg(unix)]` around an unchanged test or `#[cfg_attr(test, test)]`).
+    if !base_info.test_items.is_empty()
+        || !head_info.test_items.is_empty()
+        || !base_info.ambiguous_items.is_empty()
+        || !head_info.ambiguous_items.is_empty()
+    {
+        validate_enclosing_and_file_cfg(&base_info, &head_info)?;
+    }
+
     // Fast path: neither revision has any inline tests.
     if base_info.test_items.is_empty() && head_info.test_items.is_empty() {
         return Ok(Analysis {
@@ -198,14 +242,10 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
             spliced: None,
             removed_control: None,
             restored_tree: None,
+            item_macros: head_info.item_macros,
+            unknown_attrs: head_info.unknown_attrs,
         });
     }
-
-    // Validate enclosing module and file-level `#[cfg]`/`#[cfg_attr]`
-    // stability, duplicate scopes, and recursive duplicate test keys BEFORE
-    // taking the unchanged-tests fast path (so flipping `#[cfg(windows)]` to
-    // `#[cfg(unix)]` on a module containing unchanged tests cannot bypass).
-    validate_splice_safety(&base_info, &head_info)?;
 
     // Determine whether inline tests changed at all, and whether any test was
     // added/modified (as opposed to pure deletion).
@@ -217,8 +257,12 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
             spliced: None,
             removed_control: None,
             restored_tree: None,
+            item_macros: head_info.item_macros,
+            unknown_attrs: head_info.unknown_attrs,
         });
     }
+
+    validate_splice_safety(&base_info, &head_info)?;
 
     let spliced_body = splice_scopes(base_clean, &base_info, &head_info)?;
     verify_parses(&spliced_body, "spliced negative tree")?;
@@ -246,17 +290,19 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
         spliced: Some(wrap_prefix(spliced_body)),
         removed_control: removed_control.map(wrap_prefix),
         restored_tree: restored_tree.map(wrap_prefix),
+        item_macros: head_info.item_macros,
+        unknown_attrs: head_info.unknown_attrs,
     })
 }
 
-/// Split any leading UTF-8 BOM and Rust shebang (`#!` not followed by `[`)
-/// before passing source text to `syn::parse_file`, so `syn`'s byte offsets
-/// always align 1:1 with `clean`.
-fn split_leading_prefix(src: &str) -> (&str, Option<&str>, &str) {
+/// Split any leading UTF-8 BOM and valid Rust shebang (`#!` NOT followed by
+/// `[` after skipping whitespace and comments, matching `rustc_lexer`) before
+/// passing source text to `syn::parse_file`.
+pub(super) fn split_leading_prefix(src: &str) -> (&str, Option<&str>, &str) {
     let without_bom = src.strip_prefix('\u{feff}').unwrap_or(src);
     let bom_len = src.len() - without_bom.len();
     if let Some(after_bang) = without_bom.strip_prefix("#!")
-        && !after_bang.trim_start().starts_with('[')
+        && !skip_ws_and_comments(after_bang).starts_with('[')
     {
         let shebang_end = without_bom
             .find('\n')
@@ -268,6 +314,40 @@ fn split_leading_prefix(src: &str) -> (&str, Option<&str>, &str) {
         return (prefix, Some(shebang), clean);
     }
     (&src[..bom_len], None, without_bom)
+}
+
+/// Skip Rust whitespace, `// ...` line comments, and nested `/* ... */` block
+/// comments, matching `rustc_lexer::strip_shebang` so `#! /* ok */ [attr]` is
+/// recognized as an inner attribute rather than a shebang.
+fn skip_ws_and_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("//") {
+            match rest.find('\n') {
+                Some(nl) => s = &rest[nl + 1..],
+                None => return "",
+            }
+            continue;
+        }
+        if let Some(mut rest) = s.strip_prefix("/*") {
+            let mut depth = 1usize;
+            while depth > 0 && !rest.is_empty() {
+                if let Some(r) = rest.strip_prefix("/*") {
+                    depth += 1;
+                    rest = r;
+                } else if let Some(r) = rest.strip_prefix("*/") {
+                    depth -= 1;
+                    rest = r;
+                } else {
+                    let ch = rest.chars().next().unwrap();
+                    rest = &rest[ch.len_utf8()..];
+                }
+            }
+            s = rest;
+            continue;
+        }
+        return s;
+    }
 }
 
 fn verify_parses(clean: &str, label: &str) -> Result<(), String> {
@@ -282,31 +362,27 @@ pub(super) fn parse_and_index(clean: &str, shebang: Option<&str>) -> Result<Pars
         .map_err(|e| format!("failed to parse Rust file for inline test analysis: {e}"))?;
 
     let mut aliases = BTreeSet::new();
-    collect_suspicious_aliases(&file, &mut aliases);
+    let mut local_namespaces = BTreeSet::new();
+    collect_file_bindings(&file, &mut aliases, &mut local_namespaces);
 
-    let file_level_test = match classify_attrs(&file.attrs, &aliases)? {
+    let file_level_test = match classify_attrs(&file.attrs, &aliases, &local_namespaces)? {
         ItemClass::Production => false,
         ItemClass::TestOnly { .. } | ItemClass::AmbiguousMixed(_) => true,
     };
 
-    let first_item_start = file
-        .attrs
-        .iter()
-        .map(|a| a.span().byte_range().end)
-        .max()
-        .unwrap_or(0);
-
     let mut parsed = ParsedFile {
         file_level_test,
         file_cfg_sig: enclosing_cfg_signature(&file.attrs),
-        first_item_start,
         test_items: Vec::new(),
         non_test_scopes: BTreeMap::new(),
         mod_counts: BTreeMap::new(),
-        prod_macro_scopes: BTreeSet::new(),
+        has_any_macro_rules: false,
+        prod_item_keys: BTreeSet::new(),
         non_test_sig: Vec::new(),
         ambiguous_items: Vec::new(),
         suspicious_prod_items: Vec::new(),
+        item_macros: BTreeSet::new(),
+        unknown_attrs: BTreeSet::new(),
     };
 
     if let Some(sb) = shebang {
@@ -319,7 +395,14 @@ pub(super) fn parse_and_index(clean: &str, shebang: Option<&str>) -> Result<Pars
     }
 
     let mut scope = Vec::new();
-    walk_items(clean, &file.items, &aliases, &mut scope, &mut parsed)?;
+    walk_items(
+        clean,
+        &file.items,
+        &aliases,
+        &local_namespaces,
+        &mut scope,
+        &mut parsed,
+    )?;
     Ok(parsed)
 }
 
@@ -327,6 +410,7 @@ fn walk_items(
     clean: &str,
     items: &[Item],
     aliases: &BTreeSet<String>,
+    local_namespaces: &BTreeSet<String>,
     scope: &mut Vec<String>,
     out: &mut ParsedFile,
 ) -> Result<(), String> {
@@ -334,6 +418,10 @@ fn walk_items(
         let item_attrs = outer_attrs(item);
         let span = item_byte_range(item, item_attrs);
         let text = clean[span.clone()].trim().to_owned();
+
+        if is_macro_rules_item(item) {
+            out.has_any_macro_rules = true;
+        }
 
         // External `mod foo;` declarations (no `{ ... }` inline body) are
         // module pointers whose tests live in separate files handled by `ci.rs`.
@@ -352,10 +440,10 @@ fn walk_items(
             *out.mod_counts.entry((scope.clone(), name)).or_insert(0) += 1;
         }
 
-        match classify_attrs(item_attrs, aliases)? {
+        match classify_attrs(item_attrs, aliases, local_namespaces)? {
             ItemClass::TestOnly { .. } => {
                 let key = item_key(item);
-                let is_macro_rules = is_macro_rules_item(item);
+                let cfg_sig = enclosing_cfg_signature(item_attrs);
                 let test_mod = match item {
                     Item::Mod(m) => {
                         if let Some((brace, inner)) = &m.content {
@@ -372,6 +460,7 @@ fn walk_items(
                                 &mut inner_items,
                                 &mut mod_close_offsets,
                                 &mut inner_mod_counts,
+                                &mut out.has_any_macro_rules,
                             )?;
                             for ((parent, name), count) in inner_mod_counts {
                                 if count > 1 {
@@ -401,35 +490,45 @@ fn walk_items(
                     span,
                     text,
                     key,
-                    is_macro_rules,
+                    cfg_sig,
                     test_mod,
                 });
             }
             ItemClass::AmbiguousMixed(why) => {
                 out.non_test_sig.push(text.clone());
                 out.ambiguous_items.push((scope.clone(), text, why));
-                // If an ambiguous item is an inline module, still walk inside
-                // so any nested items are inspected.
                 if let Item::Mod(m) = item
                     && let Some((_, inner)) = &m.content
                 {
                     scope.push(unraw(&m.ident));
-                    walk_items(clean, inner, aliases, scope, out)?;
+                    walk_items(clean, inner, aliases, local_namespaces, scope, out)?;
                     scope.pop();
                 }
             }
             ItemClass::Production => {
-                if is_macro_rules_item(item) {
-                    out.prod_macro_scopes.insert(scope.clone());
+                collect_unknown_attr_names(item_attrs, &mut out.unknown_attrs);
+                if let Some((kind, name)) = item_key(item) {
+                    out.prod_item_keys.insert((scope.clone(), kind, name));
                 }
-                if let Item::Macro(mac) = item
-                    && macro_tokens_contain_test_attr(&mac.mac.tokens, aliases)
-                {
-                    out.suspicious_prod_items.push((
-                        scope.clone(),
-                        text.clone(),
-                        "non-test macro references `#[test]`/`#[cfg(test)]`; move tests into a dedicated test file".into(),
-                    ));
+                if let Item::Macro(mac) = item {
+                    if is_macro_rules_item(item) {
+                        if macro_def_may_emit_test_attr(&mac.mac.tokens, aliases) {
+                            out.suspicious_prod_items.push((
+                                scope.clone(),
+                                text.clone(),
+                                "non-test `macro_rules!` can generate `#[test]`/`#[cfg(test)]` attributes; move tests into a dedicated test file".into(),
+                            ));
+                        }
+                    } else {
+                        out.item_macros.insert(path_last_segment(&mac.mac.path));
+                        if macro_invocation_mentions_test(&mac.mac.tokens, aliases) {
+                            out.suspicious_prod_items.push((
+                                scope.clone(),
+                                text.clone(),
+                                "non-test item-level macro invocation references `test`; move tests into a dedicated test file".into(),
+                            ));
+                        }
+                    }
                 }
                 if let Item::Mod(m) = item
                     && let Some((brace, inner)) = &m.content
@@ -437,28 +536,18 @@ fn walk_items(
                     let name = unraw(&m.ident);
                     out.non_test_sig
                         .push(format!("mod_start:{}", mod_header_sig(clean, m)));
-                    let open_end = brace.span.open().byte_range().end;
-                    let first_item_start = m
-                        .attrs
-                        .iter()
-                        .filter(|a| matches!(a.style, syn::AttrStyle::Inner(_)))
-                        .map(|a| a.span().byte_range().end)
-                        .max()
-                        .unwrap_or(open_end)
-                        .max(open_end);
                     scope.push(name);
                     out.non_test_scopes
                         .entry(scope.clone())
                         .or_insert(NonTestScope {
-                            first_item_start,
                             close_brace: brace.span.close().byte_range().start,
                             cfg_sig: enclosing_cfg_signature(&m.attrs),
                         });
-                    walk_items(clean, inner, aliases, scope, out)?;
+                    walk_items(clean, inner, aliases, local_namespaces, scope, out)?;
                     scope.pop();
                     out.non_test_sig.push("mod_end".into());
                 } else {
-                    if let Some(why) = nested_test_item_error(item, aliases)? {
+                    if let Some(why) = nested_test_item_error(item, aliases, local_namespaces)? {
                         out.suspicious_prod_items
                             .push((scope.clone(), text.clone(), why));
                     }
@@ -480,12 +569,16 @@ fn collect_test_mod_inner(
     out: &mut Vec<InnerTestItem>,
     close_offsets: &mut BTreeMap<Vec<String>, usize>,
     mod_counts: &mut BTreeMap<(Vec<String>, String), usize>,
+    has_any_macro_rules: &mut bool,
 ) -> Result<(), String> {
     for item in items {
         let item_attrs = outer_attrs(item);
         let span = item_byte_range(item, item_attrs);
         let text = clean[span.clone()].trim().to_owned();
         let key = item_key(item);
+        if is_macro_rules_item(item) {
+            *has_any_macro_rules = true;
+        }
 
         let cfg_sig = enclosing_cfg_signature(item_attrs);
         if let Item::Mod(m) = item
@@ -508,7 +601,15 @@ fn collect_test_mod_inner(
             close_offsets
                 .entry(sub_path.clone())
                 .or_insert(brace.span.close().byte_range().start);
-            collect_test_mod_inner(clean, inner, sub_path, out, close_offsets, mod_counts)?;
+            collect_test_mod_inner(
+                clean,
+                inner,
+                sub_path,
+                out,
+                close_offsets,
+                mod_counts,
+                has_any_macro_rules,
+            )?;
             sub_path.pop();
         } else {
             out.push(InnerTestItem {
@@ -617,10 +718,12 @@ fn mod_header_sig(clean: &str, m: &syn::ItemMod) -> String {
 fn nested_test_item_error(
     root: &Item,
     aliases: &BTreeSet<String>,
+    local_namespaces: &BTreeSet<String>,
 ) -> Result<Option<String>, String> {
     struct NestedFinder<'a> {
         root_ptr: *const Item,
         aliases: &'a BTreeSet<String>,
+        local_namespaces: &'a BTreeSet<String>,
         err: Option<String>,
         found: Option<String>,
     }
@@ -630,7 +733,7 @@ fn nested_test_item_error(
                 return;
             }
             if !std::ptr::eq(item, self.root_ptr) {
-                match classify_attrs(outer_attrs(item), self.aliases) {
+                match classify_attrs(outer_attrs(item), self.aliases, self.local_namespaces) {
                     Ok(ItemClass::TestOnly { .. }) => {
                         self.found = Some(
                             "inline test item nested inside a production function/const/impl cannot be transplanted onto base; move tests to module scope or a dedicated test file".into(),
@@ -647,13 +750,18 @@ fn nested_test_item_error(
                     }
                     Ok(ItemClass::Production) => {}
                 }
-                if let Item::Macro(mac) = item
-                    && macro_tokens_contain_test_attr(&mac.mac.tokens, self.aliases)
-                {
-                    self.found = Some(
-                        "nested macro inside a production item references `#[test]`/`#[cfg(test)]`; move tests into a dedicated test file".into(),
-                    );
-                    return;
+                if let Item::Macro(mac) = item {
+                    let bad = if is_macro_rules_item(item) {
+                        macro_def_may_emit_test_attr(&mac.mac.tokens, self.aliases)
+                    } else {
+                        macro_invocation_mentions_test(&mac.mac.tokens, self.aliases)
+                    };
+                    if bad {
+                        self.found = Some(
+                            "nested macro inside a production item references `#[test]`/`#[cfg(test)]`; move tests into a dedicated test file".into(),
+                        );
+                        return;
+                    }
                 }
             }
             visit::visit_item(self, item);
@@ -668,7 +776,7 @@ fn nested_test_item_error(
                     is_test_entry: true,
                 }
                 | ItemClass::AmbiguousMixed(_),
-            ) = classify_attrs(&method.attrs, self.aliases)
+            ) = classify_attrs(&method.attrs, self.aliases, self.local_namespaces)
             {
                 self.found = Some(
                     "test attribute on an impl method cannot be safely spliced; move tests into a dedicated test file".into(),
@@ -682,6 +790,7 @@ fn nested_test_item_error(
     let mut finder = NestedFinder {
         root_ptr: root as *const Item,
         aliases,
+        local_namespaces,
         err: None,
         found: None,
     };

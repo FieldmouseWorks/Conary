@@ -56,15 +56,23 @@ impl Source for Api {
         // unique run IDs across pages and fail closed if a page yields no new
         // runs while `total_count` still indicates unread entries.
         let path = format!("/repos/{repo}/commits/{sha}/check-runs?filter=all");
-        let mut seen = std::collections::HashSet::new();
+        let mut seen: std::collections::HashMap<u64, CheckRun> = std::collections::HashMap::new();
         paged(&path, self.read_for, |page, left| {
             let got: CheckRuns =
                 self.get_within(&format!("{path}&per_page=100&page={page}"), left)?;
             let mut fresh = Vec::with_capacity(got.check_runs.len());
             for run in got.check_runs {
-                if seen.insert(run.id) {
-                    fresh.push(run);
+                if let Some(prev) = seen.get(&run.id) {
+                    if prev != &run {
+                        return Err(ApiError::new(format!(
+                            "{}{path}: conflicting check-run payload for id {} across pagination pages",
+                            self.base, run.id
+                        )));
+                    }
+                    continue;
                 }
+                seen.insert(run.id, run.clone());
+                fresh.push(run);
             }
             if fresh.is_empty() && seen.len() < got.total_count {
                 return Err(ApiError::new(format!(

@@ -107,10 +107,13 @@ fn is_pure_inner_deletion(base_mod: &TestModInfo, head_mod: &TestModInfo) -> boo
     true
 }
 
-/// Refuse any ambiguous scope, duplicate module, duplicate keyed test item
-/// (top-level or recursively inside `#[cfg(test)] mod`), missing base scope,
-/// or changed enclosing non-test / file-level `#[cfg]`/`#[cfg_attr]`.
-pub(super) fn validate_splice_safety(base: &ParsedFile, head: &ParsedFile) -> Result<(), String> {
+/// Validate file-level and enclosing non-test module `#[cfg]`/`#[cfg_attr]`
+/// stability (and duplicate scopes) for every scope containing inline tests OR
+/// ambiguous conditional test items, BEFORE taking any unchanged-tests fast path.
+pub(super) fn validate_enclosing_and_file_cfg(
+    base: &ParsedFile,
+    head: &ParsedFile,
+) -> Result<(), String> {
     if base.file_cfg_sig != head.file_cfg_sig {
         return Err(
             "file-level `#![cfg]`/`#![cfg_attr]` attributes changed between base and head; cannot safely transplant inline tests".into(),
@@ -120,6 +123,9 @@ pub(super) fn validate_splice_safety(base: &ParsedFile, head: &ParsedFile) -> Re
     let mut touched_scopes: BTreeSet<&Vec<String>> = BTreeSet::new();
     for item in base.test_items.iter().chain(&head.test_items) {
         touched_scopes.insert(&item.scope);
+    }
+    for (scope, _, _) in base.ambiguous_items.iter().chain(&head.ambiguous_items) {
+        touched_scopes.insert(scope);
     }
 
     for scope in &touched_scopes {
@@ -159,6 +165,25 @@ pub(super) fn validate_splice_safety(base: &ParsedFile, head: &ParsedFile) -> Re
         }
     }
 
+    Ok(())
+}
+
+/// Refuse any splice that can alter lexical macro resolution, silently disable
+/// a retained helper via `#[cfg]` changes, collide with a base production item,
+/// or match ambiguous duplicate keys (top-level or inside `#[cfg(test)] mod`).
+pub(super) fn validate_splice_safety(base: &ParsedFile, head: &ParsedFile) -> Result<(), String> {
+    validate_enclosing_and_file_cfg(base, head)?;
+
+    // Refuse splicing whenever the file defines ANY `macro_rules!` (production,
+    // top-level test, or inside `#[cfg(test)] mod`) alongside modified inline
+    // tests: textual `macro_rules!` scoping/shadowing cannot be safely
+    // preserved across arbitrary inline splices or restorations.
+    if base.has_any_macro_rules || head.has_any_macro_rules {
+        return Err(
+            "file defines `macro_rules!` alongside modified inline tests; move tests into a dedicated test file so macro lexical scoping is preserved".into(),
+        );
+    }
+
     // Refuse duplicate keyed test items (top-level AND recursively inside
     // `#[cfg(test)] mod` blocks, such as conditional `#[cfg(unix)]`/`#[cfg(windows)]`
     // helper pairs) in either base or head.
@@ -191,11 +216,37 @@ pub(super) fn validate_splice_safety(base: &ParsedFile, head: &ParsedFile) -> Re
         }
     }
 
-    // Refuse if a retained inner item inside a `#[cfg(test)] mod` changed its
-    // `#[cfg]`/`#[cfg_attr]` attributes (e.g. flipping `#[cfg(unix)]` to
-    // `#[cfg(windows)]` to silently disable a helper on Linux without removing
-    // its name).
+    // Refuse if ANY head test item collides in `(scope, kind, name)` with a
+    // `base` production item (e.g. converting production `fn helper()` into
+    // `#[cfg(test)] fn helper()` would create duplicate definitions `E0428`).
+    for h in &head.test_items {
+        if let Some((kind, name)) = &h.key
+            && base
+                .prod_item_keys
+                .contains(&(h.scope.clone(), kind.clone(), name.clone()))
+        {
+            return Err(format!(
+                "inline test {kind} `{name}` collides with an existing base production {kind}; move tests into a dedicated test file"
+            ));
+        }
+    }
+
+    // Refuse if ANY retained top-level test item OR inner item inside a
+    // retained `#[cfg(test)] mod` changed its `#[cfg]`/`#[cfg_attr]` attributes
+    // (e.g. `#[cfg(test)] fn helper` -> `#[cfg(all(test, windows))] fn helper`
+    // disabling a helper on Linux without removing its key).
     for b in &base.test_items {
+        if let Some((kind, name)) = &b.key
+            && let Some(h) = head.test_items.iter().find(|h| {
+                h.scope == b.scope && h.key.as_ref() == Some(&(kind.clone(), name.clone()))
+            })
+            && b.cfg_sig != h.cfg_sig
+        {
+            return Err(format!(
+                "inline test {kind} `{name}` changed its #[cfg]/#[cfg_attr] attributes between base and head; move tests into a dedicated test file"
+            ));
+        }
+
         let (Some(b_mod), Some((_, mod_name))) = (&b.test_mod, &b.key) else {
             continue;
         };
@@ -223,38 +274,6 @@ pub(super) fn validate_splice_safety(base: &ParsedFile, head: &ParsedFile) -> Re
                     "inner {kind} `{name}` inside inline test module `{mod_name}` changed its #[cfg]/#[cfg_attr] attributes; move tests into a dedicated test file"
                 ));
             }
-        }
-    }
-
-    // Refuse newly added or moved `#[cfg(test)] macro_rules!` in any scope
-    // that also has production `macro_rules!` OR inline tests in a descendant
-    // module (cross-scope lexical macro visibility/shadowing cannot be safely
-    // preserved across production items).
-    for h in &head.test_items {
-        if !h.is_macro_rules {
-            continue;
-        }
-        let unchanged_in_base = base
-            .test_items
-            .iter()
-            .any(|b| b.scope == h.scope && b.is_macro_rules && b.key == h.key && b.text == h.text);
-        if unchanged_in_base {
-            continue;
-        }
-        let has_prod_macro =
-            base.prod_macro_scopes.contains(&h.scope) || head.prod_macro_scopes.contains(&h.scope);
-        let has_child_tests = touched_scopes
-            .iter()
-            .any(|s| s.len() > h.scope.len() && s.starts_with(h.scope.as_slice()));
-        if has_prod_macro || has_child_tests {
-            let name = h
-                .key
-                .as_ref()
-                .map(|(_, n)| n.as_str())
-                .unwrap_or("macro_rules!");
-            return Err(format!(
-                "new or modified `#[cfg(test)] macro_rules! {name}` in a scope with production macros or nested-module tests cannot be safely spliced without altering macro visibility; move tests into a `#[cfg(test)] mod` or dedicated test file"
-            ));
         }
     }
 
@@ -508,13 +527,9 @@ pub(super) fn build_deletion_controls(
 
     for item in &removed_top {
         let insert_at = if item.scope.is_empty() {
-            if item.is_macro_rules {
-                spliced_info.first_item_start
-            } else {
-                spliced_clean.len()
-            }
+            spliced_clean.len()
         } else {
-            let scope = spliced_info
+            spliced_info
                 .non_test_scopes
                 .get(&item.scope)
                 .ok_or_else(|| {
@@ -522,12 +537,8 @@ pub(super) fn build_deletion_controls(
                         "cannot restore removed inline test item into scope `{}`",
                         item.scope.join("::")
                     )
-                })?;
-            if item.is_macro_rules {
-                scope.first_item_start
-            } else {
-                scope.close_brace
-            }
+                })?
+                .close_brace
         };
         restore_edits.push((insert_at, insert_at, format!("\n{}\n", item.text)));
     }

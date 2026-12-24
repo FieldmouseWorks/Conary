@@ -19,8 +19,8 @@ use crate::ingest;
 mod checks;
 
 use checks::{
-    RunKey, inspect_latest, is_service_negative, monotonic_raises, select_latest_runs,
-    strictly_after_retarget, valid_authorized_approvals,
+    RunKey, has_undated_retarget, inspect_latest, is_service_negative, monotonic_raises,
+    select_latest_runs, strictly_after_retarget, valid_authorized_approvals,
 };
 
 #[derive(Debug)]
@@ -250,6 +250,11 @@ pub fn evaluate(
             pr.base.name, default_branch
         ));
     }
+    if has_undated_retarget(&timeline) {
+        blocking_reasons.push(
+            "PR timeline contains an undated `base_ref_changed` retarget event; cannot verify post-retarget evidence chronology".into(),
+        );
+    }
 
     // Bind candidate merge commit strictly to ordered live `[trunk, head]`
     // parents and resolve its exact tree. A stale or reversed-parent merge
@@ -403,99 +408,109 @@ pub fn evaluate(
         }
     }
 
-    // Re-read PR, timeline, and live trunk before issuing a decision to catch
-    // any concurrent push, retarget, close, label raise, or trunk movement.
-    let pr_after = source.pull(&full, pr_number)?;
-    if pr_after.head.sha != pr.head.sha {
-        return Err(GateError::Moved {
-            pr: pr_number,
-            expected: pr.head.sha,
-            actual: pr_after.head.sha,
-        });
-    }
-    if pr_after.base.sha != pr.base.sha
-        || pr_after.base.name != pr.base.name
-        || pr_after.state != pr.state
-        || pr_after.merge_commit_sha != pr.merge_commit_sha
-    {
-        return Err(GateError::Moved {
-            pr: pr_number,
-            expected: format!(
-                "state={} base={}:{} merge={}",
-                pr.state,
-                pr.base.name,
-                pr.base.sha,
-                pr.merge_commit_sha.as_deref().unwrap_or("none")
-            ),
-            actual: format!(
-                "state={} base={}:{} merge={}",
-                pr_after.state,
-                pr_after.base.name,
-                pr_after.base.sha,
-                pr_after.merge_commit_sha.as_deref().unwrap_or("none")
-            ),
-        });
-    }
-    let timeline_after = source.timeline(&full, pr_number)?;
-    let raised_after = monotonic_raises(&pr_after, &timeline_after);
-    if raised_after != raised {
-        return Err(GateError::Moved {
-            pr: pr_number,
-            expected: format!("raised={raised:?}"),
-            actual: format!("raised={raised_after:?}"),
-        });
-    }
-    let since_after = ingest::retargeted(&timeline_after);
-    if since_after != since {
-        return Err(GateError::Moved {
-            pr: pr_number,
-            expected: format!("retargeted={since:?}"),
-            actual: format!("retargeted={since_after:?}"),
-        });
-    }
-    let default_branch_after = forge.default_branch(&full)?;
-    if default_branch_after != default_branch
-        || !pr_after.targets_trunk()
-        || pr_after.base.name != default_branch_after
-    {
-        return Err(GateError::Moved {
-            pr: pr_number,
-            expected: format!("default_branch={default_branch}"),
-            actual: format!(
-                "default_branch={default_branch_after} base={}",
-                pr_after.base.name
-            ),
-        });
-    }
-    let trunk_after = forge.branch(&full, &default_branch_after)?.ok_or_else(|| {
-        ApiError::new(format!(
-            "{full}: default branch {default_branch_after:?} missing"
-        ))
-    })?;
-    if trunk_after != trunk {
-        return Err(GateError::Moved {
-            pr: pr_number,
-            expected: trunk,
-            actual: trunk_after,
-        });
-    }
+    // Re-read PR, timeline, default branch, and live trunk to catch any
+    // concurrent push, retarget, close, label raise, default-branch change, or
+    // trunk movement.
+    let verify_pr_unchanged = || -> Result<crate::api::PullRequest, GateError> {
+        let pr_now = source.pull(&full, pr_number)?;
+        if pr_now.head.sha != pr.head.sha {
+            return Err(GateError::Moved {
+                pr: pr_number,
+                expected: pr.head.sha.clone(),
+                actual: pr_now.head.sha,
+            });
+        }
+        if pr_now.base.sha != pr.base.sha
+            || pr_now.base.name != pr.base.name
+            || pr_now.state != pr.state
+            || pr_now.merge_commit_sha != pr.merge_commit_sha
+            || pr_now.targets_trunk() != pr.targets_trunk()
+        {
+            return Err(GateError::Moved {
+                pr: pr_number,
+                expected: format!(
+                    "state={} base={}:{} targets_trunk={} merge={}",
+                    pr.state,
+                    pr.base.name,
+                    pr.base.sha,
+                    pr.targets_trunk(),
+                    pr.merge_commit_sha.as_deref().unwrap_or("none")
+                ),
+                actual: format!(
+                    "state={} base={}:{} targets_trunk={} merge={}",
+                    pr_now.state,
+                    pr_now.base.name,
+                    pr_now.base.sha,
+                    pr_now.targets_trunk(),
+                    pr_now.merge_commit_sha.as_deref().unwrap_or("none")
+                ),
+            });
+        }
+        let timeline_now = source.timeline(&full, pr_number)?;
+        if has_undated_retarget(&timeline_now) != has_undated_retarget(&timeline) {
+            return Err(GateError::Moved {
+                pr: pr_number,
+                expected: "timeline retarget timestamps unchanged".into(),
+                actual: "undated base_ref_changed appeared".into(),
+            });
+        }
+        let raised_now = monotonic_raises(&pr_now, &timeline_now);
+        if raised_now != raised {
+            return Err(GateError::Moved {
+                pr: pr_number,
+                expected: format!("raised={raised:?}"),
+                actual: format!("raised={raised_now:?}"),
+            });
+        }
+        let since_now = ingest::retargeted(&timeline_now);
+        if since_now != since {
+            return Err(GateError::Moved {
+                pr: pr_number,
+                expected: format!("retargeted={since:?}"),
+                actual: format!("retargeted={since_now:?}"),
+            });
+        }
+        let default_branch_now = forge.default_branch(&full)?;
+        if default_branch_now != default_branch {
+            return Err(GateError::Moved {
+                pr: pr_number,
+                expected: format!("default_branch={default_branch}"),
+                actual: format!("default_branch={default_branch_now}"),
+            });
+        }
+        let trunk_now = forge.branch(&full, &default_branch_now)?.ok_or_else(|| {
+            ApiError::new(format!(
+                "{full}: default branch {default_branch_now:?} missing"
+            ))
+        })?;
+        if trunk_now != trunk {
+            return Err(GateError::Moved {
+                pr: pr_number,
+                expected: trunk.clone(),
+                actual: trunk_now,
+            });
+        }
+        Ok(pr_now)
+    };
+
+    let pr_after = verify_pr_unchanged()?;
 
     // Before issuing an allow verdict, re-read all decision-relevant check
     // runs, commit statuses, and reviews and re-verify every counted service
-    // and Actions attestation against the fresh payloads so rewritten service
-    // outputs, concurrent dismissals, superseding reruns, or new pending /
-    // failing checks cannot slip past the gate.
+    // and Actions attestation against the fresh payloads, then re-verify PR /
+    // timeline / default-branch / trunk stability AFTER the expensive check
+    // pass so concurrent label raises or trunk moves during check retrieval
+    // cannot slip past the gate.
     let mut failing_checks = failing_checks;
     let mut pending_checks = pending_checks;
     if blocking_reasons.is_empty() && human_reasons.is_empty() {
         let check_runs_after = source.check_runs(&full, head.as_str())?;
         let statuses_after = source.statuses(&full, head.as_str())?;
-        let latest_after =
-            select_latest_runs(&check_runs_after, since_after.as_deref(), &ignored_checks);
+        let latest_after = select_latest_runs(&check_runs_after, since.as_deref(), &ignored_checks);
         let (failing_after, pending_after) = inspect_latest(
             &latest_after,
             &statuses_after,
-            since_after.as_deref(),
+            since.as_deref(),
             &ignored_statuses,
         );
         if !failing_after.is_empty() {
@@ -507,7 +522,7 @@ pub fn evaluate(
             pending_checks = pending_after;
         }
 
-        verified = collect_verified_evidence(&ctx, &latest_after, since_after.as_deref())?;
+        verified = collect_verified_evidence(&ctx, &latest_after, since.as_deref())?;
         if verified.positive.is_empty() {
             blocking_reasons.push(
                 "attested positive CI evidence was superseded or invalidated during evaluation"
@@ -547,7 +562,7 @@ pub fn evaluate(
             approvals = valid_authorized_approvals(
                 &pr_after,
                 &reviews_after,
-                since_after.as_deref(),
+                since.as_deref(),
                 trunk_id.as_str(),
                 pr_after.merge_commit_sha.as_deref(),
                 &options.authorized_approvers,
@@ -555,6 +570,13 @@ pub fn evaluate(
             if approvals.is_empty() {
                 human_reasons.push(approval_prompt());
             }
+        }
+
+        // Final stability check AFTER check/evidence/review revalidation so a
+        // concurrent `r2` label, close, retarget, or trunk move during the
+        // verification pass never slips through as `AllowAuto`/`AllowApproved`.
+        if blocking_reasons.is_empty() && human_reasons.is_empty() {
+            let _ = verify_pr_unchanged()?;
         }
     }
 
