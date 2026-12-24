@@ -344,66 +344,6 @@ jobs:
             md_out="$out_dir/summary-${pr}.md"
             effective_md="$out_dir/effective-${pr}.md"
             rm -f "$json_out" "$md_out" "$effective_md"
-
-            # Snapshot ALL decision-relevant mutable inputs BEFORE running cn gate
-            # (PR events including labels & base_ref_changed, reviews, non-gate
-            # commit statuses, and non-ignored check runs) so downstream
-            # conary-land.yml detects any mutation during or after evaluation.
-            pre_head="$head_sha"
-            if [ -z "$pre_head" ]; then
-              pre_head="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq '.head.sha // ""' 2>/dev/null || true)"
-            fi
-            pre_events_digest=""
-            pre_reviews_digest=""
-            pre_statuses_digest=""
-            pre_checks_digest=""
-            if pre_events="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${pr}/events?per_page=100" | jq -cs 'add // []')"; then
-              pre_events_digest="$(jq -c '[.[] | select(.event != "subscribed" and .event != "mentioned") | {id, event: (.event // ""), label: (.label.name // "")}] | sort_by(.id // 0)' <<< "$pre_events" | sha256sum | awk '{print $1}')"
-            else
-              echo "failed to snapshot pre-gate issue events for PR #${pr}" >&2
-            fi
-            if pre_reviews="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${pr}/reviews?per_page=100" | jq -cs 'add // []')"; then
-              pre_reviews_digest="$(jq -c '[.[] | {id, state: (.state // ""), submitted_at: (.submitted_at // ""), commit_id: (.commit_id // ""), user_id: (.user.id // null), body: (.body // "")}] | sort_by(.id // 0)' <<< "$pre_reviews" | sha256sum | awk '{print $1}')"
-            else
-              echo "failed to snapshot pre-gate reviews for PR #${pr}" >&2
-            fi
-            if [[ "$pre_head" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
-              if pre_statuses="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${pre_head}/statuses?per_page=100" | jq -cs 'add // []')"; then
-                pre_statuses_digest="$(jq -c \
-                  --arg ctx "$STATUS_CONTEXT" \
-                  --arg ignore "$IGNORE_STATUSES" \
-                  '(($ignore | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) + (if $ctx != "" then [$ctx] else [] end)) as $skip
-                   | [.[]
-                     | select((.context | type != "string") or (.context as $c | ($skip | index($c) | not)))
-                     | {id, context: (.context // ""), state: (.state // ""), description: (.description // ""), target_url: (.target_url // ""), created_at: (.created_at // ""), updated_at: (.updated_at // "")}
-                   ] | sort_by(.id // 0)' <<< "$pre_statuses" | sha256sum | awk '{print $1}')"
-              else
-                echo "failed to snapshot pre-gate statuses for PR #${pr} (${pre_head})" >&2
-              fi
-              if pre_checks="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${pre_head}/check-runs?filter=all&per_page=100" | jq -cs '[.[] | .check_runs[]?]')" ; then
-                pre_checks_digest="$(jq -c \
-                  --arg ignore "$IGNORE_CHECKS" \
-                  '($ignore | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $skip
-                   | [.[]
-                     | select((((.app.slug // "") == "github-actions") and (.name | type == "string") and (.name as $n | ($skip | index($n) != null))) | not)
-                     | {
-                         id,
-                         name: (.name // ""),
-                         status: (.status // ""),
-                         conclusion: (.conclusion // ""),
-                         started_at: (.started_at // ""),
-                         completed_at: (.completed_at // ""),
-                         app_slug: (.app.slug // ""),
-                         suite_id: (.check_suite.id // null),
-                         output_title: (.output.title // ""),
-                         output_summary: (.output.summary // ""),
-                         output_text: (.output.text // "")
-                       }
-                   ] | sort_by(.id // 0)' <<< "$pre_checks" | sha256sum | awk '{print $1}')"
-              else
-                echo "failed to snapshot pre-gate check runs for PR #${pr} (${pre_head})" >&2
-              fi
-            fi
             args=(gate "$GITHUB_REPOSITORY" "$pr" --markdown-out "$md_out")
             if [ -n "$head_sha" ]; then
               args+=(--head "$head_sha")
@@ -521,12 +461,7 @@ jobs:
             fi
 
             if [ "$allows_merge" = "true" ] && [ "$rc" -eq 0 ] && [ "$status_ok" = "true" ] \
-              && [ "$pre_head" = "$dec_head" ] \
               && [[ "$status_id" =~ ^[1-9][0-9]*$ ]] \
-              && [[ "$pre_events_digest" =~ ^[0-9a-f]{64}$ ]] \
-              && [[ "$pre_reviews_digest" =~ ^[0-9a-f]{64}$ ]] \
-              && [[ "$pre_statuses_digest" =~ ^[0-9a-f]{64}$ ]] \
-              && [[ "$pre_checks_digest" =~ ^[0-9a-f]{64}$ ]] \
               && [[ "$dec_head" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] \
               && [[ "$trunk" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] \
               && [[ "$cand_tree" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] \
@@ -540,11 +475,7 @@ jobs:
                 --arg verdict "$verdict" \
                 --arg class "$class" \
                 --argjson status_id "$status_id" \
-                --arg events_digest "$pre_events_digest" \
-                --arg reviews_digest "$pre_reviews_digest" \
-                --arg statuses_digest "$pre_statuses_digest" \
-                --arg checks_digest "$pre_checks_digest" \
-                '{pr: $pr, head: $head, trunk: $trunk, candidate_tree: $tree, verdict: $verdict, class: $class, status_id: $status_id, events_digest: $events_digest, reviews_digest: $reviews_digest, statuses_digest: $statuses_digest, checks_digest: $checks_digest}' \
+                '{pr: $pr, head: $head, trunk: $trunk, candidate_tree: $tree, verdict: $verdict, class: $class, status_id: $status_id}' \
                 >> "$landable_file"
             fi
 

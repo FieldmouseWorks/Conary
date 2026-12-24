@@ -1,23 +1,59 @@
 # Tamper-proof reusable exact-tree autonomous landing workflow.
 # Never checks out or executes candidate code: runs strictly from the
-# repository's default branch, prevalidates exact {pr, head, trunk,
-# candidate_tree, verdict, class, status_id, events_digest, reviews_digest,
-# statuses_digest, checks_digest} targets from `conary-gate.yml`, requires an
-# active GitHub Branch Ruleset enforcing strict required status checks with
-# affirmative `current_user_can_bypass == "never"` (and refuses active Merge
-# Queues until merge_group gating is implemented), re-verifies live trunk,
-# behind_by == 0, PR state, exclusive head ownership, exact status publication
-# ID (case-insensitive context), and unchanged pre-gate digests for PR events,
-# reviews, non-gate commit statuses, and non-ignored check runs immediately
-# before executing an exact-head merge (`PUT /pulls/{pr}/merge` with `sha`).
+# repository's default branch, installs a verified `cn` binary in an isolated
+# temp directory, requires an active GitHub Branch Ruleset enforcing strict
+# required status checks with affirmative `current_user_can_bypass == "never"`
+# (and refuses active Merge Queues until merge_group gating is implemented),
+# re-runs `cn gate` live against the exact candidate head and live trunk (with
+# behind_by == 0, exclusive head ownership, and exact `status_id` binding)
+# immediately before executing an exact-head merge (`PUT /pulls/{pr}/merge`).
 name: conary-land
 on:
   workflow_call:
     inputs:
       targets:
-        description: "JSON array of landable targets from conary-gate.yml"
+        description: "JSON array of landable {pr, head, trunk, candidate_tree, verdict, class, status_id} targets from conary-gate.yml"
         required: true
         type: string
+      signer-workflows:
+        description: "Comma-separated trusted CI signer workflows (must match conary-gate.yml)"
+        required: true
+        type: string
+      approvers:
+        description: "Comma-separated authorized human approvers (LOGIN:ID) for R2/review PRs (must match conary-gate.yml)"
+        required: false
+        type: string
+        default: ""
+      positive-checks:
+        description: "Optional comma-separated trusted service positive-CI check names (must match conary-gate.yml)"
+        required: false
+        type: string
+        default: ""
+      judgment-checks:
+        description: "Optional comma-separated trusted service R2 judgment check names (must match conary-gate.yml)"
+        required: false
+        type: string
+        default: ""
+      fresh-runners:
+        description: "Optional fresh self-hosted runner name prefix (must match conary-gate.yml)"
+        required: false
+        type: string
+        default: ""
+      ignore-checks:
+        description: "Optional comma-separated GitHub Actions check-run names to ignore (must match conary-gate.yml)"
+        required: false
+        type: string
+        default: ""
+      ignore-statuses:
+        description: "Optional comma-separated commit status contexts to ignore (must match conary-gate.yml)"
+        required: false
+        type: string
+        default: "conary/gate"
+      default-policy:
+        description: "Use built-in default policy ({} with ALWAYS_R2) instead of <default-branch>:.conary/policy.json"
+        required: false
+        type: boolean
+        default: false
       merge-method:
         description: "Merge method for exact-head merges: squash, merge, or rebase"
         required: false
@@ -33,26 +69,29 @@ on:
         required: false
         type: string
         default: "conary/gate"
-      ignore-checks:
-        description: "Comma-separated check-run names excluded from the pre-gate check-runs digest (must match conary-gate.yml ignore-checks)"
+      cn-version:
+        description: "Conary release tag to download (e.g. v0.2.0); when empty, builds the workflow's hardcoded default-branch Conary commit"
         required: false
         type: string
         default: ""
-      ignore-statuses:
-        description: "Comma-separated commit status contexts excluded from the pre-gate statuses digest (must match conary-gate.yml ignore-statuses)"
+      cn-sha256:
+        description: "Expected 64-hex SHA-256 digest of conary-<cn-version>-x86_64-unknown-linux-gnu.tar.gz"
         required: false
         type: string
-        default: "conary/gate"
+        default: ""
     secrets:
+      producer-keys-json:
+        description: "Optional JSON array of trusted Ed25519 service producer keys (must match conary-gate.yml)"
+        required: false
       land-token:
-        description: "Optional non-bypass GitHub App installation token or fine-grained PAT (contents:write, pull-requests:write, statuses:read, checks:read, administration:read) so merges verify non-bypass ruleset enforcement and trigger downstream push workflows; defaults to github.token"
+        description: "Optional non-bypass GitHub App installation token or fine-grained PAT (contents:write, pull-requests:write, actions:read, statuses:read, checks:read, administration:read) so merges verify non-bypass ruleset enforcement and trigger downstream push workflows; defaults to github.token"
         required: false
     outputs:
       landed:
         description: "JSON array of PR numbers merged"
         value: ${{ jobs.land.outputs.landed }}
       skipped:
-        description: "JSON array of PR numbers skipped because trunk, head, ownership, status, events, reviews, statuses, checks, or policy changed"
+        description: "JSON array of PR numbers skipped because live gate, trunk, head, ownership, status, or policy changed"
         value: ${{ jobs.land.outputs.skipped }}
 
 permissions:
@@ -61,35 +100,105 @@ permissions:
 jobs:
   land:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     concurrency:
       group: conary-land-${{ github.repository }}-${{ github.event.repository.default_branch }}
       cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write
+      actions: read
       checks: read
       statuses: read
     outputs:
       landed: ${{ steps.land.outputs.landed }}
       skipped: ${{ steps.land.outputs.skipped }}
     steps:
-      - name: Re-verify and land exact-tree targets
+      - name: Install verified cn binary in isolated temp directory
+        id: tool
+        shell: bash
+        env:
+          CN_VERSION: ${{ inputs.cn-version }}
+          CN_SHA256: ${{ inputs.cn-sha256 }}
+        run: |
+          set -euo pipefail
+          # Hardcoded trusted commit on FieldmouseWorks/Conary main (never caller-supplied).
+          pinned_source_ref="10c7b368ad138964bd77796aee60fceddccf8fa1"
+          work="$RUNNER_TEMP/conary-land-tool"
+          rm -rf "$work"
+          mkdir -p "$work"
+          if [ -n "$CN_VERSION" ]; then
+            if [[ ! "$CN_VERSION" =~ ^v[A-Za-z0-9._+-]+$ ]] || [[ "$CN_VERSION" == *".."* ]]; then
+              echo "invalid cn-version: $CN_VERSION" >&2
+              exit 1
+            fi
+            if [[ ! "$CN_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "cn-sha256 must be 64 lowercase hex characters when cn-version is set" >&2
+              exit 1
+            fi
+            arch="$(uname -m)"
+            if [ "$arch" != "x86_64" ]; then
+              echo "unsupported architecture: $arch (only x86_64 Linux releases are published)" >&2
+              exit 1
+            fi
+            stem="conary-${CN_VERSION}-x86_64-unknown-linux-gnu"
+            archive="${stem}.tar.gz"
+            url="https://github.com/FieldmouseWorks/Conary/releases/download/${CN_VERSION}/${archive}"
+            curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+              -o "$work/$archive" "$url"
+            printf '%s  %s\n' "$CN_SHA256" "$work/$archive" | sha256sum -c -
+            tar -xzf "$work/$archive" -C "$work" "$stem/bin/cn"
+            install -m 0755 "$work/$stem/bin/cn" "$work/cn"
+            rm -f "$work/$archive"
+          else
+            src="$RUNNER_TEMP/conary-land-src"
+            target="$RUNNER_TEMP/conary-land-target"
+            cargo_home="$RUNNER_TEMP/conary-land-cargo-home"
+            rm -rf "$src"
+            mkdir -p "$src" "$cargo_home"
+            git -C "$src" init -q
+            git -C "$src" remote add origin https://github.com/FieldmouseWorks/Conary.git
+            git -C "$src" fetch --depth 1 origin "$pinned_source_ref"
+            git -C "$src" checkout --detach FETCH_HEAD
+            (cd "$src" && CARGO_HOME="$cargo_home" CARGO_TARGET_DIR="$target" cargo build --release --locked --bin cn)
+            install -m 0755 "$target/release/cn" "$work/cn"
+            rm -rf "$src" "$target" "$cargo_home"
+          fi
+          echo "cn=$work/cn" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout default branch only (for live trunk policy)
+        if: inputs.default-policy != true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: .conary-default
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Re-verify live cn gate and land exact-tree targets
         id: land
         shell: bash
         env:
+          CN_BIN: ${{ steps.tool.outputs.cn }}
           GH_TOKEN: ${{ secrets.land-token || github.token }}
           USING_DEFAULT_TOKEN: ${{ secrets.land-token == '' }}
           GITHUB_REF: ${{ github.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          DEFAULT_POLICY: ${{ inputs.default-policy }}
           REPO_OWNER: ${{ github.repository_owner }}
           REPO_NAME: ${{ github.event.repository.name }}
           INPUT_TARGETS: ${{ inputs.targets }}
+          INPUT_SIGNER_WORKFLOWS: ${{ inputs.signer-workflows }}
+          INPUT_APPROVERS: ${{ inputs.approvers }}
+          INPUT_POSITIVE_CHECKS: ${{ inputs.positive-checks }}
+          INPUT_JUDGMENT_CHECKS: ${{ inputs.judgment-checks }}
+          INPUT_FRESH_RUNNERS: ${{ inputs.fresh-runners }}
+          PRODUCER_KEYS_JSON: ${{ secrets.producer-keys-json }}
+          IGNORE_CHECKS: ${{ inputs.ignore-checks }}
+          IGNORE_STATUSES: ${{ inputs.ignore-statuses }}
           MERGE_METHOD: ${{ inputs.merge-method }}
           ALLOW_APPROVED: ${{ inputs.allow-approved }}
           STATUS_CONTEXT: ${{ inputs.status-context }}
-          IGNORE_CHECKS: ${{ inputs.ignore-checks }}
-          IGNORE_STATUSES: ${{ inputs.ignore-statuses }}
         run: |
           set -euo pipefail
 
@@ -111,10 +220,27 @@ jobs:
             exit 1
           fi
 
+          # Never pass empty CONARY_* env vars to clap (e.g. NonEmptyStringValueParser).
+          unset CONARY_SIGNER_WORKFLOWS CONARY_APPROVERS CONARY_POSITIVE_CHECKS CONARY_JUDGMENT_CHECKS CONARY_FRESH_RUNNERS
+          if [ -n "$INPUT_SIGNER_WORKFLOWS" ]; then
+            export CONARY_SIGNER_WORKFLOWS="$INPUT_SIGNER_WORKFLOWS"
+          fi
+          if [ -n "$INPUT_APPROVERS" ]; then
+            export CONARY_APPROVERS="$INPUT_APPROVERS"
+          fi
+          if [ -n "$INPUT_POSITIVE_CHECKS" ]; then
+            export CONARY_POSITIVE_CHECKS="$INPUT_POSITIVE_CHECKS"
+          fi
+          if [ -n "$INPUT_JUDGMENT_CHECKS" ]; then
+            export CONARY_JUDGMENT_CHECKS="$INPUT_JUDGMENT_CHECKS"
+          fi
+          if [ -n "$INPUT_FRESH_RUNNERS" ]; then
+            export CONARY_FRESH_RUNNERS="$INPUT_FRESH_RUNNERS"
+          fi
+
           # Strictly validate single-document JSON array with unique PRs,
-          # exact 40/64-hex OIDs, positive integer status_id, and 64-hex
-          # pre-gate digests before making any GitHub API call.
-          # Defensively forbid `allow-auto` on R2 targets even if caller erred.
+          # exact 40/64-hex OIDs, and positive integer status_id before making
+          # any GitHub API call. Defensively forbid `allow-auto` on R2 targets.
           jq -se '
             length == 1
             and (.[0] | type == "array"
@@ -129,10 +255,6 @@ jobs:
                 and (.verdict | type == "string" and (. == "allow-auto" or . == "allow-approved"))
                 and (.verdict != "allow-auto" or .class != "R2")
                 and (.status_id | type == "number" and . >= 1 and floor == .)
-                and (.events_digest | type == "string" and test("\\A[0-9a-f]{64}\\z"))
-                and (.reviews_digest | type == "string" and test("\\A[0-9a-f]{64}\\z"))
-                and (.statuses_digest | type == "string" and test("\\A[0-9a-f]{64}\\z"))
-                and (.checks_digest | type == "string" and test("\\A[0-9a-f]{64}\\z"))
               )
             )
           ' <<< "$INPUT_TARGETS" >/dev/null
@@ -148,11 +270,7 @@ jobs:
             .candidate_tree,
             .verdict,
             .class,
-            (.status_id | tostring),
-            .events_digest,
-            .reviews_digest,
-            .statuses_digest,
-            .checks_digest
+            (.status_id | tostring)
           ] | @tsv' <<< "$INPUT_TARGETS" > "$targets_tsv"
 
           if [ ! -s "$targets_tsv" ]; then
@@ -162,6 +280,36 @@ jobs:
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
+
+          base_args=()
+          if [ "$DEFAULT_POLICY" = "true" ]; then
+            base_args+=(--default-policy)
+          else
+            git -C .conary-default rev-parse --verify "refs/remotes/origin/${DEFAULT_BRANCH}^{commit}" >/dev/null
+            base_args+=(--repo-dir .conary-default --default-branch "$DEFAULT_BRANCH")
+          fi
+          if [ -n "$PRODUCER_KEYS_JSON" ]; then
+            keys_file="$work/producer-keys.json"
+            (umask 077; printf '%s\n' "$PRODUCER_KEYS_JSON" > "$keys_file")
+            base_args+=(--producer-keys "$keys_file")
+          fi
+          if [ -n "$IGNORE_CHECKS" ]; then
+            IFS=',' read -r -a chk_arr <<< "$IGNORE_CHECKS"
+            for c in "${chk_arr[@]}"; do
+              c="${c#"${c%%[![:space:]]*}"}"
+              c="${c%"${c##*[![:space:]]}"}"
+              [ -n "$c" ] && base_args+=(--ignore-check "$c")
+            done
+          fi
+          if [ -n "$IGNORE_STATUSES" ]; then
+            IFS=',' read -r -a st_arr <<< "$IGNORE_STATUSES"
+            for s in "${st_arr[@]}"; do
+              s="${s#"${s%%[![:space:]]*}"}"
+              s="${s%"${s##*[![:space:]]}"}"
+              [ -n "$s" ] && base_args+=(--ignore-status "$s")
+            done
+          fi
+          base_args+=(--ignore-status "$STATUS_CONTEXT")
 
           # 0a. Refuse autonomous landing when a GitHub Merge Queue is active
           # (or when queue discovery returns a malformed/null repository),
@@ -245,7 +393,7 @@ jobs:
 
           echo "### Conary Auto-Land" >> "$GITHUB_STEP_SUMMARY"
 
-          while IFS=$'\t' read -r pr expected_head expected_trunk expected_tree verdict class expected_status_id expected_events_digest expected_reviews_digest expected_statuses_digest expected_checks_digest; do
+          while IFS=$'\t' read -r pr expected_head expected_trunk expected_tree verdict class expected_status_id; do
             if [ "$verdict" = "allow-approved" ] && [ "$ALLOW_APPROVED" != "true" ]; then
               echo "- PR #${pr} (${class}/${verdict}): skipped (allow-approved is disabled)" >> "$GITHUB_STEP_SUMMARY"
               printf '%s\n' "$pr" >> "$skipped_file"
@@ -278,45 +426,63 @@ jobs:
               continue
             fi
 
-            # 2. Re-verify live PR state, draft flag, base branch, and head SHA.
-            # shellcheck disable=SC2016
-            if ! pr_json="$(gh api graphql \
-              -f query='query($owner:String!, $name:String!, $number:Int!) {
-                repository(owner:$owner, name:$name) {
-                  pullRequest(number:$number) {
-                    id
-                    state
-                    isDraft
-                    baseRefName
-                    headRefOid
-                  }
-                }
-              }' \
-              -f owner="$REPO_OWNER" \
-              -f name="$REPO_NAME" \
-              -F number="$pr")"; then
-              echo "failed to query live PR #${pr}" >&2
+            # 2. Re-run the trusted `cn gate` evaluator live so every
+            # attestation, check run (output.text, started_at, filter=all),
+            # commit status, PR event (labels, base_ref_changed), review, and
+            # live-trunk policy is cryptographically verified with zero
+            # pre-snapshot ABA window.
+            gate_out="$work/live-gate-${pr}.json"
+            rm -f "$gate_out"
+            set +e
+            "$CN_BIN" gate "$GITHUB_REPOSITORY" "$pr" --head "$expected_head" "${base_args[@]}" > "$gate_out"
+            grc=$?
+            set -e
+            if [ "$grc" -eq 65 ]; then
+              live_reason="$(jq -r '(.reasons // []) | join("; ")' "$gate_out" 2>/dev/null | tr '\r\n' '  ' || true)"
+              echo "- PR #${pr} (${class}/${verdict}): skipped (live cn gate re-evaluation blocked${live_reason:+: $live_reason})" >> "$GITHUB_STEP_SUMMARY"
+              printf '%s\n' "$pr" >> "$skipped_file"
+              continue
+            elif [ "$grc" -ne 0 ]; then
+              echo "live cn gate re-evaluation errored for PR #${pr} (exit ${grc})" >&2
               land_errors=$((land_errors + 1))
               continue
             fi
-            if ! jq -e '((.errors // []) | length == 0) and (.data.repository.pullRequest | type == "object")' <<< "$pr_json" >/dev/null; then
-              echo "GraphQL error querying live PR #${pr}" >&2
-              land_errors=$((land_errors + 1))
-              continue
-            fi
-            pr_id="$(jq -r '.data.repository.pullRequest.id // empty' <<< "$pr_json")"
-            pr_state="$(jq -r '.data.repository.pullRequest.state // empty' <<< "$pr_json")"
-            pr_draft="$(jq -r 'if .data.repository.pullRequest.isDraft == false then "false" else "true" end' <<< "$pr_json")"
-            pr_base="$(jq -r '.data.repository.pullRequest.baseRefName // empty' <<< "$pr_json")"
-            pr_head="$(jq -r '.data.repository.pullRequest.headRefOid // empty' <<< "$pr_json")"
-
-            if [ -z "$pr_id" ] || [ "$pr_state" != "OPEN" ] || [ "$pr_draft" = "true" ] || [ "$pr_base" != "$DEFAULT_BRANCH" ] || [ "$pr_head" != "$expected_head" ]; then
-              echo "- PR #${pr} (${class}/${verdict}): skipped (live PR state/head/base changed: state=${pr_state:-missing}, draft=${pr_draft}, base=${pr_base:-missing}, head=${pr_head:0:12})" >> "$GITHUB_STEP_SUMMARY"
+            if ! jq -e \
+              --arg head "$expected_head" \
+              --arg trunk "$expected_trunk" \
+              --arg tree "$expected_tree" \
+              --arg verdict "$verdict" \
+              --arg class "$class" \
+              '.verdict == $verdict
+               and .classified.class == $class
+               and .head == $head
+               and .trunk == $trunk
+               and .candidate_tree == $tree
+               and (.verdict != "allow-auto" or .classified.class != "R2")' "$gate_out" >/dev/null; then
+              echo "- PR #${pr} (${class}/${verdict}): skipped (live cn gate decision drifted from expected verdict/class/head/trunk/tree)" >> "$GITHUB_STEP_SUMMARY"
               printf '%s\n' "$pr" >> "$skipped_file"
               continue
             fi
 
-            # 3. Re-verify live exclusive PR ownership of expected_head.
+            # 3. Re-verify live PR non-draft/open state, exclusive head
+            # ownership, and exact status publication ID (case-insensitive
+            # context) immediately before merging so a draft PR or superseded
+            # status can never bypass gating.
+            if ! pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}")"; then
+              echo "failed to read live PR #${pr}" >&2
+              land_errors=$((land_errors + 1))
+              continue
+            fi
+            if ! jq -e \
+              --arg base "$DEFAULT_BRANCH" \
+              --arg head "$expected_head" \
+              '.state == "open" and .draft == false and .base.ref == $base and .head.sha == $head' \
+              <<< "$pr_json" >/dev/null; then
+              echo "- PR #${pr} (${class}/${verdict}): skipped (live PR is closed, draft, retargeted, or moved)" >> "$GITHUB_STEP_SUMMARY"
+              printf '%s\n' "$pr" >> "$skipped_file"
+              continue
+            fi
+
             if ! shared_prs="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${expected_head}/pulls?per_page=100" | jq -cs 'add // []')"; then
               echo "failed to verify live head ownership for PR #${pr} (${expected_head})" >&2
               land_errors=$((land_errors + 1))
@@ -331,10 +497,6 @@ jobs:
               continue
             fi
 
-            # 4. Re-verify latest commit status for STATUS_CONTEXT (case-insensitive)
-            # matches the EXACT status publication ID, state == success, and
-            # exact class/verdict description, AND that non-gate commit statuses
-            # match the pre-gate digest.
             if ! statuses_json="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${expected_head}/statuses?per_page=100" | jq -cs 'add // []')"; then
               echo "failed to read live statuses for PR #${pr} (${expected_head})" >&2
               land_errors=$((land_errors + 1))
@@ -354,80 +516,8 @@ jobs:
               printf '%s\n' "$pr" >> "$skipped_file"
               continue
             fi
-            live_statuses_digest="$(jq -c \
-              --arg ctx "$STATUS_CONTEXT" \
-              --arg ignore "$IGNORE_STATUSES" \
-              '(($ignore | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) + [$ctx]) as $skip
-               | [.[]
-                 | select((.context | type != "string") or (.context as $c | ($skip | index($c) | not)))
-                 | {id, context: (.context // ""), state: (.state // ""), description: (.description // ""), target_url: (.target_url // ""), created_at: (.created_at // ""), updated_at: (.updated_at // "")}
-               ] | sort_by(.id // 0)' <<< "$statuses_json" | sha256sum | awk '{print $1}')"
-            if [ "$live_statuses_digest" != "$expected_statuses_digest" ]; then
-              echo "- PR #${pr} (${class}/${verdict}): skipped (non-gate commit statuses changed since gate evaluation; re-evaluation required)" >> "$GITHUB_STEP_SUMMARY"
-              printf '%s\n' "$pr" >> "$skipped_file"
-              continue
-            fi
 
-            # 5. Re-verify live non-ignored check runs (filter=all, matching
-            # cn gate's github-actions-only ignore rule and full fields) match
-            # the pre-gate digest.
-            if ! checks_json="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${expected_head}/check-runs?filter=all&per_page=100" | jq -cs '[.[] | .check_runs[]?]')" ; then
-              echo "failed to read live check runs for PR #${pr} (${expected_head})" >&2
-              land_errors=$((land_errors + 1))
-              continue
-            fi
-            live_checks_digest="$(jq -c \
-              --arg ignore "$IGNORE_CHECKS" \
-              '($ignore | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $skip
-               | [.[]
-                 | select((((.app.slug // "") == "github-actions") and (.name | type == "string") and (.name as $n | ($skip | index($n) != null))) | not)
-                 | {
-                     id,
-                     name: (.name // ""),
-                     status: (.status // ""),
-                     conclusion: (.conclusion // ""),
-                     started_at: (.started_at // ""),
-                     completed_at: (.completed_at // ""),
-                     app_slug: (.app.slug // ""),
-                     suite_id: (.check_suite.id // null),
-                     output_title: (.output.title // ""),
-                     output_summary: (.output.summary // ""),
-                     output_text: (.output.text // "")
-                   }
-               ] | sort_by(.id // 0)' <<< "$checks_json" | sha256sum | awk '{print $1}')"
-            if [ "$live_checks_digest" != "$expected_checks_digest" ]; then
-              echo "- PR #${pr} (${class}/${verdict}): skipped (check runs changed since gate evaluation; re-evaluation required)" >> "$GITHUB_STEP_SUMMARY"
-              printf '%s\n' "$pr" >> "$skipped_file"
-              continue
-            fi
-
-            # 6. Re-verify live PR events (including labels, base_ref_changed,
-            # close/reopen, force-pushes) and reviews match pre-gate snapshots.
-            if ! live_events="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${pr}/events?per_page=100" | jq -cs 'add // []')"; then
-              echo "failed to read live issue events for PR #${pr}" >&2
-              land_errors=$((land_errors + 1))
-              continue
-            fi
-            live_events_digest="$(jq -c '[.[] | select(.event != "subscribed" and .event != "mentioned") | {id, event: (.event // ""), label: (.label.name // "")}] | sort_by(.id // 0)' <<< "$live_events" | sha256sum | awk '{print $1}')"
-            if [ "$live_events_digest" != "$expected_events_digest" ]; then
-              echo "- PR #${pr} (${class}/${verdict}): skipped (PR events changed since gate evaluation; re-evaluation required)" >> "$GITHUB_STEP_SUMMARY"
-              printf '%s\n' "$pr" >> "$skipped_file"
-              continue
-            fi
-
-            if ! live_reviews="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${pr}/reviews?per_page=100" | jq -cs 'add // []')"; then
-              echo "failed to read live reviews for PR #${pr}" >&2
-              land_errors=$((land_errors + 1))
-              continue
-            fi
-            live_reviews_digest="$(jq -c '[.[] | {id, state: (.state // ""), submitted_at: (.submitted_at // ""), commit_id: (.commit_id // ""), user_id: (.user.id // null), body: (.body // "")}] | sort_by(.id // 0)' <<< "$live_reviews" | sha256sum | awk '{print $1}')"
-            if [ "$live_reviews_digest" != "$expected_reviews_digest" ]; then
-              echo "- PR #${pr} (${class}/${verdict}): skipped (PR reviews changed since gate evaluation; re-evaluation required)" >> "$GITHUB_STEP_SUMMARY"
-              printf '%s\n' "$pr" >> "$skipped_file"
-              continue
-            fi
-
-            # 7. Execute exact-head REST merge (server-side strict required
+            # 4. Execute exact-head REST merge (server-side strict required
             # status checks atomically reject any concurrent trunk advance).
             err_file="$work/merge-${pr}.err"
             out_file="$work/merge-${pr}.json"
