@@ -83,24 +83,35 @@ pub(super) struct InnerTestItem {
     pub(super) text: String,
     pub(super) is_mod_container: bool,
     pub(super) header_sig: Option<String>,
+    pub(super) cfg_sig: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct NonTestScope {
-    pub(super) open_brace: usize,
+    /// Byte offset immediately after any `#![...]` inner attributes inside
+    /// this module (or right after `{` when none exist), where restored
+    /// `macro_rules!` items are lexically valid.
+    pub(super) first_item_start: usize,
     pub(super) close_brace: usize,
     pub(super) cfg_sig: Vec<(String, String)>,
 }
 
 pub(super) struct ParsedFile {
     pub(super) file_level_test: bool,
+    /// Normalized `#![cfg]` / `#![cfg_attr]` inner attributes at file root.
+    pub(super) file_cfg_sig: Vec<(String, String)>,
+    /// Byte offset immediately after all `#![...]` file-level inner attributes
+    /// (so restoring a deleted `macro_rules!` never lands before `#![...]`).
+    pub(super) first_item_start: usize,
     pub(super) test_items: Vec<TestItem>,
-    /// Exact byte offsets of `{` / `}` and normalized `#[cfg]`/`#[cfg_attr]`
-    /// signature for each non-test inline `mod` scope.
+    /// Exact byte offsets and normalized `#[cfg]`/`#[cfg_attr]` signature for
+    /// each non-test inline `mod` scope.
     pub(super) non_test_scopes: BTreeMap<Vec<String>, NonTestScope>,
     /// Count of ALL inline modules (both non-test and test-only) per
     /// `(parent_scope, unraw_name)` to detect duplicate module declarations.
     pub(super) mod_counts: BTreeMap<(Vec<String>, String), usize>,
+    /// Scopes containing at least one production `macro_rules!` definition.
+    pub(super) prod_macro_scopes: BTreeSet<Vec<String>>,
     /// Canonical production-only AST signature for exact `changes_non_test`.
     pub(super) non_test_sig: Vec<String>,
     /// Items with `AmbiguousMixed` attributes (`#[cfg_attr(windows, test)]`,
@@ -116,8 +127,8 @@ pub(super) struct ParsedFile {
 /// conditional test attributes; returns `Err` on unparseable Rust or aliased
 /// test/cfg attributes so added files fail closed.
 pub(crate) fn has_inline_tests(src: &str) -> Result<bool, String> {
-    let clean = strip_bom(src);
-    let parsed = parse_and_index(clean)?;
+    let (_, shebang, clean) = split_leading_prefix(src);
+    let parsed = parse_and_index(clean, shebang)?;
     if parsed.file_level_test || !parsed.test_items.is_empty() || !parsed.ambiguous_items.is_empty()
     {
         return Ok(true);
@@ -141,12 +152,11 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
         });
     }
 
-    let base_bom = base.starts_with('\u{feff}');
-    let base_clean = strip_bom(base);
-    let head_clean = strip_bom(head);
+    let (base_prefix, base_shebang, base_clean) = split_leading_prefix(base);
+    let (_, head_shebang, head_clean) = split_leading_prefix(head);
 
-    let base_info = parse_and_index(base_clean)?;
-    let head_info = parse_and_index(head_clean)?;
+    let base_info = parse_and_index(base_clean, base_shebang)?;
+    let head_info = parse_and_index(head_clean, head_shebang)?;
 
     if base_info.file_level_test || head_info.file_level_test {
         return Err(
@@ -155,9 +165,7 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
     }
 
     // Refuse if `head` introduces or modifies any `AmbiguousMixed` item
-    // (e.g. `#[cfg_attr(windows, test)] pub fn prod()`) or suspicious prod item
-    // (e.g. a non-test macro referencing `#[test]` or a `#[test]` nested inside
-    // a production function/const/block).
+    // (e.g. `#[cfg_attr(windows, test)] pub fn prod()`, `#[p::test]`).
     let base_ambig: BTreeSet<(&[String], &str)> = base_info
         .ambiguous_items
         .iter()
@@ -168,15 +176,16 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
             return Err(why.clone());
         }
     }
-    let base_suspicious: BTreeSet<(&[String], &str)> = base_info
+
+    // Never exempt non-test macros containing `#[test]`/`#[cfg(test)]` even if
+    // the macro definition itself is unchanged: a new invocation of an
+    // unchanged test-generating macro would otherwise escape detection.
+    if let Some((_, _, why)) = head_info
         .suspicious_prod_items
-        .iter()
-        .map(|(s, t, _)| (s.as_slice(), t.as_str()))
-        .collect();
-    for (scope, text, why) in &head_info.suspicious_prod_items {
-        if !base_suspicious.contains(&(scope.as_slice(), text.as_str())) {
-            return Err(why.clone());
-        }
+        .first()
+        .or_else(|| base_info.suspicious_prod_items.first())
+    {
+        return Err(why.clone());
     }
 
     let changes_non_test = base_info.non_test_sig != head_info.non_test_sig;
@@ -192,6 +201,12 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
         });
     }
 
+    // Validate enclosing module and file-level `#[cfg]`/`#[cfg_attr]`
+    // stability, duplicate scopes, and recursive duplicate test keys BEFORE
+    // taking the unchanged-tests fast path (so flipping `#[cfg(windows)]` to
+    // `#[cfg(unix)]` on a module containing unchanged tests cannot bypass).
+    validate_splice_safety(&base_info, &head_info)?;
+
     // Determine whether inline tests changed at all, and whether any test was
     // added/modified (as opposed to pure deletion).
     let (tests_changed, adds_tests) = diff_test_items(&base_info.test_items, &head_info.test_items);
@@ -205,52 +220,98 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
         });
     }
 
-    // Validate all touched scopes and item identities before splicing.
-    validate_splice_safety(&base_info, &head_info)?;
-
     let spliced_body = splice_scopes(base_clean, &base_info, &head_info)?;
+    verify_parses(&spliced_body, "spliced negative tree")?;
+
     let (removed_control, restored_tree) =
         build_deletion_controls(base_clean, &spliced_body, &base_info, &head_info)?;
+    if let Some(ctrl) = removed_control.as_deref() {
+        verify_parses(ctrl, "removal control tree")?;
+    }
+    if let Some(rest) = restored_tree.as_deref() {
+        verify_parses(rest, "restored control tree")?;
+    }
 
-    let wrap_bom = |s: String| {
-        if base_bom { format!("\u{feff}{s}") } else { s }
+    let wrap_prefix = |s: String| {
+        if base_prefix.is_empty() {
+            s
+        } else {
+            format!("{base_prefix}{s}")
+        }
     };
 
     Ok(Analysis {
         changes_non_test,
         adds_tests,
-        spliced: Some(wrap_bom(spliced_body)),
-        removed_control: removed_control.map(wrap_bom),
-        restored_tree: restored_tree.map(wrap_bom),
+        spliced: Some(wrap_prefix(spliced_body)),
+        removed_control: removed_control.map(wrap_prefix),
+        restored_tree: restored_tree.map(wrap_prefix),
     })
 }
 
-fn strip_bom(s: &str) -> &str {
-    s.strip_prefix('\u{feff}').unwrap_or(s)
+/// Split any leading UTF-8 BOM and Rust shebang (`#!` not followed by `[`)
+/// before passing source text to `syn::parse_file`, so `syn`'s byte offsets
+/// always align 1:1 with `clean`.
+fn split_leading_prefix(src: &str) -> (&str, Option<&str>, &str) {
+    let without_bom = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let bom_len = src.len() - without_bom.len();
+    if let Some(after_bang) = without_bom.strip_prefix("#!")
+        && !after_bang.trim_start().starts_with('[')
+    {
+        let shebang_end = without_bom
+            .find('\n')
+            .map(|idx| idx + 1)
+            .unwrap_or(without_bom.len());
+        let prefix = &src[..bom_len + shebang_end];
+        let shebang = &without_bom[..shebang_end];
+        let clean = &without_bom[shebang_end..];
+        return (prefix, Some(shebang), clean);
+    }
+    (&src[..bom_len], None, without_bom)
 }
 
-pub(super) fn parse_and_index(clean: &str) -> Result<ParsedFile, String> {
+fn verify_parses(clean: &str, label: &str) -> Result<(), String> {
+    syn::parse_file(clean).map_err(|e| {
+        format!("reconstructed {label} is not syntactically valid Rust ({e}); move tests into a dedicated test file")
+    })?;
+    Ok(())
+}
+
+pub(super) fn parse_and_index(clean: &str, shebang: Option<&str>) -> Result<ParsedFile, String> {
     let file = syn::parse_file(clean)
         .map_err(|e| format!("failed to parse Rust file for inline test analysis: {e}"))?;
 
     let mut aliases = BTreeSet::new();
-    collect_suspicious_aliases(&file.items, &mut aliases);
+    collect_suspicious_aliases(&file, &mut aliases);
 
     let file_level_test = match classify_attrs(&file.attrs, &aliases)? {
         ItemClass::Production => false,
         ItemClass::TestOnly { .. } | ItemClass::AmbiguousMixed(_) => true,
     };
 
+    let first_item_start = file
+        .attrs
+        .iter()
+        .map(|a| a.span().byte_range().end)
+        .max()
+        .unwrap_or(0);
+
     let mut parsed = ParsedFile {
         file_level_test,
+        file_cfg_sig: enclosing_cfg_signature(&file.attrs),
+        first_item_start,
         test_items: Vec::new(),
         non_test_scopes: BTreeMap::new(),
         mod_counts: BTreeMap::new(),
+        prod_macro_scopes: BTreeSet::new(),
         non_test_sig: Vec::new(),
         ambiguous_items: Vec::new(),
         suspicious_prod_items: Vec::new(),
     };
 
+    if let Some(sb) = shebang {
+        parsed.non_test_sig.push(format!("shebang:{sb}"));
+    }
     for attr in &file.attrs {
         parsed
             .non_test_sig
@@ -358,6 +419,9 @@ fn walk_items(
                 }
             }
             ItemClass::Production => {
+                if is_macro_rules_item(item) {
+                    out.prod_macro_scopes.insert(scope.clone());
+                }
                 if let Item::Macro(mac) = item
                     && macro_tokens_contain_test_attr(&mac.mac.tokens, aliases)
                 {
@@ -373,11 +437,20 @@ fn walk_items(
                     let name = unraw(&m.ident);
                     out.non_test_sig
                         .push(format!("mod_start:{}", mod_header_sig(clean, m)));
+                    let open_end = brace.span.open().byte_range().end;
+                    let first_item_start = m
+                        .attrs
+                        .iter()
+                        .filter(|a| matches!(a.style, syn::AttrStyle::Inner(_)))
+                        .map(|a| a.span().byte_range().end)
+                        .max()
+                        .unwrap_or(open_end)
+                        .max(open_end);
                     scope.push(name);
                     out.non_test_scopes
                         .entry(scope.clone())
                         .or_insert(NonTestScope {
-                            open_brace: brace.span.open().byte_range().end,
+                            first_item_start,
                             close_brace: brace.span.close().byte_range().start,
                             cfg_sig: enclosing_cfg_signature(&m.attrs),
                         });
@@ -414,6 +487,7 @@ fn collect_test_mod_inner(
         let text = clean[span.clone()].trim().to_owned();
         let key = item_key(item);
 
+        let cfg_sig = enclosing_cfg_signature(item_attrs);
         if let Item::Mod(m) = item
             && let Some((brace, inner)) = &m.content
         {
@@ -428,6 +502,7 @@ fn collect_test_mod_inner(
                 text,
                 is_mod_container: true,
                 header_sig: Some(mod_header_sig(clean, m)),
+                cfg_sig,
             });
             sub_path.push(name);
             close_offsets
@@ -443,6 +518,7 @@ fn collect_test_mod_inner(
                 text,
                 is_mod_container: false,
                 header_sig: None,
+                cfg_sig,
             });
         }
     }

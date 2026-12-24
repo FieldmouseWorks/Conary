@@ -177,29 +177,37 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         if !a.deletes && !a.added && a.path.ends_with(".rs") {
             let base_bytes = git_bytes(repo, &["cat-file", "blob", &a.was_id])?;
             let head_bytes = git_bytes(repo, &["cat-file", "blob", &a.id])?;
-            if let (Ok(base_src), Ok(head_src)) = (
-                std::str::from_utf8(&base_bytes),
-                std::str::from_utf8(&head_bytes),
-            ) {
-                let analysis =
-                    inline::analyze(base_src, head_src).map_err(|e| format!("{}: {e}", a.path))?;
-                if analysis.changes_non_test {
-                    has_non_test_change = true;
+            let head_src = std::str::from_utf8(&head_bytes)
+                .map_err(|e| format!("{}: non-UTF-8 Rust source: {e}", a.path))?;
+            let Ok(base_src) = std::str::from_utf8(&base_bytes) else {
+                if inline::has_inline_tests(head_src).map_err(|e| format!("{}: {e}", a.path))? {
+                    return Err(format!(
+                        "modified file {} replaced non-UTF-8 base with inline Rust tests that cannot be transplanted onto base; move tests into a dedicated test file",
+                        a.path
+                    )
+                    .into());
                 }
-                if analysis.adds_tests {
-                    inline_adds_tests = true;
-                }
-                if let Some(spliced) = analysis.spliced {
-                    pending_inline.push(PendingInline {
-                        change: a,
-                        adds_tests: analysis.adds_tests,
-                        spliced,
-                        removed_control: analysis.removed_control,
-                        restored_tree: analysis.restored_tree,
-                    });
-                }
+                has_non_test_change = true;
                 continue;
+            };
+            let analysis =
+                inline::analyze(base_src, head_src).map_err(|e| format!("{}: {e}", a.path))?;
+            if analysis.changes_non_test {
+                has_non_test_change = true;
             }
+            if analysis.adds_tests {
+                inline_adds_tests = true;
+            }
+            if let Some(spliced) = analysis.spliced {
+                pending_inline.push(PendingInline {
+                    change: a,
+                    adds_tests: analysis.adds_tests,
+                    spliced,
+                    removed_control: analysis.removed_control,
+                    restored_tree: analysis.restored_tree,
+                });
+            }
+            continue;
         }
         has_non_test_change = true;
     }

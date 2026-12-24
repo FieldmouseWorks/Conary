@@ -404,3 +404,25 @@ fn deleting_inline_test_helpers_beside_new_tests_emits_judging_control_tree() {
         .expect("deleting inline tests beside new tests must emit control trees");
     assert!(!judging.restored.is_empty());
 }
+
+#[test]
+fn modified_non_utf8_rust_file_replaced_with_inline_tests_fails_closed() {
+    // Astra Round-5 P2-1: replacing a non-UTF-8 `.rs` blob with valid Rust
+    // containing inline tests must fail closed instead of returning `tree: null`.
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    run(repo, &["init", "-q"]);
+    std::fs::create_dir(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/lib.rs"), [0xffu8, 0xfe, b'\n']).unwrap();
+    let base = commit(repo);
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn prod() -> u32 { 2 }\n#[test]\nfn added() {}\n",
+    )
+    .unwrap();
+    let head = commit(repo);
+    let err = plan(repo, &base, &head)
+        .err()
+        .expect("replacing non-UTF-8 .rs base with inline tests must fail closed");
+    assert!(err.to_string().contains("non-UTF-8 base"), "{err}");
+}

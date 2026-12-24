@@ -542,6 +542,11 @@ fn a_negative_counts_only_for_its_own_revision_and_never_as_a_push() {
         json!({"result": "fail", "revision": {"base": BASE, "head": HEAD}, "tree": null, "tests": [], "checks": [], "skipped": [], "unrun": ["tests/new.rs"], "log": {"sha256": "0".repeat(64), "artifact": "l"}}),
         json!({"result": "none", "revision": {"base": BASE, "head": HEAD}, "tree": "7".repeat(40), "tests": [], "checks": [], "skipped": [], "unrun": [], "log": {"sha256": "0".repeat(64), "artifact": "l"}}),
         json!({"result": "none", "revision": {"base": BASE, "head": HEAD}, "tree": null, "tests": ["tests/new.rs"], "checks": [], "skipped": [], "unrun": [], "log": {"sha256": "0".repeat(64), "artifact": "l"}}),
+        // Astra Round-5 P1 #3: missing schema fields or extraneous `error` on `none`/`fail`.
+        json!({"result": "none", "revision": {"base": BASE, "head": HEAD}, "skipped": [], "error": "could not plan"}),
+        json!({"result": "none", "revision": {"base": BASE, "head": HEAD}, "tree": null, "tests": [], "checks": [], "skipped": [], "unrun": [], "error": "could not plan"}),
+        json!({"result": "none", "revision": {"base": BASE, "head": HEAD}, "tests": [], "checks": [], "skipped": [], "unrun": []}),
+        json!({"result": "none", "revision": {"base": BASE, "head": HEAD}, "tree": null, "tests": [], "checks": [], "skipped": []}),
     ];
     for pred in bad_fail_cases {
         let stmt = format!("conary negative v1\n{BASE}\n{HEAD}\n{pred}\n");

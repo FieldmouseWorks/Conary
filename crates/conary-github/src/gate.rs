@@ -4,7 +4,7 @@
 //! and negative-run evidence, and authorized non-author human approvals plus
 //! candidate-bound judgments for `R2` changes—without requiring a local ledger.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use conary_core::op::{Outcome, Repo};
 use conary_core::policy::{Class, Classified, Policy, REVIEW_LABEL};
@@ -12,14 +12,14 @@ use conary_core::{CommitId, RevisionId};
 use serde::{Deserialize, Serialize};
 
 use crate::account::Accounts;
-use crate::api::{ApiError, Source};
+use crate::api::{ApiError, CheckRun, Source};
 use crate::attest::{self, Subject, Trust, Verify, service};
 use crate::ingest;
 
 mod checks;
 
 use checks::{
-    inspect_latest, is_service_negative, monotonic_raises, select_latest_runs,
+    RunKey, inspect_latest, is_service_negative, monotonic_raises, select_latest_runs,
     strictly_after_retarget, valid_authorized_approvals,
 };
 
@@ -294,131 +294,25 @@ pub fn evaluate(
     let positive_set: BTreeSet<&str> = options.positive_checks.iter().map(String::as_str).collect();
     let judgment_set: BTreeSet<&str> = options.judgment_checks.iter().map(String::as_str).collect();
 
-    let mut positive = Vec::new();
-    let mut negative = Vec::new();
-    let mut judgments = Vec::new();
-
-    // Collect verified evidence EXCLUSIVELY from the authoritative latest run
-    // selection, and ONLY when the run started strictly after the last retarget
-    // (same-second ambiguous runs may block as failures above, but never count
-    // as positive/negative/judgment evidence).
-    for run in latest.values() {
-        if run.status != "completed"
-            || !strictly_after_retarget(run.started_at.as_deref(), since.as_deref())
-        {
-            continue;
-        }
-        if let Some(text) = service::carried(run) {
-            if is_service_negative(text) {
-                let subject = Subject::Negative {
-                    base: base.as_str(),
-                    head: head.as_str(),
-                };
-                // For R2, service negatives only carry `(base, head)` (not
-                // `merge_commit`), so they count only when `base == trunk`
-                // (binding directly to the live trunk tip).
-                let r2_trunk_bound = classified.class != Class::R2 || base == trunk_id;
-                if r2_trunk_bound
-                    && let Ok(a) = attest::attested(forge, source, repo, subject, run, trust)?
-                    && matches!(a.result, Outcome::Fail | Outcome::None)
-                {
-                    negative.push(VerifiedEvidence {
-                        check: run.name.clone(),
-                        run_id: run.id,
-                        result: a.result.as_str().to_owned(),
-                        url: run.html_url.clone(),
-                    });
-                }
-            } else if run.conclusion.as_deref() == Some("success")
-                && let (Some(merge_sha), Some(tree)) =
-                    (pr.merge_commit_sha.as_deref(), candidate_tree.as_deref())
-            {
-                let subject = Subject::Commit {
-                    commit: merge_sha,
-                    tree,
-                    definition: None,
-                };
-                if let Ok(a) = attest::attested(forge, source, repo, subject, run, trust)?
-                    && a.result == Outcome::Pass
-                {
-                    let ev = VerifiedEvidence {
-                        check: run.name.clone(),
-                        run_id: run.id,
-                        result: a.result.as_str().to_owned(),
-                        url: run.html_url.clone(),
-                    };
-                    if judgment_set.contains(run.name.as_str()) {
-                        judgments.push(ev);
-                    } else if positive_set.contains(run.name.as_str()) {
-                        positive.push(ev);
-                    }
-                }
-            }
-            continue;
-        }
-
-        if !run.by_actions()
-            || run.conclusion.as_deref() != Some("success")
-            || trust.signers.is_empty()
-        {
-            continue;
-        }
-
-        let mut matched_positive = false;
-        if let Some(tree) = candidate_tree.as_deref() {
-            let subject = Subject::Revision {
-                base: base.as_str(),
-                head: head.as_str(),
-                tree,
-            };
-            if let Ok(a) = attest::attested(forge, source, repo, subject, run, trust)?
-                && a.result == Outcome::Pass
-                && attest::skipped(&a.attest).is_ok_and(|s| s.is_empty())
-            {
-                // For R2, require the GitHub-signed OIDC `sha` claim to match
-                // the exact live candidate merge commit (binding trunk + head),
-                // preventing tree-equal reuse across trunk moves.
-                let trunk_bound = classified.class != Class::R2
-                    || attest::token_sha(&a.attest).as_deref() == pr.merge_commit_sha.as_deref();
-                if trunk_bound {
-                    positive.push(VerifiedEvidence {
-                        check: run.name.clone(),
-                        run_id: run.id,
-                        result: a.result.as_str().to_owned(),
-                        url: run.html_url.clone(),
-                    });
-                    matched_positive = true;
-                }
-            }
-        }
-        if !matched_positive {
-            let subject = Subject::Negative {
-                base: base.as_str(),
-                head: head.as_str(),
-            };
-            if let Ok(a) = attest::attested(forge, source, repo, subject, run, trust)?
-                && matches!(a.result, Outcome::Fail | Outcome::None)
-            {
-                // For R2, negative Actions evidence must ALSO bind to the exact
-                // live candidate merge commit (`token_sha == merge_commit_sha`),
-                // preventing reuse across trunk moves.
-                let trunk_bound = classified.class != Class::R2
-                    || attest::token_sha(&a.attest).as_deref() == pr.merge_commit_sha.as_deref();
-                if trunk_bound {
-                    negative.push(VerifiedEvidence {
-                        check: run.name.clone(),
-                        run_id: run.id,
-                        result: a.result.as_str().to_owned(),
-                        url: run.html_url.clone(),
-                    });
-                }
-            }
-        }
-    }
+    let ctx = EvidenceContext {
+        forge,
+        source,
+        repo,
+        trust,
+        base: &base,
+        head: &head,
+        trunk: &trunk_id,
+        merge_sha: pr.merge_commit_sha.as_deref(),
+        candidate_tree: candidate_tree.as_deref(),
+        class: classified.class,
+        positive_set: &positive_set,
+        judgment_set: &judgment_set,
+    };
+    let mut verified = collect_verified_evidence(&ctx, &latest, since.as_deref())?;
 
     // Every change—including documentation and R2—requires exact-tree attested
     // positive CI evidence and a verified negative proof (`fail` or `none`).
-    if positive.is_empty() {
+    if verified.positive.is_empty() {
         if fork {
             blocking_reasons.push(
                 "fork PR has no attested CI evidence for the exact candidate tree (forks receive no OIDC token)".into(),
@@ -428,21 +322,18 @@ pub fn evaluate(
                 .push("missing attested CI gate evidence for the exact candidate tree".into());
         }
     }
-    if !options.positive_checks.is_empty() {
-        let passed_positive: BTreeSet<&str> = positive.iter().map(|p| p.check.as_str()).collect();
-        for required in &options.positive_checks {
-            if judgment_set.contains(required.as_str()) {
-                blocking_reasons.push(format!(
-                    "check `{required}` cannot be configured as both a judgment check and a positive CI check"
-                ));
-            } else if !passed_positive.contains(required.as_str()) {
-                blocking_reasons.push(format!(
-                    "missing required attested positive check `{required}` for exact candidate tree"
-                ));
-            }
+    for required in &options.positive_checks {
+        if judgment_set.contains(required.as_str()) {
+            blocking_reasons.push(format!(
+                "check `{required}` cannot be configured as both a judgment check and a positive CI check"
+            ));
+        } else if !verified.service_positive_names.contains(required.as_str()) {
+            blocking_reasons.push(format!(
+                "missing required attested service positive check `{required}` for exact candidate tree"
+            ));
         }
     }
-    if negative.is_empty() {
+    if verified.negative.is_empty() {
         blocking_reasons.push(
             "missing attested negative-run proof (`fail` or `none`) for this revision".into(),
         );
@@ -456,8 +347,11 @@ pub fn evaluate(
                 "class R2 requires at least one configured judgment check (`--judgment-check`) bound to candidate tree and trunk".into(),
             );
         } else {
-            let passed_judgments: BTreeSet<&str> =
-                judgments.iter().map(|j| j.check.as_str()).collect();
+            let passed_judgments: BTreeSet<&str> = verified
+                .judgments
+                .iter()
+                .map(|j| j.check.as_str())
+                .collect();
             for required in &options.judgment_checks {
                 if !passed_judgments.contains(required.as_str()) {
                     blocking_reasons.push(format!(
@@ -559,8 +453,24 @@ pub fn evaluate(
             actual: format!("retargeted={since_after:?}"),
         });
     }
-    let trunk_after = forge.branch(&full, &default_branch)?.ok_or_else(|| {
-        ApiError::new(format!("{full}: default branch {default_branch:?} missing"))
+    let default_branch_after = forge.default_branch(&full)?;
+    if default_branch_after != default_branch
+        || !pr_after.targets_trunk()
+        || pr_after.base.name != default_branch_after
+    {
+        return Err(GateError::Moved {
+            pr: pr_number,
+            expected: format!("default_branch={default_branch}"),
+            actual: format!(
+                "default_branch={default_branch_after} base={}",
+                pr_after.base.name
+            ),
+        });
+    }
+    let trunk_after = forge.branch(&full, &default_branch_after)?.ok_or_else(|| {
+        ApiError::new(format!(
+            "{full}: default branch {default_branch_after:?} missing"
+        ))
     })?;
     if trunk_after != trunk {
         return Err(GateError::Moved {
@@ -571,8 +481,10 @@ pub fn evaluate(
     }
 
     // Before issuing an allow verdict, re-read all decision-relevant check
-    // runs, commit statuses, and reviews so concurrent dismissals, superseding
-    // reruns, or new pending/failing checks cannot slip past the gate.
+    // runs, commit statuses, and reviews and re-verify every counted service
+    // and Actions attestation against the fresh payloads so rewritten service
+    // outputs, concurrent dismissals, superseding reruns, or new pending /
+    // failing checks cannot slip past the gate.
     let mut failing_checks = failing_checks;
     let mut pending_checks = pending_checks;
     if blocking_reasons.is_empty() && human_reasons.is_empty() {
@@ -595,44 +507,36 @@ pub fn evaluate(
             pending_checks = pending_after;
         }
 
-        // Verify every counted evidence run is still an authoritative latest
-        // completed run with conclusion `success` (not superseded by a rerun).
-        let still_authoritative = |ev: &VerifiedEvidence| {
-            latest_after.values().any(|r| {
-                r.id == ev.run_id
-                    && r.status == "completed"
-                    && r.conclusion.as_deref() == Some("success")
-                    && strictly_after_retarget(r.started_at.as_deref(), since_after.as_deref())
-            })
-        };
-        positive.retain(still_authoritative);
-        negative.retain(still_authoritative);
-        judgments.retain(still_authoritative);
-        if positive.is_empty() {
-            blocking_reasons
-                .push("attested positive CI evidence was superseded during evaluation".into());
+        verified = collect_verified_evidence(&ctx, &latest_after, since_after.as_deref())?;
+        if verified.positive.is_empty() {
+            blocking_reasons.push(
+                "attested positive CI evidence was superseded or invalidated during evaluation"
+                    .into(),
+            );
         }
-        if !options.positive_checks.is_empty() {
-            let passed_after: BTreeSet<&str> = positive.iter().map(|p| p.check.as_str()).collect();
-            for required in &options.positive_checks {
-                if !passed_after.contains(required.as_str()) {
-                    blocking_reasons.push(format!(
-                        "required attested positive check `{required}` was superseded during evaluation"
-                    ));
-                }
+        for required in &options.positive_checks {
+            if !verified.service_positive_names.contains(required.as_str()) {
+                blocking_reasons.push(format!(
+                    "required attested service positive check `{required}` was superseded or invalidated during evaluation"
+                ));
             }
         }
-        if negative.is_empty() {
-            blocking_reasons
-                .push("attested negative-run proof was superseded during evaluation".into());
+        if verified.negative.is_empty() {
+            blocking_reasons.push(
+                "attested negative-run proof was superseded or invalidated during evaluation"
+                    .into(),
+            );
         }
         if classified.class == Class::R2 {
-            let passed_judgments: BTreeSet<&str> =
-                judgments.iter().map(|j| j.check.as_str()).collect();
+            let passed_judgments: BTreeSet<&str> = verified
+                .judgments
+                .iter()
+                .map(|j| j.check.as_str())
+                .collect();
             for required in &options.judgment_checks {
                 if !passed_judgments.contains(required.as_str()) {
                     blocking_reasons.push(format!(
-                        "required attested judgment `{required}` was superseded during evaluation"
+                        "required attested judgment `{required}` was superseded or invalidated during evaluation"
                     ));
                 }
             }
@@ -680,14 +584,161 @@ pub fn evaluate(
         classified,
         fork,
         verdict,
-        positive,
-        negative,
-        judgments,
+        positive: verified.positive,
+        negative: verified.negative,
+        judgments: verified.judgments,
         approvals,
         failing_checks,
         pending_checks,
         reasons,
     })
+}
+
+struct EvidenceContext<'a> {
+    forge: &'a dyn Verify,
+    source: &'a dyn Source,
+    repo: &'a Repo,
+    trust: &'a Trust,
+    base: &'a CommitId,
+    head: &'a CommitId,
+    trunk: &'a CommitId,
+    merge_sha: Option<&'a str>,
+    candidate_tree: Option<&'a str>,
+    class: Class,
+    positive_set: &'a BTreeSet<&'a str>,
+    judgment_set: &'a BTreeSet<&'a str>,
+}
+
+struct VerifiedSet {
+    positive: Vec<VerifiedEvidence>,
+    service_positive_names: BTreeSet<String>,
+    negative: Vec<VerifiedEvidence>,
+    judgments: Vec<VerifiedEvidence>,
+}
+
+/// Cryptographically verify evidence exclusively from the authoritative latest
+/// check-run selection (`latest`), keeping verified service positive checks
+/// distinct from Actions revision attestations.
+fn collect_verified_evidence(
+    ctx: &EvidenceContext<'_>,
+    latest: &BTreeMap<RunKey<'_>, &CheckRun>,
+    since: Option<&str>,
+) -> Result<VerifiedSet, GateError> {
+    let mut out = VerifiedSet {
+        positive: Vec::new(),
+        service_positive_names: BTreeSet::new(),
+        negative: Vec::new(),
+        judgments: Vec::new(),
+    };
+
+    for run in latest.values() {
+        if run.status != "completed" || !strictly_after_retarget(run.started_at.as_deref(), since) {
+            continue;
+        }
+        if let Some(text) = service::carried(run) {
+            if is_service_negative(text) {
+                let subject = Subject::Negative {
+                    base: ctx.base.as_str(),
+                    head: ctx.head.as_str(),
+                };
+                let r2_trunk_bound = ctx.class != Class::R2 || ctx.base == ctx.trunk;
+                if r2_trunk_bound
+                    && let Ok(a) =
+                        attest::attested(ctx.forge, ctx.source, ctx.repo, subject, run, ctx.trust)?
+                    && matches!(a.result, Outcome::Fail | Outcome::None)
+                {
+                    out.negative.push(VerifiedEvidence {
+                        check: run.name.clone(),
+                        run_id: run.id,
+                        result: a.result.as_str().to_owned(),
+                        url: run.html_url.clone(),
+                    });
+                }
+            } else if run.conclusion.as_deref() == Some("success")
+                && let (Some(merge_sha), Some(tree)) = (ctx.merge_sha, ctx.candidate_tree)
+            {
+                let subject = Subject::Commit {
+                    commit: merge_sha,
+                    tree,
+                    definition: None,
+                };
+                if let Ok(a) =
+                    attest::attested(ctx.forge, ctx.source, ctx.repo, subject, run, ctx.trust)?
+                    && a.result == Outcome::Pass
+                {
+                    let ev = VerifiedEvidence {
+                        check: run.name.clone(),
+                        run_id: run.id,
+                        result: a.result.as_str().to_owned(),
+                        url: run.html_url.clone(),
+                    };
+                    if ctx.judgment_set.contains(run.name.as_str()) {
+                        out.judgments.push(ev);
+                    } else if ctx.positive_set.contains(run.name.as_str()) {
+                        out.service_positive_names.insert(run.name.clone());
+                        out.positive.push(ev);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if !run.by_actions()
+            || run.conclusion.as_deref() != Some("success")
+            || ctx.trust.signers.is_empty()
+        {
+            continue;
+        }
+
+        let mut matched_positive = false;
+        if let Some(tree) = ctx.candidate_tree {
+            let subject = Subject::Revision {
+                base: ctx.base.as_str(),
+                head: ctx.head.as_str(),
+                tree,
+            };
+            if let Ok(a) =
+                attest::attested(ctx.forge, ctx.source, ctx.repo, subject, run, ctx.trust)?
+                && a.result == Outcome::Pass
+                && attest::skipped(&a.attest).is_ok_and(|s| s.is_empty())
+            {
+                let trunk_bound = ctx.class != Class::R2
+                    || attest::token_sha(&a.attest).as_deref() == ctx.merge_sha;
+                if trunk_bound {
+                    out.positive.push(VerifiedEvidence {
+                        check: run.name.clone(),
+                        run_id: run.id,
+                        result: a.result.as_str().to_owned(),
+                        url: run.html_url.clone(),
+                    });
+                    matched_positive = true;
+                }
+            }
+        }
+        if !matched_positive {
+            let subject = Subject::Negative {
+                base: ctx.base.as_str(),
+                head: ctx.head.as_str(),
+            };
+            if let Ok(a) =
+                attest::attested(ctx.forge, ctx.source, ctx.repo, subject, run, ctx.trust)?
+                && matches!(a.result, Outcome::Fail | Outcome::None)
+            {
+                let trunk_bound = ctx.class != Class::R2
+                    || attest::token_sha(&a.attest).as_deref() == ctx.merge_sha;
+                if trunk_bound {
+                    out.negative.push(VerifiedEvidence {
+                        check: run.name.clone(),
+                        run_id: run.id,
+                        result: a.result.as_str().to_owned(),
+                        url: run.html_url.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(out)
 }
 
 fn parse_commit(sha: &str) -> Result<CommitId, GateError> {

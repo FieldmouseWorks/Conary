@@ -703,6 +703,39 @@ fn unrelated_service_check_and_empty_negative_fail_never_allow_auto() {
     assert_eq!(configured.verdict, Verdict::AllowAuto);
     assert_eq!(configured.positive[0].check, "ci-build");
 
+    // Astra Round-5 P1 #2: an Actions revision attestation named `ci-build`
+    // must NEVER satisfy a configured mandatory service `positive_check` of
+    // the same name when no service statement is present.
+    let (f_actions_spoof, merge_tree_spoof) = setup_green_r1(&["src/lib.rs"]);
+    f_actions_spoof.put_checks(
+        HEAD,
+        json!([
+            actions_check(41, "ci-build", "success"),
+            actions_check(42, "attest / negative", "success"),
+        ]),
+    );
+    attest_revision(&f_actions_spoof, 41, &merge_tree_spoof, &[]);
+    let spoofed = evaluate(
+        &f_actions_spoof,
+        &f_actions_spoof,
+        &default_policy(),
+        &t,
+        &repo(),
+        9,
+        &Options {
+            positive_checks: vec!["ci-build".into()],
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(spoofed.verdict, Verdict::Blocked);
+    assert!(
+        spoofed
+            .reasons
+            .iter()
+            .any(|r| r.contains("missing required attested service positive check"))
+    );
+
     // Malformed signed negative `fail` (`tree: null`, empty `tests`/`checks`,
     // `unrun: ["tests/new.rs"]`) must be rejected.
     let (f_bad_neg, _) = setup_green_r1(&["src/lib.rs", "tests/new.rs"]);
@@ -1530,4 +1563,68 @@ fn final_pr_reread_catches_concurrent_close_retarget_and_r2_label() {
     )
     .unwrap();
     assert_eq!(d3.verdict, Verdict::Blocked);
+
+    // Astra Round-5 P1 #1: rewriting a verified service judgment run's
+    // `output.text` to `null` during final revalidation (preserving its ID and
+    // `success` conclusion) must fail closed (`Blocked`, never `AllowApproved`).
+    let stripped_judgment = MutateOnSecondPull {
+        hub: make_approved_r2(),
+        pulls: Cell::new(0),
+        on_second: Box::new(|h| {
+            h.put_checks(
+                HEAD,
+                json!([
+                    actions_check(41, "attest / positive", "success"),
+                    actions_check(42, "attest / negative", "success"),
+                    {
+                        "id": 43,
+                        "name": "conary/judgment",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "started_at": "2026-10-27T11:11:00Z",
+                        "check_suite": {"id": 2000},
+                        "app": {"slug": "remi-judge"},
+                        "output": {"text": null},
+                    },
+                ]),
+            );
+        }),
+    };
+    let d4 = evaluate(
+        &stripped_judgment,
+        &stripped_judgment.hub,
+        &default_policy(),
+        &t_r2,
+        &repo(),
+        9,
+        &r2_opts,
+    )
+    .unwrap();
+    assert_eq!(d4.verdict, Verdict::Blocked);
+    assert!(d4.judgments.is_empty());
+
+    // Astra Round-5 P1 #4: changing the repository's default branch during
+    // final revalidation while the PR still targets the old branch must fail
+    // closed (`GateError::Moved`, never `AllowAuto`).
+    let (hub_branch, _) = setup_green_r1(&["src/lib.rs"]);
+    let moved_default = MutateOnSecondPull {
+        hub: hub_branch,
+        pulls: Cell::new(0),
+        on_second: Box::new(|h| {
+            h.edit_pull(REPO, 9, |p| {
+                p["base"]["repo"]["default_branch"] = json!("release");
+            });
+        }),
+    };
+    let err_default = evaluate(
+        &moved_default,
+        &moved_default.hub,
+        &default_policy(),
+        &trust(),
+        &repo(),
+        9,
+        &Options::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err_default, GateError::Moved { pr: 9, .. }));
 }

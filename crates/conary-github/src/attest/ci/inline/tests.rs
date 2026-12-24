@@ -258,3 +258,86 @@ fn external_mod_tests_and_grouped_use_and_default_generic_struct_work_cleanly() 
     assert!(got_s.adds_tests);
     assert!(got_s.spliced.unwrap().contains("pub struct Boxed<T = u8>"));
 }
+
+#[test]
+fn round5_regressions_tool_attrs_transitive_aliases_macros_shebang_cfg_and_restoration() {
+    // P1-5: `#[clippy::test]` is an inert tool attribute, never test-only.
+    let base_clippy = "#[clippy::test]\npub fn prod() -> u32 { 1 }\n";
+    let head_clippy = "#[clippy::test]\npub fn prod() -> u32 { 2 }\n#[test]\nfn added() {}\n";
+    let got_clippy = analyze(base_clippy, head_clippy).unwrap();
+    assert!(got_clippy.changes_non_test && got_clippy.adds_tests);
+    assert!(
+        got_clippy
+            .spliced
+            .unwrap()
+            .contains("pub fn prod() -> u32 { 1 }")
+    );
+
+    // Ambiguous qualified `#[p::test]` fails closed.
+    let head_qual =
+        "use core::prelude::v1 as p;\npub fn prod() -> u32 { 2 }\n#[p::test]\nfn added() {}\n";
+    assert!(analyze("pub fn prod() -> u32 { 1 }\n", head_qual).is_err());
+
+    // P1-6: transitive alias chain `test -> first -> second` fails closed.
+    let head_trans = "use core::prelude::v1::test as first;\nuse first as second;\npub fn prod() -> u32 { 2 }\n#[second]\nfn added() {}\n";
+    assert!(analyze("pub fn prod() -> u32 { 1 }\n", head_trans).is_err());
+    assert!(has_inline_tests(head_trans).is_err());
+
+    // P1-7: unchanged non-test `macro_rules!` generating `#[test]` + new invocation fails closed.
+    let base_mac =
+        "macro_rules! make { ($n:ident) => { #[test] fn $n() {} }; }\npub fn prod() -> u32 { 1 }\n";
+    let head_mac = "macro_rules! make { ($n:ident) => { #[test] fn $n() {} }; }\npub fn prod() -> u32 { 2 }\nmake!(added);\n";
+    assert!(analyze(base_mac, head_mac).is_err());
+
+    // P1-8: shebang line is stripped before `syn::parse_file` and preserved in spliced output.
+    let base_sb = "#!/usr/bin/env rust-script\npub fn prod() -> u32 { 1 }\n";
+    let head_sb =
+        "#!/usr/bin/env rust-script\npub fn prod() -> u32 { 2 }\n#[test]\nfn added() {}\n";
+    let got_sb = analyze(base_sb, head_sb).unwrap();
+    assert!(got_sb.changes_non_test && got_sb.adds_tests);
+    let spliced_sb = got_sb.spliced.unwrap();
+    assert!(spliced_sb.starts_with("#!/usr/bin/env rust-script\n"));
+    assert!(spliced_sb.contains("pub fn prod() -> u32 { 1 }"));
+    assert!(spliced_sb.contains("fn added()"));
+
+    // P1-9: enclosing `#[cfg(windows)]` -> `#[cfg(unix)]` with unchanged test fails closed,
+    // AND adding file-level `#![cfg(windows)]` fails closed.
+    let base_flip =
+        "pub fn prod() -> u32 { 1 }\n#[cfg(windows)]\nmod imp { #[test] fn added() {} }\n";
+    let head_flip = "pub fn prod() -> u32 { 2 }\n#[cfg(unix)]\nmod imp { #[test] fn added() {} }\n";
+    assert!(analyze(base_flip, head_flip).is_err());
+
+    let base_fcfg = "pub fn prod() -> u32 { 1 }\n";
+    let head_fcfg =
+        "#![cfg(windows)]\npub fn prod() -> u32 { 2 }\n#[test]\nfn added() { panic!() }\n";
+    assert!(analyze(base_fcfg, head_fcfg).is_err());
+
+    // P1-10: cross-scope `#[cfg(test)] macro_rules!` shadowing production macro above `mod imp` fails closed.
+    let base_cross = "macro_rules! val { () => { 1 } }\nmod imp { pub fn prod() -> u32 { 1 } }\n";
+    let head_cross = "macro_rules! val { () => { 1 } }\n#[cfg(test)]\nmacro_rules! val { () => { 2 } }\nmod imp { pub fn prod() -> u32 { 2 } #[test] fn added() { assert_eq!(val!(), 2); } }\n";
+    assert!(analyze(base_cross, head_cross).is_err());
+
+    // P1-11: duplicate conditional helpers inside retained `#[cfg(test)] mod` fail closed.
+    let base_dup_h = "pub fn prod() { #[cfg(test)] fixtures::helper(); }\n#[test]\nfn old() { prod(); }\n#[cfg(test)]\nmod fixtures {\n    #[cfg(unix)] pub fn helper() {}\n    #[cfg(windows)] pub fn helper() {}\n}\n";
+    let head_dup_h = "pub fn prod() {}\n#[test]\nfn old() { prod(); }\n#[cfg(test)]\nmod fixtures {\n    #[cfg(windows)] pub fn helper() {}\n    #[test] fn added() {}\n}\n";
+    assert!(analyze(base_dup_h, head_dup_h).is_err());
+
+    // P1-12: restoring a deleted `macro_rules!` in a file with `#![allow(dead_code)]`
+    // places the macro AFTER `#![allow(dead_code)]` and stays syntactically valid.
+    let base_inner = "#![allow(dead_code)]\n#[cfg(test)]\nmacro_rules! old { () => {} }\npub fn prod() { #[cfg(test)] old!(); }\n";
+    let head_inner = "#![allow(dead_code)]\npub fn prod() {}\n#[test]\nfn added() {}\n";
+    let got_inner = analyze(base_inner, head_inner).unwrap();
+    let restored = got_inner.restored_tree.expect("must emit restored_tree");
+    assert!(
+        restored.find("#![allow(dead_code)]").unwrap() < restored.find("macro_rules! old").unwrap(),
+        "restored macro must come after file-level inner attributes:\n{restored}"
+    );
+    syn::parse_file(&restored).expect("restored tree must parse cleanly");
+
+    // P2-2: valid trailing-comma `cfg(test,)` and `cfg(not(windows,))` are accepted.
+    assert!(has_inline_tests("#[cfg(test,)]\nmod t { #[test] fn a() {} }\n").unwrap());
+    let base_tc = "#[cfg(not(windows,))]\npub fn prod() -> u32 { 1 }\n";
+    let head_tc = "#[cfg(not(windows,))]\npub fn prod() -> u32 { 2 }\n#[cfg(test,)]\n#[test]\nfn added() {}\n";
+    let got_tc = analyze(base_tc, head_tc).unwrap();
+    assert!(got_tc.changes_non_test && got_tc.adds_tests);
+}

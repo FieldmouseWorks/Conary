@@ -505,20 +505,28 @@ struct PredicateLog {
     sha256: Option<String>,
 }
 
+/// Deserialize a JSON field that MUST be present, distinguishing an explicit
+/// `null` (`Some(None)`) from a missing key (`None`).
+fn present_nullable<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
 /// A negative run's statement, in its predicate's line.
 #[derive(Debug, Deserialize)]
 struct NegativePredicate {
     result: String,
     revision: Revision,
-    #[serde(default)]
-    tree: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_nullable")]
+    tree: Option<Option<String>>,
     tests: Vec<String>,
-    #[serde(default)]
     checks: Vec<String>,
     skipped: Vec<String>,
     #[serde(default)]
-    unrun: Vec<String>,
+    unrun: Option<Vec<String>>,
     #[serde(default)]
     error: Option<String>,
 }
@@ -849,7 +857,7 @@ fn negative(
     }
     if predicate.result == "error" {
         let outcome = negative_result(&predicate.result, run)?;
-        if let Some(tree) = predicate.tree.as_deref()
+        if let Some(Some(tree)) = predicate.tree.as_ref()
             && !is_commit(tree)
         {
             return Err(format!("its negative tree {tree:?} isn't a tree id"));
@@ -862,12 +870,21 @@ fn negative(
     }
     skipped_none(&predicate.skipped)?;
     let outcome = negative_result(&predicate.result, run)?;
+    if predicate.error.is_some() {
+        return Err("only a negative `error` predicate may carry an `error` field".into());
+    }
+    let Some(tree) = predicate.tree else {
+        return Err("its negative predicate omits `tree`".into());
+    };
+    let Some(unrun) = predicate.unrun else {
+        return Err("its negative predicate omits `unrun`".into());
+    };
     match outcome {
         Outcome::None => {
-            if predicate.tree.is_some()
+            if tree.is_some()
                 || !predicate.tests.is_empty()
                 || !predicate.checks.is_empty()
-                || !predicate.unrun.is_empty()
+                || !unrun.is_empty()
             {
                 return Err(
                     "a negative result of `none` must have no tree, tests, checks, or unrun tests"
@@ -877,13 +894,13 @@ fn negative(
             Ok((outcome, None))
         }
         Outcome::Fail | Outcome::Pass => {
-            if !predicate.unrun.is_empty() {
+            if !unrun.is_empty() {
                 return Err(format!(
                     "its negative run left unrun tests: {}",
-                    predicate.unrun.join(", ")
+                    unrun.join(", ")
                 ));
             }
-            if !predicate.tree.as_deref().is_some_and(is_commit) {
+            if !tree.as_deref().is_some_and(is_commit) {
                 return Err("a negative run must name the tree it ran on".into());
             }
             if predicate.tests.is_empty() {

@@ -107,9 +107,16 @@ fn is_pure_inner_deletion(base_mod: &TestModInfo, head_mod: &TestModInfo) -> boo
     true
 }
 
-/// Refuse any ambiguous scope, duplicate module, duplicate keyed test item,
-/// missing base scope, or changed enclosing non-test `#[cfg]`/`#[cfg_attr]`.
+/// Refuse any ambiguous scope, duplicate module, duplicate keyed test item
+/// (top-level or recursively inside `#[cfg(test)] mod`), missing base scope,
+/// or changed enclosing non-test / file-level `#[cfg]`/`#[cfg_attr]`.
 pub(super) fn validate_splice_safety(base: &ParsedFile, head: &ParsedFile) -> Result<(), String> {
+    if base.file_cfg_sig != head.file_cfg_sig {
+        return Err(
+            "file-level `#![cfg]`/`#![cfg_attr]` attributes changed between base and head; cannot safely transplant inline tests".into(),
+        );
+    }
+
     let mut touched_scopes: BTreeSet<&Vec<String>> = BTreeSet::new();
     for item in base.test_items.iter().chain(&head.test_items) {
         touched_scopes.insert(&item.scope);
@@ -152,8 +159,9 @@ pub(super) fn validate_splice_safety(base: &ParsedFile, head: &ParsedFile) -> Re
         }
     }
 
-    // Refuse duplicate keyed test items (e.g. `#[cfg(all(test, unix))] mod tests`
-    // alongside `#[cfg(all(test, windows))] mod tests`) in either base or head.
+    // Refuse duplicate keyed test items (top-level AND recursively inside
+    // `#[cfg(test)] mod` blocks, such as conditional `#[cfg(unix)]`/`#[cfg(windows)]`
+    // helper pairs) in either base or head.
     for (side, info) in [("base", base), ("head", head)] {
         let mut seen_keys: BTreeSet<(&[String], &str, &str)> = BTreeSet::new();
         for item in &info.test_items {
@@ -164,6 +172,89 @@ pub(super) fn validate_splice_safety(base: &ParsedFile, head: &ParsedFile) -> Re
                     "ambiguous duplicate inline test {kind} `{name}` in {side}; move conditional test modules into dedicated test files"
                 ));
             }
+            if let (Some(tmod), Some((_, mod_name))) = (&item.test_mod, &item.key) {
+                let mut seen_inner: BTreeSet<(&[String], &str, &str)> = BTreeSet::new();
+                for inner in &tmod.inner_items {
+                    if let Some((kind, name)) = &inner.key
+                        && !seen_inner.insert((
+                            inner.sub_path.as_slice(),
+                            kind.as_str(),
+                            name.as_str(),
+                        ))
+                    {
+                        return Err(format!(
+                            "ambiguous duplicate {kind} `{name}` inside inline test module `{mod_name}` in {side}; move conditional helpers into a dedicated test file"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Refuse if a retained inner item inside a `#[cfg(test)] mod` changed its
+    // `#[cfg]`/`#[cfg_attr]` attributes (e.g. flipping `#[cfg(unix)]` to
+    // `#[cfg(windows)]` to silently disable a helper on Linux without removing
+    // its name).
+    for b in &base.test_items {
+        let (Some(b_mod), Some((_, mod_name))) = (&b.test_mod, &b.key) else {
+            continue;
+        };
+        let Some(h_mod) = head
+            .test_items
+            .iter()
+            .find(|h| {
+                h.scope == b.scope
+                    && h.test_mod.is_some()
+                    && h.key.as_ref().map(|(_, n)| n.as_str()) == Some(mod_name.as_str())
+            })
+            .and_then(|h| h.test_mod.as_ref())
+        else {
+            continue;
+        };
+        for bi in &b_mod.inner_items {
+            let Some((kind, name)) = &bi.key else {
+                continue;
+            };
+            if let Some(hi) = h_mod.inner_items.iter().find(|hi| {
+                hi.sub_path == bi.sub_path && hi.key.as_ref() == Some(&(kind.clone(), name.clone()))
+            }) && bi.cfg_sig != hi.cfg_sig
+            {
+                return Err(format!(
+                    "inner {kind} `{name}` inside inline test module `{mod_name}` changed its #[cfg]/#[cfg_attr] attributes; move tests into a dedicated test file"
+                ));
+            }
+        }
+    }
+
+    // Refuse newly added or moved `#[cfg(test)] macro_rules!` in any scope
+    // that also has production `macro_rules!` OR inline tests in a descendant
+    // module (cross-scope lexical macro visibility/shadowing cannot be safely
+    // preserved across production items).
+    for h in &head.test_items {
+        if !h.is_macro_rules {
+            continue;
+        }
+        let unchanged_in_base = base
+            .test_items
+            .iter()
+            .any(|b| b.scope == h.scope && b.is_macro_rules && b.key == h.key && b.text == h.text);
+        if unchanged_in_base {
+            continue;
+        }
+        let has_prod_macro =
+            base.prod_macro_scopes.contains(&h.scope) || head.prod_macro_scopes.contains(&h.scope);
+        let has_child_tests = touched_scopes
+            .iter()
+            .any(|s| s.len() > h.scope.len() && s.starts_with(h.scope.as_slice()));
+        if has_prod_macro || has_child_tests {
+            let name = h
+                .key
+                .as_ref()
+                .map(|(_, n)| n.as_str())
+                .unwrap_or("macro_rules!");
+            return Err(format!(
+                "new or modified `#[cfg(test)] macro_rules! {name}` in a scope with production macros or nested-module tests cannot be safely spliced without altering macro visibility; move tests into a `#[cfg(test)] mod` or dedicated test file"
+            ));
         }
     }
 
@@ -412,13 +503,13 @@ pub(super) fn build_deletion_controls(
     }
     let removed_control = apply_edits(base_clean, ctrl_edits);
 
-    let spliced_info = parse_and_index(spliced_clean)?;
+    let spliced_info = parse_and_index(spliced_clean, None)?;
     let mut restore_edits: Vec<(usize, usize, String)> = Vec::new();
 
     for item in &removed_top {
         let insert_at = if item.scope.is_empty() {
             if item.is_macro_rules {
-                0
+                spliced_info.first_item_start
             } else {
                 spliced_clean.len()
             }
@@ -433,7 +524,7 @@ pub(super) fn build_deletion_controls(
                     )
                 })?;
             if item.is_macro_rules {
-                scope.open_brace
+                scope.first_item_start
             } else {
                 scope.close_brace
             }
