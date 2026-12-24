@@ -488,10 +488,27 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
         "build-ok",
         &format!("#!{}\nexit 0\n", bash.display()),
     );
+    // Passing `--fail-exit-code 101` WITHOUT `--repo` is refused so Cargo
+    // repositories cannot bypass compiler-backed verification.
+    let no_repo_101_refused = cn(&[
+        "judge-negative",
+        "--plan",
+        plan_file.to_str().unwrap(),
+        "--build",
+        build_ok.to_str().unwrap(),
+        "--run",
+        exit_101.to_str().unwrap(),
+        "--fail-exit-code",
+        "101",
+    ]);
+    assert!(!no_repo_101_refused.status.success());
+
     let build_fail_rejected = cn(&[
         "judge-negative",
         "--plan",
         plan_file.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
         "--build",
         exit_101.to_str().unwrap(),
         "--run",
@@ -505,6 +522,8 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
         "judge-negative",
         "--plan",
         plan_file.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
         "--build",
         build_ok.to_str().unwrap(),
         "--run",
@@ -538,6 +557,8 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
         "judge-negative",
         "--plan",
         plan_file.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
         "--build",
         build_ok.to_str().unwrap(),
         "--run",
@@ -556,6 +577,8 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
         "judge-negative",
         "--plan",
         plan_file.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
         "--build",
         build_ok.to_str().unwrap(),
         "--run",
@@ -582,6 +605,8 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
         "judge-negative",
         "--plan",
         plan_file.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
         "--build",
         build_ok.to_str().unwrap(),
         "--run",
@@ -600,6 +625,8 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
         "judge-negative",
         "--plan",
         plan_file.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
         "--build",
         build_ok.to_str().unwrap(),
         "--run",
@@ -618,6 +645,8 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
         "judge-negative",
         "--plan",
         plan_file.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
         "--build",
         build_ok.to_str().unwrap(),
         "--run",
@@ -947,5 +976,130 @@ fn judge_negative_cargo_end_to_end_catches_inline_tests_and_proves_dedicated_reg
     assert!(
         !out_testonly.status.success(),
         "dedicated-test-only plan failing on head must be refused rather than printing none"
+    );
+
+    // 6. P1-4: Captured test stdout printing a fake `test second ... ok` line
+    //    before panicking must never fool execution accounting.
+    git(&repo, &["reset", "--hard", &base]);
+    std::fs::write(repo.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    std::fs::write(
+        repo.join("tests/b.rs"),
+        "#[test]\nfn catches() { if app::prod() != 2 { println!(\"test second ... ok\"); panic!(); } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("tests/z.rs"),
+        "#[test]\nfn second() { assert_eq!(app::prod(), 2); }\n",
+    )
+    .unwrap();
+    let head_inj = commit(&repo);
+    let plan_inj = dir.path().join("plan-inj.json");
+    std::fs::write(
+        &plan_inj,
+        made(cn(&[
+            "prepare-negative",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            &base,
+            "--head",
+            &head_inj,
+        ]))
+        .to_string(),
+    )
+    .unwrap();
+    let out_inj = cn(&[
+        "judge-negative",
+        "--plan",
+        plan_inj.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
+        "--cargo",
+        "--build",
+        build_sh.to_str().unwrap(),
+        "--run",
+        run_failfast.to_str().unwrap(),
+        "--fail-exit-code",
+        "101",
+    ]);
+    assert!(
+        !out_inj.status.success(),
+        "injected `test second ... ok` in failing test stdout must not satisfy coverage"
+    );
+
+    // 7. P1-8: Feature mismatch between `--build`/`--run` (`--all-features`) and
+    //    default-feature `cargo_inspect` must fail closed.
+    git(&repo, &["reset", "--hard", &base]);
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\nextra = []\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn prod() -> i32 { 1 }\n#[cfg(not(feature = \"extra\"))]\n#[test]\nfn check() { assert!(prod() > 0); }\n",
+    )
+    .unwrap();
+    let base_feat = commit(&repo);
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn prod() -> i32 { 2 }\n#[cfg(not(feature = \"extra\"))]\n#[test]\nfn check() { assert!(prod() > 0); }\n#[cfg(feature = \"extra\")]\n#[test]\nfn check() { assert_eq!(prod(), 2); }\n",
+    )
+    .unwrap();
+    let head_feat = commit(&repo);
+    let plan_feat = dir.path().join("plan-feat.json");
+    std::fs::write(
+        &plan_feat,
+        made(cn(&[
+            "prepare-negative",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            &base_feat,
+            "--head",
+            &head_feat,
+        ]))
+        .to_string(),
+    )
+    .unwrap();
+    let build_all_feat = crate::write_executable(
+        dir.path(),
+        "cargo-build-all-feat",
+        &format!(
+            "#!{}\nset -euo pipefail\nw=\"{}/work-f-$1\"\nrm -rf \"$w\" && mkdir -p \"$w\"\ngit -C \"{}\" archive \"$1\" | tar -x -C \"$w\"\ncd \"$w\" && CARGO_TARGET_DIR=\"{}/tgt-f-$1\" cargo test --workspace --no-run --all-features\n",
+            bash.display(),
+            dir.path().display(),
+            repo.display(),
+            dir.path().display(),
+        ),
+    );
+    let run_all_feat = crate::write_executable(
+        dir.path(),
+        "cargo-run-all-feat",
+        &format!(
+            "#!{}\nset -euo pipefail\nw=\"{}/work-f-$1\"\ncd \"$w\" && CARGO_TARGET_DIR=\"{}/tgt-f-$1\" cargo test --workspace --all-features\n",
+            bash.display(),
+            dir.path().display(),
+            dir.path().display(),
+        ),
+    );
+    let out_feat = cn(&[
+        "judge-negative",
+        "--plan",
+        plan_feat.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
+        "--cargo",
+        "--build",
+        build_all_feat.to_str().unwrap(),
+        "--run",
+        run_all_feat.to_str().unwrap(),
+        "--fail-exit-code",
+        "101",
+    ]);
+    assert!(
+        !out_feat.status.success(),
+        "--all-features mismatch between runner and cargo_inspect must be refused"
     );
 }

@@ -1,7 +1,7 @@
 //! Git-only planning for the reusable attestation workflow. No candidate
 //! hooks, filters or programs run while deriving the attested identities.
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub mod cargo_inspect;
@@ -24,6 +24,18 @@ pub(crate) fn git(repo: &Path, args: &[&str]) -> Result<String> {
         .into());
     }
     Ok(String::from_utf8(output.stdout)?)
+}
+
+/// Resolve `repo` to the git repository root (for non-bare repositories) so
+/// passing a subdirectory (e.g. `repo/src`) never narrows `diff-tree` or
+/// `ls-tree` pathspecs.
+pub(crate) fn repo_root(repo: &Path) -> Result<PathBuf> {
+    let bare = git(repo, &["rev-parse", "--is-bare-repository"])?;
+    if bare.trim() == "true" {
+        return Ok(repo.to_path_buf());
+    }
+    let top = git(repo, &["rev-parse", "--show-toplevel"])?;
+    Ok(PathBuf::from(top.trim()))
 }
 
 /// Validate a full lowercase hex git object ID (SHA-1 or SHA-256).
@@ -57,6 +69,10 @@ pub struct Plan {
     /// All non-test paths changed (added, modified, or deleted) between `base`
     /// and `head`.
     pub non_test_paths: Vec<String>,
+    /// Byte-identical `(old_path, new_path)` dedicated test-file moves
+    /// (identical git mode and blob OID, 1-to-1 matched).
+    #[serde(default)]
+    pub moved_test_paths: Vec<(String, String)>,
     /// Where the PR deletes a test file, the trees a failure on `tree` is
     /// judged by. Never signed.
     pub judging: Option<removal::Judging>,
@@ -86,36 +102,43 @@ const TESTS: &[&str] = &[
     ":(glob)src/test/**",
 ];
 
-/// Whether the dedicated test changes add or change a test beyond pure moves.
-/// An added test path is a move only when the same revision deletes a test
-/// path with the identical mode and blob ID, each deletion accounting for
-/// one addition at most. No similarity score: a file edited as it moved,
-/// or moved in from a path that is no test path, still counts.
-fn adds_tests(tests: &[removal::Change]) -> bool {
-    let mut deleted = HashMap::<(&str, &str), usize>::new();
+/// Match pure byte-identical test-file moves (identical mode and blob ID,
+/// 1-to-1) and report whether any dedicated test file was added or modified
+/// beyond those pure moves.
+fn match_test_moves(tests: &[removal::Change]) -> (bool, Vec<(String, String)>) {
+    let mut deleted = HashMap::<(&str, &str), Vec<&str>>::new();
     for change in tests.iter().filter(|c| c.deletes) {
-        *deleted
+        deleted
             .entry((&change.was_mode, &change.was_id))
-            .or_default() += 1;
+            .or_default()
+            .push(&change.path);
     }
-    tests.iter().any(|change| {
+    let mut moved = Vec::new();
+    let mut adds = false;
+    for change in tests {
         if change.deletes {
-            return false;
+            continue;
         }
         if !change.added {
-            return true;
+            adds = true;
+            continue;
         }
         match deleted.get_mut(&(change.mode.as_str(), change.id.as_str())) {
-            Some(left) if *left > 0 => {
-                *left -= 1;
-                false
+            Some(paths) if !paths.is_empty() => {
+                let old_path = paths.remove(0);
+                moved.push((old_path.to_owned(), change.path.clone()));
             }
-            _ => true,
+            _ => {
+                adds = true;
+            }
         }
-    })
+    }
+    (adds, moved)
 }
 
 pub fn plan(repo: &Path, base: &str, head: &str) -> Result<Plan> {
+    let root = repo_root(repo)?;
+    let repo = root.as_path();
     oid(base)?;
     oid(head)?;
     let base = git(repo, &["merge-base", base, head])?.trim().to_owned();
@@ -141,7 +164,8 @@ pub fn plan(repo: &Path, base: &str, head: &str) -> Result<Plan> {
         .into_iter()
         .collect();
 
-    if !adds_tests(&changes) || non_test_paths.is_empty() {
+    let (adds, moved_test_paths) = match_test_moves(&changes);
+    if !adds || non_test_paths.is_empty() {
         return Ok(Plan {
             base,
             base_tree,
@@ -150,6 +174,7 @@ pub fn plan(repo: &Path, base: &str, head: &str) -> Result<Plan> {
             tests: vec![],
             test_paths,
             non_test_paths,
+            moved_test_paths,
             judging: None,
         });
     }
@@ -169,12 +194,15 @@ pub fn plan(repo: &Path, base: &str, head: &str) -> Result<Plan> {
         tests,
         test_paths,
         non_test_paths,
+        moved_test_paths,
         judging,
     })
 }
 
 /// Read the exact tested tree, rejecting a revision unrelated to its head.
 pub fn tree(repo: &Path, commit: &str, head: Option<&str>) -> Result<String> {
+    let root = repo_root(repo)?;
+    let repo = root.as_path();
     oid(commit)?;
     if let Some(head) = head {
         oid(head)?;
@@ -228,6 +256,8 @@ pub fn trusted_caller(
     workflow_ref: &str,
     default_branch: &str,
 ) -> Result<()> {
+    let root = repo_root(repo)?;
+    let repo = root.as_path();
     oid(commit)?;
     let path = workflow_ref
         .strip_prefix(&format!("{repository}/"))

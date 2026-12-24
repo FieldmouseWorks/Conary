@@ -1,7 +1,9 @@
 //! Exact git-tree materialization (`git ls-tree` + `git cat-file --batch`,
 //! bypassing `.gitattributes` `export-ignore` and smudge filters) and the
-//! `RUSTC_WORKSPACE_WRAPPER` helper that enables `--emit=mir` while preserving
+//! `RUSTC_WORKSPACE_WRAPPER` helper that enables `--emit=mir` and/or logs exact
+//! workspace `rustc` configuration signatures while preserving
 //! `.cargo/config.toml` `rustflags`.
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
@@ -119,24 +121,62 @@ pub(super) fn materialize_tree(repo: &Path, tree: &str, dest: &Path) -> Result<(
     Ok(())
 }
 
-/// Write a tiny `RUSTC_WORKSPACE_WRAPPER` script that appends `--emit=mir` to
-/// workspace crate compilations while preserving `.cargo/config.toml`
-/// `[build] rustflags`, `[target.*] rustflags`, and any caller wrapper.
-pub(super) fn write_mir_wrapper(dir: &Path) -> Result<PathBuf> {
+/// Write a `RUSTC_WORKSPACE_WRAPPER` script that preserves `.cargo/config.toml`
+/// `[build] rustflags`, `[target.*] rustflags`, and any caller wrapper,
+/// optionally appends `--emit=mir`, and records every workspace crate's
+/// compilation configuration (`crate|is_test|opt|target|sorted_cfgs`) into
+/// `$CONARY_RUSTC_CONFIG_LOG` when set.
+pub fn write_rustc_wrapper(dir: &Path, emit_mir: bool) -> Result<PathBuf> {
     let sh = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .map(|d| d.join("sh"))
         .find(|p| p.is_file())
         .unwrap_or_else(|| PathBuf::from("/bin/sh"));
+    let mir_flag = if emit_mir { "1" } else { "0" };
     let script = format!(
         "#!{}\n\
          prev=\"${{CONARY_PREV_WORKSPACE_WRAPPER:-}}\"\n\
+         log=\"${{CONARY_RUSTC_CONFIG_LOG:-}}\"\n\
+         emit_mir={mir_flag}\n\
          add_mir=0\n\
+         is_crate=0\n\
+         crate=\"\"\n\
+         is_test=0\n\
+         opt=\"\"\n\
+         target=\"\"\n\
+         cfgs=\"\"\n\
+         nl='\n'\n\
+         expect=\"\"\n\
          for arg in \"$@\"; do\n\
+           if [ -n \"$expect\" ]; then\n\
+             case \"$expect\" in\n\
+               crate) crate=\"$arg\" ;;\n\
+               cfg) cfgs=\"${{cfgs}}${{arg}}${{nl}}\" ;;\n\
+               target) target=\"$arg\" ;;\n\
+               codegen)\n\
+                 case \"$arg\" in\n\
+                   opt-level=*) opt=\"${{arg#opt-level=}}\" ;;\n\
+                 esac ;;\n\
+             esac\n\
+             expect=\"\"\n\
+             continue\n\
+           fi\n\
            case \"$arg\" in\n\
-             --crate-name) add_mir=1 ;;\n\
-             --print|--print=*|-vV|--version) add_mir=0; break ;;\n\
+             --crate-name) is_crate=1; add_mir=\"$emit_mir\"; expect=crate ;;\n\
+             --crate-name=*) is_crate=1; add_mir=\"$emit_mir\"; crate=\"${{arg#--crate-name=}}\" ;;\n\
+             --print|--print=*|-vV|--version) is_crate=0; add_mir=0; break ;;\n\
+             --test) is_test=1 ;;\n\
+             --cfg) expect=cfg ;;\n\
+             --cfg=*) cfgs=\"${{cfgs}}${{arg#--cfg=}}${{nl}}\" ;;\n\
+             --target) expect=target ;;\n\
+             --target=*) target=\"${{arg#--target=}}\" ;;\n\
+             -C) expect=codegen ;;\n\
+             -Copt-level=*) opt=\"${{arg#-Copt-level=}}\" ;;\n\
            esac\n\
          done\n\
+         if [ \"$is_crate\" = 1 ] && [ -n \"$log\" ] && [ \"$crate\" != \"___\" ]; then\n\
+           sorted_cfgs=\"$(printf '%s' \"$cfgs\" | LC_ALL=C sort -u | tr '\\n' ',')\"\n\
+           printf '%s|%s|%s|%s|%s\\n' \"$crate\" \"$is_test\" \"$opt\" \"$target\" \"$sorted_cfgs\" >> \"$log\"\n\
+         fi\n\
          if [ -n \"$prev\" ]; then\n\
            if [ \"$add_mir\" = 1 ]; then exec \"$prev\" \"$@\" --emit=mir; else exec \"$prev\" \"$@\"; fi\n\
          else\n\
@@ -144,10 +184,51 @@ pub(super) fn write_mir_wrapper(dir: &Path) -> Result<PathBuf> {
          fi\n",
         sh.display()
     );
-    let tmp = dir.join("mir-wrap.sh.tmp");
-    let final_path = dir.join("mir-wrap.sh");
+    let name = if emit_mir {
+        "mir-wrap.sh"
+    } else {
+        "cfg-wrap.sh"
+    };
+    let tmp = dir.join(format!("{name}.tmp"));
+    let final_path = dir.join(name);
     std::fs::write(&tmp, script)?;
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
     std::fs::rename(&tmp, &final_path)?;
     Ok(final_path)
+}
+
+/// Temporary directory holding a `RUSTC_WORKSPACE_WRAPPER` script that records
+/// workspace `rustc` configuration signatures without emitting MIR.
+pub struct ConfigRecorder {
+    dir: tempfile::TempDir,
+    wrapper: PathBuf,
+}
+
+impl ConfigRecorder {
+    pub fn new() -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let wrapper = write_rustc_wrapper(dir.path(), false)?;
+        Ok(Self { dir, wrapper })
+    }
+
+    pub fn wrapper_path(&self) -> &Path {
+        &self.wrapper
+    }
+
+    pub fn log_path(&self, tree: &str) -> PathBuf {
+        self.dir.path().join(format!("cfg-{tree}.log"))
+    }
+}
+
+/// Read the deduplicated set of compile-configuration signatures logged by
+/// [`write_rustc_wrapper`].
+pub fn read_config_log(path: &Path) -> BTreeSet<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return BTreeSet::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
 }

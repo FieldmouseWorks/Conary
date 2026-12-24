@@ -1046,3 +1046,240 @@ fn round41_cargo_inspect_hardening_and_compatibility() {
         );
     }
 }
+
+#[test]
+fn round42_target_identity_symlinks_build_inputs_mir_subdir_moves_and_doconly() {
+    // 1. P1-2 & P1-3: Target-qualified modified-test drop (`identity` and `harness`).
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            ("src/lib.rs", "pub fn f() -> u8 { 1 }\n"),
+            ("tests/a.rs", "#[test]\nfn same() {}\n"),
+            ("tests/b.rs", "#[test]\nfn same() {}\n"),
+        ]);
+        let head_toml = format!(
+            "{BASIC_CARGO_TOML}autotests = false\n[[test]]\nname = \"a\"\npath = \"tests/a.rs\"\n"
+        );
+        write_files(
+            dir.path(),
+            &[
+                ("Cargo.toml", &head_toml),
+                ("tests/b.rs", "#[test]\nfn same() { panic!(); }\n"),
+            ],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "modified tests/b.rs::same disabled on head must not be masked by tests/a.rs::same"
+        );
+    }
+
+    // 2. P1-5: Newly added `#[ignore]`d test beside a real regression must be refused.
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            ("src/lib.rs", "pub fn f() -> u8 { 1 }\n"),
+        ]);
+        write_files(
+            dir.path(),
+            &[
+                ("src/lib.rs", "pub fn f() -> u8 { 2 }\n"),
+                (
+                    "tests/b.rs",
+                    "#[test]\nfn catches() { assert_eq!(app::f(), 2); }\n#[test]\n#[ignore]\nfn unused() { panic!(); }\n",
+                ),
+            ],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "newly added #[ignore]d test alongside non-test edit must be refused"
+        );
+    }
+
+    // 3. P1-6: Intermediate directory symlink `tests/link` and build.rs with no rerun-if-changed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        write_files(
+            r,
+            &[
+                ("Cargo.toml", BASIC_CARGO_TOML),
+                ("a/num", "1"),
+                ("b/num", "2"),
+                (
+                    "src/lib.rs",
+                    "pub fn f() -> u8 { include!(\"../tests/link/num\") }\n#[test]\nfn old() { assert_eq!(f(), 1); }\n",
+                ),
+            ],
+        );
+        std::fs::create_dir_all(r.join("tests")).unwrap();
+        std::os::unix::fs::symlink("../a", r.join("tests/link")).unwrap();
+        let base = commit(r);
+        std::fs::remove_file(r.join("tests/link")).unwrap();
+        std::os::unix::fs::symlink("../b", r.join("tests/link")).unwrap();
+        write_files(
+            r,
+            &[(
+                "src/lib.rs",
+                "pub fn f() -> u8 { include!(\"../tests/link/num\") - 1 }\n#[test]\nfn old() { assert_eq!(f(), 1); }\n",
+            )],
+        );
+        let head = commit(r);
+        let p = plan(r, &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(r, &p).is_err(),
+            "intermediate directory symlink tests/link read by prod must be refused"
+        );
+    }
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            (
+                "build.rs",
+                "fn main() { println!(\"cargo:rustc-env=X={}\", std::fs::read_to_string(\"tests/value\").unwrap()); }\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub fn f() -> u8 { env!(\"X\").trim().parse::<u8>().unwrap() }\n#[test]\nfn old() { assert_eq!(f(), 1); }\n",
+            ),
+            ("tests/value", "1"),
+        ]);
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "src/lib.rs",
+                    "pub fn f() -> u8 { env!(\"X\").trim().parse::<u8>().unwrap() - 1 }\n#[test]\nfn old() { assert_eq!(f(), 1); }\n",
+                ),
+                ("tests/value", "2"),
+            ],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "build.rs without rerun-if-changed reading tests/value must be refused"
+        );
+    }
+
+    // 4. P1-7: Inline `const { ... }` MIR block and literal `"closure@..."` string preservation.
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            (
+                "src/lib.rs",
+                "pub fn f() -> u8 { 1 }\n#[test]\nfn checks() { assert_eq!(f(), const { 1 }); }\n",
+            ),
+        ]);
+        write_files(
+            dir.path(),
+            &[(
+                "src/lib.rs",
+                "pub fn f() -> u8 { 2 }\n#[test]\nfn checks() { assert_eq!(f(), const { 2 }); }\n",
+            )],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "inline const {{ 1 }} -> const {{ 2 }} assertion change must be caught"
+        );
+    }
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            (
+                "src/lib.rs",
+                "pub fn f() -> &'static str { \"closure@one\" }\n#[test]\nfn t() { assert_eq!(f(), \"closure@one\"); }\n",
+            ),
+        ]);
+        write_files(
+            dir.path(),
+            &[(
+                "src/lib.rs",
+                "pub fn f() -> &'static str { \"closure@two\" }\n#[test]\nfn t() { assert_eq!(f(), \"closure@two\"); }\n",
+            )],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "string literal containing closure@ must not be normalized away"
+        );
+    }
+
+    // 5. P1-10: Passing repository subdirectory (`repo/src`) normalizes to repo root.
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            ("src/lib.rs", "pub fn f() -> u8 { 1 }\n"),
+        ]);
+        write_files(
+            dir.path(),
+            &[
+                ("src/lib.rs", "pub fn f() -> u8 { 2 }\n"),
+                (
+                    "tests/it.rs",
+                    "#[test]\nfn catches() { assert_eq!(app::f(), 2); }\n",
+                ),
+            ],
+        );
+        let head = commit(dir.path());
+        let p = plan(&dir.path().join("src"), &base, &head).unwrap();
+        assert!(p.tree.is_some());
+        assert_eq!(p.tests, vec!["tests/it.rs"]);
+        assert!(cargo_inspect::has_cargo_manifests(&dir.path().join("src"), &p.head_tree).unwrap());
+    }
+
+    // 6. P2-2 & P2-3: Pure integration-test move (`tests/a.rs` -> `tests/b.rs`) and
+    //    production-only edit beneath untouched doctest (`doconly`) must succeed.
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            ("src/lib.rs", "pub fn f() -> u8 { 1 }\n"),
+            ("tests/a.rs", "#[test]\nfn same() {}\n"),
+        ]);
+        std::fs::remove_file(dir.path().join("tests/a.rs")).unwrap();
+        write_files(
+            dir.path(),
+            &[
+                ("src/lib.rs", "pub fn f() -> u8 { 2 }\n"),
+                ("tests/b.rs", "#[test]\nfn same() {}\n"),
+            ],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(p.tree.is_none());
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_ok(),
+            "byte-identical active integration-test move must succeed"
+        );
+    }
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            (
+                "src/lib.rs",
+                "/// ```\n/// assert_eq!(1, 1);\n/// ```\npub fn f() -> u8 { 1 }\n",
+            ),
+        ]);
+        write_files(
+            dir.path(),
+            &[(
+                "src/lib.rs",
+                "/// ```\n/// assert_eq!(1, 1);\n/// ```\npub fn f() -> u8 { 2 }\n",
+            )],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(p.tree.is_none());
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_ok(),
+            "production-only edit beneath untouched doctest must succeed"
+        );
+    }
+}

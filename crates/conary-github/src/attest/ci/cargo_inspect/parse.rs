@@ -1,6 +1,7 @@
 //! Parsing helpers for Cargo JSON artifacts, rustc `.d` dep-info files,
-//! `build.rs` `rerun-if-changed` directives, libtest `--list` output, and
-//! stable `rustc --emit=mir` blocks.
+//! `build.rs` `rerun-if-changed` directives, libtest `--list` output,
+//! fail-closed `.rs` doc-surface comparison, and stable `rustc --emit=mir`
+//! blocks.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -70,24 +71,41 @@ pub(super) fn collect_build_script_inputs(
     let Some(out_dir) = msg.get("out_dir").and_then(|v| v.as_str()) else {
         return;
     };
+    let pkg_dir = msg
+        .get("package_id")
+        .and_then(|v| v.as_str())
+        .and_then(|id| pkg_dirs.get(id))
+        .map(PathBuf::as_path);
+    // Only workspace packages inside this repository can read repo files.
+    let Some(pkg_dir) = pkg_dir else {
+        return;
+    };
+    let Ok(pkg_canon) = std::fs::canonicalize(pkg_dir) else {
+        return;
+    };
+    let Ok(pkg_rel_path) = pkg_canon.strip_prefix(canonical_root) else {
+        return;
+    };
+    let pkg_dir_rel = path_to_slash(pkg_rel_path);
+
     let Some(parent) = Path::new(out_dir).parent() else {
+        snap.prod_input_dirs.insert(pkg_dir_rel);
         return;
     };
     let output_file = [parent.join("run/stdout"), parent.join("output")]
         .into_iter()
         .find(|p| p.is_file());
     let Some(output_file) = output_file else {
+        // Cannot read build script output: Cargo's default watches the entire package.
+        snap.prod_input_dirs.insert(pkg_dir_rel);
         return;
     };
     let Ok(content) = std::fs::read_to_string(output_file) else {
+        snap.prod_input_dirs.insert(pkg_dir_rel);
         return;
     };
-    let pkg_dir = msg
-        .get("package_id")
-        .and_then(|v| v.as_str())
-        .and_then(|id| pkg_dirs.get(id))
-        .map(PathBuf::as_path)
-        .unwrap_or(canonical_root);
+
+    let mut saw_rerun_if_changed = false;
     for line in content.lines() {
         let raw = line
             .strip_prefix("cargo::rerun-if-changed=")
@@ -95,19 +113,23 @@ pub(super) fn collect_build_script_inputs(
         let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
+        saw_rerun_if_changed = true;
         let candidate = Path::new(raw);
         let full = if candidate.is_absolute() {
             candidate.to_path_buf()
         } else {
             pkg_dir.join(candidate)
         };
-        // Record both the lexical path (preserving tracked symlinks) and the
-        // canonical resolved path (including repository root `""` for `.`).
-        if let Some(lex_rel) = lexical_to_rel(&full, canonical_root) {
-            if full.is_dir() {
-                snap.prod_input_dirs.insert(lex_rel);
+        let mut tracked = BTreeSet::new();
+        record_path_and_symlink_prefixes(&full, canonical_root, &mut tracked);
+        for rel in tracked {
+            if canonical_root.join(&rel).is_dir()
+                && !std::fs::symlink_metadata(canonical_root.join(&rel))
+                    .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                snap.prod_input_dirs.insert(rel);
             } else {
-                snap.prod_inputs.insert(lex_rel);
+                snap.prod_inputs.insert(rel);
             }
         }
         if let Ok(canon) = std::fs::canonicalize(&full)
@@ -120,6 +142,11 @@ pub(super) fn collect_build_script_inputs(
                 snap.prod_inputs.insert(rel_str);
             }
         }
+    }
+    // By Cargo's own rule, a build script that emits no `rerun-if-changed`
+    // directive depends on every file in its package directory.
+    if !saw_rerun_if_changed {
+        snap.prod_input_dirs.insert(pkg_dir_rel);
     }
 }
 
@@ -142,6 +169,11 @@ pub(super) fn artifact_target_key(
         kind,
         name,
     })
+}
+
+pub(super) fn artifact_src_rel(msg: &serde_json::Value, canonical_root: &Path) -> Option<String> {
+    let src = msg.pointer("/target/src_path")?.as_str()?;
+    canonicalize_to_rel(src, canonical_root, canonical_root)
 }
 
 pub(super) fn artifact_dep_files(msg: &serde_json::Value) -> Vec<PathBuf> {
@@ -201,9 +233,9 @@ fn sibling_with_ext(artifact: &Path, ext: &str) -> Option<PathBuf> {
     None
 }
 
-/// Parse a rustc `.d` dep-info file, retaining BOTH lexically normalized paths
-/// (so tracked symlinks like `tests/data -> ../a` stay recorded at their
-/// symlink path) AND canonicalized target paths.
+/// Parse a rustc `.d` dep-info file, retaining the lexically normalized path,
+/// every intermediate tracked symlink traversed along the path (e.g.
+/// `tests/link` in `include!("../tests/link/num")`), and the canonical target.
 pub(super) fn parse_dep_info(
     dep_file: &Path,
     ws_root: &Path,
@@ -224,11 +256,7 @@ pub(super) fn parse_dep_info(
             } else {
                 ws_root.join(candidate)
             };
-            if let Some(lex) = lexical_to_rel(&full, canonical_root)
-                && !lex.is_empty()
-            {
-                deps.insert(lex);
-            }
+            record_path_and_symlink_prefixes(&full, canonical_root, &mut deps);
             if let Some(rel) = canonicalize_to_rel(&raw, ws_root, canonical_root)
                 && !rel.is_empty()
             {
@@ -237,6 +265,75 @@ pub(super) fn parse_dep_info(
         }
     }
     deps.into_iter().collect()
+}
+
+/// Record the lexically normalized repo-relative path AND every intermediate
+/// symlink component traversed while resolving `full` inside `canonical_root`.
+fn record_path_and_symlink_prefixes(
+    full: &Path,
+    canonical_root: &Path,
+    out: &mut BTreeSet<String>,
+) {
+    let Some(lex_rel) = lexical_to_rel(full, canonical_root) else {
+        return;
+    };
+    if !lex_rel.is_empty() {
+        out.insert(lex_rel.clone());
+    } else {
+        out.insert(String::new());
+        return;
+    }
+
+    // Walk components incrementally, expanding any symlink encountered so both
+    // intermediate directory symlinks (`tests/link`) and chained symlinks are
+    // recorded.
+    let mut pending: std::collections::VecDeque<String> = lex_rel
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let mut resolved: Vec<String> = Vec::new();
+    let mut hops = 0usize;
+    while let Some(seg) = pending.pop_front() {
+        match seg.as_str() {
+            "" | "." => continue,
+            ".." => {
+                if resolved.pop().is_none() {
+                    return;
+                }
+                continue;
+            }
+            _ => {
+                resolved.push(seg);
+                let rel = resolved.join("/");
+                let probe = canonical_root.join(&rel);
+                if let Ok(meta) = std::fs::symlink_metadata(&probe)
+                    && meta.file_type().is_symlink()
+                {
+                    out.insert(rel);
+                    hops += 1;
+                    if hops > 40 {
+                        return;
+                    }
+                    if let Ok(target) = std::fs::read_link(&probe) {
+                        if target.is_absolute() {
+                            return;
+                        }
+                        resolved.pop();
+                        let target_str = target.to_string_lossy();
+                        for part in target_str.split('/').rev() {
+                            if !part.is_empty() {
+                                pending.push_front(part.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !resolved.is_empty() {
+        out.insert(resolved.join("/"));
+    }
 }
 
 fn split_dep_tokens(rhs: &str) -> Vec<String> {
@@ -412,18 +509,30 @@ pub(super) fn is_harness_plumbing(sym: &str) -> bool {
         || sym.starts_with("static main::promoted[")
 }
 
-/// Parse top-level symbolic MIR item blocks (`fn`, `const`, `static`) and
-/// normalize source line/column numbers so production-only edits that shift
-/// line numbers above untouched inline tests produce identical MIR signatures.
+/// Return true for raw `rustc` constant-evaluation byte-dump blocks such as
+/// `alloc6 (static: ..., size: ..., align: ...) {`, whose numeric allocation IDs
+/// and raw `TestDesc` line-number bytes shift on unrelated edits.
+fn is_alloc_block(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("alloc") else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && rest[digits..].starts_with(" (")
+}
+
+/// Parse all top-level symbolic MIR item blocks (`fn`, `const`, `static`, and
+/// anonymous inline-const blocks like `checks::{constant#0}: u8 =`), skipping
+/// only raw `alloc<N> (` byte dumps, and normalize compiler metadata spans.
 pub(super) fn parse_mir_blocks(txt: &str) -> BTreeMap<String, String> {
     let mut blocks = BTreeMap::new();
     let mut cur_key: Option<String> = None;
     let mut cur_lines: Vec<String> = Vec::new();
     for line in txt.lines() {
         if cur_key.is_none() {
-            if (line.starts_with("fn ")
-                || line.starts_with("const ")
-                || line.starts_with("static "))
+            if !line.starts_with(' ')
+                && !line.starts_with('}')
+                && !line.starts_with("//")
+                && !is_alloc_block(line)
                 && let Some(header) = line.strip_suffix('{')
             {
                 let key = normalize_mir_line(header.trim());
@@ -443,11 +552,41 @@ pub(super) fn parse_mir_blocks(txt: &str) -> BTreeMap<String, String> {
     blocks
 }
 
+/// Normalize compiler-emitted line/column metadata (`TestDesc` span fields and
+/// `{closure@file:line:col}` / `{coroutine@file:line:col}` type names) while
+/// preserving every string literal verbatim.
 fn normalize_mir_line(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let bytes = line.as_bytes();
     let mut i = 0;
+    let mut in_str = false;
     while i < bytes.len() {
+        if in_str {
+            let b = bytes[i];
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push('\\');
+                let ch = line[i + 1..].chars().next().unwrap();
+                out.push(ch);
+                i += 1 + ch.len_utf8();
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+                out.push('"');
+                i += 1;
+                continue;
+            }
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
         let matched_span = [
             "start_line: const ",
             "start_col: const ",
@@ -471,7 +610,7 @@ fn normalize_mir_line(line: &str) -> String {
             }
             continue;
         }
-        let matched_loc = ["closure@", "coroutine@"]
+        let matched_loc = ["{closure@", "{coroutine@"]
             .iter()
             .find(|&&prefix| line[i..].starts_with(prefix));
         if let Some(&prefix) = matched_loc {
@@ -488,4 +627,126 @@ fn normalize_mir_line(line: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+/// Fail-closed check for whether a modified `.rs` file that contains doctests
+/// kept its entire doc-bearing surface (all doc comments `///`/`//!`/`/**`/`/*!`,
+/// plus every non-comment line mentioning `doc`, `cfg`, or `!`) byte-for-byte
+/// identical between `base` and `head`. Allows ordinary production edits beneath
+/// untouched doctests (`doconly`) while rejecting any edit to doc comments,
+/// `#[doc]`/`#[cfg]` attributes, or macros.
+pub(super) fn rs_doc_surface_unchanged(base_src: &str, head_src: &str) -> bool {
+    extract_rs_doc_surface(base_src) == extract_rs_doc_surface(head_src)
+}
+
+fn extract_rs_doc_surface(src: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    let mut block_depth = 0usize;
+    let mut in_doc_block = false;
+    let mut cur_doc_block = String::new();
+    let mut line_has_code = false;
+    let mut cur_line = String::new();
+
+    let flush_line = |line: &mut String, has_code: &mut bool, items: &mut Vec<String>| {
+        if *has_code {
+            let trimmed = line.trim();
+            if trimmed.contains("doc") || trimmed.contains("cfg") || trimmed.contains('!') {
+                items.push(format!("code:{trimmed}"));
+            }
+        }
+        line.clear();
+        *has_code = false;
+    };
+
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                if in_doc_block {
+                    cur_doc_block.push_str("/*");
+                }
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                if in_doc_block {
+                    cur_doc_block.push_str("*/");
+                    if block_depth == 0 {
+                        items.push(format!("docblock:{}", std::mem::take(&mut cur_doc_block)));
+                        in_doc_block = false;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            let ch = src[i..].chars().next().unwrap();
+            if in_doc_block {
+                cur_doc_block.push(ch);
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'\n' {
+            flush_line(&mut cur_line, &mut line_has_code, &mut items);
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            line_has_code = true;
+            cur_line.push('"');
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    cur_line.push('\\');
+                    let ch = src[i + 1..].chars().next().unwrap();
+                    cur_line.push(ch);
+                    i += 1 + ch.len_utf8();
+                    continue;
+                }
+                let ch = src[i..].chars().next().unwrap();
+                cur_line.push(ch);
+                i += ch.len_utf8();
+                if ch == '"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let line_end = src[i..].find('\n').map(|o| i + o).unwrap_or(bytes.len());
+            let comment = &src[i..line_end];
+            if (comment.starts_with("///") && !comment.starts_with("////"))
+                || comment.starts_with("//!")
+            {
+                items.push(format!("docline:{comment}"));
+            }
+            i = line_end;
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let is_doc = i + 2 < bytes.len()
+                && ((bytes[i + 2] == b'*'
+                    && !(i + 3 < bytes.len() && matches!(bytes[i + 3], b'*' | b'/')))
+                    || bytes[i + 2] == b'!');
+            block_depth = 1;
+            in_doc_block = is_doc;
+            if is_doc {
+                cur_doc_block.clear();
+                cur_doc_block.push_str("/*");
+            }
+            i += 2;
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        if !ch.is_whitespace() {
+            line_has_code = true;
+        }
+        cur_line.push(ch);
+        i += ch.len_utf8();
+    }
+    flush_line(&mut cur_line, &mut line_has_code, &mut items);
+    items
 }
