@@ -98,7 +98,7 @@ impl Repo {
         let plan = plan(self.path(), base, head.trim()).unwrap();
         let negative = plan.tree.unwrap();
         let mut runs = vec![];
-        let outcome = judge(&negative, plan.judging.as_ref(), |tree| {
+        let outcome = judge(&plan.base_tree, &negative, plan.judging.as_ref(), |tree| {
             runs.push(tree.to_owned());
             Ok(passes(tree))
         })
@@ -126,13 +126,17 @@ impl Repo {
         let plan = plan(self.path(), base, head.trim()).unwrap();
         let root = tempfile::tempdir().unwrap();
         let j = plan.judging.as_ref().unwrap();
-        let trees = [plan.tree.clone().unwrap(), j.removed.clone()]
-            .into_iter()
-            .chain(
-                j.restored
-                    .iter()
-                    .flat_map(|t| [t.control.clone(), t.tree.clone()]),
-            );
+        let trees = [
+            plan.base_tree.clone(),
+            plan.tree.clone().unwrap(),
+            j.removed.clone(),
+        ]
+        .into_iter()
+        .chain(
+            j.restored
+                .iter()
+                .flat_map(|t| [t.control.clone(), t.tree.clone()]),
+        );
         for tree in trees {
             self.extract(&tree, &root.path().join(&tree));
         }
@@ -244,14 +248,14 @@ fn a_replaced_file_the_old_code_finds_is_judged_where_it_went() {
         repo.commit();
         repo.judged(&base)
     };
-    assert_eq!(split(MOVED), (Outcome::Pass, 2));
-    assert_eq!(split(CATCHES), (Outcome::Fail, 2));
+    assert_eq!(split(MOVED), (Outcome::Pass, 3));
+    assert_eq!(split(CATCHES), (Outcome::Fail, 3));
 }
 
-/// With no test file deleted a failure is the new tests', as it was: no
-/// tree but the negative one is run.
+/// With no test file deleted, unmodified `base_tree` runs first and then the
+/// negative tree.
 #[test]
-fn without_a_deletion_a_failure_is_judged_on_the_negative_tree_alone() {
+fn without_a_deletion_base_runs_first_then_the_negative_tree() {
     let repo = Repo::new(&[("mods", "tests\n"), ("src/tests.rs", PASSES)]);
     let base = repo.commit();
     repo.write(&[("src/tests.rs", CATCHES), ("value", "new\n")]);
@@ -259,7 +263,40 @@ fn without_a_deletion_a_failure_is_judged_on_the_negative_tree_alone() {
     let head = git(repo.path(), &["rev-parse", "HEAD"]).unwrap();
     let plan = plan(repo.path(), &base, head.trim()).unwrap();
     assert!(plan.judging.is_none());
-    assert_eq!(repo.judged(&base), (Outcome::Fail, 1));
+    assert_eq!(repo.judged(&base), (Outcome::Fail, 2));
+}
+
+/// If unmodified `base_tree` already fails (e.g. a pre-existing failing test or
+/// broken runner), a failure on the negative tree must never count as `Fail`.
+#[test]
+fn a_failing_base_tree_is_never_a_catch() {
+    // Without deletions: pre-existing failing test fixed by production edit.
+    let repo = Repo::new(&[("mods", "tests\n"), ("src/tests.rs", CATCHES)]);
+    let base = repo.commit();
+    repo.write(&[
+        ("mods", "tests\nother/tests\n"),
+        ("src/other/tests.rs", PASSES),
+        ("value", "new\n"),
+    ]);
+    repo.commit();
+    assert!(unsure(&repo.judged(&base).0));
+
+    // With deletions: removing a pre-existing failing test leaves `removed`
+    // passing, yet unmodified `base_tree` failed so nothing may be attested.
+    let repo = Repo::new(&[
+        ("mods", "broken/tests\nstay/tests\n"),
+        ("src/broken/tests.rs", "false\n"),
+        ("src/stay/tests.rs", PASSES),
+    ]);
+    let base = repo.commit();
+    repo.remove("src/broken/tests.rs");
+    repo.write(&[
+        ("mods", "stay/tests\n"),
+        ("src/stay/tests.rs", CATCHES),
+        ("value", "new\n"),
+    ]);
+    repo.commit();
+    assert!(unsure(&repo.judged(&base).0));
 }
 
 /// A run that breaks attests nothing, rather than counting as a failure.
@@ -276,14 +313,19 @@ fn a_run_that_breaks_is_never_a_result() {
     let head = repo.commit();
     let plan = plan(repo.path(), &base, &head).unwrap();
     let mut runs = 0;
-    let broke = judge(&plan.tree.unwrap(), plan.judging.as_ref(), |_| {
-        runs += 1;
-        if runs == 1 {
-            Ok(false)
-        } else {
-            Err("the runner broke".into())
-        }
-    });
+    let broke = judge(
+        &plan.base_tree,
+        &plan.tree.unwrap(),
+        plan.judging.as_ref(),
+        |_| {
+            runs += 1;
+            if runs == 1 {
+                Ok(true)
+            } else {
+                Err("the runner broke".into())
+            }
+        },
+    );
     assert!(broke.is_err());
 }
 

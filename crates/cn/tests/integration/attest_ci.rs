@@ -367,7 +367,8 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
         &head,
     ]);
     let plan_json = made(plan);
-    let head_tree = plan_json["head"].as_str().unwrap().to_owned();
+    let base_tree = plan_json["base_tree"].as_str().unwrap().to_owned();
+    let head_tree = plan_json["head_tree"].as_str().unwrap().to_owned();
     let plan_file = dir.path().join("plan.json");
     std::fs::write(&plan_file, plan_json.to_string()).unwrap();
 
@@ -378,6 +379,14 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
     let exit_101 = crate::write_executable(
         dir.path(),
         "run-101",
+        &format!(
+            "#!{}\nif [ \"$1\" = \"{base_tree}\" ] || [ \"$1\" = \"{head_tree}\" ]; then exit 0; fi\necho 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'\nexit 101\n",
+            bash.display()
+        ),
+    );
+    let fail_base_101 = crate::write_executable(
+        dir.path(),
+        "run-fail-base-101",
         &format!(
             "#!{}\nif [ \"$1\" = \"{head_tree}\" ]; then exit 0; fi\necho 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'\nexit 101\n",
             bash.display()
@@ -395,7 +404,7 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
         dir.path(),
         "run-broken-101",
         &format!(
-            "#!{}\necho 'error: could not execute process `missing-runner` (never executed)' >&2\nexit 101\n",
+            "#!{}\nif [ \"$1\" = \"{base_tree}\" ]; then exit 0; fi\necho 'error: could not execute process `missing-runner` (never executed)' >&2\nexit 101\n",
             bash.display()
         ),
     );
@@ -403,7 +412,7 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
         dir.path(),
         "run-2",
         &format!(
-            "#!{}\nif [ \"$1\" = \"{head_tree}\" ]; then exit 0; fi\nexit 2\n",
+            "#!{}\nif [ \"$1\" = \"{base_tree}\" ] || [ \"$1\" = \"{head_tree}\" ]; then exit 0; fi\nexit 2\n",
             bash.display()
         ),
     );
@@ -521,7 +530,7 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
         dir.path(),
         "run-doctest-compile-err",
         &format!(
-            "#!{}\necho 'error[E0425]: cannot find function `head_only`'\necho \"Couldn't compile the test.\"\nexit 101\n",
+            "#!{}\nif [ \"$1\" = \"{base_tree}\" ]; then exit 0; fi\necho 'error[E0425]: cannot find function `head_only`'\necho \"Couldn't compile the test.\"\nexit 101\n",
             bash.display()
         ),
     );
@@ -565,7 +574,7 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
         dir.path(),
         "run-rustdoc-broken",
         &format!(
-            "#!{}\necho \"Couldn't run the test: No such file or directory\"\necho 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'\nexit 101\n",
+            "#!{}\nif [ \"$1\" = \"{base_tree}\" ]; then exit 0; fi\necho \"Couldn't run the test: No such file or directory\"\necho 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'\nexit 101\n",
             bash.display()
         ),
     );
@@ -602,4 +611,216 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
         !always_fail_rejected.status.success(),
         "runner that also fails on candidate head tree must be refused"
     );
+
+    // A runner that fails on unmodified `base_tree` (pre-existing broken test
+    // or broken runner on a deleted doctest) must never manufacture a `fail`.
+    let fail_base_rejected = cn(&[
+        "judge-negative",
+        "--plan",
+        plan_file.to_str().unwrap(),
+        "--build",
+        build_ok.to_str().unwrap(),
+        "--run",
+        fail_base_101.to_str().unwrap(),
+        "--fail-exit-code",
+        "101",
+    ]);
+    assert!(
+        !fail_base_rejected.status.success(),
+        "runner that fails on unmodified base_tree must be refused"
+    );
+
+    // Removing `head_tree` (or `base_tree`) from `plan.json` must fail closed.
+    let mut missing_head = plan_json.clone();
+    missing_head.as_object_mut().unwrap().remove("head_tree");
+    let bad_plan_file = dir.path().join("bad-plan.json");
+    std::fs::write(&bad_plan_file, missing_head.to_string()).unwrap();
+    let missing_head_rejected = cn(&[
+        "judge-negative",
+        "--plan",
+        bad_plan_file.to_str().unwrap(),
+        "--build",
+        build_ok.to_str().unwrap(),
+        "--run",
+        always_101.to_str().unwrap(),
+        "--fail-exit-code",
+        "101",
+    ]);
+    assert!(
+        !missing_head_rejected.status.success(),
+        "plan missing head_tree must be refused"
+    );
+}
+
+#[test]
+fn judge_negative_cargo_end_to_end_catches_inline_tests_and_proves_dedicated_regressions() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn prod() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn kept() { assert_eq!(super::prod(), 1); }\n}\n",
+    )
+    .unwrap();
+    let base = commit(&repo);
+
+    let bash = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join("bash"))
+        .find(|b| b.is_file())
+        .unwrap();
+    let build_sh = crate::write_executable(
+        dir.path(),
+        "cargo-build",
+        &format!(
+            "#!{}\nset -euo pipefail\nw=\"{}/work-$1\"\nrm -rf \"$w\" && mkdir -p \"$w\"\ngit -C \"{}\" archive \"$1\" | tar -x -C \"$w\"\ncd \"$w\" && CARGO_TARGET_DIR=\"{}/tgt-$1\" cargo test --workspace --no-run\n",
+            bash.display(),
+            dir.path().display(),
+            repo.display(),
+            dir.path().display(),
+        ),
+    );
+    let run_sh = crate::write_executable(
+        dir.path(),
+        "cargo-run",
+        &format!(
+            "#!{}\nset -euo pipefail\nw=\"{}/work-$1\"\ncd \"$w\" && CARGO_TARGET_DIR=\"{}/tgt-$1\" cargo test --workspace\n",
+            bash.display(),
+            dir.path().display(),
+            dir.path().display(),
+        ),
+    );
+
+    // 1. Production-only edit with untouched inline `#[cfg(test)]` -> `none`.
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "// refactor\npub fn prod() -> i32 { let x = 1; x }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn kept() { assert_eq!(super::prod(), 1); }\n}\n",
+    )
+    .unwrap();
+    let head_none = commit(&repo);
+    let plan_none = dir.path().join("plan-none.json");
+    std::fs::write(
+        &plan_none,
+        made(cn(&[
+            "prepare-negative",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            &base,
+            "--head",
+            &head_none,
+        ]))
+        .to_string(),
+    )
+    .unwrap();
+    let out_none = cn(&[
+        "judge-negative",
+        "--plan",
+        plan_none.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
+        "--cargo",
+        "--build",
+        build_sh.to_str().unwrap(),
+        "--run",
+        run_sh.to_str().unwrap(),
+        "--fail-exit-code",
+        "101",
+    ]);
+    assert!(
+        out_none.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_none.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out_none.stdout), "none\n");
+
+    // 2. Adding an inline `#[test]` in `src/lib.rs` -> refused (never `none`).
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn prod() -> i32 { 2 }\n#[test]\nfn sneaked() { assert_eq!(prod(), 2); }\n",
+    )
+    .unwrap();
+    let head_inline = commit(&repo);
+    let plan_inline = dir.path().join("plan-inline.json");
+    std::fs::write(
+        &plan_inline,
+        made(cn(&[
+            "prepare-negative",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            &base,
+            "--head",
+            &head_inline,
+        ]))
+        .to_string(),
+    )
+    .unwrap();
+    let out_inline = cn(&[
+        "judge-negative",
+        "--plan",
+        plan_inline.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
+        "--cargo",
+        "--build",
+        build_sh.to_str().unwrap(),
+        "--run",
+        run_sh.to_str().unwrap(),
+        "--fail-exit-code",
+        "101",
+    ]);
+    assert!(!out_inline.status.success());
+    assert!(out_inline.stdout.is_empty());
+
+    // 3. Dedicated test in `tests/it.rs` catching a production fix -> `fail`.
+    git(&repo, &["reset", "--hard", &base]);
+    std::fs::write(repo.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    std::fs::write(
+        repo.join("tests/it.rs"),
+        "#[test]\nfn catches() { assert_eq!(app::prod(), 2); }\n",
+    )
+    .unwrap();
+    let head_fail = commit(&repo);
+    let plan_fail = dir.path().join("plan-fail.json");
+    std::fs::write(
+        &plan_fail,
+        made(cn(&[
+            "prepare-negative",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            &base,
+            "--head",
+            &head_fail,
+        ]))
+        .to_string(),
+    )
+    .unwrap();
+    let out_fail = cn(&[
+        "judge-negative",
+        "--plan",
+        plan_fail.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
+        "--cargo",
+        "--build",
+        build_sh.to_str().unwrap(),
+        "--run",
+        run_sh.to_str().unwrap(),
+        "--fail-exit-code",
+        "101",
+    ]);
+    assert!(
+        out_fail.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_fail.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out_fail.stdout), "fail\n");
 }
