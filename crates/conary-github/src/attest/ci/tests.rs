@@ -4959,3 +4959,146 @@ fn round28_type_group_import_split_include_rep_hash_forwarded_callee_and_ordinar
         assert!(p.tests.is_empty());
     }
 }
+
+#[test]
+fn round29_split_include_callee_rep_hash_type_as_and_parenthesized_calc() {
+    // P1-1: split `include!` dispatch (`d!(include, ! ("cases.inc"))` and
+    // nested inside another macro definition) must fail closed on `.inc` edits.
+    for (label, lib_src) in [
+        (
+            "direct split include",
+            "macro_rules! d { ($m:ident, $b:tt $a:tt) => { $m $b $a; }; }\nd!(include, ! (\"cases.inc\"));\n",
+        ),
+        (
+            "macro-wrapped split include",
+            "macro_rules! d { ($m:ident, $b:tt, $a:tt) => { $m $b $a; }; }\nmacro_rules! run { () => { d!(include, !, (\"cases.inc\")); }; }\nrun!();\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/cases.inc"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), lib_src).unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/cases.inc"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1 ({label}): split include dispatch must fail closed on `.inc` edit"
+        );
+    }
+
+    // P1-2: forwarding both `!` and arguments (`outer!($b:tt $a:tt) => inner $b $a;`)
+    // must preserve the `outer -> inner` transitive test-macro edge.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/defs.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! inner { () => { #[test] fn added() {} }; }\nmacro_rules! outer { ($b:tt $a:tt) => { inner $b $a; }; }\nmod defs;\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "pub fn prod() -> i32 { 2 }\nouter!(! ());\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2: `outer!($b:tt $a:tt) => inner $b $a;` must preserve transitive callee edge"
+        );
+    }
+
+    // P1-3: attribute punctuation outside a repetition (`$h $([test] fn $n() {})*`)
+    // must be detected when the macro changes to emit a test.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/defs.rs"), "emit!(# added);\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! emit { ($h:tt $($n:ident)*) => { $(fn $n() {})* }; }\nmod defs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! emit { ($h:tt $($n:ident)*) => { $h $([test] fn $n() {})* }; }\nmod defs;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-3: `$h $([test] fn $n() {{}})*` must fail closed"
+        );
+    }
+
+    // P1-4: `type as case` and `fn foo { as case }` markers alongside `use` in
+    // macro invocations must NOT suppress split-import detection.
+    for (label, defs_src) in [
+        (
+            "type marker",
+            "macro_rules! bind { ($u:ident $p:path; type $a:ident $c:ident) => { pub $u $p $a $c; }; }\nbind!(use std::prelude::v1::test; type as case);\n",
+        ),
+        (
+            "fn marker",
+            "macro_rules! bind { ($u:ident $p:path; fn foo { $a:ident $c:ident }) => { pub $u $p $a $c; }; }\nbind!(use std::prelude::v1::test; fn foo { as case });\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/defs.rs"), defs_src).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 2 }\n#[crate::defs::case]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-4 ({label}): split import with marker must fail closed"
+        );
+    }
+
+    // P2: ordinary arithmetic macro with parenthesized operand (`$a $op ($b)`)
+    // must NOT block README-only changes.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! calc { ($a:expr, $op:tt, $b:expr) => { $a $op ($b) }; }\npub fn two() -> i32 { calc!(1, +, 1) }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("README.md"), "# Demo\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("README.md"), "# Demo\n\nUpdated.\n").unwrap();
+        let h = commit(r);
+        let p = plan(r, &b, &h)
+            .expect("P2: arithmetic macro `$a $op ($b)` must not block README-only edit");
+        assert!(p.tree.is_none());
+        assert!(p.tests.is_empty());
+    }
+}

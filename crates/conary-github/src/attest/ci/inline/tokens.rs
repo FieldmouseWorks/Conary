@@ -388,11 +388,13 @@ pub(super) fn scan_use_tokens(
                     suppress_until_brace = false;
                     suppress_until_semi = false;
                 } else if !in_use {
-                    // Track non-`use` declaration headers so expression casts
-                    // (`x as usize`) and qualified associated types
-                    // (`<u8 as Add>::Output`) don't set `has_as_in_expansion`,
-                    // while NEVER skipping any token or group during `use`
-                    // scanning.
+                    // In `macro_rules!` expansions ONLY, track non-`use`
+                    // declaration headers so expression casts (`x as usize`)
+                    // and qualified associated types (`<u8 as Add>::Output`)
+                    // don't set `has_as_in_expansion`. Never suppress `as` in
+                    // item-level macro invocations (where markers like
+                    // `type as case` or `fn foo { as case }` alongside `use`
+                    // can assemble split imports), and never skip tokens.
                     let next_is_ident_or_dollar =
                         matches!(tts.get(i + 1), Some(TokenTree::Ident(_)))
                             || matches!(
@@ -401,16 +403,18 @@ pub(super) fn scan_use_tokens(
                             );
                     let next_is_comma =
                         matches!(tts.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == ',');
-                    if (id == "fn" && next_is_ident_or_dollar)
-                        || ((id == "impl"
-                            || id == "trait"
-                            || id == "struct"
-                            || id == "enum"
-                            || id == "union")
-                            && !next_is_comma)
+                    if is_macro_def
+                        && ((id == "fn" && next_is_ident_or_dollar)
+                            || ((id == "impl"
+                                || id == "trait"
+                                || id == "struct"
+                                || id == "enum"
+                                || id == "union")
+                                && !next_is_comma))
                     {
                         suppress_until_brace = true;
-                    } else if (id == "type" || id == "const" || id == "static" || id == "let")
+                    } else if is_macro_def
+                        && (id == "type" || id == "const" || id == "static" || id == "let")
                         && next_is_ident_or_dollar
                         && !matches!(
                             tts.get(i + 1),
@@ -419,12 +423,13 @@ pub(super) fn scan_use_tokens(
                     {
                         suppress_until_semi = true;
                     } else if id == "as"
-                        && !(suppress_bare_as || suppress_until_brace || suppress_until_semi)
+                        && (!is_macro_def
+                            || !(suppress_bare_as || suppress_until_brace || suppress_until_semi))
                     {
                         // Item-level `as` outside `use ...;` (such as
                         // `pub $u $p as case;` in a macro expansion, or
-                        // `bind!(use std::prelude::v1::test; as case)` in an
-                        // invocation).
+                        // `bind!(use std::prelude::v1::test; type as case)` in
+                        // an invocation).
                         *has_as_in_expansion = true;
                     }
                 } else if id == "as" {
@@ -522,45 +527,18 @@ pub(super) fn collect_tt_metavars(tokens: &proc_macro2::TokenStream, out: &mut B
     }
 }
 
-fn stream_uses_tt_var(tokens: &proc_macro2::TokenStream, tt_vars: &BTreeSet<String>) -> bool {
-    use proc_macro2::TokenTree;
-    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
-    for i in 0..tts.len() {
-        if let (TokenTree::Punct(dollar), Some(TokenTree::Ident(name))) = (&tts[i], tts.get(i + 1))
-            && dollar.as_char() == '$'
-            && tt_vars.contains(&unraw(name))
-        {
-            return true;
-        }
-        if let TokenTree::Group(g) = &tts[i]
-            && stream_uses_tt_var(&g.stream(), tt_vars)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// If `tts[..end_idx]` ends with a metavariable `$name` or repetition
-/// `$(...)[0..=3 sep tokens]<*|+|?>`, return `Some((start_idx, matches_tt))`
-/// where `matches_tt` is true when `tt_vars` is `None` or the matched
-/// metavariable/repetition references a `:tt` metavariable.
-pub(super) fn preceding_metavar_or_rep(
-    tts: &[proc_macro2::TokenTree],
-    end_idx: usize,
-    tt_vars: Option<&BTreeSet<String>>,
-) -> Option<(usize, bool)> {
+/// Return true if `tts[..end_idx]` ends with a metavariable `$name` or
+/// repetition `$(...)[0..=3 sep tokens]<*|+|?>`.
+fn is_preceded_by_metavar_or_rep(tts: &[proc_macro2::TokenTree], end_idx: usize) -> bool {
     use proc_macro2::{Delimiter, TokenTree};
-    // `$ident`
     if end_idx >= 2
-        && let (TokenTree::Punct(d), TokenTree::Ident(name)) =
-            (&tts[end_idx - 2], &tts[end_idx - 1])
-        && d.as_char() == '$'
+        && matches!(
+            (&tts[end_idx - 2], &tts[end_idx - 1]),
+            (TokenTree::Punct(d), TokenTree::Ident(_)) if d.as_char() == '$'
+        )
     {
-        let is_tt = tt_vars.is_none_or(|vars| vars.contains(&unraw(name)));
-        return Some((end_idx - 2, is_tt));
+        return true;
     }
-    // `$(...)[0..=3 sep tokens]<*|+|?>`
     if end_idx >= 3
         && matches!(&tts[end_idx - 1], TokenTree::Punct(op) if matches!(op.as_char(), '*' | '+' | '?'))
     {
@@ -568,16 +546,14 @@ pub(super) fn preceding_metavar_or_rep(
             if end_idx >= 3 + sep_len {
                 let dollar_idx = end_idx - 3 - sep_len;
                 if matches!(&tts[dollar_idx], TokenTree::Punct(d) if d.as_char() == '$')
-                    && let TokenTree::Group(g) = &tts[dollar_idx + 1]
-                    && g.delimiter() == Delimiter::Parenthesis
+                    && matches!(&tts[dollar_idx + 1], TokenTree::Group(g) if g.delimiter() == Delimiter::Parenthesis)
                 {
-                    let is_tt = tt_vars.is_none_or(|vars| stream_uses_tt_var(&g.stream(), vars));
-                    return Some((dollar_idx, is_tt));
+                    return true;
                 }
             }
         }
     }
-    None
+    false
 }
 
 /// Return true if `tts[bang_idx]` is `!` in a dynamic metavariable macro
@@ -591,51 +567,83 @@ pub(super) fn is_dynamic_macro_bang(tts: &[proc_macro2::TokenTree], bang_idx: us
     };
     let valid_rhs = matches!(tts.get(bang_idx + 1), Some(TokenTree::Group(_)))
         || matches!(tts.get(bang_idx + 1), Some(TokenTree::Punct(p)) if p.as_char() == '$');
-    bang.as_char() == '!' && valid_rhs && preceding_metavar_or_rep(tts, bang_idx, None).is_some()
+    bang.as_char() == '!' && valid_rhs && is_preceded_by_metavar_or_rep(tts, bang_idx)
 }
 
-/// Return true if `tts[rhs_idx]` is the argument group (or `:tt` metavar) of a
-/// split metavariable macro call where `!` itself is forwarded via a `:tt`
-/// metavariable or repetition:
-/// - `include $bang (...)`, `load $bang (...)`, `include $($m)* (...)`
-/// - `$m $bang (...)`, `$m $($b)* (...)`, `$($m)::* $bang (...)`
-///
-/// Requires the forwarded `!` metavariable to be bound to `:tt` so ordinary
-/// macros like `($vis:vis $kind:ident $name:ident) => { $vis $kind $name {} }`
-/// or `($a:expr, $op:tt, $b:expr) => { $a $op $b }` never false-positive.
-pub(super) fn is_split_metavar_macro_call(
-    tts: &[proc_macro2::TokenTree],
-    rhs_idx: usize,
-    tt_vars: &BTreeSet<String>,
+/// Return true if a token stream contains an `include` (or alias) identifier
+/// that is NOT a resolved literal `<name>("...")` invocation, alongside
+/// dispatch punctuation (`!`), metavariables (`$`), or a string literal (e.g.
+/// `d!(include, ! ("cases.inc"))`, `load $bang ("cases.inc")`,
+/// `include $($m)* ("cases.inc")`, or `d!(include, !, ("cases.inc"))`).
+/// Never false-positives on ordinary macros like
+/// `calc!($a:expr, $op:tt, $b:expr) => { $a $op ($b) }` or
+/// `make!($vis:vis $kind:ident $name:ident) => { $vis $kind $name {} }`.
+pub(super) fn tokens_have_unresolved_include_ref(
+    tokens: &proc_macro2::TokenStream,
     aliases: &BTreeSet<String>,
     extra: &BTreeSet<String>,
 ) -> bool {
-    use proc_macro2::TokenTree;
-    let rhs_is_group = matches!(tts.get(rhs_idx), Some(TokenTree::Group(_)));
-    let rhs_is_tt_metavar = matches!(
-        (tts.get(rhs_idx), tts.get(rhs_idx + 1)),
-        (Some(TokenTree::Punct(d)), Some(TokenTree::Ident(n)))
-            if d.as_char() == '$' && tt_vars.contains(&unraw(n))
+    let mut has_unresolved_ident = false;
+    let mut has_dispatch_context = false;
+    scan_unresolved_include_ref(
+        tokens,
+        aliases,
+        extra,
+        &mut has_unresolved_ident,
+        &mut has_dispatch_context,
     );
-    if !rhs_is_group && !rhs_is_tt_metavar {
-        return false;
-    }
-    let Some((bang_start, true)) = preceding_metavar_or_rep(tts, rhs_idx, Some(tt_vars)) else {
-        return false;
-    };
-    // `include $bang <Group|$tt>` / `load $bang <Group|$tt>` / `include $($m)* <Group|$tt>`
-    if bang_start > 0
-        && let TokenTree::Ident(id) = &tts[bang_start - 1]
-    {
-        let name = unraw(id);
-        if name == "include" || matches_alias(&name, aliases) || matches_alias(&name, extra) {
-            return true;
+    has_unresolved_ident && has_dispatch_context
+}
+
+fn scan_unresolved_include_ref(
+    tokens: &proc_macro2::TokenStream,
+    aliases: &BTreeSet<String>,
+    extra: &BTreeSet<String>,
+    has_unresolved_ident: &mut bool,
+    has_dispatch_context: &mut bool,
+) {
+    use proc_macro2::TokenTree;
+    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    for i in 0..tts.len() {
+        match &tts[i] {
+            TokenTree::Ident(id) => {
+                let name = unraw(id);
+                if name == "include" || matches_alias(&name, aliases) || matches_alias(&name, extra)
+                {
+                    let is_resolved_literal_call = matches!(
+                        (tts.get(i + 1), tts.get(i + 2)),
+                        (Some(TokenTree::Punct(b)), Some(TokenTree::Group(g)))
+                            if b.as_char() == '!' && syn::parse2::<syn::LitStr>(g.stream()).is_ok()
+                    );
+                    if !is_resolved_literal_call {
+                        *has_unresolved_ident = true;
+                    }
+                }
+            }
+            TokenTree::Punct(p) if matches!(p.as_char(), '!' | '$') => {
+                *has_dispatch_context = true;
+            }
+            TokenTree::Literal(lit) => {
+                if syn::parse2::<syn::LitStr>(proc_macro2::TokenStream::from(TokenTree::Literal(
+                    lit.clone(),
+                )))
+                .is_ok()
+                {
+                    *has_dispatch_context = true;
+                }
+            }
+            TokenTree::Group(g) => {
+                scan_unresolved_include_ref(
+                    &g.stream(),
+                    aliases,
+                    extra,
+                    has_unresolved_ident,
+                    has_dispatch_context,
+                );
+            }
+            TokenTree::Punct(_) => {}
         }
     }
-    // `$m $bang <Group>` / `$($m)::* $bang <Group>` (require literal Group on
-    // RHS so `$a $op $b` expressions with `:tt` never false-positive; generic
-    // `$m $bang $args` calls are caught via `tokens_contain_standalone_bang`).
-    rhs_is_group && preceding_metavar_or_rep(tts, bang_start, None).is_some()
 }
 
 /// Return true if a non-`macro_rules!` macro invocation passes a standalone

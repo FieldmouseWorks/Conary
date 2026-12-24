@@ -20,8 +20,8 @@ use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 
 use super::tokens::{
-    collect_tt_metavars, is_dynamic_macro_bang, is_split_metavar_macro_call,
-    preceding_metavar_or_rep,
+    collect_tt_metavars, is_dynamic_macro_bang, tokens_contain_pound,
+    tokens_have_unresolved_include_ref,
 };
 use syn::{Attribute, Ident, LitBool, Meta, MetaList, Path, Token, UseTree};
 
@@ -627,43 +627,37 @@ pub(super) fn macro_def_may_emit_test_attr(
     tokens: &TokenStream,
     aliases: &BTreeSet<String>,
 ) -> bool {
+    let empty = BTreeSet::new();
+    if tokens_have_unresolved_include_ref(tokens, aliases, &empty) {
+        return true;
+    }
     let mut tt_vars = BTreeSet::new();
     collect_tt_metavars(tokens, &mut tt_vars);
-    macro_def_may_emit_test_attr_inner(tokens, aliases, &tt_vars)
+    let can_supply_hash = !tt_vars.is_empty() || tokens_contain_pound(tokens);
+    macro_def_may_emit_test_attr_inner(tokens, aliases, can_supply_hash)
 }
 
 fn macro_def_may_emit_test_attr_inner(
     tokens: &TokenStream,
     aliases: &BTreeSet<String>,
-    tt_vars: &BTreeSet<String>,
+    can_supply_hash: bool,
 ) -> bool {
-    let empty = BTreeSet::new();
     let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
     for i in 0..tts.len() {
-        // Catch `#[test]`, `#![test]`, `$hash [test]`, `$hash ![test]`, and
-        // repetition-forwarded `$($h)* [test]` / `$($h)+ [test]` / `$($h)? [test]`.
-        if let TokenTree::Group(g) = &tts[i]
+        // Catch `#[test]`, `#![test]`, `$hash [test]`, `$($h)* [test]`, AND
+        // repetition-separated `$h $([test] fn $n() {})*`: whenever the macro
+        // contains `#` or a `:tt` metavariable capable of supplying `#`, any
+        // bracket group mentioning `test` or a test alias can form an attribute.
+        if can_supply_hash
+            && let TokenTree::Group(g) = &tts[i]
             && g.delimiter() == Delimiter::Bracket
             && bracket_tokens_may_be_test(&g.stream(), aliases)
         {
-            let pre = if i > 0 && matches!(&tts[i - 1], TokenTree::Punct(p) if p.as_char() == '!') {
-                i - 1
-            } else {
-                i
-            };
-            let has_hash_or_metavar = (pre > 0
-                && matches!(&tts[pre - 1], TokenTree::Punct(p) if p.as_char() == '#'))
-                || preceding_metavar_or_rep(&tts, pre, None).is_some();
-            if has_hash_or_metavar {
-                return true;
-            }
+            return true;
         }
         // Catch metavariable macro dispatch (`$m!(...)`, `$m!$args`,
-        // `$($p)...*!(...)`, `$m $bang (...)`, `load $bang (...)`,
-        // `include $($m)* (...)`).
-        if is_dynamic_macro_bang(&tts, i)
-            || is_split_metavar_macro_call(&tts, i, tt_vars, aliases, &empty)
-        {
+        // `$($p)...*!(...)`), which can forward `include!` or any test macro.
+        if is_dynamic_macro_bang(&tts, i) {
             return true;
         }
         // Catch external `mod ...;` declarations (including `mod $m;` and
@@ -694,7 +688,7 @@ fn macro_def_may_emit_test_attr_inner(
             }
         }
         if let TokenTree::Group(g) = &tts[i]
-            && macro_def_may_emit_test_attr_inner(&g.stream(), aliases, tt_vars)
+            && macro_def_may_emit_test_attr_inner(&g.stream(), aliases, can_supply_hash)
         {
             return true;
         }
@@ -703,9 +697,35 @@ fn macro_def_may_emit_test_attr_inner(
 }
 
 /// Collect unqualified names of all `<ident>!(...)`, `<ident>!$args`, and
-/// split-bang `<ident> $bang (...)` macro invocations inside a `macro_rules!`
-/// token stream (for transitive macro call-graph propagation).
+/// (when the macro accepts `:tt` metavariables capable of supplying `!`) any
+/// non-keyword expansion identifier (such as `inner $b $a;` or `$(inner)* $b $a`)
+/// for transitive macro call-graph propagation.
 pub(super) fn collect_macro_callees(tokens: &TokenStream, out: &mut BTreeSet<String>) {
+    let mut tt_vars = BTreeSet::new();
+    collect_tt_metavars(tokens, &mut tt_vars);
+    let has_tt = !tt_vars.is_empty();
+    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    let mut found_arrow = false;
+    let mut i = 0;
+    while i < tts.len() {
+        if let (TokenTree::Punct(eq), Some(TokenTree::Punct(gt)), Some(TokenTree::Group(expansion))) =
+            (&tts[i], tts.get(i + 1), tts.get(i + 2))
+            && eq.as_char() == '='
+            && gt.as_char() == '>'
+        {
+            found_arrow = true;
+            collect_macro_callees_inner(&expansion.stream(), has_tt, out);
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    if !found_arrow {
+        collect_macro_callees_inner(tokens, has_tt, out);
+    }
+}
+
+fn collect_macro_callees_inner(tokens: &TokenStream, has_tt: bool, out: &mut BTreeSet<String>) {
     let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
     for i in 0..tts.len() {
         if let (TokenTree::Ident(id), Some(TokenTree::Punct(bang)), Some(rhs)) =
@@ -718,11 +738,9 @@ pub(super) fn collect_macro_callees(tokens: &TokenStream, out: &mut BTreeSet<Str
             if name != "macro_rules" {
                 out.insert(name);
             }
-        }
-        if matches!(&tts[i], TokenTree::Group(_))
-            && let Some((bang_start, _)) = preceding_metavar_or_rep(&tts, i, None)
-            && bang_start > 0
-            && let TokenTree::Ident(id) = &tts[bang_start - 1]
+        } else if has_tt
+            && let TokenTree::Ident(id) = &tts[i]
+            && !(i > 0 && matches!(&tts[i - 1], TokenTree::Punct(d) if d.as_char() == '$'))
         {
             let name = unraw(id);
             if !matches!(
@@ -749,12 +767,26 @@ pub(super) fn collect_macro_callees(tokens: &TokenStream, out: &mut BTreeSet<Str
                     | "const"
                     | "static"
                     | "where"
+                    | "crate"
+                    | "super"
+                    | "self"
+                    | "Self"
+                    | "mut"
+                    | "ref"
+                    | "as"
+                    | "in"
+                    | "unsafe"
+                    | "async"
+                    | "await"
+                    | "extern"
+                    | "true"
+                    | "false"
             ) {
                 out.insert(name);
             }
         }
         if let TokenTree::Group(g) = &tts[i] {
-            collect_macro_callees(&g.stream(), out);
+            collect_macro_callees_inner(&g.stream(), has_tt, out);
         }
     }
 }
