@@ -12,6 +12,7 @@ pub(super) struct DiscoveredSources {
     pub(super) logical_aliases: BTreeMap<String, Vec<String>>,
     pub(super) extra_include_names: BTreeSet<String>,
     pub(super) extra_data_include_names: BTreeSet<String>,
+    pub(super) extra_data_wrapper_names: BTreeSet<String>,
     pub(super) has_unresolved_include: bool,
 }
 
@@ -87,6 +88,11 @@ pub(super) fn check_newly_dangerous_reexports(
         && head_symbols == base_scan.dangerous_symbols()
     {
         return Ok(());
+    }
+    if head_scan.has_dynamic_macro_alias() {
+        return Err(
+            "repository contains a macro synthesizing dynamic `use ... as $alias` re-exports alongside structural binding changes; move tests into a dedicated test file".into(),
+        );
     }
 
     for rel in head_rust_sources {
@@ -166,6 +172,7 @@ pub(super) fn collect_rust_source_paths(
 
     let mut extra_include_names: BTreeSet<String> = BTreeSet::new();
     let mut extra_data_include_names: BTreeSet<String> = BTreeSet::new();
+    let mut extra_data_wrapper_names: BTreeSet<String> = BTreeSet::new();
     let empty_names = BTreeSet::new();
     loop {
         let mut scan = inline::RepoScan::default();
@@ -179,11 +186,13 @@ pub(super) fn collect_rust_source_paths(
             }
         }
         let next_names = scan.include_dispatch_names();
-        let next_data_names = scan.data_include_dispatch_names();
-        let names_grew =
-            next_names != extra_include_names || next_data_names != extra_data_include_names;
+        let (next_data_names, next_data_wrappers) = scan.data_include_dispatch_names();
+        let names_grew = next_names != extra_include_names
+            || next_data_names != extra_data_include_names
+            || next_data_wrappers != extra_data_wrapper_names;
         extra_include_names = next_names;
         extra_data_include_names = next_data_names;
+        extra_data_wrapper_names = next_data_wrappers;
 
         let mut added_any = false;
         let snapshot: Vec<String> = discovered.iter().cloned().collect();
@@ -254,6 +263,7 @@ pub(super) fn collect_rust_source_paths(
         logical_aliases,
         extra_include_names,
         extra_data_include_names,
+        extra_data_wrapper_names,
         has_unresolved_include,
     })
 }
@@ -274,6 +284,7 @@ pub(super) fn validate_negative_tree_deps(
     logical_aliases: &BTreeMap<String, Vec<String>>,
     extra_include_names: &BTreeSet<String>,
     extra_data_include_names: &BTreeSet<String>,
+    extra_data_wrapper_names: &BTreeSet<String>,
     changes: &[removal::Change],
     changed_external_mods: &[(String, inline::ExternalModChange)],
     spliced_by_path: &BTreeMap<&str, &str>,
@@ -339,8 +350,11 @@ pub(super) fn validate_negative_tree_deps(
             )
             .into());
         }
-        let (data_paths, unres_data) =
-            inline::extract_data_include_paths(spliced_src, extra_data_include_names);
+        let (data_paths, unres_data) = inline::extract_data_include_paths(
+            spliced_src,
+            extra_data_include_names,
+            extra_data_wrapper_names,
+        );
         if unres_data {
             return Err(format!(
                 "{spliced_path}: spliced file contains an unresolvable `include_str!`/`include_bytes!` that cannot be verified on base"
@@ -423,8 +437,11 @@ pub(super) fn validate_negative_tree_deps(
                     inc_queue.push_back((bp.clone(), inc.clone()));
                 }
             }
-            let (data_paths, unres_data) =
-                inline::extract_data_include_paths(src, extra_data_include_names);
+            let (data_paths, unres_data) = inline::extract_data_include_paths(
+                src,
+                extra_data_include_names,
+                extra_data_wrapper_names,
+            );
             if unres_data {
                 return Err(format!(
                     "{test_path}: test file contains an unresolvable `include_str!`/`include_bytes!` that cannot be verified on base"
@@ -491,8 +508,11 @@ pub(super) fn validate_negative_tree_deps(
                     inc_queue.push_back((bp.clone(), inc.clone()));
                 }
             }
-            let (data_paths, unres_data) =
-                inline::extract_data_include_paths(&src, extra_data_include_names);
+            let (data_paths, unres_data) = inline::extract_data_include_paths(
+                &src,
+                extra_data_include_names,
+                extra_data_wrapper_names,
+            );
             if unres_data {
                 return Err(format!(
                     "{target}: transitively reached file in negative tree contains an unresolvable `include_str!`/`include_bytes!`"

@@ -166,6 +166,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         logical_aliases,
         extra_include_names,
         extra_data_include_names,
+        extra_data_wrapper_names,
         has_unresolved_include,
     } = discover::collect_rust_source_paths(repo, head, &head_tree)?;
 
@@ -582,6 +583,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             head,
             &extra_include_names,
             &extra_data_include_names,
+            &extra_data_wrapper_names,
             &all,
         )?;
     }
@@ -614,6 +616,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             &logical_aliases,
             &extra_include_names,
             &extra_data_include_names,
+            &extra_data_wrapper_names,
             &changes,
             &changed_external_mods,
             &spliced_by_path,

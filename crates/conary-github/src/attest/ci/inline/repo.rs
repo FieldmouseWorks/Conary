@@ -22,7 +22,7 @@ use syn::{Attribute, UseTree};
 use super::super::tree::TreeIndex;
 use super::attrs::{
     collect_macro_callees, enclosing_cfg_signature, has_macro_export_attr, has_macro_use_attr,
-    macro_def_may_emit_test_attr, matches_alias, path_last_segment, unraw,
+    macro_def_may_emit_test_attr, matches_alias, unraw,
 };
 use super::scan::{external_mod_candidate_paths, extract_include_paths};
 use super::util::mod_header_sig;
@@ -39,6 +39,8 @@ struct UseRename {
 #[derive(Default)]
 pub(crate) struct RepoScan {
     renames: Vec<UseRename>,
+    wildcard_aliases: BTreeSet<String>,
+    has_dynamic_macro_alias: bool,
     macros: Vec<RepoMacroDef>,
     structural_items: BTreeMap<String, Vec<String>>,
     has_macro_use: bool,
@@ -108,6 +110,62 @@ fn walk_use_tree(prefix: &mut Vec<String>, tree: &UseTree, scan: &mut RepoScan) 
     }
 }
 
+fn scan_macro_def_reexports(
+    tokens: &TokenStream,
+    renames: &mut Vec<UseRename>,
+    wildcard_aliases: &mut BTreeSet<String>,
+    has_dynamic_alias: &mut bool,
+    mentions_binding_kw: &mut bool,
+) {
+    use proc_macro2::TokenTree;
+    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    for i in 0..tts.len() {
+        if let TokenTree::Ident(id) = &tts[i] {
+            let s = unraw(id);
+            if matches!(s.as_str(), "use" | "mod" | "extern") {
+                *mentions_binding_kw = true;
+            }
+            if s == "as" {
+                // `orig as alias`, `$m as alias`, or `... as $alias`.
+                match tts.get(i + 1) {
+                    Some(TokenTree::Ident(alias)) => {
+                        let a = unraw(alias);
+                        if a != "_" {
+                            if i >= 2
+                                && matches!(tts.get(i - 2), Some(TokenTree::Punct(p)) if p.as_char() == '$')
+                            {
+                                wildcard_aliases.insert(a);
+                            } else if i >= 1
+                                && let Some(TokenTree::Ident(orig)) = tts.get(i - 1)
+                            {
+                                renames.push(UseRename {
+                                    orig: unraw(orig),
+                                    alias: a,
+                                });
+                            } else {
+                                wildcard_aliases.insert(a);
+                            }
+                        }
+                    }
+                    Some(TokenTree::Punct(p)) if p.as_char() == '$' => {
+                        *has_dynamic_alias = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let TokenTree::Group(g) = &tts[i] {
+            scan_macro_def_reexports(
+                &g.stream(),
+                renames,
+                wildcard_aliases,
+                has_dynamic_alias,
+                mentions_binding_kw,
+            );
+        }
+    }
+}
+
 impl RepoScan {
     pub(crate) fn ingest_file(
         &mut self,
@@ -132,7 +190,6 @@ impl RepoScan {
         struct Collector<'a> {
             rel_path: &'a str,
             clean: &'a str,
-            extra_include_names: &'a BTreeSet<String>,
             scope: Vec<String>,
             sig: Vec<String>,
             scan: &'a mut RepoScan,
@@ -182,10 +239,26 @@ impl RepoScan {
                     let mut callees = BTreeSet::new();
                     collect_macro_callees(&m.mac.tokens, &mut callees);
                     let direct_test = macro_def_may_emit_test_attr(&m.mac.tokens, &BTreeSet::new());
-                    self.sig.push(format!(
-                        "macro_rules:{}:{name}:{exported}:{direct_test}:{eff_cfg:?}:{callees:?}",
-                        self.scope.join("::")
-                    ));
+                    let mut mentions_binding_kw = false;
+                    scan_macro_def_reexports(
+                        &m.mac.tokens,
+                        &mut self.scan.renames,
+                        &mut self.scan.wildcard_aliases,
+                        &mut self.scan.has_dynamic_macro_alias,
+                        &mut mentions_binding_kw,
+                    );
+                    if !callees.is_empty() || direct_test || mentions_binding_kw {
+                        let body = m.mac.tokens.to_string();
+                        self.sig.push(format!(
+                            "macro_rules:{}:{name}:{exported}:{eff_cfg:?}:{body}",
+                            self.scope.join("::")
+                        ));
+                    } else {
+                        self.sig.push(format!(
+                            "macro_rules:{}:{name}:{exported}:{eff_cfg:?}",
+                            self.scope.join("::")
+                        ));
+                    }
                     self.scan.macros.push(RepoMacroDef {
                         file: self.rel_path.to_owned(),
                         name,
@@ -194,12 +267,12 @@ impl RepoScan {
                         callees,
                     });
                 } else {
-                    let name = path_last_segment(&m.mac.path);
-                    if name == "include" || matches_alias(&name, self.extra_include_names) {
-                        let text = self.clean[span_with_attrs(m.span(), &m.attrs)].trim();
-                        self.sig
-                            .push(format!("include:{}:{text}", self.scope.join("::")));
-                    }
+                    // Record every item-level macro invocation (such as
+                    // `include!(...)` or `bind!(gen_m);`) so changing its
+                    // arguments or path invalidates the structural signature.
+                    let text = self.clean[span_with_attrs(m.span(), &m.attrs)].trim();
+                    self.sig
+                        .push(format!("item_macro:{}:{text}", self.scope.join("::")));
                 }
                 visit::visit_item_macro(self, m);
             }
@@ -207,15 +280,16 @@ impl RepoScan {
         let mut collector = Collector {
             rel_path,
             clean,
-            extra_include_names,
             scope: Vec::new(),
             sig,
             scan: self,
         };
         collector.visit_file(&file);
         let collected_sig = collector.sig;
-        self.structural_items
-            .insert(rel_path.to_owned(), collected_sig);
+        if !collected_sig.is_empty() {
+            self.structural_items
+                .insert(rel_path.to_owned(), collected_sig);
+        }
 
         let mut base_paths = vec![rel_path];
         base_paths.extend(logical_paths.iter().map(String::as_str));
@@ -270,10 +344,15 @@ impl RepoScan {
         &self.structural_items
     }
 
+    pub(crate) fn has_dynamic_macro_alias(&self) -> bool {
+        self.has_dynamic_macro_alias
+    }
+
     /// Return the transitive closure of all dangerous symbol names in this
     /// revision: derived aliases of `test`/`cfg`/`cfg_attr`/`include` plus all
     /// test/include/external-mod-generating `macro_rules!`, their renamed
-    /// aliases, and transitive wrapper macros. Empty for normal Rust repos.
+    /// aliases (including macro-synthesized `pub use crate::$m as alias;`), and
+    /// transitive wrapper macros. Empty for normal Rust repos.
     pub(crate) fn dangerous_symbols(&self) -> BTreeSet<String> {
         let mut tainted: BTreeSet<String> = [
             "test",
@@ -314,6 +393,11 @@ impl RepoScan {
                 test_names.insert(m.name.clone());
             }
         }
+        if !test_names.is_empty() || !derived_aliases.is_empty() {
+            for alias in &self.wildcard_aliases {
+                test_names.insert(alias.clone());
+            }
+        }
         loop {
             let mut changed = false;
             for b in &self.renames {
@@ -338,29 +422,38 @@ impl RepoScan {
     /// Collect all cross-file `include` alias names (`use std::include as load;`)
     /// and transitive `macro_rules!` wrapper names whose bodies invoke `include!`.
     pub(crate) fn include_dispatch_names(&self) -> BTreeSet<String> {
-        self.dispatch_names_from(&["include"])
+        let (aliases, wrappers) = self.dispatch_names_from(&["include"]);
+        aliases.union(&wrappers).cloned().collect()
     }
 
-    /// Collect all cross-file `include_str` / `include_bytes` alias names
-    /// (`pub use std::include_str as fixture;`) and transitive `macro_rules!`
-    /// wrapper names whose bodies invoke them.
-    pub(crate) fn data_include_dispatch_names(&self) -> BTreeSet<String> {
+    /// Collect `(direct_aliases, wrapper_macros)` for `include_str!` /
+    /// `include_bytes!`. Direct aliases (`pub use std::include_str as fixture;`)
+    /// preserve their literal path argument; wrapper macros (`macro_rules!
+    /// fixture { ($f:expr) => { include_str!(concat!("data/", $f)) }; }`) can
+    /// transform path arguments and must fail closed when invoked.
+    pub(crate) fn data_include_dispatch_names(&self) -> (BTreeSet<String>, BTreeSet<String>) {
         self.dispatch_names_from(&["include_str", "include_bytes"])
     }
 
-    fn dispatch_names_from(&self, seeds: &[&str]) -> BTreeSet<String> {
-        let mut names: BTreeSet<String> = seeds.iter().map(|s| (*s).to_owned()).collect();
+    fn dispatch_names_from(&self, seeds: &[&str]) -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut direct: BTreeSet<String> = seeds.iter().map(|s| (*s).to_owned()).collect();
+        let mut wrappers: BTreeSet<String> = BTreeSet::new();
         loop {
             let mut changed = false;
             for b in &self.renames {
-                if matches_alias(&b.orig, &names) && names.insert(b.alias.clone()) {
+                if matches_alias(&b.orig, &direct) && direct.insert(b.alias.clone()) {
+                    changed = true;
+                }
+                if matches_alias(&b.orig, &wrappers) && wrappers.insert(b.alias.clone()) {
                     changed = true;
                 }
             }
             for m in &self.macros {
-                if !names.contains(&m.name)
-                    && m.callees.iter().any(|c| matches_alias(c, &names))
-                    && names.insert(m.name.clone())
+                if !wrappers.contains(&m.name)
+                    && m.callees
+                        .iter()
+                        .any(|c| matches_alias(c, &direct) || matches_alias(c, &wrappers))
+                    && wrappers.insert(m.name.clone())
                 {
                     changed = true;
                 }
@@ -370,9 +463,9 @@ impl RepoScan {
             }
         }
         for seed in seeds {
-            names.remove(*seed);
+            direct.remove(*seed);
         }
-        names
+        (direct, wrappers)
     }
 
     /// Check `needed_attrs` against the transitive repo-wide alias closure and

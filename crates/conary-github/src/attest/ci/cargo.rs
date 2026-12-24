@@ -93,6 +93,7 @@ pub(super) fn check_cargo_and_config_manifests(
     head: &str,
     extra_include_names: &BTreeSet<String>,
     extra_data_include_names: &BTreeSet<String>,
+    extra_data_wrapper_names: &BTreeSet<String>,
     all: &[removal::Change],
 ) -> Result<()> {
     let CargoEntrySources {
@@ -106,6 +107,7 @@ pub(super) fn check_cargo_and_config_manifests(
         head,
         extra_include_names,
         extra_data_include_names,
+        extra_data_wrapper_names,
     );
     if has_unresolved {
         return Err(
@@ -185,6 +187,7 @@ fn collect_cargo_entry_sources(
     head: &str,
     extra_include_names: &BTreeSet<String>,
     extra_data_include_names: &BTreeSet<String>,
+    extra_data_wrapper_names: &BTreeSet<String>,
 ) -> CargoEntrySources {
     let mut all_build_sources = BTreeSet::new();
     let mut cargo_config_targets = BTreeSet::new();
@@ -399,8 +402,11 @@ fn collect_cargo_entry_sources(
                     }
                 }
             }
-            let (data_files, unresolved_build) =
-                inline::scan_build_script_file(src, extra_data_include_names);
+            let (data_files, unresolved_build) = inline::scan_build_script_file(
+                src,
+                extra_data_include_names,
+                extra_data_wrapper_names,
+            );
             if unresolved_build {
                 has_unresolved = true;
             }

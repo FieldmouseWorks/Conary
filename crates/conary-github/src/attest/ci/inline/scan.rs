@@ -103,6 +103,7 @@ fn meta_mentions_target(meta: &syn::Meta, targets: &BTreeSet<String>) -> bool {
 pub(crate) fn scan_build_script_file(
     src: &str,
     extra_data_include_names: &BTreeSet<String>,
+    extra_data_wrapper_names: &BTreeSet<String>,
 ) -> (Vec<String>, bool) {
     let (_, _, clean) = split_leading_prefix(src);
     let Ok(ts) = clean.parse::<proc_macro2::TokenStream>() else {
@@ -112,12 +113,16 @@ pub(crate) fn scan_build_script_file(
         .into_iter()
         .chain(extra_data_include_names.iter().cloned())
         .collect();
+    let mut wrapper_names = extra_data_wrapper_names.clone();
     let mut pairs = Vec::new();
     collect_as_pairs(&ts, &mut pairs);
     loop {
         let mut changed = false;
         for (orig, alias) in &pairs {
             if matches_alias(orig, &data_names) && data_names.insert(alias.clone()) {
+                changed = true;
+            }
+            if matches_alias(orig, &wrapper_names) && wrapper_names.insert(alias.clone()) {
                 changed = true;
             }
         }
@@ -127,7 +132,13 @@ pub(crate) fn scan_build_script_file(
     }
     let mut included_files = Vec::new();
     let mut unresolved = false;
-    scan_build_tokens(&ts, &data_names, &mut included_files, &mut unresolved);
+    scan_build_tokens(
+        &ts,
+        &data_names,
+        &wrapper_names,
+        &mut included_files,
+        &mut unresolved,
+    );
     if let Ok(file) = syn::parse_file(clean) {
         let empty = BTreeSet::new();
         struct MacroCheck<'a> {
@@ -161,6 +172,7 @@ pub(crate) fn scan_build_script_file(
 fn scan_build_tokens(
     tokens: &proc_macro2::TokenStream,
     data_names: &BTreeSet<String>,
+    wrapper_names: &BTreeSet<String>,
     included_files: &mut Vec<String>,
     unresolved: &mut bool,
 ) {
@@ -170,7 +182,13 @@ fn scan_build_tokens(
         match &tts[i] {
             TokenTree::Ident(id) => {
                 let name = unraw(id);
-                if matches_alias(&name, data_names)
+                if matches_alias(&name, wrapper_names)
+                    && let Some(TokenTree::Punct(bang)) = tts.get(i + 1)
+                    && bang.as_char() == '!'
+                    && let Some(TokenTree::Group(_)) = tts.get(i + 2)
+                {
+                    *unresolved = true;
+                } else if matches_alias(&name, data_names)
                     && let Some(TokenTree::Punct(bang)) = tts.get(i + 1)
                     && bang.as_char() == '!'
                     && let Some(TokenTree::Group(args)) = tts.get(i + 2)
@@ -224,20 +242,27 @@ fn scan_build_tokens(
                     *unresolved = true;
                 }
             }
-            TokenTree::Group(g) => {
-                scan_build_tokens(&g.stream(), data_names, included_files, unresolved)
-            }
+            TokenTree::Group(g) => scan_build_tokens(
+                &g.stream(),
+                data_names,
+                wrapper_names,
+                included_files,
+                unresolved,
+            ),
             _ => {}
         }
     }
 }
 
 /// Extract literal file paths from compile-time fixture macros
-/// (`include_str!("...")` / `include_bytes!("...")`, including both local and
-/// cross-file `as` aliases and wrapper macros), returning `(paths, unresolved)`.
+/// (`include_str!("...")` / `include_bytes!("...")`, including local and
+/// cross-file direct `as` aliases). Invoking a cross-file wrapper macro around
+/// `include_str!`/`include_bytes!` (which can transform path arguments via
+/// `concat!`) sets `unresolved = true`.
 pub(crate) fn extract_data_include_paths(
     src: &str,
     extra_data_include_names: &BTreeSet<String>,
+    extra_data_wrapper_names: &BTreeSet<String>,
 ) -> (Vec<String>, bool) {
     let (_, _, clean) = split_leading_prefix(src);
     let Ok(ts) = clean.parse::<proc_macro2::TokenStream>() else {
@@ -247,12 +272,16 @@ pub(crate) fn extract_data_include_paths(
         .into_iter()
         .chain(extra_data_include_names.iter().cloned())
         .collect();
+    let mut wrappers = extra_data_wrapper_names.clone();
     let mut pairs = Vec::new();
     collect_as_pairs(&ts, &mut pairs);
     loop {
         let mut changed = false;
         for (orig, alias) in &pairs {
             if matches_alias(orig, &aliases) && aliases.insert(alias.clone()) {
+                changed = true;
+            }
+            if matches_alias(orig, &wrappers) && wrappers.insert(alias.clone()) {
                 changed = true;
             }
         }
@@ -262,13 +291,14 @@ pub(crate) fn extract_data_include_paths(
     }
     let mut paths = Vec::new();
     let mut unresolved = false;
-    scan_data_include_tokens(&ts, &aliases, &mut paths, &mut unresolved);
+    scan_data_include_tokens(&ts, &aliases, &wrappers, &mut paths, &mut unresolved);
     (paths, unresolved)
 }
 
 fn scan_data_include_tokens(
     tokens: &proc_macro2::TokenStream,
     names: &BTreeSet<String>,
+    wrappers: &BTreeSet<String>,
     paths: &mut Vec<String>,
     unresolved: &mut bool,
 ) {
@@ -278,16 +308,20 @@ fn scan_data_include_tokens(
         if let (TokenTree::Ident(id), Some(TokenTree::Punct(bang)), Some(TokenTree::Group(args))) =
             (&tts[i], tts.get(i + 1), tts.get(i + 2))
             && bang.as_char() == '!'
-            && matches_alias(&unraw(id), names)
         {
-            if let Ok(lit) = syn::parse2::<syn::LitStr>(args.stream()) {
-                paths.push(lit.value());
-            } else {
+            let callee = unraw(id);
+            if matches_alias(&callee, wrappers) {
                 *unresolved = true;
+            } else if matches_alias(&callee, names) {
+                if let Ok(lit) = syn::parse2::<syn::LitStr>(args.stream()) {
+                    paths.push(lit.value());
+                } else {
+                    *unresolved = true;
+                }
             }
         }
         if let TokenTree::Group(g) = &tts[i] {
-            scan_data_include_tokens(&g.stream(), names, paths, unresolved);
+            scan_data_include_tokens(&g.stream(), names, wrappers, paths, unresolved);
         }
     }
 }

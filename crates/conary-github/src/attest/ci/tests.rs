@@ -3760,3 +3760,196 @@ fn round21_structural_binding_diff_cross_file_fixture_alias_and_non_rs_symlink_t
         );
     }
 }
+
+#[test]
+fn round22_macro_wrapper_arms_macro_reexports_fixture_wrappers_and_empty_structural_sig() {
+    // P1-1a: changing macro wrapper argument `$crate::cases!(off)` -> `$crate::cases!(on)`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/cases.rs"),
+            "#[macro_export]\nmacro_rules! cases { (off) => {}; (on) => { #[test] fn newtest() {} }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/wrap.rs"),
+            "#[macro_export]\nmacro_rules! run_cases { () => { $crate::cases!(off); }; }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/client.rs"), "crate::run_cases!();\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod cases;\nmod wrap;\nmod client;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/wrap.rs"),
+            "#[macro_export]\nmacro_rules! run_cases { () => { $crate::cases!(on); }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod cases;\nmod wrap;\nmod client;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1a: changing macro wrapper arm argument off -> on must fail closed"
+        );
+    }
+
+    // P1-1b: changing `a::make!()` -> `b::make!()` inside macro wrapper.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "pub mod a { #[macro_export] macro_rules! noop_m { () => {}; } pub use noop_m as make; }\n\
+             pub mod b { #[macro_export] macro_rules! gen_m { () => { #[test] fn newtest() {} }; } pub use gen_m as make; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/wrap.rs"),
+            "#[macro_export]\nmacro_rules! run_it { () => { $crate::defs::a::make!(); }; }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/client.rs"), "crate::run_it!();\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\nmod wrap;\nmod client;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/wrap.rs"),
+            "#[macro_export]\nmacro_rules! run_it { () => { $crate::defs::b::make!(); }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\nmod wrap;\nmod client;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1b: changing a::make!() -> b::make!() inside macro wrapper must fail closed"
+        );
+    }
+
+    // P1-2: macro-generated re-export `bind!(noop)` -> `bind!(gen_m)`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/generators.rs"),
+            "#[macro_export]\nmacro_rules! noop { () => {}; }\n#[macro_export]\nmacro_rules! gen_m { () => { #[test] fn newtest() {} }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "macro_rules! bind { ($m:ident) => { pub use crate::$m as make; }; }\nbind!(noop);\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/client.rs"), "crate::defs::make!();\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod generators;\nmod defs;\nmod client;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "macro_rules! bind { ($m:ident) => { pub use crate::$m as make; }; }\nbind!(gen_m);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod generators;\nmod defs;\nmod client;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2: macro-generated re-export bind!(noop) -> bind!(gen_m) must fail closed"
+        );
+    }
+
+    // P2-3: fixture wrapper macro `fixture!("a.txt")` expanding to
+    // `include_str!(concat!("data/", $f))` must fail closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/data")).unwrap();
+        std::fs::write(
+            r.join("src/fixtures.rs"),
+            "#[macro_export]\nmacro_rules! fixture { ($f:expr) => { include_str!(concat!(\"data/\", $f)) }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod fixtures;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/data/a.txt"), "hello\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod fixtures;\npub fn prod() -> i32 { 2 }\n#[test]\nfn ok() { let _ = crate::fixture!(\"a.txt\"); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P2-3: fixture wrapper transforming path via concat! must fail closed"
+        );
+    }
+
+    // P2-4: adding an unrelated dedicated integration test (with no structural
+    // items) alongside a production-body edit in a repo with an unchanged active
+    // test generator succeeds and plans the negative tree.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::create_dir_all(r.join("tests")).unwrap();
+        std::fs::write(
+            r.join("src/generators.rs"),
+            "macro_rules! make { () => { #[test] fn existing() {} }; }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/client.rs"), "make!();\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[macro_use]\nmod generators;\nmod client;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("tests/integration.rs"),
+            "#[test]\nfn check_prod() { assert_eq!(2, 2); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[macro_use]\nmod generators;\nmod client;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let p = plan(r, &b, &h).expect(
+            "P2-4: adding dedicated integration test alongside prod body edit must succeed",
+        );
+        assert!(p.tree.is_some());
+    }
+}
