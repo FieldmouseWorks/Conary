@@ -1922,6 +1922,86 @@ fn final_pr_reread_catches_concurrent_close_retarget_and_r2_label() {
         assert!(got.approvals.is_empty());
     }
 
+    // Astra Round-10 P1 #1: three same-second reviews (`CHANGES_REQUESTED(7)`,
+    // `CHANGES_REQUESTED(null)`, `APPROVED(9)`) must return `NeedsHuman` in
+    // every order—an ambiguous ID-less revocation at `max_ts` cannot be
+    // dropped by an earlier dated revocation.
+    for (order, list) in [
+        (
+            "rev7-revnull-app9",
+            json!([
+                {
+                    "id": 7,
+                    "state": "CHANGES_REQUESTED",
+                    "user": {"login": "alice", "id": 300, "type": "User"},
+                    "body": "block 1",
+                    "commit_id": HEAD,
+                    "submitted_at": "2026-10-27T11:20:00Z",
+                },
+                {
+                    "id": null,
+                    "state": "CHANGES_REQUESTED",
+                    "user": {"login": "alice", "id": 300, "type": "User"},
+                    "body": "block 2",
+                    "commit_id": HEAD,
+                    "submitted_at": "2026-10-27T11:20:00Z",
+                },
+                {
+                    "id": 9,
+                    "state": "APPROVED",
+                    "user": {"login": "alice", "id": 300, "type": "User"},
+                    "body": format!("conary-approve: trunk={BASE}"),
+                    "commit_id": HEAD,
+                    "submitted_at": "2026-10-27T11:20:00Z",
+                },
+            ]),
+        ),
+        (
+            "rev7-app9-revnull",
+            json!([
+                {
+                    "id": 7,
+                    "state": "CHANGES_REQUESTED",
+                    "user": {"login": "alice", "id": 300, "type": "User"},
+                    "body": "block 1",
+                    "commit_id": HEAD,
+                    "submitted_at": "2026-10-27T11:20:00Z",
+                },
+                {
+                    "id": 9,
+                    "state": "APPROVED",
+                    "user": {"login": "alice", "id": 300, "type": "User"},
+                    "body": format!("conary-approve: trunk={BASE}"),
+                    "commit_id": HEAD,
+                    "submitted_at": "2026-10-27T11:20:00Z",
+                },
+                {
+                    "id": null,
+                    "state": "CHANGES_REQUESTED",
+                    "user": {"login": "alice", "id": 300, "type": "User"},
+                    "body": "block 2",
+                    "commit_id": HEAD,
+                    "submitted_at": "2026-10-27T11:20:00Z",
+                },
+            ]),
+        ),
+    ] {
+        let hub_same = make_approved_r2();
+        hub_same.put_reviews(REPO, 9, list);
+        let got = evaluate(
+            &hub_same,
+            &hub_same,
+            &default_policy(),
+            &t_r2,
+            &repo(),
+            9,
+            &r2_opts,
+        )
+        .unwrap();
+        assert_eq!(got.verdict, Verdict::NeedsHuman, "{order}");
+        assert!(got.approvals.is_empty(), "{order}");
+    }
+
     // Astra Round-7 P1 #2: undated (`null` or `""`) failing commit status ahead
     // of an older dated `"success"` in newest-first order must stay `Blocked`.
     for bad_ts in [json!(null), json!(""), json!(" ")] {

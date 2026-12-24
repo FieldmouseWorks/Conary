@@ -528,3 +528,37 @@ fn round9_regressions_cfg_macro_shadow_wrapper_include_test_use_and_nfc_import()
     assert!(spliced.contains("pub fn prod() -> i32 { 1 }"));
     assert!(spliced.contains("mod tests;"));
 }
+
+#[test]
+fn round10_regressions_external_mod_scan_macro_dispatch_use_self_and_extern_crate_rename() {
+    let base = "pub fn prod() -> i32 { 1 }\n";
+
+    // P1-2: newly added `#[cfg(test)] mod helpers;` before `#[test] fn added()`
+    // must NOT stop `diff_test_items` before seeing `added`.
+    let head_ext_then_test =
+        "pub fn prod() -> i32 { 2 }\n#[cfg(test)]\nmod helpers;\n#[test]\nfn added() {}\n";
+    let got_et = analyze(base, head_ext_then_test).unwrap();
+    assert!(got_et.changes_non_test && got_et.adds_tests);
+
+    // P1-4a: metavariable macro dispatch `macro_rules! wrap { ($m:ident) => { $m!("cases.rs"); } }`
+    // + `wrap!(include);` fails closed.
+    let head_dispatch = "macro_rules! wrap { ($m:ident) => { $m!(\"cases.rs\"); }; }\nwrap!(include);\npub fn prod() -> i32 { 2 }\n";
+    assert!(analyze(base, head_dispatch).is_err());
+
+    // P1-4b: macro emitting external `mod cases;` fails closed.
+    let head_mod_mac =
+        "macro_rules! load { () => { mod cases; }; }\nload!();\npub fn prod() -> i32 { 2 }\n";
+    assert!(analyze(base, head_mod_mac).is_err());
+
+    // P1-6b: base `use types::case::{self};` colliding with `#[cfg(test)] mod case` fails closed.
+    let base_self_use = "use types::case::{self};\npub fn prod() -> i32 { 1 }\n";
+    let head_self_col =
+        "pub fn prod() -> i32 { 2 }\n#[cfg(test)]\nmod case { #[test] fn a() {} }\n";
+    assert!(analyze(base_self_use, head_self_col).is_err());
+
+    // P1-6c: base `extern crate core as helper;` colliding with `#[cfg(test)] mod helper` fails closed.
+    let base_ec = "extern crate core as helper;\npub fn prod() -> i32 { 1 }\n";
+    let head_ec_col =
+        "pub fn prod() -> i32 { 2 }\n#[cfg(test)]\nmod helper { #[test] fn a() {} }\n";
+    assert!(analyze(base_ec, head_ec_col).is_err());
+}

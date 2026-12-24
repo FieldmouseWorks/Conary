@@ -434,4 +434,45 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
         "0",
     ]);
     assert!(!zero_rejected.status.success());
+
+    // `--build` fails closed on compilation failure (even when `--fail-exit-code 101`
+    // matches the build exit code), and proceeds to `--run` when build exits 0.
+    let build_ok = crate::write_executable(
+        dir.path(),
+        "build-ok",
+        &format!("#!{}\nexit 0\n", bash.display()),
+    );
+    let build_fail_rejected = cn(&[
+        "judge-negative",
+        "--plan",
+        plan_file.to_str().unwrap(),
+        "--build",
+        exit_101.to_str().unwrap(),
+        "--run",
+        exit_101.to_str().unwrap(),
+        "--fail-exit-code",
+        "101",
+    ]);
+    assert!(!build_fail_rejected.status.success());
+
+    let build_ok_then_fail = cn(&[
+        "judge-negative",
+        "--plan",
+        plan_file.to_str().unwrap(),
+        "--build",
+        build_ok.to_str().unwrap(),
+        "--run",
+        exit_101.to_str().unwrap(),
+        "--fail-exit-code",
+        "101",
+    ]);
+    assert!(
+        build_ok_then_fail.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build_ok_then_fail.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&build_ok_then_fail.stdout),
+        "fail\n"
+    );
 }

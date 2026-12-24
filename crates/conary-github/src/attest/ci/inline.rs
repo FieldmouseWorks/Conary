@@ -27,8 +27,8 @@ mod splice;
 mod util;
 
 pub(crate) use repo::RepoScan;
-pub(crate) use util::external_mod_candidate_paths;
 pub(super) use util::split_leading_prefix;
+pub(crate) use util::{external_mod_candidate_paths, extract_include_paths, normalize_rel_path};
 
 use attrs::{
     ItemClass, classify_attrs, collect_file_bindings, collect_macro_callees,
@@ -64,6 +64,9 @@ pub(crate) struct ExternalModChange {
     pub name: String,
     pub path_attrs: Vec<String>,
     pub has_unresolved_path: bool,
+    /// True when the external `mod` declaration itself is `#[cfg(test)]`
+    /// (`TestOnly`) and will therefore be spliced onto `base`.
+    pub is_test_only: bool,
     /// True only when the module already existed in `base` as a single entry at
     /// the same `(scope, name)` with the exact same effective `#[cfg]` and
     /// enclosing `#[path]` directories, and only its own `#[path]` changed.
@@ -150,6 +153,7 @@ pub(super) struct ExternalModDecl {
     effective_cfg: CfgSig,
     path_attrs: Vec<String>,
     has_unresolved_path: bool,
+    is_test_only: bool,
 }
 
 struct LocalMacroDef {
@@ -237,6 +241,7 @@ fn external_mods_list(set: &BTreeSet<ExternalModDecl>) -> Vec<ExternalModChange>
             name: d.name.clone(),
             path_attrs: d.path_attrs.clone(),
             has_unresolved_path: d.has_unresolved_path,
+            is_test_only: d.is_test_only,
             is_pure_repath: false,
         })
         .collect()
@@ -328,6 +333,7 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
                 name: decl.name.clone(),
                 path_attrs: decl.path_attrs.clone(),
                 has_unresolved_path: decl.has_unresolved_path,
+                is_test_only: decl.is_test_only,
                 is_pure_repath,
             });
         }
@@ -575,6 +581,8 @@ fn walk_items(
             let mut effective_cfg = ancestor_cfgs.clone();
             effective_cfg.extend(enclosing_cfg_signature(&m.attrs));
             let (paths, unresolved) = mod_path_attrs(&m.attrs);
+            let class = classify_attrs(&m.attrs, aliases, local_namespaces)?;
+            let is_test_only = matches!(class, ItemClass::TestOnly { .. });
             out.external_mods.insert(ExternalModDecl {
                 scope: scope.clone(),
                 ancestor_path_dirs: ancestor_path_dirs.clone(),
@@ -582,8 +590,9 @@ fn walk_items(
                 effective_cfg,
                 path_attrs: paths,
                 has_unresolved_path: ancestor_unresolved_path || unresolved,
+                is_test_only,
             });
-            match classify_attrs(&m.attrs, aliases, local_namespaces)? {
+            match class {
                 ItemClass::TestOnly { .. } => {
                     out.test_items.push(TestItem {
                         scope: scope.clone(),

@@ -626,6 +626,38 @@ pub(super) fn macro_def_may_emit_test_attr(
                 return true;
             }
         }
+        // Catch metavariable macro dispatch (`$m!(...)`), which can forward
+        // `include!(...)` or any test-generating macro indirectly.
+        if let (
+            TokenTree::Punct(dollar),
+            Some(TokenTree::Ident(_)),
+            Some(TokenTree::Punct(bang)),
+            Some(TokenTree::Group(_)),
+        ) = (&tts[i], tts.get(i + 1), tts.get(i + 2), tts.get(i + 3))
+            && dollar.as_char() == '$'
+            && bang.as_char() == '!'
+        {
+            return true;
+        }
+        // Catch external `mod <ident>;` / `mod $m;` declarations emitted by a
+        // macro, which can load an arbitrary test-bearing file.
+        if let TokenTree::Ident(id) = &tts[i]
+            && unraw(id) == "mod"
+        {
+            let semi = match (tts.get(i + 1), tts.get(i + 2)) {
+                (Some(TokenTree::Ident(_)), Some(TokenTree::Punct(p))) => Some(p),
+                (Some(TokenTree::Punct(d)), Some(TokenTree::Ident(_))) if d.as_char() == '$' => {
+                    match tts.get(i + 3) {
+                        Some(TokenTree::Punct(p)) => Some(p),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if semi.is_some_and(|p| p.as_char() == ';') {
+                return true;
+            }
+        }
         // Catch indirect macro forwarding passing `test` as a meta argument
         // (e.g. `() => { make!(test); }`) OR invoking `include!(...)` (or an
         // alias of `include!`).
@@ -741,8 +773,8 @@ fn collect_meta_paths(meta: &Meta, out: &mut Vec<String>, unresolved: &mut bool)
     }
 }
 
-/// Return true if a non-test item-level macro invocation (e.g. `make!(test)`)
-/// passes `test` or any test alias, or carries `# [... test ...]`.
+/// Return true if a non-test item-level macro invocation (e.g. `make!(test)`
+/// or `wrap!(include)`) passes `test`, `include`, or any test/include alias.
 pub(super) fn macro_invocation_mentions_test(
     tokens: &TokenStream,
     aliases: &BTreeSet<String>,
@@ -751,7 +783,7 @@ pub(super) fn macro_invocation_mentions_test(
         match tt {
             TokenTree::Ident(id) => {
                 let name = unraw(&id);
-                if is_test_attr_name(&name) || aliases.contains(&name) {
+                if is_test_attr_name(&name) || name == "include" || aliases.contains(&name) {
                     return true;
                 }
             }

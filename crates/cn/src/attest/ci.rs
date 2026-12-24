@@ -77,6 +77,11 @@ pub struct JudgeArgs {
     /// What `prepare-negative` printed.
     #[arg(long)]
     plan: PathBuf,
+    /// Optional build/compile command run on each tree BEFORE `--run`. Must
+    /// exit `0`; any nonzero exit fails closed so compilation errors cannot
+    /// masquerade as test assertion failures.
+    #[arg(long)]
+    build: Option<PathBuf>,
     /// Runs the negative command on the tree it's given, exiting 0 where
     /// it passed and one of `--fail-exit-code` (default `1`) where it failed;
     /// anything else attests nothing.
@@ -106,6 +111,18 @@ pub fn judge(args: &JudgeArgs) -> Result<()> {
     };
     let plan: Prepared = serde_json::from_slice(&std::fs::read(&args.plan)?)?;
     let outcome = removal::judge(&plan.tree, plan.judging.as_ref(), |tree| {
+        if let Some(build) = &args.build {
+            eprintln!("building negative tree {tree}");
+            let bstatus = std::process::Command::new(build)
+                .arg(tree)
+                .stdout(std::io::stderr())
+                .status()?;
+            if !bstatus.success() {
+                return Err(
+                    format!("the negative build command failed on tree {tree}: {bstatus}").into(),
+                );
+            }
+        }
         eprintln!("running the negative command on tree {tree}");
         // Its output is never this command's, which is the result.
         let status = std::process::Command::new(&args.run)

@@ -304,8 +304,10 @@ pub(super) fn valid_authorized_approvals(
     if authorized.is_empty() {
         return Vec::new();
     }
-    let mut latest_by_user: BTreeMap<u64, &Review> = BTreeMap::new();
-    let mut undated_revokers: BTreeSet<u64> = BTreeSet::new();
+    // Collect all qualifying reviews per authorized reviewer so ordering can
+    // never cause an undated or same-second-ID-less revocation to be dropped
+    // by a preceding or succeeding review.
+    let mut by_user: BTreeMap<u64, Vec<&Review>> = BTreeMap::new();
     for review in reviews {
         let Some(user) = review.user.as_ref() else {
             continue;
@@ -319,59 +321,67 @@ pub(super) fn valid_authorized_approvals(
         if !matches!(state, "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED") {
             continue;
         }
-        // Only discard a review as pre-retarget when its timestamp is present
-        // and strictly before or equal to `since` for `APPROVED`, or strictly
-        // before `since` for revocations (`CHANGES_REQUESTED`/`DISMISSED`).
-        // Undated `APPROVED` reviews never qualify below, while undated
-        // revocations are tracked independently in `undated_revokers` so no
-        // prior or subsequent dated review can ever erase them.
         if state == "APPROVED" {
             if non_blank(review.submitted_at.as_deref()).is_none()
                 || !strictly_after_retarget(review.submitted_at.as_deref(), since)
             {
                 continue;
             }
-        } else {
-            if non_blank(review.submitted_at.as_deref()).is_none() {
-                undated_revokers.insert(user.id);
-                continue;
-            }
-            if strictly_before_retarget(review.submitted_at.as_deref(), since) {
-                continue;
-            }
+        } else if non_blank(review.submitted_at.as_deref()).is_some()
+            && strictly_before_retarget(review.submitted_at.as_deref(), since)
+        {
+            continue;
         }
-        latest_by_user
-            .entry(user.id)
-            .and_modify(|prev| {
-                let prev_is_approval = prev.state.as_deref() == Some("APPROVED");
-                let cur_is_approval = state == "APPROVED";
-                let newer = match (
-                    non_blank(review.submitted_at.as_deref()),
-                    non_blank(prev.submitted_at.as_deref()),
-                ) {
-                    (Some(a), Some(b)) if a != b => a > b,
-                    // Two present, equal timestamps: break ties by GitHub's
-                    // monotonic review ID, failing closed if either ID is
-                    // missing so a revocation always beats an approval.
-                    (Some(_), Some(_)) => match (review.id, prev.id) {
-                        (Some(a), Some(b)) if a != b => a > b,
-                        _ => !cur_is_approval && prev_is_approval,
-                    },
-                    _ => !cur_is_approval && prev_is_approval,
-                };
-                if newer {
-                    *prev = review;
-                }
-            })
-            .or_insert(review);
+        by_user.entry(user.id).or_default().push(review);
     }
 
-    latest_by_user
-        .into_iter()
-        .filter_map(|(user_id, r)| {
-            if undated_revokers.contains(&user_id) || r.state.as_deref() != Some("APPROVED") {
+    by_user
+        .into_values()
+        .filter_map(|user_reviews| {
+            // Any undated/blank revocation permanently disqualifies this
+            // reviewer's approvals regardless of order or review IDs.
+            if user_reviews.iter().any(|r| {
+                r.state.as_deref() != Some("APPROVED")
+                    && non_blank(r.submitted_at.as_deref()).is_none()
+            }) {
                 return None;
             }
+            let max_ts = user_reviews
+                .iter()
+                .filter_map(|r| non_blank(r.submitted_at.as_deref()))
+                .max()?;
+            let at_max: Vec<&Review> = user_reviews
+                .into_iter()
+                .filter(|r| non_blank(r.submitted_at.as_deref()) == Some(max_ts))
+                .collect();
+
+            // At the latest timestamp, any revocation with a missing ID has
+            // unverifiable ordering and fails closed.
+            let revocations: Vec<&Review> = at_max
+                .iter()
+                .copied()
+                .filter(|r| r.state.as_deref() != Some("APPROVED"))
+                .collect();
+            if revocations.iter().any(|r| r.id.is_none()) {
+                return None;
+            }
+            let max_rev_id = revocations.iter().filter_map(|r| r.id).max();
+
+            let approvals: Vec<&Review> = at_max
+                .into_iter()
+                .filter(|r| r.state.as_deref() == Some("APPROVED"))
+                .collect();
+            // Pick the highest-ID approval at `max_ts`. If any revocation also
+            // occurred at `max_ts`, the approval MUST have a present ID
+            // strictly greater than `max_rev_id`.
+            let r = if let Some(rev_id) = max_rev_id {
+                approvals
+                    .into_iter()
+                    .filter(|r| r.id.is_some_and(|id| id > rev_id))
+                    .max_by_key(|r| r.id)?
+            } else {
+                approvals.into_iter().max_by_key(|r| r.id)?
+            };
             let commit_id = r.commit_id.as_deref()?;
             if commit_id != pr.head.sha {
                 return None;

@@ -152,6 +152,14 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         removed_control: Option<String>,
         restored_tree: Option<String>,
     }
+    let ls_head = git(repo, &["ls-tree", "-r", "-z", "--name-only", head])?;
+    let all_files: std::collections::BTreeSet<&str> =
+        ls_head.split('\0').filter(|p| !p.is_empty()).collect();
+    // Discover ALL Rust source files in `head` regardless of extension: every
+    // `.rs` file plus any non-`.rs` target referenced via Cargo.toml `path =`,
+    // `#[path = "..."]` module attributes, or `include!("...")`.
+    let rust_sources = collect_rust_source_paths(repo, head, &all_files);
+
     let mut pending_inline = Vec::new();
     let mut inline_adds_tests = false;
     let mut has_non_test_change = false;
@@ -164,7 +172,8 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         if changes.iter().any(|c| c.path == a.path) {
             continue;
         }
-        if a.added && a.path.ends_with(".rs") {
+        let is_rust_source = a.path.ends_with(".rs") || rust_sources.contains(a.path.as_str());
+        if a.added && is_rust_source {
             let head_bytes = git_bytes(repo, &["cat-file", "blob", &a.id])?;
             let head_src = std::str::from_utf8(&head_bytes)
                 .map_err(|e| format!("{}: non-UTF-8 Rust source: {e}", a.path))?;
@@ -186,7 +195,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             has_non_test_change = true;
             continue;
         }
-        if !a.deletes && !a.added && a.path.ends_with(".rs") {
+        if !a.deletes && !a.added && is_rust_source {
             let base_bytes = git_bytes(repo, &["cat-file", "blob", &a.was_id])?;
             let head_bytes = git_bytes(repo, &["cat-file", "blob", &a.id])?;
             let head_src = std::str::from_utf8(&head_bytes)
@@ -246,19 +255,15 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     //    and comment-only edited targets) — merging each activated target's
     //    `item_macros` and `unknown_attrs` into the repo-wide scan below!
     // 2. Transitive cross-file test/cfg/include alias closure and reachable
-    //    test-generating macro call graph across `.rs` and custom-path files.
-    // 3. Cargo manifest (`Cargo.toml`) and `.cargo/config*` test/feature
-    //    activation guard when the PR would otherwise claim `none`.
+    //    test-generating macro call graph across ALL discovered Rust sources.
+    // 3. Cargo manifest (`Cargo.toml`), `.cargo/config*`, and `build.rs`
+    //    test/feature/cfg activation guard when the PR would otherwise claim `none`.
     let check_external =
         !changed_external_mods.is_empty() && !(adds_tests(&changes) || inline_adds_tests);
     let mut extra_repo_files: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
 
     if check_external || !needed_macros.is_empty() || !needed_attrs.is_empty() {
-        let ls = git(repo, &["ls-tree", "-r", "-z", "--name-only", head])?;
-        let all_files: std::collections::BTreeSet<&str> =
-            ls.split('\0').filter(|p| !p.is_empty()).collect();
-
         if check_external {
             // Pure-moved test files (same mode + blob ID deleted elsewhere in
             // `changes`) are allowed ONLY when an existing external `mod`
@@ -278,7 +283,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
 
             let mut visited: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
             let mut queue: std::collections::VecDeque<(String, inline::ExternalModChange)> =
-                changed_external_mods.into_iter().collect();
+                changed_external_mods.iter().cloned().collect();
 
             while let Some((decl_file, ext)) = queue.pop_front() {
                 if ext.has_unresolved_path {
@@ -350,10 +355,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
 
         if !needed_macros.is_empty() || !needed_attrs.is_empty() {
             let mut repo_scan = inline::RepoScan::default();
-            for &rel in &all_files {
-                if !rel.ends_with(".rs") && !extra_repo_files.contains(rel) {
-                    continue;
-                }
+            for rel in rust_sources.iter().chain(&extra_repo_files) {
                 let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{head}:{rel}")])
                 else {
                     continue;
@@ -379,6 +381,49 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             tests: vec![],
             judging: None,
         });
+    }
+
+    // Refuse splicing a newly declared `#[cfg(test)] mod helper;` when its
+    // target file was added as a non-test file (present in `head` but neither
+    // in `base` nor copied into the negative tree via `changes`), which would
+    // fail compilation with `E0583` before any test executes.
+    if !pending_inline.is_empty() && !changed_external_mods.is_empty() {
+        let spliced_paths: std::collections::BTreeSet<&str> = pending_inline
+            .iter()
+            .map(|p| p.change.path.as_str())
+            .collect();
+        let ls_base = git(repo, &["ls-tree", "-r", "-z", "--name-only", &base])?;
+        let base_files: std::collections::BTreeSet<&str> =
+            ls_base.split('\0').filter(|p| !p.is_empty()).collect();
+        let copied_test_paths: std::collections::BTreeSet<&str> = changes
+            .iter()
+            .filter(|c| !c.deletes)
+            .map(|c| c.path.as_str())
+            .collect();
+        for (decl_file, ext) in &changed_external_mods {
+            if !ext.is_test_only || !spliced_paths.contains(decl_file.as_str()) {
+                continue;
+            }
+            if ext.has_unresolved_path {
+                return Err(format!(
+                    "{decl_file}: spliced `mod {};` uses a non-literal `#[path = ...]` attribute",
+                    ext.name
+                )
+                .into());
+            }
+            for target in inline::external_mod_candidate_paths(decl_file, ext)? {
+                if all_files.contains(target.as_str())
+                    && !base_files.contains(target.as_str())
+                    && !copied_test_paths.contains(target.as_str())
+                {
+                    return Err(format!(
+                        "{decl_file}: spliced `mod {};` references added non-test file `{target}` which is absent on base and would fail compilation (E0583); place test modules under a dedicated test path",
+                        ext.name
+                    )
+                    .into());
+                }
+            }
+        }
     }
 
     let mut inline_changes = Vec::with_capacity(pending_inline.len());
@@ -437,25 +482,160 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     })
 }
 
-/// Fail closed when a PR with production edits (and otherwise no negative run)
-/// adds or modifies Cargo manifests (`Cargo.toml`) or `.cargo/config*` in a way
-/// that can declare custom `[[test]]` targets, toggle `[features]` / default
-/// features, enable workspace members, or pass `rustflags` `--cfg`.
-fn check_cargo_and_config_manifests(repo: &std::path::Path, all: &[removal::Change]) -> Result<()> {
-    for a in all {
-        if a.deletes {
+/// Transitively discover every Rust source file in `head`, including non-`.rs`
+/// files referenced by `Cargo.toml` target `path = "..."`, `#[path = "..."]`
+/// module declarations, or `include!("...")`.
+fn collect_rust_source_paths(
+    repo: &std::path::Path,
+    head: &str,
+    all_files: &std::collections::BTreeSet<&str>,
+) -> std::collections::BTreeSet<String> {
+    let mut discovered: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+
+    for &rel in all_files {
+        if rel.ends_with(".rs") && discovered.insert(rel.to_owned()) {
+            queue.push_back(rel.to_owned());
+        } else if rel == "Cargo.toml" || rel.ends_with("/Cargo.toml") {
+            let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{head}:{rel}")]) else {
+                continue;
+            };
+            let Ok(toml_src) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            let manifest_dir = match rel.rsplit_once('/') {
+                Some((d, _)) => d,
+                None => "",
+            };
+            for target_path in extract_cargo_target_paths(toml_src) {
+                let raw = if manifest_dir.is_empty() {
+                    target_path
+                } else {
+                    format!("{manifest_dir}/{target_path}")
+                };
+                if let Some(norm) = inline::normalize_rel_path(&raw)
+                    && all_files.contains(norm.as_str())
+                    && discovered.insert(norm.clone())
+                {
+                    queue.push_back(norm);
+                }
+            }
+        }
+    }
+
+    while let Some(rel) = queue.pop_front() {
+        let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{head}:{rel}")]) else {
+            continue;
+        };
+        let Ok(src) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        if let Ok(exts) = inline::extract_external_mods(src) {
+            for ext in exts {
+                if let Ok(cands) = inline::external_mod_candidate_paths(&rel, &ext) {
+                    for cand in cands {
+                        if all_files.contains(cand.as_str()) && discovered.insert(cand.clone()) {
+                            queue.push_back(cand);
+                        }
+                    }
+                }
+            }
+        }
+        let base_dir = match rel.rsplit_once('/') {
+            Some((d, _)) => d,
+            None => "",
+        };
+        for inc in inline::extract_include_paths(src) {
+            let raw = if base_dir.is_empty() {
+                inc
+            } else {
+                format!("{base_dir}/{inc}")
+            };
+            if let Some(norm) = inline::normalize_rel_path(&raw)
+                && all_files.contains(norm.as_str())
+                && discovered.insert(norm.clone())
+            {
+                queue.push_back(norm);
+            }
+        }
+    }
+
+    discovered
+}
+
+/// Extract quoted `path = "..."` values from `Cargo.toml` target sections
+/// (`[lib]`, `[[bin]]`, `[[test]]`, `[[bench]]`, `[[example]]`, or `build =`).
+fn extract_cargo_target_paths(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in src.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        // Match both standalone `path = "..."` and inline `{ path = "..." }`.
+        for key in ["path", "build"] {
+            let mut rest = trimmed;
+            while let Some(pos) = rest.find(key) {
+                let before_ok = pos == 0
+                    || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                        && rest.as_bytes()[pos - 1] != b'_'
+                        && rest.as_bytes()[pos - 1] != b'-';
+                rest = &rest[pos + key.len()..];
+                if !before_ok {
+                    continue;
+                }
+                let after = rest.trim_start();
+                let Some(after_eq) = after.strip_prefix('=') else {
+                    continue;
+                };
+                let val = after_eq.trim_start();
+                if let Some(quoted) = val.strip_prefix('"')
+                    && let Some(end) = quoted.find('"')
+                {
+                    let p = &quoted[..end];
+                    if !p.is_empty() {
+                        out.push(p.to_owned());
+                    }
+                } else if let Some(quoted) = val.strip_prefix('\'')
+                    && let Some(end) = quoted.find('\'')
+                {
+                    let p = &quoted[..end];
+                    if !p.is_empty() {
+                        out.push(p.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Fail closed when a PR with production edits (and otherwise no negative run)
+/// adds, modifies, or deletes `.cargo/config*` or `build.rs`, or changes
+/// `Cargo.toml` outside pure non-activating dependency/metadata entries.
+fn check_cargo_and_config_manifests(repo: &std::path::Path, all: &[removal::Change]) -> Result<()> {
+    for a in all {
         let is_cargo_config = a.path == ".cargo/config.toml"
             || a.path == ".cargo/config"
             || a.path.ends_with("/.cargo/config.toml")
             || a.path.ends_with("/.cargo/config");
         if is_cargo_config {
             return Err(format!(
-                "{}: Cargo config changes can activate `#[cfg]` tests without negative verification",
+                "{}: Cargo config changes (including deletions) can activate `#[cfg]` tests without negative verification",
                 a.path
             )
             .into());
+        }
+        let is_build_rs = a.path == "build.rs" || a.path.ends_with("/build.rs");
+        if is_build_rs {
+            return Err(format!(
+                "{}: build script changes can emit `cargo::rustc-cfg` and activate tests without negative verification",
+                a.path
+            )
+            .into());
+        }
+        if a.deletes {
+            continue;
         }
         let is_manifest = a.path == "Cargo.toml" || a.path.ends_with("/Cargo.toml");
         if !is_manifest {
@@ -478,7 +658,7 @@ fn check_cargo_and_config_manifests(repo: &std::path::Path, all: &[removal::Chan
         };
         if cargo_manifest_may_activate_tests(base_src, head_src) {
             return Err(format!(
-                "{}: Cargo manifest changes outside pure dependency/metadata entries can activate tests (`[[test]]`, `[features]`, `path`, `test`, workspace members) without negative verification",
+                "{}: Cargo manifest changes outside pure dependency/metadata entries can activate tests (`[[test]]`, `[features]`, `[profile.*]`, `path`, `test`, workspace members) without negative verification",
                 a.path
             )
             .into());
@@ -534,10 +714,9 @@ fn cargo_manifest_may_activate_tests(base: &str, head: &str) -> bool {
                     | "build-dependencies"
                     | "workspace.dependencies"
             );
-            let safe_lint_or_profile = matches!(section.as_str(), "lints" | "workspace.lints")
+            let safe_lint = matches!(section.as_str(), "lints" | "workspace.lints")
                 || section.starts_with("lints.")
-                || section.starts_with("workspace.lints.")
-                || section.starts_with("profile.");
+                || section.starts_with("workspace.lints.");
             let safe_pkg_meta = matches!(section.as_str(), "package" | "workspace.package")
                 && trimmed.split_once('=').is_some_and(|(k, _)| {
                     matches!(
@@ -559,9 +738,9 @@ fn cargo_manifest_may_activate_tests(base: &str, head: &str) -> bool {
                     )
                 });
             // Even inside dependency tables, lines mentioning `features`,
-            // `default-features`, or `path` can enable features on a workspace
-            // member and activate conditional tests.
-            let is_safe = safe_lint_or_profile
+            // `default-features`, `optional`, or `path` can enable features on
+            // a workspace member and activate conditional tests.
+            let is_safe = safe_lint
                 || safe_pkg_meta
                 || (safe_dep_section
                     && !trimmed.contains("features")

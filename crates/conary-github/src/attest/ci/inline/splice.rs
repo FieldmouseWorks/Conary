@@ -69,8 +69,8 @@ pub(super) fn diff_test_items(base: &[TestItem], head: &[TestItem]) -> (bool, bo
 
         if !h.is_external_mod {
             adds_tests = true;
+            break;
         }
-        break;
     }
 
     (true, adds_tests)

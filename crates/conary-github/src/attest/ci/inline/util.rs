@@ -130,7 +130,14 @@ pub(super) fn item_key(item: &Item) -> Option<(String, String)> {
             (name != "_").then(|| ("const".into(), name))
         }
         Item::Static(i) => Some(("static".into(), unraw(&i.ident))),
-        Item::ExternCrate(i) => Some(("extern_crate".into(), unraw(&i.ident))),
+        Item::ExternCrate(i) => {
+            let name = i
+                .rename
+                .as_ref()
+                .map(|(_, id)| unraw(id))
+                .unwrap_or_else(|| unraw(&i.ident));
+            (name != "_").then(|| ("extern_crate".into(), name))
+        }
         Item::Macro(i) => {
             if is_macro_rules_item(item) {
                 i.ident
@@ -172,7 +179,18 @@ pub(super) fn item_namespaces(item: &Item) -> Vec<(Namespace, String)> {
         Item::Trait(i) => vec![(Namespace::Type, unraw(&i.ident))],
         Item::TraitAlias(i) => vec![(Namespace::Type, unraw(&i.ident))],
         Item::Type(i) => vec![(Namespace::Type, unraw(&i.ident))],
-        Item::ExternCrate(i) => vec![(Namespace::Type, unraw(&i.ident))],
+        Item::ExternCrate(i) => {
+            let name = i
+                .rename
+                .as_ref()
+                .map(|(_, id)| unraw(id))
+                .unwrap_or_else(|| unraw(&i.ident));
+            if name == "_" {
+                Vec::new()
+            } else {
+                vec![(Namespace::Type, name)]
+            }
+        }
         Item::Macro(i) if is_macro_rules_item(item) => i
             .ident
             .as_ref()
@@ -183,9 +201,8 @@ pub(super) fn item_namespaces(item: &Item) -> Vec<(Namespace, String)> {
 }
 
 /// Collect explicitly imported names from a `use` tree into all three Rust
-/// namespaces (since static parsing cannot tell whether `use other::added;`
-/// imports a value, type, or macro), and report whether any glob import (`*`)
-/// or non-ASCII identifier appears in the tree.
+/// namespaces (including `use foo::bar::{self};` binding `bar`), and report
+/// whether any glob import (`*`) or non-ASCII identifier appears in the tree.
 pub(super) fn collect_use_bindings(
     tree: &UseTree,
     scope: &[String],
@@ -193,21 +210,44 @@ pub(super) fn collect_use_bindings(
     has_glob: &mut bool,
     has_non_ascii: &mut bool,
 ) {
+    collect_use_bindings_inner(tree, None, scope, out, has_glob, has_non_ascii);
+}
+
+fn collect_use_bindings_inner(
+    tree: &UseTree,
+    parent_ident: Option<&str>,
+    scope: &[String],
+    out: &mut BTreeSet<(Vec<String>, Namespace, String)>,
+    has_glob: &mut bool,
+    has_non_ascii: &mut bool,
+) {
     match tree {
-        UseTree::Path(p) => collect_use_bindings(&p.tree, scope, out, has_glob, has_non_ascii),
+        UseTree::Path(p) => {
+            let seg = unraw(&p.ident);
+            collect_use_bindings_inner(&p.tree, Some(&seg), scope, out, has_glob, has_non_ascii);
+        }
         UseTree::Group(g) => {
             for sub in &g.items {
-                collect_use_bindings(sub, scope, out, has_glob, has_non_ascii);
+                collect_use_bindings_inner(sub, parent_ident, scope, out, has_glob, has_non_ascii);
             }
         }
         UseTree::Name(n) => {
             let name = unraw(&n.ident);
-            if name != "self" && name != "_" {
-                if !name.is_ascii() {
+            let bound = if name == "self" {
+                parent_ident
+                    .filter(|p| !matches!(*p, "self" | "super" | "crate" | "_"))
+                    .map(str::to_owned)
+            } else if name != "_" {
+                Some(name)
+            } else {
+                None
+            };
+            if let Some(bound) = bound {
+                if !bound.is_ascii() {
                     *has_non_ascii = true;
                 }
                 for ns in [Namespace::Value, Namespace::Type, Namespace::Macro] {
-                    out.insert((scope.to_vec(), ns, name.clone()));
+                    out.insert((scope.to_vec(), ns, bound.clone()));
                 }
             }
         }
@@ -224,6 +264,29 @@ pub(super) fn collect_use_bindings(
         }
         UseTree::Glob(_) => *has_glob = true,
     }
+}
+
+/// Extract literal file paths from item-level or expression-level `include!("...")`
+/// invocations anywhere in a Rust source file (for non-`.rs` source discovery).
+pub(crate) fn extract_include_paths(src: &str) -> Vec<String> {
+    let (_, _, clean) = split_leading_prefix(src);
+    let Ok(file) = syn::parse_file(clean) else {
+        return Vec::new();
+    };
+    struct IncludeFinder(Vec<String>);
+    impl<'ast> Visit<'ast> for IncludeFinder {
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if super::attrs::path_last_segment(&mac.path) == "include"
+                && let Ok(lit) = syn::parse2::<syn::LitStr>(mac.tokens.clone())
+            {
+                self.0.push(lit.value());
+            }
+            visit::visit_macro(self, mac);
+        }
+    }
+    let mut finder = IncludeFinder(Vec::new());
+    finder.visit_file(&file);
+    finder.0
 }
 
 /// Collect imported `(Namespace, name)` bindings from a test-only `Item::Use`

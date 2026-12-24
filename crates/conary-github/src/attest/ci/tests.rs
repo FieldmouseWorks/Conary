@@ -1159,3 +1159,214 @@ fn round9_cross_file_and_cargo_regressions() {
         assert!(neg_lib.contains("mod tests;"), "{neg_lib}");
     }
 }
+
+#[test]
+fn round10_non_rs_sources_cargo_profiles_build_rs_and_e0583_splice_guard() {
+    // P1-3a: adding a test to an already-referenced `#[path = "cases.inc"]` target
+    // produces a negative tree instead of `tree: None`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[path = \"cases.inc\"]\nmod cases;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/cases.inc"), "pub fn helper() {}\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[path = \"cases.inc\"]\nmod cases;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/cases.inc"),
+            "pub fn helper() {}\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let got = plan(r, &b, &h).unwrap();
+        assert!(
+            got.tree.is_some(),
+            "modified #[path] .inc test must emit negative tree"
+        );
+    }
+
+    // P1-3b: adding a test to an existing `include!("cases.inc")` target.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "include!(\"cases.inc\");\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/cases.inc"), "pub fn helper() {}\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "include!(\"cases.inc\");\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/cases.inc"),
+            "pub fn helper() {}\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let got = plan(r, &b, &h).unwrap();
+        assert!(
+            got.tree.is_some(),
+            "modified include! .inc test must emit negative tree"
+        );
+    }
+
+    // P1-3c: adding a test to an existing Cargo `[lib] path = "src/crate.inc"` target.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"src/crate.inc\"\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/crate.inc"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/crate.inc"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let got = plan(r, &b, &h).unwrap();
+        assert!(
+            got.tree.is_some(),
+            "modified Cargo [lib] .inc target must emit negative tree"
+        );
+    }
+
+    // P1-3d: unchanged `src/attrs.inc` exporting `test as arg` must still be indexed by RepoScan.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/attrs.inc"),
+            "pub use core::prelude::v1::test as arg;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[path = \"attrs.inc\"]\nmod attrs;\nuse attrs::arg;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[path = \"attrs.inc\"]\nmod attrs;\nuse attrs::arg;\npub fn prod() -> i32 { 2 }\n#[arg]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "unchanged attrs.inc alias must fail closed"
+        );
+    }
+
+    // P1-5a: adding `[profile.test] debug-assertions = false` fails closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[profile.test]\ndebug-assertions = false\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "[profile.test] edit must fail closed"
+        );
+    }
+
+    // P1-5b: deleting `.cargo/config.toml` fails closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join(".cargo")).unwrap();
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join(".cargo/config.toml"),
+            "[build]\nrustflags = [\"--cfg\", \"suppress\"]\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::remove_file(r.join(".cargo/config.toml")).unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "deleting .cargo/config.toml must fail closed"
+        );
+    }
+
+    // P1-5c: adding `build.rs` emitting `cargo::rustc-cfg=extra` fails closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("build.rs"),
+            "fn main() { println!(\"cargo::rustc-cfg=extra\"); }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        let h = commit(r);
+        assert!(plan(r, &b, &h).is_err(), "adding build.rs must fail closed");
+    }
+
+    // P1-6a: splicing newly declared `#[cfg(test)] mod helper;` when `src/helper.rs`
+    // is a newly added non-test file (absent on base) fails closed instead of
+    // producing a broken E0583 negative tree.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/helper.rs"), "pub fn h() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[cfg(test)]\nmod helper;\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let err = plan(r, &b, &h)
+            .err()
+            .expect("splicing mod helper without base file must fail closed");
+        assert!(err.to_string().contains("E0583"), "{err}");
+    }
+}
