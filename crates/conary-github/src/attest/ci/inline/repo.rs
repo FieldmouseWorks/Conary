@@ -24,7 +24,7 @@ use super::{extract_external_mods, split_leading_prefix};
 /// collected from source files in `head`.
 #[derive(Default)]
 pub(crate) struct RepoScan {
-    renames: Vec<(String, String, String)>, // (file, orig, alias)
+    renames: Vec<(String, Vec<String>, String, String)>, // (file, mod_scope, orig, alias)
     macros: Vec<RepoMacroDef>,
     has_macro_use: bool,
     has_unresolved_include: bool,
@@ -34,6 +34,7 @@ pub(crate) struct RepoScan {
 
 struct RepoMacroDef {
     file: String,
+    scope: Vec<String>,
     name: String,
     exported: bool,
     tokens: TokenStream,
@@ -53,6 +54,7 @@ impl RepoScan {
         };
         struct Collector<'a> {
             rel_path: &'a str,
+            scope: Vec<String>,
             scan: &'a mut RepoScan,
         }
         impl<'ast> Visit<'ast> for Collector<'_> {
@@ -62,9 +64,12 @@ impl RepoScan {
                         let orig = unraw(&r.ident);
                         let alias = unraw(&r.rename);
                         if alias != "_" {
-                            self.scan
-                                .renames
-                                .push((self.rel_path.to_owned(), orig, alias.clone()));
+                            self.scan.renames.push((
+                                self.rel_path.to_owned(),
+                                self.scope.clone(),
+                                orig,
+                                alias.clone(),
+                            ));
                             self.scan.imported_idents.insert(alias);
                         }
                     }
@@ -79,7 +84,13 @@ impl RepoScan {
                 if has_macro_use_attr(&m.attrs) {
                     self.scan.has_macro_use = true;
                 }
-                visit::visit_item_mod(self, m);
+                if m.content.is_some() {
+                    self.scope.push(unraw(&m.ident));
+                    visit::visit_item_mod(self, m);
+                    self.scope.pop();
+                } else {
+                    visit::visit_item_mod(self, m);
+                }
             }
             fn visit_item_extern_crate(&mut self, ec: &'ast syn::ItemExternCrate) {
                 if has_macro_use_attr(&ec.attrs) {
@@ -97,6 +108,7 @@ impl RepoScan {
                     collect_macro_callees(&m.mac.tokens, &mut callees);
                     self.scan.macros.push(RepoMacroDef {
                         file: self.rel_path.to_owned(),
+                        scope: self.scope.clone(),
                         name,
                         exported,
                         tokens: m.mac.tokens.clone(),
@@ -108,6 +120,7 @@ impl RepoScan {
         }
         let mut collector = Collector {
             rel_path,
+            scope: Vec::new(),
             scan: self,
         };
         collector.visit_file(&file);
@@ -154,13 +167,14 @@ impl RepoScan {
         }
     }
 
-    /// Return file-scoped `(file_path, binding_name)` pairs for all derived
-    /// test/cfg/include alias names and test/include-generating macro names
-    /// present in this repository snapshot. Keeping file identity ensures
-    /// changing `pub use crate::noop as make` -> `pub use crate::gen_test as
-    /// make` in one module is still detected even if another module already
-    /// exported a dangerous `make`.
-    pub(crate) fn dangerous_file_bindings(&self) -> BTreeSet<(String, String)> {
+    /// Return scoped multiset counts of `(file_path, mod_scope, binding_name)`
+    /// for all derived test/cfg/include aliases and test/include-generating
+    /// macros. Tracking both lexical module scope AND multiplicity ensures
+    /// changing `mod b { pub use noop as make; }` -> `gen_test as make` is
+    /// detected even when `mod a` in the same file already exported `make`.
+    pub(crate) fn dangerous_scoped_bindings(
+        &self,
+    ) -> BTreeMap<(String, Vec<String>, String), usize> {
         let mut tainted: BTreeSet<String> = [
             "test",
             "cfg",
@@ -176,12 +190,13 @@ impl RepoScan {
         .map(str::to_owned)
         .collect();
         let mut derived_aliases = BTreeSet::new();
-        let mut out = BTreeSet::new();
+        let mut rename_tainted = vec![false; self.renames.len()];
         loop {
             let mut changed = false;
-            for (file, orig, alias) in &self.renames {
+            for (idx, (_, _, orig, alias)) in self.renames.iter().enumerate() {
                 if tainted.contains(orig) {
-                    if out.insert((file.clone(), alias.clone())) {
+                    if !rename_tainted[idx] {
+                        rename_tainted[idx] = true;
                         changed = true;
                     }
                     if derived_aliases.insert(alias.clone()) {
@@ -202,14 +217,14 @@ impl RepoScan {
             if macro_def_may_emit_test_attr(&m.tokens, &derived_aliases) {
                 test_gen[idx] = true;
                 test_names.insert(m.name.clone());
-                out.insert((m.file.clone(), m.name.clone()));
             }
         }
         loop {
             let mut changed = false;
-            for (file, orig, alias) in &self.renames {
+            for (idx, (_, _, orig, alias)) in self.renames.iter().enumerate() {
                 if test_names.contains(orig) {
-                    if out.insert((file.clone(), alias.clone())) {
+                    if !rename_tainted[idx] {
+                        rename_tainted[idx] = true;
                         changed = true;
                     }
                     if test_names.insert(alias.clone()) {
@@ -221,12 +236,24 @@ impl RepoScan {
                 if !test_gen[idx] && m.callees.iter().any(|c| test_names.contains(c)) {
                     test_gen[idx] = true;
                     test_names.insert(m.name.clone());
-                    out.insert((m.file.clone(), m.name.clone()));
                     changed = true;
                 }
             }
             if !changed {
                 break;
+            }
+        }
+        let mut out: BTreeMap<(String, Vec<String>, String), usize> = BTreeMap::new();
+        for (idx, (file, scope, _, alias)) in self.renames.iter().enumerate() {
+            if rename_tainted[idx] {
+                *out.entry((file.clone(), scope.clone(), alias.clone()))
+                    .or_insert(0) += 1;
+            }
+        }
+        for (idx, m) in self.macros.iter().enumerate() {
+            if test_gen[idx] {
+                *out.entry((m.file.clone(), m.scope.clone(), m.name.clone()))
+                    .or_insert(0) += 1;
             }
         }
         out
@@ -239,7 +266,7 @@ impl RepoScan {
         let mut names: BTreeSet<String> = ["include".to_owned()].into_iter().collect();
         loop {
             let mut changed = false;
-            for (_, orig, alias) in &self.renames {
+            for (_, _, orig, alias) in &self.renames {
                 if names.contains(orig) && names.insert(alias.clone()) {
                     changed = true;
                 }
@@ -287,7 +314,7 @@ impl RepoScan {
         let mut derived_aliases = BTreeSet::new();
         loop {
             let mut changed = false;
-            for (_, orig, alias) in &self.renames {
+            for (_, _, orig, alias) in &self.renames {
                 if tainted.contains(orig) {
                     if derived_aliases.insert(alias.clone()) {
                         changed = true;
@@ -327,7 +354,7 @@ impl RepoScan {
             let mut renamed_test_macros = BTreeSet::new();
             loop {
                 let mut changed = false;
-                for (_, orig, alias) in &self.renames {
+                for (_, _, orig, alias) in &self.renames {
                     if test_names.contains(orig) {
                         if renamed_test_macros.insert(alias.clone()) {
                             changed = true;

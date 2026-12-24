@@ -338,58 +338,125 @@ fn meta_mentions_target(meta: &syn::Meta, targets: &BTreeSet<String>) -> bool {
     false
 }
 
-/// Extract literal file paths from `include_str!("...")` / `include_bytes!("...")`
-/// and report whether any build-script file contains a non-literal include/read
-/// or a macro emitting `mod ...;` / `$m!(...)`.
+/// Scan a build script or build-script helper for any data-dependent or
+/// cfg-emitting behavior (including nested `include_str!` / `include_bytes!`,
+/// filesystem reads like `std::fs::read_to_string`, `env` / `Command`, stdout
+/// printing like `println!`, or macros emitting `mod ...;` / `$m!(...)`).
+/// Returns `(literal_included_files, has_unresolved_or_dynamic_dep)`.
 pub(crate) fn scan_build_script_file(src: &str) -> (Vec<String>, bool) {
     let (_, _, clean) = split_leading_prefix(src);
-    let Ok(file) = syn::parse_file(clean) else {
+    let Ok(ts) = clean.parse::<proc_macro2::TokenStream>() else {
         return (Vec::new(), true);
     };
-    let empty = BTreeSet::new();
-    struct BuildScanner<'a> {
-        empty: &'a BTreeSet<String>,
-        included_files: Vec<String>,
-        unresolved: bool,
+    let mut included_files = Vec::new();
+    let mut unresolved = false;
+    scan_build_tokens(&ts, &mut included_files, &mut unresolved);
+    if let Ok(file) = syn::parse_file(clean) {
+        let empty = BTreeSet::new();
+        struct MacroCheck<'a> {
+            empty: &'a BTreeSet<String>,
+            unresolved: bool,
+        }
+        impl<'ast> Visit<'ast> for MacroCheck<'_> {
+            fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+                if mac.path.is_ident("macro_rules")
+                    && macro_def_may_emit_test_attr(&mac.tokens, self.empty)
+                {
+                    self.unresolved = true;
+                }
+                visit::visit_macro(self, mac);
+            }
+        }
+        let mut mc = MacroCheck {
+            empty: &empty,
+            unresolved: false,
+        };
+        mc.visit_file(&file);
+        if mc.unresolved {
+            unresolved = true;
+        }
+    } else {
+        unresolved = true;
     }
-    impl<'ast> Visit<'ast> for BuildScanner<'_> {
-        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-            if mac.path.is_ident("macro_rules") {
-                if macro_def_may_emit_test_attr(&mac.tokens, self.empty) {
-                    self.unresolved = true;
+    (included_files, unresolved)
+}
+
+fn scan_build_tokens(
+    tokens: &proc_macro2::TokenStream,
+    included_files: &mut Vec<String>,
+    unresolved: &mut bool,
+) {
+    use proc_macro2::TokenTree;
+    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    for i in 0..tts.len() {
+        match &tts[i] {
+            TokenTree::Ident(id) => {
+                let name = unraw(id);
+                if matches!(name.as_str(), "include_str" | "include_bytes")
+                    && let Some(TokenTree::Punct(bang)) = tts.get(i + 1)
+                    && bang.as_char() == '!'
+                    && let Some(TokenTree::Group(args)) = tts.get(i + 2)
+                {
+                    if let Ok(lit) = syn::parse2::<syn::LitStr>(args.stream()) {
+                        included_files.push(lit.value());
+                    } else {
+                        *unresolved = true;
+                    }
+                } else if matches!(
+                    name.as_str(),
+                    "fs" | "File"
+                        | "OpenOptions"
+                        | "read_to_string"
+                        | "read_dir"
+                        | "Command"
+                        | "println"
+                        | "print"
+                        | "stdout"
+                        | "writeln"
+                        | "write"
+                ) {
+                    // Any filesystem read, process invocation, or stdout write
+                    // in a build script can read arbitrary repo files and emit
+                    // `cargo::rustc-cfg=...` to activate dormant tests.
+                    *unresolved = true;
                 }
-                return;
             }
-            let name = super::attrs::path_last_segment(&mac.path);
-            if matches!(name.as_str(), "include_str" | "include_bytes") {
-                if let Ok(lit) = syn::parse2::<syn::LitStr>(mac.tokens.clone()) {
-                    self.included_files.push(lit.value());
-                } else {
-                    self.unresolved = true;
+            TokenTree::Literal(lit) => {
+                if lit.to_string().contains("rustc-cfg") {
+                    *unresolved = true;
                 }
             }
-            visit::visit_macro(self, mac);
+            TokenTree::Group(g) => scan_build_tokens(&g.stream(), included_files, unresolved),
+            _ => {}
         }
     }
-    let mut scanner = BuildScanner {
-        empty: &empty,
-        included_files: Vec::new(),
-        unresolved: false,
-    };
-    scanner.visit_file(&file);
-    (scanner.included_files, scanner.unresolved)
 }
 
 /// Extract literal file paths from `include!("...")` (including local and
 /// cross-file `use std::include as load;` aliases AND `macro_rules!` wrappers
 /// around `include!`), returning `(paths, unresolved_include, parse_ok)`.
+/// When `syn::parse_file` fails (e.g. an expression-position `include!`
+/// fragment like `{ include!(concat!("more", ".inc")) }`), falls back to a
+/// token-stream scan so embedded `include!` invocations are still caught.
 pub(crate) fn extract_include_paths(
     src: &str,
     extra_include_names: &BTreeSet<String>,
 ) -> (Vec<String>, bool, bool) {
     let (_, _, clean) = split_leading_prefix(src);
     let Ok(file) = syn::parse_file(clean) else {
-        return (Vec::new(), false, false);
+        let mut paths = Vec::new();
+        let mut unresolved = false;
+        let empty = BTreeSet::new();
+        if let Ok(ts) = clean.parse::<proc_macro2::TokenStream>() {
+            scan_macro_tokens_for_includes(
+                &ts,
+                &empty,
+                extra_include_names,
+                &mut paths,
+                &mut unresolved,
+            );
+        }
+        return (paths, unresolved, false);
     };
     let mut aliases = BTreeSet::new();
     let mut local_namespaces = BTreeSet::new();

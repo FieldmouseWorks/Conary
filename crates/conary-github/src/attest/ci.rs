@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 mod cargo;
 mod inline;
 pub mod removal;
+mod tree;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -153,15 +154,14 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         removed_control: Option<String>,
         restored_tree: Option<String>,
     }
-    let ls_head = git(repo, &["ls-tree", "-r", "-z", "--name-only", head])?;
-    let all_files: std::collections::BTreeSet<&str> =
-        ls_head.split('\0').filter(|p| !p.is_empty()).collect();
+    let head_tree = tree::TreeIndex::load(repo, head)?;
     // Discover ALL Rust source files in `head` regardless of extension: every
     // `.rs` file plus any non-`.rs` target referenced via Cargo.toml `path =`,
     // `#[path = "..."]` module attributes, `include!("...")`, cross-file
-    // `include` aliases, or `macro_rules!` wrappers around `include!`.
+    // `include` aliases, or `macro_rules!` wrappers around `include!`,
+    // resolving tracked git symlinks.
     let (rust_sources, extra_include_names, has_unresolved_include) =
-        collect_rust_source_paths(repo, head, &all_files);
+        collect_rust_source_paths(repo, head, &head_tree)?;
 
     let mut pending_inline = Vec::new();
     let mut inline_adds_tests = false;
@@ -301,11 +301,14 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                     .into());
                 }
                 let candidates = inline::external_mod_candidate_paths(&decl_file, &ext)?;
-                for target in candidates {
+                for raw_target in candidates {
+                    let Some(target) = head_tree.resolve(&raw_target)? else {
+                        continue;
+                    };
                     if ext.is_pure_repath && pure_moved_targets.contains(target.as_str()) {
                         continue;
                     }
-                    if !all_files.contains(target.as_str()) || !visited.insert(target.clone()) {
+                    if !visited.insert(target.clone()) {
                         continue;
                     }
                     let is_rust_test_path = target == "tests.rs"
@@ -400,17 +403,15 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     }
 
     // Transitively verify that no spliced `#[cfg(test)] mod` or copied test
-    // file pulls in a module whose file exists in `head` (`all_files`) but is
-    // absent from the negative tree (`base_files ∪ copied_test_paths`), which
+    // file pulls in a module whose file exists in `head` (`head_tree`) but is
+    // absent from the negative tree (`base_tree ∪ copied_test_paths`), which
     // would fail compilation with `E0583` before any test executes.
     if !pending_inline.is_empty() || !changes.is_empty() {
         let spliced_by_path: std::collections::BTreeMap<&str, &str> = pending_inline
             .iter()
             .map(|p| (p.change.path.as_str(), p.spliced.as_str()))
             .collect();
-        let ls_base = git(repo, &["ls-tree", "-r", "-z", "--name-only", &base])?;
-        let base_files: std::collections::BTreeSet<&str> =
-            ls_base.split('\0').filter(|p| !p.is_empty()).collect();
+        let base_tree = tree::TreeIndex::load(repo, &base)?;
         let copied_test_paths: std::collections::BTreeSet<&str> = changes
             .iter()
             .filter(|c| !c.deletes)
@@ -523,11 +524,11 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                     )
                     .into());
                 }
-                for target in inline::external_mod_candidate_paths(&decl_file, &ext)? {
-                    if !all_files.contains(target.as_str()) {
+                for raw_target in inline::external_mod_candidate_paths(&decl_file, &ext)? {
+                    let Some(target) = head_tree.resolve(&raw_target)? else {
                         continue;
-                    }
-                    if !base_files.contains(target.as_str())
+                    };
+                    if !base_tree.files.contains(target.as_str())
                         && !copied_test_paths.contains(target.as_str())
                     {
                         return Err(format!(
@@ -551,13 +552,13 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                 } else {
                     format!("{dir}/{inc}")
                 };
-                let Some(target) = inline::normalize_rel_path(&raw) else {
+                let Some(norm) = inline::normalize_rel_path(&raw) else {
                     continue;
                 };
-                if !all_files.contains(target.as_str()) {
+                let Some(target) = head_tree.resolve(&norm)? else {
                     continue;
-                }
-                if !base_files.contains(target.as_str())
+                };
+                if !base_tree.files.contains(target.as_str())
                     && !copied_test_paths.contains(target.as_str())
                 {
                     return Err(format!(
@@ -650,15 +651,13 @@ fn check_newly_dangerous_reexports(
             head_scan.ingest_file(rel, src, extra_include_names);
         }
     }
-    let head_bindings = head_scan.dangerous_file_bindings();
+    let head_bindings = head_scan.dangerous_scoped_bindings();
     if head_bindings.is_empty() {
         return Ok(());
     }
 
-    let ls_base = git(repo, &["ls-tree", "-r", "-z", "--name-only", base])?;
-    let base_all: std::collections::BTreeSet<&str> =
-        ls_base.split('\0').filter(|p| !p.is_empty()).collect();
-    let (base_rust_sources, base_extra_inc, _) = collect_rust_source_paths(repo, base, &base_all);
+    let base_tree = tree::TreeIndex::load(repo, base)?;
+    let (base_rust_sources, base_extra_inc, _) = collect_rust_source_paths(repo, base, &base_tree)?;
     let mut base_scan = inline::RepoScan::default();
     for rel in &base_rust_sources {
         let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{base}:{rel}")]) else {
@@ -668,10 +667,14 @@ fn check_newly_dangerous_reexports(
             base_scan.ingest_file(rel, src, &base_extra_inc);
         }
     }
-    let base_bindings = base_scan.dangerous_file_bindings();
+    let base_bindings = base_scan.dangerous_scoped_bindings();
     let newly_dangerous: std::collections::BTreeSet<String> = head_bindings
-        .difference(&base_bindings)
-        .map(|(_, name)| name.clone())
+        .iter()
+        .filter(|(k, head_count)| {
+            let base_count = base_bindings.get(*k).copied().unwrap_or(0);
+            **head_count > base_count
+        })
+        .map(|((_, _, name), _)| name.clone())
         .collect();
     if newly_dangerous.is_empty() {
         return Ok(());
@@ -702,21 +705,23 @@ fn check_newly_dangerous_reexports(
 /// module declarations, `include!("...")`, cross-file `include` aliases, or
 /// `macro_rules!` wrappers around `include!`, returning `(rust_sources,
 /// extra_include_names, has_unresolved_include)`.
-fn collect_rust_source_paths(
-    repo: &std::path::Path,
-    head: &str,
-    all_files: &std::collections::BTreeSet<&str>,
-) -> (
+type DiscoveredRustSources = (
     std::collections::BTreeSet<String>,
     std::collections::BTreeSet<String>,
     bool,
-) {
+);
+
+fn collect_rust_source_paths(
+    repo: &std::path::Path,
+    head: &str,
+    tree_idx: &tree::TreeIndex,
+) -> Result<DiscoveredRustSources> {
     let mut discovered: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut has_unresolved_include = false;
 
-    for &rel in all_files {
+    for rel in &tree_idx.files {
         if rel.ends_with(".rs") {
-            discovered.insert(rel.to_owned());
+            discovered.insert(rel.clone());
         } else if rel == "Cargo.toml" || rel.ends_with("/Cargo.toml") {
             let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{head}:{rel}")]) else {
                 continue;
@@ -740,17 +745,17 @@ fn collect_rust_source_paths(
                     format!("{manifest_dir}/{target_path}")
                 };
                 if let Some(norm) = inline::normalize_rel_path(&raw)
-                    && all_files.contains(norm.as_str())
+                    && let Some(resolved) = tree_idx.resolve(&norm)?
                 {
-                    discovered.insert(norm);
+                    discovered.insert(resolved);
                 }
             }
         }
     }
 
     // Fixed-point loop: collect cross-file `include` aliases and `macro_rules!`
-    // wrappers around `include!`, then expand `mod` and `include` edges until
-    // no new Rust source files or include dispatch names appear.
+    // wrappers around `include!`, then expand `mod` and `include` edges (across
+    // tracked git symlinks) until no new Rust source files or dispatch names appear.
     let mut extra_include_names: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
     let empty_names = std::collections::BTreeSet::new();
@@ -781,7 +786,9 @@ fn collect_rust_source_paths(
                 for ext in exts {
                     if let Ok(cands) = inline::external_mod_candidate_paths(&rel, &ext) {
                         for cand in cands {
-                            if all_files.contains(cand.as_str()) && discovered.insert(cand) {
+                            if let Some(resolved) = tree_idx.resolve(&cand)?
+                                && discovered.insert(resolved)
+                            {
                                 added_any = true;
                             }
                         }
@@ -804,8 +811,8 @@ fn collect_rust_source_paths(
                     format!("{base_dir}/{inc}")
                 };
                 if let Some(norm) = inline::normalize_rel_path(&raw)
-                    && all_files.contains(norm.as_str())
-                    && discovered.insert(norm)
+                    && let Some(resolved) = tree_idx.resolve(&norm)?
+                    && discovered.insert(resolved)
                 {
                     added_any = true;
                 }
@@ -816,7 +823,7 @@ fn collect_rust_source_paths(
         }
     }
 
-    (discovered, extra_include_names, has_unresolved_include)
+    Ok((discovered, extra_include_names, has_unresolved_include))
 }
 
 /// Read the exact tested tree, rejecting a revision unrelated to its head.

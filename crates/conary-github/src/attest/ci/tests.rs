@@ -2161,3 +2161,201 @@ fn round14_nested_macro_calls_scoped_reexports_build_inputs_and_utf8_escape() {
         );
     }
 }
+
+#[test]
+fn round15_inline_mod_reexports_nested_attr_aliases_build_io_repetition_mod_symlinks_and_expr_include()
+ {
+    // P1-1: two inline modules in the SAME file both exporting `make`; one
+    // already exports `gen_test as make`, the other switches `noop as make` ->
+    // `gen_test as make` -> must still fail closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "#[macro_export]\nmacro_rules! noop { () => {}; }\n#[macro_export]\nmacro_rules! gen_test { () => { #[test] fn added() {} }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/aliases.rs"),
+            "pub mod a { pub use crate::gen_test as make; }\npub mod b { pub use crate::noop as make; }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/caller.rs"), "crate::aliases::b::make!();\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub mod aliases;\nmod caller;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/aliases.rs"),
+            "pub mod a { pub use crate::gen_test as make; }\npub mod b { pub use crate::gen_test as make; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub mod aliases;\nmod caller;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "inline module re-export flip in same file must fail closed"
+        );
+    }
+
+    // P1-2: `items! { #[crate::attrs::case] fn added() {} }` catches cross-file test alias.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/attrs.rs"),
+            "pub use core::prelude::v1::test as case;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub mod attrs;\nmacro_rules! items { ($($t:tt)*) => { $($t)* }; }\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub mod attrs;\nmacro_rules! items { ($($t:tt)*) => { $($t)* }; }\nitems! { #[crate::attrs::case] fn added() {} }\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "cross-file test alias inside macro input must fail closed"
+        );
+    }
+
+    // P1-3: build script with `matches!(include_str!("flag.txt")...)` OR
+    // `std::fs::read_to_string("flag.txt")` fails closed when `flag.txt` changes.
+    for build_src in [
+        "fn main() { if matches!(include_str!(\"flag.txt\").trim(), \"on\") { println!(\"cargo::rustc-cfg=extra\"); } }\n",
+        "fn main() { if std::fs::read_to_string(\"flag.txt\").unwrap().trim() == \"on\" { println!(\"cargo::rustc-cfg=extra\"); } }\n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("build.rs"), build_src).unwrap();
+        std::fs::write(r.join("flag.txt"), "off\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("flag.txt"), "on\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "build-script nested include_str! / fs::read_to_string must fail closed: {build_src}"
+        );
+    }
+
+    // P1-4: `macro_rules! modules { ($($t:tt)*) => { mod $($t)*; }; }` + `modules!(cases);`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/cases.rs"), "#[test]\nfn added() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! modules { ($($t:tt)*) => { mod $($t)*; }; }\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! modules { ($($t:tt)*) => { mod $($t)*; }; }\nmodules!(cases);\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "macro repetition `mod $($t)*;` must fail closed"
+        );
+    }
+
+    // P1-5: tracked git directory symlink `src/current -> real` with
+    // `#[path = "current/cases.rs"] mod cases;` AND `include!("current/cases.inc")`.
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/real")).unwrap();
+        std::os::unix::fs::symlink("real", r.join("src/current")).unwrap();
+        std::fs::write(r.join("src/real/cases.rs"), "#[test]\nfn added() {}\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[path = \"current/cases.rs\"]\nmod cases;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "#[path] through tracked git symlink must fail closed"
+        );
+
+        // Also test unchanged `include!("current/cases.inc")` targeting modified `.inc`.
+        let dir2 = tempfile::tempdir().unwrap();
+        let r2 = dir2.path();
+        run(r2, &["init", "-q"]);
+        std::fs::create_dir_all(r2.join("src/real")).unwrap();
+        std::os::unix::fs::symlink("real", r2.join("src/current")).unwrap();
+        std::fs::write(r2.join("src/real/cases.inc"), "pub fn h() {}\n").unwrap();
+        std::fs::write(
+            r2.join("src/lib.rs"),
+            "include!(\"current/cases.inc\");\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b2 = commit(r2);
+        std::fs::write(
+            r2.join("src/real/cases.inc"),
+            "pub fn h() { let _ = 1; }\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h2 = commit(r2);
+        assert!(
+            plan(r2, &b2, &h2).unwrap().tree.is_some(),
+            "include! through tracked git symlink must discover src/real/cases.inc"
+        );
+    }
+
+    // P2: expression-position included fragment `{ include!(concat!("more", ".inc")) }`
+    // fails closed during negative-tree traversal instead of emitting a broken tree.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/expr.inc"),
+            "{ include!(concat!(\"more\", \".inc\")) }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/more.inc"), "42\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn ok() { let _: i32 = include!(\"expr.inc\"); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "expression-position include!(concat!()) inside included fragment must fail closed"
+        );
+    }
+}

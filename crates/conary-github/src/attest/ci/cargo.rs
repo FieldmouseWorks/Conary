@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
-use super::{Result, git, git_bytes, inline, removal};
+use super::{Result, git_bytes, inline, removal, tree};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TomlValue {
@@ -155,16 +155,16 @@ fn collect_build_script_sources(
     let mut all_build_sources = BTreeSet::new();
     let mut has_unresolved = false;
     for rev in [base, head] {
-        let Ok(ls) = git(repo, &["ls-tree", "-r", "-z", "--name-only", rev]) else {
+        let Ok(rev_tree) = tree::TreeIndex::load(repo, rev) else {
+            has_unresolved = true;
             continue;
         };
-        let rev_files: BTreeSet<&str> = ls.split('\0').filter(|p| !p.is_empty()).collect();
         let mut seen = BTreeSet::new();
         let mut queue = VecDeque::new();
 
-        for &rel in &rev_files {
-            if (rel == "build.rs" || rel.ends_with("/build.rs")) && seen.insert(rel.to_owned()) {
-                queue.push_back(rel.to_owned());
+        for rel in &rev_tree.files {
+            if (rel == "build.rs" || rel.ends_with("/build.rs")) && seen.insert(rel.clone()) {
+                queue.push_back(rel.clone());
             } else if rel == "Cargo.toml" || rel.ends_with("/Cargo.toml") {
                 let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{rev}:{rel}")])
                 else {
@@ -188,10 +188,20 @@ fn collect_build_script_sources(
                     } else {
                         format!("{dir}/{script}")
                     };
-                    if let Some(norm) = inline::normalize_rel_path(&raw)
-                        && seen.insert(norm.clone())
-                    {
-                        queue.push_back(norm);
+                    if let Some(norm) = inline::normalize_rel_path(&raw) {
+                        match rev_tree.resolve(&norm) {
+                            Ok(Some(resolved)) => {
+                                if seen.insert(resolved.clone()) {
+                                    queue.push_back(resolved);
+                                }
+                            }
+                            Ok(None) => {
+                                if seen.insert(norm.clone()) {
+                                    queue.push_back(norm);
+                                }
+                            }
+                            Err(_) => has_unresolved = true,
+                        }
                     }
                 }
             }
@@ -214,8 +224,14 @@ fn collect_build_script_sources(
                         }
                         if let Ok(cands) = inline::external_mod_candidate_paths(&rel, &ext) {
                             for cand in cands {
-                                if rev_files.contains(cand.as_str()) && seen.insert(cand.clone()) {
-                                    queue.push_back(cand);
+                                match rev_tree.resolve(&cand) {
+                                    Ok(Some(resolved)) => {
+                                        if seen.insert(resolved.clone()) {
+                                            queue.push_back(resolved);
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(_) => has_unresolved = true,
                                 }
                             }
                         } else {
@@ -240,16 +256,21 @@ fn collect_build_script_sources(
                 } else {
                     format!("{dir}/{inc}")
                 };
-                if let Some(norm) = inline::normalize_rel_path(&raw)
-                    && rev_files.contains(norm.as_str())
-                    && seen.insert(norm.clone())
-                {
-                    queue.push_back(norm);
+                if let Some(norm) = inline::normalize_rel_path(&raw) {
+                    match rev_tree.resolve(&norm) {
+                        Ok(Some(resolved)) => {
+                            if seen.insert(resolved.clone()) {
+                                queue.push_back(resolved);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => has_unresolved = true,
+                    }
                 }
             }
-            // Also scan build scripts and their helpers for `include_str!` /
-            // `include_bytes!` data files (added to `all_build_sources` so
-            // editing `flag.txt` fails closed) and macros emitting `mod $m;`.
+            // Also scan build scripts and their helpers for nested
+            // `include_str!` / `include_bytes!`, filesystem/stdout/command IO,
+            // and macros emitting `mod ...;`.
             let (data_files, unresolved_build) = inline::scan_build_script_file(src);
             if unresolved_build {
                 has_unresolved = true;
@@ -260,10 +281,14 @@ fn collect_build_script_sources(
                 } else {
                     format!("{dir}/{df}")
                 };
-                if let Some(norm) = inline::normalize_rel_path(&raw)
-                    && rev_files.contains(norm.as_str())
-                {
-                    all_build_sources.insert(norm);
+                if let Some(norm) = inline::normalize_rel_path(&raw) {
+                    match rev_tree.resolve(&norm) {
+                        Ok(Some(resolved)) => {
+                            all_build_sources.insert(resolved);
+                        }
+                        Ok(None) => {}
+                        Err(_) => has_unresolved = true,
+                    }
                 }
             }
         }

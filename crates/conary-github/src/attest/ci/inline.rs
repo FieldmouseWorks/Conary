@@ -35,9 +35,9 @@ pub(crate) use util::{
 
 use attrs::{
     ItemClass, classify_attrs, collect_file_bindings, collect_macro_callees,
-    collect_unknown_attr_names, enclosing_cfg_signature, has_macro_use_attr,
-    macro_def_may_emit_test_attr, macro_invocation_mentions_test, mod_path_attrs,
-    path_last_segment, tokens_declare_external_mod, unraw,
+    collect_token_attr_names, collect_unknown_attr_names, enclosing_cfg_signature,
+    has_macro_use_attr, macro_def_may_emit_test_attr, macro_invocation_mentions_test,
+    mod_path_attrs, path_last_segment, tokens_declare_external_mod, unraw,
 };
 use splice::{
     build_deletion_controls, diff_test_items, splice_scopes, validate_enclosing_and_file_cfg,
@@ -821,9 +821,11 @@ fn walk_items(
                         } else {
                             out.item_macros.insert(name);
                         }
-                        // Also propagate nested macro callees inside invocation
-                        // inputs (e.g. `items! { crate::gen_test!(); }`) and
-                        // refuse macro inputs containing external `mod cases;`.
+                        // Also propagate nested macro callees AND attribute
+                        // names inside invocation inputs (e.g.
+                        // `items! { #[crate::attrs::case] fn added() {} }`)
+                        // and refuse inputs containing external `mod cases;`.
+                        collect_token_attr_names(&mac.mac.tokens, &mut out.unknown_attrs);
                         let mut nested_callees = BTreeSet::new();
                         collect_macro_callees(&mac.mac.tokens, &mut nested_callees);
                         for callee in nested_callees {
