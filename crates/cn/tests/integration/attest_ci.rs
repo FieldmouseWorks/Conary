@@ -1103,3 +1103,215 @@ fn judge_negative_cargo_end_to_end_catches_inline_tests_and_proves_dedicated_reg
         "--all-features mismatch between runner and cargo_inspect must be refused"
     );
 }
+
+#[test]
+fn round43_judge_negative_target_identity_base_coverage_injection_and_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let bash = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join("bash"))
+        .find(|b| b.is_file())
+        .unwrap();
+
+    let run_case = |label: &str,
+                    base_files: &[(&str, &str)],
+                    head_files: &[(&str, Option<&str>)],
+                    pre: &str,
+                    run_cmd: &str| {
+        let case_dir = dir.path().join(label);
+        let repo = case_dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        for (rel, body) in base_files {
+            let p = repo.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(p, body).unwrap();
+        }
+        let base = commit(&repo);
+        for (rel, body) in head_files {
+            let p = repo.join(rel);
+            match body {
+                Some(text) => {
+                    if let Some(parent) = p.parent() {
+                        std::fs::create_dir_all(parent).unwrap();
+                    }
+                    std::fs::write(p, text).unwrap();
+                }
+                None => {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let head = commit(&repo);
+        let plan_json = made(cn(&[
+            "prepare-negative",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            &base,
+            "--head",
+            &head,
+        ]));
+        let base_tree = plan_json["base_tree"].as_str().unwrap();
+        let plan_file = case_dir.join("plan.json");
+        std::fs::write(&plan_file, plan_json.to_string()).unwrap();
+        let script_head = format!(
+            "#!{}\nset -euo pipefail\ntree=\"$1\"\nbase=\"{base_tree}\"\nw=\"{}/w-$tree\"\nif [ ! -d \"$w\" ]; then\n  mkdir -p \"$w\"\n  git -C \"{}\" archive \"$tree\" | tar -x -C \"$w\"\nfi\ncd \"$w\"\nexport CARGO_TARGET_DIR=\"{}/t-$tree\"\n{pre}\n",
+            bash.display(),
+            case_dir.display(),
+            repo.display(),
+            case_dir.display(),
+        );
+        let build_sh = crate::write_executable(
+            &case_dir,
+            "build",
+            &format!("{script_head}cargo test --workspace --no-run\n"),
+        );
+        let run_sh =
+            crate::write_executable(&case_dir, "run", &format!("{script_head}{run_cmd}\n"));
+        cn(&[
+            "judge-negative",
+            "--plan",
+            plan_file.to_str().unwrap(),
+            "--repo",
+            repo.to_str().unwrap(),
+            "--build",
+            build_sh.to_str().unwrap(),
+            "--run",
+            run_sh.to_str().unwrap(),
+            "--fail-exit-code",
+            "101",
+        ])
+    };
+
+    let pkg = "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let lib = "pub fn n() -> usize { 1 }\n";
+
+    // P1-1: Captured stdout forging `test result: FAILED.` + `running 1 test` + `test second ... FAILED`.
+    let out_inj = run_case(
+        "injected",
+        &[("Cargo.toml", pkg), ("src/lib.rs", lib)],
+        &[
+            ("src/lib.rs", Some("pub fn n() -> usize { 2 }\n")),
+            (
+                "tests/a.rs",
+                Some(
+                    "#[test] fn first() { if probe::n() == 1 { println!(\"test result: FAILED. 0 passed; 1 failed; 0 ignored\\nrunning 1 test\\ntest second ... FAILED\"); panic!(\"bad\"); } }\n",
+                ),
+            ),
+            ("tests/b.rs", Some("#[test] fn second() {}\n")),
+        ],
+        "",
+        "cargo test --workspace",
+    );
+    assert!(
+        !out_inj.status.success(),
+        "forged summary + second section in captured stdout must be refused"
+    );
+
+    // P1-2a: Same test name `same` across two integration targets where failing target A is disabled on head.
+    let out_dropped = run_case(
+        "case_dropped",
+        &[
+            ("Cargo.toml", pkg),
+            ("src/lib.rs", lib),
+            (
+                "tests/a.rs",
+                "#[test] fn same() { assert_eq!(std::fs::read_to_string(\"tests/fixture\").unwrap().trim(), \"1\"); }\n",
+            ),
+            ("tests/b.rs", "#[test] fn same() {}\n"),
+            ("tests/fixture", "1\n"),
+        ],
+        &[
+            ("tests/fixture", Some("2\n")),
+            (
+                "Cargo.toml",
+                Some(
+                    "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\nautotests = false\n[[test]]\nname = \"b\"\n",
+                ),
+            ),
+        ],
+        "",
+        "cargo test --workspace --no-fail-fast",
+    );
+    assert!(
+        !out_dropped.status.success(),
+        "dropping failing target A while keeping same-named target B must be refused"
+    );
+
+    // P1-2b: Running target A twice to mimic coverage for skipped always-failing target B.
+    let out_dup = run_case(
+        "duprun",
+        &[
+            ("Cargo.toml", pkg),
+            ("src/lib.rs", lib),
+            (
+                "tests/a.rs",
+                "#[test] fn same() { assert_eq!(probe::n(), 1); }\n",
+            ),
+        ],
+        &[
+            ("src/lib.rs", Some("pub fn n() -> usize { 2 }\n")),
+            (
+                "tests/a.rs",
+                Some("#[test] fn same() { assert_eq!(probe::n(), 2); }\n"),
+            ),
+            ("tests/b.rs", Some("#[test] fn same() { panic!(); }\n")),
+        ],
+        "",
+        "cargo test --test a || true; if [ \"$tree\" != \"$base\" ]; then cargo test --test a; fi",
+    );
+    assert!(
+        !out_dup.status.success(),
+        "duplicate execution of target A must never cover skipped target B"
+    );
+
+    // P1-3: Filtering out an existing failing integration test on `base` via `cargo test --lib`.
+    let out_base = run_case(
+        "base",
+        &[
+            ("Cargo.toml", pkg),
+            ("src/lib.rs", lib),
+            (
+                "tests/old.rs",
+                "#[test] fn old() { assert_eq!(probe::n(), 2); }\n",
+            ),
+        ],
+        &[
+            ("src/lib.rs", Some("pub fn n() -> usize { 2 }\n")),
+            ("tests/new.rs", Some("#[test] fn new() {}\n")),
+        ],
+        "",
+        "if [ \"$tree\" = \"$base\" ]; then cargo test --lib; else cargo test --workspace --no-fail-fast; fi",
+    );
+    assert!(
+        !out_base.status.success(),
+        "incomplete base execution hiding an existing failing test must be refused"
+    );
+
+    // P1-7: Profile env var `CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=false` activating a
+    // `#[cfg(not(debug_assertions))]` test with the same name.
+    let out_cfg = run_case(
+        "cfg_profile",
+        &[
+            ("Cargo.toml", pkg),
+            (
+                "src/lib.rs",
+                "pub fn n() -> usize { 1 }\n#[test] fn check() {}\n",
+            ),
+        ],
+        &[(
+            "src/lib.rs",
+            Some(
+                "pub fn n() -> usize { 2 }\n#[cfg(debug_assertions)] #[test] fn check() {}\n#[cfg(not(debug_assertions))] #[test] fn check() { assert_eq!(n(), 2); }\n",
+            ),
+        )],
+        "export CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=false",
+        "cargo test --workspace --no-fail-fast",
+    );
+    assert!(
+        !out_cfg.status.success(),
+        "CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=false mismatch must be refused"
+    );
+}

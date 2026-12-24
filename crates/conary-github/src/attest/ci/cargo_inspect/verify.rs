@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::{Plan, Result};
-use super::parse::rs_doc_surface_unchanged;
+use super::doc_surface::{analyze_rs_doc_surface, rs_doc_surface_unchanged};
 use super::{CargoVerification, TargetKey, TreeSnapshot};
 
 /// Verify all compiler-backed negative-run invariants across previously
@@ -21,16 +21,62 @@ pub fn verify_snapshots(
     // 1. Check production/test path overlap unconditionally (even when only
     //    paths matching `TESTS` globs changed): a file under `tests/` compiled
     //    or read by production code (`include!`, `include_str!`, `#[path]`,
-    //    `build.rs`, intermediate symlink, or dual target) cannot be treated as
-    //    test-only.
+    //    `build.rs`, intermediate symlink, path-dependency manifest, or dual
+    //    target) cannot be treated as test-only.
     for path in &changed_test {
         if base.is_prod_input(path) || head.is_prod_input(path) {
             return Err(format!(
-                "changed test path `{path}` is also compiled or read as a production input (including `include!`/`include_str!`/`build.rs` or dual target); separate test fixtures from production inputs so the negative tree does not mutate production code"
+                "changed test path `{path}` is also compiled or read as a production input (including `include!`/`include_str!`/`build.rs`, path dependency, or intermediate symlink); separate test fixtures from production inputs so the negative tree does not mutate production code"
             )
             .into());
         }
     }
+
+    // 1b. Verify that overlaying `plan.test_paths` onto `base_tree` never
+    //     alters production compilation (`prod_mir`) or `build.rs` outputs
+    //     (catches undeclared `build.rs` reads, path-dependency changes, and
+    //     proc-macro reads of `tests/` files).
+    if let Some(neg) = negative {
+        if base.build_script_outputs != neg.build_script_outputs {
+            return Err(
+                "overlaying changed test paths onto base altered Cargo build-script outputs; separate test files from inputs read by `build.rs`".into(),
+            );
+        }
+        if base.prod_mir != neg.prod_mir {
+            return Err(
+                "overlaying changed test paths onto base altered production MIR; test paths must not change production code behavior".into(),
+            );
+        }
+    } else if changed_non_test.is_empty() && !changed_test.is_empty() {
+        if base.build_script_outputs != head.build_script_outputs {
+            return Err(
+                "changed test paths altered Cargo build-script outputs; separate test files from inputs read by `build.rs`".into(),
+            );
+        }
+        if base.prod_mir != head.prod_mir {
+            return Err(
+                "changed test paths altered production MIR; test-only revisions must not change production code behavior".into(),
+            );
+        }
+    }
+
+    let base_targets = base.target_expectations();
+    let head_targets = head.target_expectations();
+    let neg_targets = negative
+        .map(TreeSnapshot::target_expectations)
+        .unwrap_or_default();
+
+    let base_active_doctests = base.active_doctests_by_crate();
+    let head_active_doctests = head.active_doctests_by_crate();
+    let neg_active_doctests = negative
+        .map(TreeSnapshot::active_doctests_by_crate)
+        .unwrap_or_default();
+
+    let base_ignored_doctests = base.ignored_doctests_by_crate();
+    let head_ignored_doctests = head.ignored_doctests_by_crate();
+    let neg_ignored_doctests = negative
+        .map(TreeSnapshot::ignored_doctests_by_crate)
+        .unwrap_or_default();
 
     let base_active_tests = base.active_test_multiset();
     let head_active_tests = head.active_test_multiset();
@@ -39,10 +85,19 @@ pub fn verify_snapshots(
         .unwrap_or_default();
 
     // Pure test-only revision (no non-test paths changed, and none of the
-    // changed test paths are production inputs): no negative run is needed,
-    // though callers still run the head positive control.
+    // changed test paths are production inputs or changed production MIR):
+    // no negative run is needed, though callers still run the head positive control.
     if changed_non_test.is_empty() {
         return Ok(CargoVerification {
+            base_targets,
+            neg_targets,
+            head_targets,
+            base_active_doctests,
+            neg_active_doctests,
+            head_active_doctests,
+            base_ignored_doctests,
+            neg_ignored_doctests,
+            head_ignored_doctests,
             base_active_tests,
             head_active_tests,
             neg_active_tests,
@@ -66,7 +121,7 @@ pub fn verify_snapshots(
     let map_head_key = |k: &TargetKey| -> TargetKey {
         moved_target_map
             .get(k)
-            .map(|(old_key, _, _)| old_key.clone())
+            .map(|(old_key, _)| old_key.clone())
             .unwrap_or_else(|| k.clone())
     };
 
@@ -127,8 +182,8 @@ pub fn verify_snapshots(
     }
 
     // 3. No added or newly-activated tests/doctests/custom-harnesses may escape
-    //    negative verification, and no added or modified negative test may
-    //    disappear or become `#[ignore]` on head (target-qualified!).
+    //    negative verification, and no added or modified negative test or custom
+    //    harness may disappear or become `#[ignore]` on head (target-qualified!).
     let added_tests: Vec<&(TargetKey, String)> = head_all_set.difference(&base.tests).collect();
     let newly_active_tests: Vec<&(TargetKey, String)> =
         head_active_set.difference(&base_active_set).collect();
@@ -237,12 +292,22 @@ pub fn verify_snapshots(
                 .into());
             }
 
-            // Check whether any `harness = false` target actually changed.
+            // Check whether any `harness = false` target was added or modified
+            // on `negative`, and ensure every such target still exists on `head`
+            // (cannot be disabled via `autotests = false` on head).
             for (t, deps) in &neg.harness_false {
-                if !base.harness_false.contains_key(t)
+                let changed = !base.harness_false.contains_key(t)
                     || deps.iter().any(|d| changed_test.contains(d.as_str()))
-                {
+                    || neg.harness_false_mir.get(t) != base.harness_false_mir.get(t);
+                if changed {
                     has_changed_harness_false = true;
+                    if !head.harness_false.contains_key(t) {
+                        return Err(format!(
+                            "modified custom-harness test target `{}` ({}) was disabled or removed on head; every changed regression target must execute and pass on head",
+                            t.name, t.manifest_rel
+                        )
+                        .into());
+                    }
                 }
             }
 
@@ -302,11 +367,12 @@ pub fn verify_snapshots(
         }
     }
 
-    // 6. Reject modifications to non-test files containing doctests unless the
-    //    file is `.rs`, the doctest inventory is unchanged, and every doc
-    //    comment / `doc` / `cfg` / macro line in the file is byte-for-byte
-    //    identical between `base` and `head` (allowing ordinary production
-    //    edits beneath untouched doctests like `doconly`).
+    // 6. Reject modifications to non-test files containing doctests (or
+    //    external inputs of crates with dynamic docs such as
+    //    `#[doc = include_str!("../sample.md")]`) unless the file is `.rs`,
+    //    the doctest inventory is unchanged, and its token-aware doc surface
+    //    (doc comments, complete balanced attributes, and non-exempt macros) is
+    //    byte-for-byte identical between `base` and `head`.
     for path in &changed_non_test {
         if base.doctest_files.contains(*path) || head.doctest_files.contains(*path) {
             let safe_unchanged_rs = path.ends_with(".rs")
@@ -324,6 +390,7 @@ pub fn verify_snapshots(
             }
         }
     }
+    check_external_doctest_inputs(base, head, &changed_non_test)?;
 
     // 7. Compare `head.test_only_mir` against `negative` (for mixed plans) or
     //    `base` (for `none` plans), mapping pure integration-test moves cleanly.
@@ -331,10 +398,7 @@ pub fn verify_snapshots(
     for ((target, sym), head_mir) in &head.test_only_mir {
         let mapped = (map_head_key(target), sym.clone());
         let comparable_head_mir = match moved_target_map.get(target) {
-            Some((_, old_path, new_path)) => head_mir.replace(
-                &format!("source_file: const \"{new_path}\""),
-                &format!("source_file: const \"{old_path}\""),
-            ),
+            Some((_, replacements)) => apply_source_replacements(head_mir, replacements),
             None => head_mir.clone(),
         };
         match baseline.test_only_mir.get(&mapped) {
@@ -367,6 +431,15 @@ pub fn verify_snapshots(
     }
 
     Ok(CargoVerification {
+        base_targets,
+        neg_targets,
+        head_targets,
+        base_active_doctests,
+        neg_active_doctests,
+        head_active_doctests,
+        base_ignored_doctests,
+        neg_ignored_doctests,
+        head_ignored_doctests,
         base_active_tests,
         head_active_tests,
         neg_active_tests,
@@ -379,11 +452,62 @@ pub fn verify_snapshots(
     })
 }
 
+/// If any crate with doctests uses dynamic documentation attributes or macros
+/// (such as `#[doc = include_str!("../sample.md")]`), reject modifications to
+/// any non-`.rs` or other production input of that crate (like `sample.md`),
+/// since those files can alter doctest assertions without changing the `.rs`
+/// file text.
+fn check_external_doctest_inputs(
+    base: &TreeSnapshot,
+    head: &TreeSnapshot,
+    changed_non_test: &BTreeSet<&str>,
+) -> Result<()> {
+    for snap in [base, head] {
+        if snap.doctest_crates.is_empty() {
+            continue;
+        }
+        let any_dynamic_doc = snap
+            .doc_file_sources
+            .values()
+            .any(|src| analyze_rs_doc_surface(src).has_dynamic_doc);
+        if !any_dynamic_doc {
+            continue;
+        }
+        for (target, deps) in &snap.target_prod_inputs {
+            let crate_name = target.name.replace('-', "_");
+            if !snap.doctest_crates.contains(&crate_name) {
+                continue;
+            }
+            for path in changed_non_test {
+                if deps.contains(*path) && !snap.doctest_files.contains(*path) {
+                    return Err(format!(
+                        "modified non-test file `{path}` is read by crate `{}` which has dynamic doctests (e.g. `#[doc = include_str!(...)]`); move regression tests into a dedicated test file so negative verification can run them against base",
+                        target.name
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_source_replacements(mir: &str, replacements: &[(String, String)]) -> String {
+    let mut out = mir.to_owned();
+    for (new_path, old_path) in replacements {
+        out = out.replace(
+            &format!("source_file: const \"{new_path}\""),
+            &format!("source_file: const \"{old_path}\""),
+        );
+    }
+    out
+}
+
 fn pure_moved_integration_targets(
     plan: &Plan,
     base: &TreeSnapshot,
     head: &TreeSnapshot,
-) -> BTreeMap<TargetKey, (TargetKey, String, String)> {
+) -> BTreeMap<TargetKey, (TargetKey, Vec<(String, String)>)> {
     let mut map = BTreeMap::new();
     for (old_path, new_path) in &plan.moved_test_paths {
         let base_target = base.target_src_paths.iter().find(|(k, src)| {
@@ -428,8 +552,19 @@ fn pure_moved_integration_targets(
         if base_ign != head_ign {
             continue;
         }
-        let old_src_field = format!("source_file: const \"{old_path}\"");
-        let new_src_field = format!("source_file: const \"{new_path}\"");
+
+        let mut replacements = Vec::new();
+        if let (Some(old_ws), Some(new_ws)) = (
+            base.target_ws_src_paths.get(base_key),
+            head.target_ws_src_paths.get(head_key),
+        ) && old_ws != new_ws
+        {
+            replacements.push((new_ws.clone(), old_ws.clone()));
+        }
+        if old_path != new_path {
+            replacements.push((new_path.clone(), old_path.clone()));
+        }
+
         let base_mir: BTreeMap<&str, &str> = base
             .test_only_mir
             .iter()
@@ -440,17 +575,14 @@ fn pure_moved_integration_targets(
             .test_only_mir
             .iter()
             .filter(|((k, _), _)| k == head_key)
-            .map(|((_, s), v)| (s.as_str(), v.replace(&new_src_field, &old_src_field)))
+            .map(|((_, s), v)| (s.as_str(), apply_source_replacements(v, &replacements)))
             .collect();
         let matches = base_mir.len() == head_mir.len()
             && base_mir
                 .iter()
                 .all(|(k, v)| head_mir.get(*k).map(String::as_str) == Some(*v));
         if matches {
-            map.insert(
-                head_key.clone(),
-                (base_key.clone(), old_path.clone(), new_path.clone()),
-            );
+            map.insert(head_key.clone(), (base_key.clone(), replacements));
         }
     }
     map

@@ -1283,3 +1283,341 @@ fn round42_target_identity_symlinks_build_inputs_mir_subdir_moves_and_doconly() 
         );
     }
 }
+
+#[test]
+fn round43_symlinks_path_deps_buildscript_span_doc_and_nested_moves() {
+    // 1. P1-4: Modified `harness = false` target disabled on head (`autotests = false`) must fail.
+    {
+        let (dir, base) = cargo_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[[test]]\nname = \"custom\"\nharness = false\n",
+            ),
+            ("src/lib.rs", "pub fn n() -> usize { 1 }\n"),
+            ("tests/custom.rs", "fn main() {}\n"),
+        ]);
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\nautotests = false\n",
+                ),
+                ("tests/custom.rs", "fn main() { std::process::exit(1); }\n"),
+            ],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(p.tree.is_some());
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "modified custom harness disabled on head must be refused"
+        );
+    }
+
+    // 2. P1-5: Symlink followed by `..` (`../tests/link/../num`) must record `tests/link`.
+    {
+        let (dir, _) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            (
+                "src/lib.rs",
+                "pub fn n() -> usize { include!(\"../tests/link/../num\") }\n",
+            ),
+            ("a/d/keep", ""),
+            ("b/d/keep", ""),
+            ("a/num", "1\n"),
+            ("b/num", "2\n"),
+        ]);
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        std::os::unix::fs::symlink("../a/d", dir.path().join("tests/link")).unwrap();
+        let base = commit(dir.path());
+        std::fs::remove_file(dir.path().join("tests/link")).unwrap();
+        std::os::unix::fs::symlink("../b/d", dir.path().join("tests/link")).unwrap();
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "retargeting symlink traversed before `..` must be caught as a prod input"
+        );
+    }
+
+    // 3. P1-6: Path dep manifest (`tests/dep/Cargo.toml`), path dep `build.rs` input,
+    //    and workspace `build.rs` reading undeclared `tests/num` alongside explicit directive.
+    {
+        let (dir, base) = cargo_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"tests/dep\" }\n",
+            ),
+            (
+                "tests/dep/Cargo.toml",
+                "[package]\nname = \"dep\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "tests/dep/src/lib.rs",
+                "pub const N: &str = env!(\"CARGO_PKG_VERSION_MAJOR\");\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub fn n() -> usize { dep::N.parse().unwrap() }\n#[test] fn check() { assert_eq!(n(), 1); }\n",
+            ),
+        ]);
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "tests/dep/Cargo.toml",
+                    "[package]\nname = \"dep\"\nversion = \"2.0.0\"\nedition = \"2021\"\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub fn n() -> usize { 1 }\n#[test] fn check() { assert_eq!(n(), 1); }\n",
+                ),
+            ],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "changing path-dep manifest under tests/ must be refused"
+        );
+    }
+    {
+        let (dir, base) = cargo_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"tests/dep\" }\n",
+            ),
+            (
+                "tests/dep/Cargo.toml",
+                "[package]\nname = \"dep\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "tests/dep/build.rs",
+                "fn main() { println!(\"cargo:rerun-if-changed=num\"); println!(\"cargo:rustc-env=N={}\", std::fs::read_to_string(\"num\").unwrap().trim()); }\n",
+            ),
+            ("tests/dep/num", "1\n"),
+            ("tests/dep/src/lib.rs", "pub const N: &str = env!(\"N\");\n"),
+            (
+                "src/lib.rs",
+                "pub fn n() -> usize { dep::N.parse().unwrap() }\n#[test] fn check() { assert_eq!(n(), 1); }\n",
+            ),
+        ]);
+        write_files(
+            dir.path(),
+            &[
+                ("tests/dep/num", "2\n"),
+                (
+                    "src/lib.rs",
+                    "pub fn n() -> usize { 1 }\n#[test] fn check() { assert_eq!(n(), 1); }\n",
+                ),
+            ],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "changing path-dep build.rs input under tests/ must be refused"
+        );
+    }
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            (
+                "build.rs",
+                "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); println!(\"cargo:rustc-env=N={}\", std::fs::read_to_string(\"tests/num\").unwrap().trim()); }\n",
+            ),
+            ("tests/num", "1\n"),
+            (
+                "src/lib.rs",
+                "pub fn n() -> usize { env!(\"N\").parse().unwrap() }\n#[test] fn check() { assert_eq!(n(), 1); }\n",
+            ),
+        ]);
+        write_files(
+            dir.path(),
+            &[
+                ("tests/num", "2\n"),
+                (
+                    "src/lib.rs",
+                    "pub fn n() -> usize { 1 }\n#[test] fn check() { assert_eq!(n(), 1); }\n",
+                ),
+            ],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "undeclared build.rs read of tests/num must be refused via build_script_outputs / prod_mir"
+        );
+    }
+
+    // 4. P1-8: User struct field `start_line: 1` -> `2` must not be normalized away in MIR.
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            (
+                "src/lib.rs",
+                "pub fn n() -> usize { 1 }\n#[cfg(test)] struct Range { start_line: usize }\n#[test] fn check() { let r = Range { start_line: 1 }; assert_eq!(n(), r.start_line); }\n",
+            ),
+        ]);
+        write_files(
+            dir.path(),
+            &[(
+                "src/lib.rs",
+                "pub fn n() -> usize { 2 }\n#[cfg(test)] struct Range { start_line: usize }\n#[test] fn check() { let r = Range { start_line: 2 }; assert_eq!(n(), r.start_line); }\n",
+            )],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "user struct start_line literal change must be caught"
+        );
+    }
+
+    // 5. P1-9: Multiline `#[doc = \n"..."]`, `#[doc = include_str!("../sample.md")]`,
+    //    and char literal `'"'` preceding a doctest must all be caught.
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            (
+                "src/lib.rs",
+                "#[doc =\n\"```rust\\nlet _: [u8; 1] = app::n();\\n```\"]\npub fn n() -> [u8; 1] { [0; 1] }\n",
+            ),
+        ]);
+        write_files(
+            dir.path(),
+            &[(
+                "src/lib.rs",
+                "#[doc =\n\"```rust\\nlet _: [u8; 2] = app::n();\\n```\"]\npub fn n() -> [u8; 2] { [0; 2] }\n",
+            )],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "multiline #[doc = ...] edit must be refused"
+        );
+    }
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            (
+                "src/lib.rs",
+                "#[doc = include_str!(\"../sample.md\")]\npub fn n() -> usize { 1 }\n",
+            ),
+            ("sample.md", "```\nassert_eq!(app::n(), 1);\n```\n"),
+        ]);
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "src/lib.rs",
+                    "#[doc = include_str!(\"../sample.md\")]\npub fn n() -> usize { 2 }\n",
+                ),
+                ("sample.md", "```\nassert_eq!(app::n(), 2);\n```\n"),
+            ],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "external markdown doctest via include_str! must be refused"
+        );
+    }
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            (
+                "src/lib.rs",
+                "pub const Q: char = '\"';\n/// ```\n/// assert_eq!(app::n(), 1);\n/// ```\npub fn n() -> usize { 1 }\n",
+            ),
+        ]);
+        write_files(
+            dir.path(),
+            &[(
+                "src/lib.rs",
+                "pub const Q: char = '\"';\n/// ```\n/// assert_eq!(app::n(), 2);\n/// ```\npub fn n() -> usize { 2 }\n",
+            )],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "char literal '\"' must not hide subsequent doc comment edits"
+        );
+    }
+
+    // 6. P2-1, P2-2, P2-3: Non-workspace path dep (`vendor/dep`), nested workspace move
+    //    (`app/tests/a.rs` -> `app/tests/b.rs`), and `vec![1]` -> `vec![1, 2]` beneath
+    //    untouched doctest must all succeed.
+    {
+        let (dir, base) = cargo_repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"vendor/dep\" }\n",
+            ),
+            (
+                "vendor/dep/Cargo.toml",
+                "[package]\nname = \"dep\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+            ),
+            ("vendor/dep/src/lib.rs", "pub fn value() -> usize { 1 }\n"),
+            ("src/lib.rs", "pub fn n() -> usize { dep::value() }\n"),
+        ]);
+        write_files(
+            dir.path(),
+            &[("src/lib.rs", "pub fn n() -> usize { dep::value() + 1 }\n")],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_ok(),
+            "ordinary non-workspace path dependency must inspect cleanly with MIR"
+        );
+    }
+    {
+        let (dir, base) = cargo_repo(&[
+            ("app/Cargo.toml", BASIC_CARGO_TOML),
+            ("app/src/lib.rs", "pub fn n() -> usize { 1 }\n"),
+            ("app/tests/a.rs", "#[test] fn check() {}\n"),
+        ]);
+        std::fs::remove_file(dir.path().join("app/tests/a.rs")).unwrap();
+        write_files(
+            dir.path(),
+            &[
+                ("app/src/lib.rs", "pub fn n() -> usize { 2 }\n"),
+                ("app/tests/b.rs", "#[test] fn check() {}\n"),
+            ],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(p.tree.is_none());
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_ok(),
+            "byte-identical nested workspace integration-test move must succeed"
+        );
+    }
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            (
+                "src/lib.rs",
+                "/// ```\n/// assert_eq!(app::n(), 1);\n/// ```\npub fn n() -> usize { vec![1][0] }\n",
+            ),
+        ]);
+        write_files(
+            dir.path(),
+            &[(
+                "src/lib.rs",
+                "/// ```\n/// assert_eq!(app::n(), 1);\n/// ```\npub fn n() -> usize { vec![1, 2][0] }\n",
+            )],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(p.tree.is_none());
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_ok(),
+            "changing vec![1] to vec![1, 2] beneath untouched doctest must succeed"
+        );
+    }
+}
