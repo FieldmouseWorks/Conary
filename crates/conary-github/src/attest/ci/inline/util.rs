@@ -267,27 +267,43 @@ fn collect_use_bindings_inner(
     }
 }
 
-/// Extract literal file paths from `include!("...")` (including aliased
-/// `use std::include as load; load!("...")`) anywhere in a Rust source file,
-/// plus a flag when any `include!(...)` uses a non-literal expression (e.g.
-/// `include!(concat!("cases", ".inc"))`) that cannot be resolved statically.
-pub(crate) fn extract_include_paths(src: &str) -> (Vec<String>, bool) {
+/// Extract literal file paths from `include!("...")` (including local and
+/// cross-file `use std::include as load;` aliases AND `macro_rules!` wrappers
+/// around `include!`), plus a flag when any `include!(...)` uses a non-literal
+/// expression or when `syn::parse_file` fails on the source file.
+pub(crate) fn extract_include_paths(
+    src: &str,
+    extra_include_names: &BTreeSet<String>,
+) -> (Vec<String>, bool) {
     let (_, _, clean) = split_leading_prefix(src);
     let Ok(file) = syn::parse_file(clean) else {
-        return (Vec::new(), false);
+        return (Vec::new(), true);
     };
     let mut aliases = BTreeSet::new();
     let mut local_namespaces = BTreeSet::new();
     super::attrs::collect_file_bindings(&file, &mut aliases, &mut local_namespaces);
     struct IncludeFinder<'a> {
         aliases: &'a BTreeSet<String>,
+        extra: &'a BTreeSet<String>,
         paths: Vec<String>,
         unresolved: bool,
     }
     impl<'ast> Visit<'ast> for IncludeFinder<'_> {
         fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if mac.path.is_ident("macro_rules") {
+                // Scan `macro_rules!` token bodies for literal `include!("...")`
+                // or non-literal `include!(...)` invocations.
+                scan_macro_tokens_for_includes(
+                    &mac.tokens,
+                    self.aliases,
+                    self.extra,
+                    &mut self.paths,
+                    &mut self.unresolved,
+                );
+                return;
+            }
             let name = super::attrs::path_last_segment(&mac.path);
-            if name == "include" || self.aliases.contains(&name) {
+            if name == "include" || self.aliases.contains(&name) || self.extra.contains(&name) {
                 if let Ok(lit) = syn::parse2::<syn::LitStr>(mac.tokens.clone()) {
                     self.paths.push(lit.value());
                 } else {
@@ -299,11 +315,41 @@ pub(crate) fn extract_include_paths(src: &str) -> (Vec<String>, bool) {
     }
     let mut finder = IncludeFinder {
         aliases: &aliases,
+        extra: extra_include_names,
         paths: Vec::new(),
         unresolved: false,
     };
     finder.visit_file(&file);
     (finder.paths, finder.unresolved)
+}
+
+fn scan_macro_tokens_for_includes(
+    tokens: &proc_macro2::TokenStream,
+    aliases: &BTreeSet<String>,
+    extra: &BTreeSet<String>,
+    paths: &mut Vec<String>,
+    unresolved: &mut bool,
+) {
+    use proc_macro2::TokenTree;
+    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    for i in 0..tts.len() {
+        if let (TokenTree::Ident(id), Some(TokenTree::Punct(bang)), Some(TokenTree::Group(args))) =
+            (&tts[i], tts.get(i + 1), tts.get(i + 2))
+            && bang.as_char() == '!'
+        {
+            let name = unraw(id);
+            if name == "include" || aliases.contains(&name) || extra.contains(&name) {
+                if let Ok(lit) = syn::parse2::<syn::LitStr>(args.stream()) {
+                    paths.push(lit.value());
+                } else {
+                    *unresolved = true;
+                }
+            }
+        }
+        if let TokenTree::Group(g) = &tts[i] {
+            scan_macro_tokens_for_includes(&g.stream(), aliases, extra, paths, unresolved);
+        }
+    }
 }
 
 /// Collect imported `(Namespace, name)` bindings from a test-only `Item::Use`

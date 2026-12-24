@@ -109,6 +109,11 @@ pub fn judge(args: &JudgeArgs) -> Result<()> {
     } else {
         &args.fail_exit_codes
     };
+    if fail_codes.contains(&101) && args.build.is_none() {
+        return Err(
+            "exit code 101 is ambiguous between compilation and test failures (e.g. `cargo test`); pass `--build` to verify compilation separately or wrap `--run` to report only test failures with a dedicated exit code".into(),
+        );
+    }
     let plan: Prepared = serde_json::from_slice(&std::fs::read(&args.plan)?)?;
     let outcome = removal::judge(&plan.tree, plan.judging.as_ref(), |tree| {
         if let Some(build) = &args.build {

@@ -1567,3 +1567,216 @@ fn round11_non_rs_edge_variants_include_macros_custom_build_and_nested_e0583() {
         assert!(err.to_string().contains("E0583"), "{err}");
     }
 }
+
+#[test]
+fn round12_toml_multiline_cross_file_includes_bidirectional_macros_build_helpers_and_transitive_e0583()
+ {
+    // P1-1a: `path = """src/crate.inc"""` in `[lib]` discovers `src/crate.inc`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"\"\"src/crate.inc\"\"\"\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/crate.inc"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/crate.inc"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).unwrap().tree.is_some(),
+            "multiline TOML [lib] path must discover src/crate.inc"
+        );
+    }
+
+    // P1-1b: `build = """tools/setup.rs"""` discovers custom build script.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::create_dir(r.join("tools")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nbuild = \"\"\"tools/setup.rs\"\"\"\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("tools/setup.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("tools/setup.rs"),
+            "fn main() { println!(\"cargo::rustc-cfg=extra\"); }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "multiline TOML build script edit must fail closed"
+        );
+    }
+
+    // P1-1c: adding `"extra"` on a continuation line of a multiline `features` array fails closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies.foo]\nversion = \"1\"\nfeatures = [\n  \"base\",\n]\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies.foo]\nversion = \"1\"\nfeatures = [\n  \"base\",\n  \"extra\",\n]\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "multiline features continuation line must fail closed"
+        );
+    }
+
+    // P1-2a: cross-file `pub use std::include as load;` + `alias::load!("cases.inc");`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/alias.rs"), "pub use std::include as load;\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod alias;\nalias::load!(\"cases.inc\");\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/cases.inc"), "pub fn h() {}\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/cases.inc"),
+            "pub fn h() { let _ = 1; }\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).unwrap().tree.is_some(),
+            "cross-file alias::load!(\"cases.inc\") must discover cases.inc"
+        );
+    }
+
+    // P1-2b: existing `macro_rules!` wrapper around `include!`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! inc { ($p:literal) => { include!($p); }; }\ninc!(\"cases.inc\");\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/cases.inc"), "pub fn h() {}\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/cases.inc"),
+            "pub fn h() { let _ = 1; }\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let res = plan(r, &b, &h);
+        assert!(
+            res.is_err() || res.unwrap().tree.is_some(),
+            "macro-wrapped include!(\"cases.inc\") must plan or fail closed"
+        );
+    }
+
+    // P1-3: caller `dispatch.rs` defines `macro_rules! gen_case` BEFORE `include!("calls.rs");`,
+    // and PR adds `gen_case!();` inside `calls.rs`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/dispatch.rs"),
+            "macro_rules! gen_case { () => { #[test] fn added() {} }; }\ninclude!(\"calls.rs\");\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/calls.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "mod dispatch;\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/calls.rs"),
+            "pub fn prod() -> i32 { 2 }\ngen_case!();\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "macro defined in caller before include! must be reachable in included file"
+        );
+    }
+
+    // P1-4: unchanged `build.rs` with `mod config;`, PR edits `config.rs` to emit `cargo::rustc-cfg=extra`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("build.rs"),
+            "mod config;\nfn main() { config::setup(); }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("config.rs"), "pub fn setup() {}\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("config.rs"),
+            "pub fn setup() { println!(\"cargo::rustc-cfg=extra\"); }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "editing build.rs helper module config.rs must fail closed"
+        );
+    }
+
+    // P1-5: spliced `#[cfg(test)] mod checks { mod helper; ... }` -> existing
+    // `src/checks/helper.rs` -> `mod child;` -> newly added non-test `src/checks/helper/child.rs`
+    // must fail closed (transitive E0583 guard).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/checks/helper")).unwrap();
+        std::fs::write(r.join("src/checks/helper.rs"), "mod child;\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/checks/helper/child.rs"), "pub fn c() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[cfg(test)]\nmod checks { mod helper; #[test] fn check() { assert!(true); } }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let err = plan(r, &b, &h)
+            .err()
+            .expect("transitive missing child module in spliced mod must fail closed");
+        assert!(err.to_string().contains("E0583"), "{err}");
+    }
+}

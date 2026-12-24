@@ -41,7 +41,12 @@ struct RepoMacroDef {
 }
 
 impl RepoScan {
-    pub(crate) fn ingest_file(&mut self, rel_path: &str, src: &str) {
+    pub(crate) fn ingest_file(
+        &mut self,
+        rel_path: &str,
+        src: &str,
+        extra_include_names: &BTreeSet<String>,
+    ) {
         let (_, _, clean) = split_leading_prefix(src);
         let Ok(file) = syn::parse_file(clean) else {
             return;
@@ -117,9 +122,10 @@ impl RepoScan {
                 }
             }
         }
-        // Record `include!("...")` lexical edges: macros defined in an included
-        // file flow into the including file (and transitively into its children).
-        let (inc_paths, unresolved_inc) = extract_include_paths(src);
+        // Record bidirectional `include!("...")` lexical edges: macros defined
+        // in an included file flow into the caller, AND macros defined in the
+        // caller before `include!` flow into the included file.
+        let (inc_paths, unresolved_inc) = extract_include_paths(src, extra_include_names);
         if unresolved_inc {
             self.has_unresolved_include = true;
         }
@@ -135,11 +141,43 @@ impl RepoScan {
             };
             if let Some(norm) = normalize_rel_path(&raw) {
                 self.mod_children
-                    .entry(norm)
+                    .entry(norm.clone())
                     .or_default()
                     .insert(rel_path.to_owned());
+                self.mod_children
+                    .entry(rel_path.to_owned())
+                    .or_default()
+                    .insert(norm);
             }
         }
+    }
+
+    /// Collect all cross-file `include` alias names (`use std::include as load;`)
+    /// and transitive `macro_rules!` wrapper names whose bodies invoke `include!`
+    /// (for non-`.rs` source discovery).
+    pub(crate) fn include_dispatch_names(&self) -> BTreeSet<String> {
+        let mut names: BTreeSet<String> = ["include".to_owned()].into_iter().collect();
+        loop {
+            let mut changed = false;
+            for (orig, alias) in &self.renames {
+                if names.contains(orig) && names.insert(alias.clone()) {
+                    changed = true;
+                }
+            }
+            for m in &self.macros {
+                if !names.contains(&m.name)
+                    && m.callees.iter().any(|c| names.contains(c))
+                    && names.insert(m.name.clone())
+                {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        names.remove("include");
+        names
     }
 
     /// Check `needed_attrs` against the transitive repo-wide alias closure and

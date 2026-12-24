@@ -1,56 +1,83 @@
 //! Cargo manifest (`Cargo.toml`), `.cargo/config*`, and build-script inspection
 //! for negative-run planning.
+//!
+//! Uses a complete recursive-descent TOML parser (supporting multiline basic
+//! `"""..."""` and literal `'''...'''` strings, multiline arrays, inline tables,
+//! dotted/quoted keys, and `[table]` / `[[array]]` headers) so manifest target
+//! discovery and feature/profile/target diffing cannot be bypassed by TOML
+//! formatting.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
-use super::{Result, git_bytes, inline, removal};
+use super::{Result, git, git_bytes, inline, removal};
 
-/// Extract `(target_paths, build_scripts)` declared in a `Cargo.toml` file,
-/// handling bare, double-quoted, and single-quoted keys (including dotted keys
-/// like `lib."path" = "..."` and inline tables `{ "path" = "..." }`).
-pub(super) fn extract_cargo_paths(src: &str) -> (Vec<String>, Vec<String>) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TomlValue {
+    Table(BTreeMap<String, TomlValue>),
+    Array(Vec<TomlValue>),
+    Str(String),
+    Scalar(String),
+}
+
+/// Extract `(target_paths, build_scripts, parse_ok)` declared in a `Cargo.toml`
+/// file via full TOML parsing.
+pub(super) fn extract_cargo_paths(src: &str) -> (Vec<String>, Vec<String>, bool) {
+    let Ok(root) = parse_toml(src) else {
+        return (Vec::new(), Vec::new(), false);
+    };
     let mut target_paths = Vec::new();
     let mut build_scripts = Vec::new();
-    let mut section = String::new();
 
-    for raw in src.lines() {
-        let line = strip_toml_comment(raw).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(hdr) = parse_section_header(line) {
-            section = hdr;
-            continue;
-        }
-        for (key_path, val) in extract_key_string_values(line) {
-            let last = key_path.last().map(String::as_str).unwrap_or("");
-            let is_pkg =
-                section == "package" || key_path.first().map(String::as_str) == Some("package");
-            if last == "build" && is_pkg {
-                if !val.is_empty() {
-                    build_scripts.push(val.clone());
-                    target_paths.push(val);
-                }
-            } else if last == "path" && !val.is_empty() {
-                target_paths.push(val);
-            }
+    if let Some(TomlValue::Table(pkg)) = root.get("package")
+        && let Some(TomlValue::Str(build)) = pkg.get("build")
+        && !build.is_empty()
+    {
+        build_scripts.push(build.clone());
+        target_paths.push(build.clone());
+    }
+    if let Some(lib) = root.get("lib") {
+        collect_table_path(lib, &mut target_paths);
+    }
+    for key in ["bin", "test", "bench", "example"] {
+        if let Some(val) = root.get(key) {
+            collect_table_path(val, &mut target_paths);
         }
     }
-    (target_paths, build_scripts)
+    (target_paths, build_scripts, true)
+}
+
+fn collect_table_path(val: &TomlValue, out: &mut Vec<String>) {
+    match val {
+        TomlValue::Table(map) => {
+            if let Some(TomlValue::Str(p)) = map.get("path")
+                && !p.is_empty()
+            {
+                out.push(p.clone());
+            }
+        }
+        TomlValue::Array(items) => {
+            for item in items {
+                collect_table_path(item, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Fail closed when a PR with production edits (and otherwise no negative run)
-/// adds, modifies, or deletes `.cargo/config*`, `build.rs`, or any
-/// manifest-declared `[package] build = "..."` script, or changes `Cargo.toml`
+/// adds, modifies, or deletes `.cargo/config*`, `build.rs`, any
+/// manifest-declared `[package] build = "..."` script, or any transitive
+/// `mod`/`include!` helper module of a build script, or changes `Cargo.toml`
 /// outside pure non-activating dependency/metadata entries.
 pub(super) fn check_cargo_and_config_manifests(
     repo: &Path,
     base: &str,
     head: &str,
+    extra_include_names: &BTreeSet<String>,
     all: &[removal::Change],
 ) -> Result<()> {
-    let custom_build_scripts = collect_custom_build_scripts(repo, base, head);
+    let build_script_sources = collect_build_script_sources(repo, base, head, extra_include_names);
     for a in all {
         let is_cargo_config = a.path == ".cargo/config.toml"
             || a.path == ".cargo/config"
@@ -65,10 +92,10 @@ pub(super) fn check_cargo_and_config_manifests(
         }
         let is_build_script = a.path == "build.rs"
             || a.path.ends_with("/build.rs")
-            || custom_build_scripts.contains(a.path.as_str());
+            || build_script_sources.contains(a.path.as_str());
         if is_build_script {
             return Err(format!(
-                "{}: build script changes can emit `cargo::rustc-cfg` and activate tests without negative verification",
+                "{}: build script or build-script helper module changes can emit `cargo::rustc-cfg` and activate tests without negative verification",
                 a.path
             )
             .into());
@@ -106,367 +133,651 @@ pub(super) fn check_cargo_and_config_manifests(
     Ok(())
 }
 
-fn collect_custom_build_scripts(repo: &Path, base: &str, head: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
+/// Transitively collect every build script (`build.rs` and manifest-declared
+/// `[package] build = "..."`) and all its `mod` / `include!` helper source
+/// files across both `base` and `head`.
+fn collect_build_script_sources(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    extra_include_names: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut all_build_sources = BTreeSet::new();
     for rev in [base, head] {
-        let Ok(ls) = super::git(repo, &["ls-tree", "-r", "-z", "--name-only", rev]) else {
+        let Ok(ls) = git(repo, &["ls-tree", "-r", "-z", "--name-only", rev]) else {
             continue;
         };
-        for rel in ls.split('\0') {
-            if rel != "Cargo.toml" && !rel.ends_with("/Cargo.toml") {
-                continue;
+        let rev_files: BTreeSet<&str> = ls.split('\0').filter(|p| !p.is_empty()).collect();
+        let mut seen = BTreeSet::new();
+        let mut queue = VecDeque::new();
+
+        for &rel in &rev_files {
+            if (rel == "build.rs" || rel.ends_with("/build.rs")) && seen.insert(rel.to_owned()) {
+                queue.push_back(rel.to_owned());
+            } else if rel == "Cargo.toml" || rel.ends_with("/Cargo.toml") {
+                let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{rev}:{rel}")])
+                else {
+                    continue;
+                };
+                let Ok(src) = std::str::from_utf8(&bytes) else {
+                    continue;
+                };
+                let dir = match rel.rsplit_once('/') {
+                    Some((d, _)) => d,
+                    None => "",
+                };
+                let (_, scripts, _) = extract_cargo_paths(src);
+                for script in scripts {
+                    let raw = if dir.is_empty() {
+                        script
+                    } else {
+                        format!("{dir}/{script}")
+                    };
+                    if let Some(norm) = inline::normalize_rel_path(&raw)
+                        && seen.insert(norm.clone())
+                    {
+                        queue.push_back(norm);
+                    }
+                }
             }
+        }
+
+        while let Some(rel) = queue.pop_front() {
+            all_build_sources.insert(rel.clone());
             let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{rev}:{rel}")]) else {
                 continue;
             };
             let Ok(src) = std::str::from_utf8(&bytes) else {
                 continue;
             };
+            if let Ok(exts) = inline::extract_external_mods(src) {
+                for ext in exts {
+                    if let Ok(cands) = inline::external_mod_candidate_paths(&rel, &ext) {
+                        for cand in cands {
+                            if rev_files.contains(cand.as_str()) && seen.insert(cand.clone()) {
+                                queue.push_back(cand);
+                            }
+                        }
+                    }
+                }
+            }
             let dir = match rel.rsplit_once('/') {
                 Some((d, _)) => d,
                 None => "",
             };
-            let (_, scripts) = extract_cargo_paths(src);
-            for script in scripts {
+            let (inc_paths, _) = inline::extract_include_paths(src, extra_include_names);
+            for inc in inc_paths {
                 let raw = if dir.is_empty() {
-                    script
+                    inc
                 } else {
-                    format!("{dir}/{script}")
+                    format!("{dir}/{inc}")
                 };
-                if let Some(norm) = inline::normalize_rel_path(&raw) {
-                    out.insert(norm);
+                if let Some(norm) = inline::normalize_rel_path(&raw)
+                    && rev_files.contains(norm.as_str())
+                    && seen.insert(norm.clone())
+                {
+                    queue.push_back(norm);
                 }
             }
         }
     }
-    out
+    all_build_sources
 }
 
-/// Conservative allowlist diff for `Cargo.toml`: returns `true` (potentially
-/// test-activating) unless EVERY non-comment entry outside the strict
-/// non-activating allowlist is identical between `base` and `head`.
+/// Conservative structural TOML diff for `Cargo.toml`: parses both manifests
+/// completely (failing closed on any parse error), strips ONLY provably
+/// non-activating metadata/lint/pure-version-dependency entries, and returns
+/// `true` if anything else differs (catching multiline `features`, `[[test]]`,
+/// `[profile.*]`, `path`, `optional`, `build`, workspace members, etc.).
 fn cargo_manifest_may_activate_tests(base: &str, head: &str) -> bool {
-    let extract_sensitive = |src: &str| -> Vec<(String, String)> {
-        let mut section = String::new();
-        let mut sensitive = Vec::new();
-        let mut in_multiline = false;
-        for raw in src.lines() {
-            let trimmed = strip_toml_comment(raw).trim();
-            if in_multiline {
-                sensitive.push((section.clone(), trimmed.to_owned()));
-                if trimmed.contains("\"\"\"") || trimmed.contains("'''") {
-                    in_multiline = false;
-                }
-                continue;
-            }
-            if trimmed.is_empty() {
-                continue;
-            }
-            if trimmed.contains("\"\"\"") || trimmed.contains("'''") {
-                in_multiline = true;
-                sensitive.push((section.clone(), trimmed.to_owned()));
-                continue;
-            }
-            if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
-                if let Some(hdr) = parse_section_header(trimmed) {
-                    section = hdr;
-                } else {
-                    sensitive.push((section.clone(), trimmed.to_owned()));
-                }
-                continue;
-            }
-            if trimmed.starts_with("[[") {
-                if let Some(hdr) = parse_section_header(trimmed) {
-                    section = hdr;
-                }
-                sensitive.push((section.clone(), trimmed.to_owned()));
-                continue;
-            }
-            let safe_dep_section = matches!(
-                section.as_str(),
-                "dependencies"
-                    | "dev-dependencies"
-                    | "build-dependencies"
-                    | "workspace.dependencies"
-            );
-            let safe_lint = matches!(section.as_str(), "lints" | "workspace.lints")
-                || section.starts_with("lints.")
-                || section.starts_with("workspace.lints.");
-            let safe_pkg_meta = matches!(section.as_str(), "package" | "workspace.package")
-                && trimmed.split_once('=').is_some_and(|(k, _)| {
-                    matches!(
-                        k.trim(),
-                        "version"
-                            | "description"
-                            | "authors"
-                            | "license"
-                            | "license-file"
-                            | "edition"
-                            | "rust-version"
-                            | "repository"
-                            | "homepage"
-                            | "documentation"
-                            | "readme"
-                            | "keywords"
-                            | "categories"
-                            | "publish"
-                    )
-                });
-            // Even inside dependency tables, reject `features`, `path`,
-            // `optional`, or backslash escapes (which could obfuscate keys).
-            let is_safe = safe_lint
-                || safe_pkg_meta
-                || (safe_dep_section
-                    && !trimmed.contains("features")
-                    && !trimmed.contains("path")
-                    && !trimmed.contains("optional")
-                    && !trimmed.contains('\\'));
-            if !is_safe {
-                sensitive.push((section.clone(), trimmed.to_owned()));
-            }
-        }
-        sensitive
+    let (Ok(mut base_tbl), Ok(mut head_tbl)) = (parse_toml(base), parse_toml(head)) else {
+        return true;
     };
-    extract_sensitive(base) != extract_sensitive(head)
+    strip_non_activating(&mut base_tbl);
+    strip_non_activating(&mut head_tbl);
+    base_tbl != head_tbl
 }
 
-fn strip_toml_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut in_double = false;
-    let mut in_single = false;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if in_double => {
-                i += 2;
-                continue;
-            }
-            b'"' if !in_single => in_double = !in_double,
-            b'\'' if !in_double => in_single = !in_single,
-            b'#' if !in_double && !in_single => return &line[..i],
-            _ => {}
+fn strip_non_activating(root: &mut BTreeMap<String, TomlValue>) {
+    root.remove("lints");
+    if let Some(TomlValue::Table(pkg)) = root.get_mut("package") {
+        strip_safe_package_meta(pkg);
+    }
+    for dep_key in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(TomlValue::Table(deps)) = root.get_mut(dep_key) {
+            strip_safe_deps(deps);
         }
-        i += 1;
     }
-    line
+    if let Some(TomlValue::Table(ws)) = root.get_mut("workspace") {
+        ws.remove("lints");
+        if let Some(TomlValue::Table(pkg)) = ws.get_mut("package") {
+            strip_safe_package_meta(pkg);
+        }
+        if let Some(TomlValue::Table(deps)) = ws.get_mut("dependencies") {
+            strip_safe_deps(deps);
+        }
+    }
 }
 
-fn parse_section_header(line: &str) -> Option<String> {
-    if let Some(rest) = line.strip_prefix("[[")
-        && let Some(inner) = rest.strip_suffix("]]")
-    {
-        let parts = parse_dotted_key(inner.trim())?;
-        return Some(format!("[[{}]]", parts.join(".")));
+fn strip_safe_package_meta(pkg: &mut BTreeMap<String, TomlValue>) {
+    for key in [
+        "version",
+        "description",
+        "authors",
+        "license",
+        "license-file",
+        "edition",
+        "rust-version",
+        "repository",
+        "homepage",
+        "documentation",
+        "readme",
+        "keywords",
+        "categories",
+        "publish",
+    ] {
+        pkg.remove(key);
     }
-    if let Some(rest) = line.strip_prefix('[')
-        && !rest.starts_with('[')
-        && let Some(inner) = rest.strip_suffix(']')
-    {
-        let parts = parse_dotted_key(inner.trim())?;
-        return Some(parts.join("."));
-    }
-    None
 }
 
-fn parse_dotted_key(mut s: &str) -> Option<Vec<String>> {
-    let mut parts = Vec::new();
+fn strip_safe_deps(deps: &mut BTreeMap<String, TomlValue>) {
+    deps.retain(|_, val| match val {
+        TomlValue::Str(_) => false,
+        TomlValue::Table(spec) => {
+            // Keep (treat as sensitive) any dependency specifying `features`,
+            // `default-features`, `optional`, `path`, `workspace`, or `package`.
+            spec.keys().any(|k| {
+                matches!(
+                    k.as_str(),
+                    "features" | "default-features" | "optional" | "path" | "workspace" | "package"
+                )
+            })
+        }
+        _ => true,
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Minimal complete recursive-descent TOML parser (no external crate needed)
+// ---------------------------------------------------------------------------
+
+struct Parser<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+fn parse_toml(src: &str) -> std::result::Result<BTreeMap<String, TomlValue>, String> {
+    let mut p = Parser { src, pos: 0 };
+    let mut root = BTreeMap::new();
+    let mut current_path: Vec<(String, bool)> = Vec::new(); // (segment, is_last_of_array_table)
+
     loop {
-        s = s.trim_start();
-        if s.is_empty() {
-            return None;
+        p.skip_ws_and_comments();
+        if p.eof() {
+            break;
         }
-        let (part, rest) = if s.starts_with('"') {
-            parse_basic_string(s)?
-        } else if s.starts_with('\'') {
-            parse_literal_string(s)?
-        } else {
-            let end = s
-                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-                .unwrap_or(s.len());
-            if end == 0 {
-                return None;
+        if p.peek_str("[[") {
+            p.pos += 2;
+            let keys = p.parse_dotted_key()?;
+            p.skip_inline_ws();
+            if !p.consume_str("]]") {
+                return Err("expected `]]` in TOML array table header".into());
             }
-            (s[..end].to_owned(), &s[end..])
-        };
-        parts.push(part);
-        let rest = rest.trim_start();
-        if let Some(after_dot) = rest.strip_prefix('.') {
-            s = after_dot;
-        } else if rest.is_empty() {
-            return Some(parts);
+            p.expect_eol()?;
+            ensure_array_table(&mut root, &keys)?;
+            current_path = keys
+                .into_iter()
+                .enumerate()
+                .map(|(i, k)| (k, i == 0))
+                .collect();
+            let last_idx = current_path.len() - 1;
+            for (i, (_, is_arr)) in current_path.iter_mut().enumerate() {
+                *is_arr = i == last_idx;
+            }
+        } else if p.peek_byte() == Some(b'[') {
+            p.pos += 1;
+            let keys = p.parse_dotted_key()?;
+            p.skip_inline_ws();
+            if p.peek_byte() != Some(b']') {
+                return Err("expected `]` in TOML table header".into());
+            }
+            p.pos += 1;
+            p.expect_eol()?;
+            ensure_table(&mut root, &keys)?;
+            current_path = keys.into_iter().map(|k| (k, false)).collect();
         } else {
-            return None;
+            let keys = p.parse_dotted_key()?;
+            p.skip_inline_ws();
+            if p.peek_byte() != Some(b'=') {
+                return Err("expected `=` in TOML assignment".into());
+            }
+            p.pos += 1;
+            p.skip_inline_ws();
+            let val = p.parse_value()?;
+            p.expect_eol()?;
+            let target = resolve_current_table(&mut root, &current_path)?;
+            insert_dotted(target, &keys, val)?;
         }
+    }
+    Ok(root)
+}
+
+fn ensure_table(
+    mut cur: &mut BTreeMap<String, TomlValue>,
+    keys: &[String],
+) -> std::result::Result<(), String> {
+    for k in keys {
+        let entry = cur
+            .entry(k.clone())
+            .or_insert_with(|| TomlValue::Table(BTreeMap::new()));
+        cur = match entry {
+            TomlValue::Table(t) => t,
+            TomlValue::Array(arr) => match arr.last_mut() {
+                Some(TomlValue::Table(t)) => t,
+                _ => return Err("TOML key conflict with array".into()),
+            },
+            _ => return Err("TOML key conflict with non-table".into()),
+        };
+    }
+    Ok(())
+}
+
+fn ensure_array_table(
+    mut cur: &mut BTreeMap<String, TomlValue>,
+    keys: &[String],
+) -> std::result::Result<(), String> {
+    let (last, prefix) = keys.split_last().ok_or("empty TOML array table header")?;
+    for k in prefix {
+        let entry = cur
+            .entry(k.clone())
+            .or_insert_with(|| TomlValue::Table(BTreeMap::new()));
+        cur = match entry {
+            TomlValue::Table(t) => t,
+            TomlValue::Array(arr) => match arr.last_mut() {
+                Some(TomlValue::Table(t)) => t,
+                _ => return Err("TOML array table conflict".into()),
+            },
+            _ => return Err("TOML array table conflict".into()),
+        };
+    }
+    let entry = cur
+        .entry(last.clone())
+        .or_insert_with(|| TomlValue::Array(Vec::new()));
+    match entry {
+        TomlValue::Array(arr) => {
+            arr.push(TomlValue::Table(BTreeMap::new()));
+            Ok(())
+        }
+        _ => Err("TOML key already exists as non-array".into()),
     }
 }
 
-/// Extract `(dotted_key, string_value)` pairs from a TOML assignment line,
-/// descending into inline tables `{ ... }`.
-fn extract_key_string_values(line: &str) -> Vec<(Vec<String>, String)> {
-    let mut out = Vec::new();
-    extract_assignments(line, &[], &mut out);
-    out
+fn resolve_current_table<'a>(
+    mut cur: &'a mut BTreeMap<String, TomlValue>,
+    path: &[(String, bool)],
+) -> std::result::Result<&'a mut BTreeMap<String, TomlValue>, String> {
+    for (k, _) in path {
+        let entry = cur
+            .get_mut(k)
+            .ok_or_else(|| format!("missing TOML table `{k}`"))?;
+        cur = match entry {
+            TomlValue::Table(t) => t,
+            TomlValue::Array(arr) => match arr.last_mut() {
+                Some(TomlValue::Table(t)) => t,
+                _ => return Err("TOML array table missing last element".into()),
+            },
+            _ => return Err("TOML path does not resolve to table".into()),
+        };
+    }
+    Ok(cur)
 }
 
-fn extract_assignments(mut s: &str, prefix: &[String], out: &mut Vec<(Vec<String>, String)>) {
-    loop {
-        s = s.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
-        if s.is_empty() {
-            break;
-        }
-        let Some((key_parts, after_key)) = consume_dotted_key_before_eq(s) else {
-            break;
+fn insert_dotted(
+    mut cur: &mut BTreeMap<String, TomlValue>,
+    keys: &[String],
+    val: TomlValue,
+) -> std::result::Result<(), String> {
+    let (last, prefix) = keys.split_last().ok_or("empty TOML key")?;
+    for k in prefix {
+        let entry = cur
+            .entry(k.clone())
+            .or_insert_with(|| TomlValue::Table(BTreeMap::new()));
+        cur = match entry {
+            TomlValue::Table(t) => t,
+            TomlValue::Array(arr) => match arr.last_mut() {
+                Some(TomlValue::Table(t)) => t,
+                _ => return Err("TOML dotted key conflict".into()),
+            },
+            _ => return Err("TOML dotted key conflict".into()),
         };
-        let mut full_key = prefix.to_vec();
-        full_key.extend(key_parts);
-        let val = after_key.trim_start();
-        if val.starts_with('"') {
-            if let Some((text, rest)) = parse_basic_string(val) {
-                out.push((full_key, text));
-                s = rest;
-                continue;
+    }
+    cur.insert(last.clone(), val);
+    Ok(())
+}
+
+impl<'a> Parser<'a> {
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn eof(&self) -> bool {
+        self.pos >= self.src.len()
+    }
+
+    fn peek_byte(&self) -> Option<u8> {
+        self.src.as_bytes().get(self.pos).copied()
+    }
+
+    fn peek_str(&self, s: &str) -> bool {
+        self.rest().starts_with(s)
+    }
+
+    fn consume_str(&mut self, s: &str) -> bool {
+        if self.peek_str(s) {
+            self.pos += s.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn skip_inline_ws(&mut self) {
+        while matches!(self.peek_byte(), Some(b' ' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        loop {
+            while matches!(self.peek_byte(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                self.pos += 1;
             }
-            break;
-        } else if val.starts_with('\'') {
-            if let Some((text, rest)) = parse_literal_string(val) {
-                out.push((full_key, text));
-                s = rest;
-                continue;
+            if self.peek_byte() == Some(b'#') {
+                while let Some(b) = self.peek_byte() {
+                    self.pos += 1;
+                    if b == b'\n' {
+                        break;
+                    }
+                }
+            } else {
+                break;
             }
-            break;
-        } else if let Some(inner_start) = val.strip_prefix('{') {
-            if let Some((inside, rest)) = split_balanced(inner_start, b'{', b'}') {
-                extract_assignments(inside, &full_key, out);
-                s = rest;
-                continue;
+        }
+    }
+
+    fn expect_eol(&mut self) -> std::result::Result<(), String> {
+        self.skip_inline_ws();
+        if self.peek_byte() == Some(b'#') {
+            while let Some(b) = self.peek_byte() {
+                self.pos += 1;
+                if b == b'\n' {
+                    return Ok(());
+                }
             }
-            break;
-        } else if let Some(arr_start) = val.strip_prefix('[') {
-            if let Some((inside, rest)) = split_balanced(arr_start, b'[', b']') {
-                // Handle inline array of tables like `test = [{ path = "..." }]`.
-                let mut rem = inside;
-                while let Some(brace) = rem.find('{') {
-                    if let Some((obj, after)) = split_balanced(&rem[brace + 1..], b'{', b'}') {
-                        extract_assignments(obj, &full_key, out);
-                        rem = after;
+            return Ok(());
+        }
+        match self.peek_byte() {
+            None => Ok(()),
+            Some(b'\n') => {
+                self.pos += 1;
+                Ok(())
+            }
+            Some(b'\r') => {
+                self.pos += 1;
+                if self.peek_byte() == Some(b'\n') {
+                    self.pos += 1;
+                }
+                Ok(())
+            }
+            _ => Err(format!(
+                "unexpected trailing TOML token near {:?}",
+                &self.rest()[..self.rest().len().min(20)]
+            )),
+        }
+    }
+
+    fn parse_dotted_key(&mut self) -> std::result::Result<Vec<String>, String> {
+        let mut parts = Vec::new();
+        loop {
+            self.skip_inline_ws();
+            parts.push(self.parse_key_segment()?);
+            self.skip_inline_ws();
+            if self.peek_byte() == Some(b'.') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(parts)
+    }
+
+    fn parse_key_segment(&mut self) -> std::result::Result<String, String> {
+        match self.peek_byte() {
+            Some(b'"') => self.parse_basic_string(),
+            Some(b'\'') => self.parse_literal_string(),
+            Some(_) => {
+                let start = self.pos;
+                while let Some(b) = self.peek_byte() {
+                    if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                        self.pos += 1;
                     } else {
                         break;
                     }
                 }
-                s = rest;
-                continue;
-            }
-            break;
-        } else {
-            let end = val.find(',').unwrap_or(val.len());
-            s = &val[end..];
-        }
-    }
-}
-
-fn consume_dotted_key_before_eq(s: &str) -> Option<(Vec<String>, &str)> {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    let mut in_double = false;
-    let mut in_single = false;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if in_double => {
-                i += 2;
-                continue;
-            }
-            b'"' if !in_single => in_double = !in_double,
-            b'\'' if !in_double => in_single = !in_single,
-            b'=' if !in_double && !in_single => {
-                let key = parse_dotted_key(s[..i].trim())?;
-                return Some((key, &s[i + 1..]));
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn split_balanced(s: &str, open: u8, close: u8) -> Option<(&str, &str)> {
-    let bytes = s.as_bytes();
-    let mut depth = 1usize;
-    let mut i = 0;
-    let mut in_double = false;
-    let mut in_single = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_double {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-        } else if b == b'"' {
-            in_double = true;
-        } else if b == b'\'' {
-            in_single = true;
-        } else if b == open {
-            depth += 1;
-        } else if b == close {
-            depth -= 1;
-            if depth == 0 {
-                return Some((&s[..i], &s[i + 1..]));
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn parse_literal_string(s: &str) -> Option<(String, &str)> {
-    let rest = s.strip_prefix('\'')?;
-    let end = rest.find('\'')?;
-    Some((rest[..end].to_owned(), &rest[end + 1..]))
-}
-
-fn parse_basic_string(s: &str) -> Option<(String, &str)> {
-    let rest = s.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = rest.char_indices();
-    while let Some((idx, ch)) = chars.next() {
-        match ch {
-            '"' => return Some((out, &rest[idx + 1..])),
-            '\\' => {
-                let (_, esc) = chars.next()?;
-                match esc {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    'u' => {
-                        let hex: String = chars.by_ref().take(4).map(|(_, c)| c).collect();
-                        if hex.len() != 4 {
-                            return None;
-                        }
-                        let code = u32::from_str_radix(&hex, 16).ok()?;
-                        out.push(char::from_u32(code)?);
-                    }
-                    'U' => {
-                        let hex: String = chars.by_ref().take(8).map(|(_, c)| c).collect();
-                        if hex.len() != 8 {
-                            return None;
-                        }
-                        let code = u32::from_str_radix(&hex, 16).ok()?;
-                        out.push(char::from_u32(code)?);
-                    }
-                    other => out.push(other),
+                if self.pos == start {
+                    return Err("expected TOML key".into());
                 }
+                Ok(self.src[start..self.pos].to_owned())
             }
-            c => out.push(c),
+            None => Err("unexpected EOF expecting TOML key".into()),
         }
     }
-    None
+
+    fn parse_value(&mut self) -> std::result::Result<TomlValue, String> {
+        if self.peek_str("\"\"\"") {
+            Ok(TomlValue::Str(self.parse_multiline_basic_string()?))
+        } else if self.peek_str("'''") {
+            Ok(TomlValue::Str(self.parse_multiline_literal_string()?))
+        } else if self.peek_byte() == Some(b'"') {
+            Ok(TomlValue::Str(self.parse_basic_string()?))
+        } else if self.peek_byte() == Some(b'\'') {
+            Ok(TomlValue::Str(self.parse_literal_string()?))
+        } else if self.peek_byte() == Some(b'[') {
+            self.parse_array()
+        } else if self.peek_byte() == Some(b'{') {
+            self.parse_inline_table()
+        } else {
+            let start = self.pos;
+            while let Some(b) = self.peek_byte() {
+                if matches!(b, b',' | b']' | b'}' | b'#' | b'\r' | b'\n') {
+                    break;
+                }
+                self.pos += 1;
+            }
+            let raw = self.src[start..self.pos].trim();
+            if raw.is_empty() {
+                return Err("expected TOML value".into());
+            }
+            Ok(TomlValue::Scalar(raw.to_owned()))
+        }
+    }
+
+    fn parse_array(&mut self) -> std::result::Result<TomlValue, String> {
+        self.pos += 1; // `[`
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws_and_comments();
+            if self.peek_byte() == Some(b']') {
+                self.pos += 1;
+                return Ok(TomlValue::Array(items));
+            }
+            items.push(self.parse_value()?);
+            self.skip_ws_and_comments();
+            if self.peek_byte() == Some(b',') {
+                self.pos += 1;
+            } else if self.peek_byte() == Some(b']') {
+                self.pos += 1;
+                return Ok(TomlValue::Array(items));
+            } else {
+                return Err("expected `,` or `]` in TOML array".into());
+            }
+        }
+    }
+
+    fn parse_inline_table(&mut self) -> std::result::Result<TomlValue, String> {
+        self.pos += 1; // `{`
+        let mut map = BTreeMap::new();
+        loop {
+            self.skip_ws_and_comments();
+            if self.peek_byte() == Some(b'}') {
+                self.pos += 1;
+                return Ok(TomlValue::Table(map));
+            }
+            let keys = self.parse_dotted_key()?;
+            self.skip_ws_and_comments();
+            if self.peek_byte() != Some(b'=') {
+                return Err("expected `=` in TOML inline table".into());
+            }
+            self.pos += 1;
+            self.skip_ws_and_comments();
+            let val = self.parse_value()?;
+            insert_dotted(&mut map, &keys, val)?;
+            self.skip_ws_and_comments();
+            if self.peek_byte() == Some(b',') {
+                self.pos += 1;
+            } else if self.peek_byte() == Some(b'}') {
+                self.pos += 1;
+                return Ok(TomlValue::Table(map));
+            } else {
+                return Err("expected `,` or `}` in TOML inline table".into());
+            }
+        }
+    }
+
+    fn parse_literal_string(&mut self) -> std::result::Result<String, String> {
+        self.pos += 1; // `'`
+        let start = self.pos;
+        while let Some(b) = self.peek_byte() {
+            if b == b'\'' {
+                let s = self.src[start..self.pos].to_owned();
+                self.pos += 1;
+                return Ok(s);
+            }
+            if b == b'\n' || b == b'\r' {
+                return Err("unterminated single-line TOML literal string".into());
+            }
+            self.pos += 1;
+        }
+        Err("unterminated TOML literal string".into())
+    }
+
+    fn parse_multiline_literal_string(&mut self) -> std::result::Result<String, String> {
+        self.pos += 3; // `'''`
+        if self.peek_byte() == Some(b'\r') && self.rest().starts_with("\r\n") {
+            self.pos += 2;
+        } else if self.peek_byte() == Some(b'\n') {
+            self.pos += 1;
+        }
+        let start = self.pos;
+        while !self.eof() {
+            if self.peek_str("'''") {
+                let mut quotes = 0;
+                while self.src.as_bytes().get(self.pos + quotes) == Some(&b'\'') && quotes < 5 {
+                    quotes += 1;
+                }
+                let extra = quotes - 3;
+                let s = self.src[start..self.pos + extra].to_owned();
+                self.pos += quotes;
+                return Ok(s);
+            }
+            self.pos += 1;
+        }
+        Err("unterminated TOML multiline literal string".into())
+    }
+
+    fn parse_basic_string(&mut self) -> std::result::Result<String, String> {
+        self.pos += 1; // `"`
+        let mut out = String::new();
+        while !self.eof() {
+            let ch = self.rest().chars().next().unwrap();
+            self.pos += ch.len_utf8();
+            match ch {
+                '"' => return Ok(out),
+                '\n' | '\r' => return Err("unterminated single-line TOML basic string".into()),
+                '\\' => out.push(self.parse_escape()?),
+                c => out.push(c),
+            }
+        }
+        Err("unterminated TOML basic string".into())
+    }
+
+    fn parse_multiline_basic_string(&mut self) -> std::result::Result<String, String> {
+        self.pos += 3; // `"""`
+        if self.peek_byte() == Some(b'\r') && self.rest().starts_with("\r\n") {
+            self.pos += 2;
+        } else if self.peek_byte() == Some(b'\n') {
+            self.pos += 1;
+        }
+        let mut out = String::new();
+        while !self.eof() {
+            if self.peek_str("\"\"\"") {
+                let mut quotes = 0;
+                while self.src.as_bytes().get(self.pos + quotes) == Some(&b'"') && quotes < 5 {
+                    quotes += 1;
+                }
+                for _ in 0..(quotes - 3) {
+                    out.push('"');
+                }
+                self.pos += quotes;
+                return Ok(out);
+            }
+            let ch = self.rest().chars().next().unwrap();
+            self.pos += ch.len_utf8();
+            if ch == '\\' {
+                // Line-ending backslash trims trailing whitespace & newlines.
+                let save = self.pos;
+                self.skip_inline_ws();
+                if matches!(self.peek_byte(), Some(b'\n' | b'\r')) {
+                    while matches!(self.peek_byte(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                        self.pos += 1;
+                    }
+                } else {
+                    self.pos = save;
+                    out.push(self.parse_escape()?);
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        Err("unterminated TOML multiline basic string".into())
+    }
+
+    fn parse_escape(&mut self) -> std::result::Result<char, String> {
+        let Some(esc) = self.rest().chars().next() else {
+            return Err("unexpected EOF in TOML escape".into());
+        };
+        self.pos += esc.len_utf8();
+        match esc {
+            '"' => Ok('"'),
+            '\\' => Ok('\\'),
+            'b' => Ok('\u{0008}'),
+            'f' => Ok('\u{000C}'),
+            'n' => Ok('\n'),
+            'r' => Ok('\r'),
+            't' => Ok('\t'),
+            'u' => self.parse_hex_char(4),
+            'U' => self.parse_hex_char(8),
+            other => Err(format!("invalid TOML escape `\\{other}`")),
+        }
+    }
+
+    fn parse_hex_char(&mut self, len: usize) -> std::result::Result<char, String> {
+        if self.rest().len() < len {
+            return Err("truncated TOML unicode escape".into());
+        }
+        let hex = &self.rest()[..len];
+        self.pos += len;
+        let code = u32::from_str_radix(hex, 16).map_err(|_| "invalid TOML unicode escape")?;
+        char::from_u32(code).ok_or_else(|| "invalid unicode scalar in TOML".into())
+    }
 }

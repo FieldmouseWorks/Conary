@@ -158,8 +158,10 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         ls_head.split('\0').filter(|p| !p.is_empty()).collect();
     // Discover ALL Rust source files in `head` regardless of extension: every
     // `.rs` file plus any non-`.rs` target referenced via Cargo.toml `path =`,
-    // `#[path = "..."]` module attributes, or `include!("...")`.
-    let (rust_sources, has_unresolved_include) = collect_rust_source_paths(repo, head, &all_files);
+    // `#[path = "..."]` module attributes, `include!("...")`, cross-file
+    // `include` aliases, or `macro_rules!` wrappers around `include!`.
+    let (rust_sources, extra_include_names, has_unresolved_include) =
+        collect_rust_source_paths(repo, head, &all_files);
 
     let mut pending_inline = Vec::new();
     let mut inline_adds_tests = false;
@@ -366,7 +368,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                     continue;
                 };
                 if let Ok(src) = std::str::from_utf8(&bytes) {
-                    repo_scan.ingest_file(rel, src);
+                    repo_scan.ingest_file(rel, src, &extra_include_names);
                 }
             }
             if let Some(why) = repo_scan.check(&needed_macros, &needed_attrs) {
@@ -378,10 +380,10 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     if has_non_test_change && !(adds_tests(&changes) || inline_adds_tests) {
         if has_unresolved_include && has_non_rust_non_test_edit {
             return Err(
-                "repository contains a non-literal `include!(...)` alongside non-`.rs` edits that cannot be verified as test-free; use a literal include path or move tests into a dedicated test file".into(),
+                "repository contains an unresolvable `include!(...)`, macro-wrapped include, or unparseable source alongside non-`.rs` edits that cannot be verified as test-free; use a literal include path or move tests into a dedicated test file".into(),
             );
         }
-        cargo::check_cargo_and_config_manifests(repo, &base, head, &all)?;
+        cargo::check_cargo_and_config_manifests(repo, &base, head, &extra_include_names, &all)?;
     }
 
     if !(adds_tests(&changes) || inline_adds_tests) || !has_non_test_change {
@@ -393,14 +395,14 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         });
     }
 
-    // Refuse splicing a newly declared `#[cfg(test)] mod helper;` when its
-    // target file was added as a non-test file (present in `head` but neither
-    // in `base` nor copied into the negative tree via `changes`), which would
-    // fail compilation with `E0583` before any test executes.
-    if !pending_inline.is_empty() && !changed_external_mods.is_empty() {
-        let spliced_paths: std::collections::BTreeSet<&str> = pending_inline
+    // Transitively verify that no spliced `#[cfg(test)] mod` or copied test
+    // file pulls in a module whose file exists in `head` (`all_files`) but is
+    // absent from the negative tree (`base_files ∪ copied_test_paths`), which
+    // would fail compilation with `E0583` before any test executes.
+    if !pending_inline.is_empty() || !changes.is_empty() {
+        let spliced_by_path: std::collections::BTreeMap<&str, &str> = pending_inline
             .iter()
-            .map(|p| p.change.path.as_str())
+            .map(|p| (p.change.path.as_str(), p.spliced.as_str()))
             .collect();
         let ls_base = git(repo, &["ls-tree", "-r", "-z", "--name-only", &base])?;
         let base_files: std::collections::BTreeSet<&str> =
@@ -410,10 +412,32 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             .filter(|c| !c.deletes)
             .map(|c| c.path.as_str())
             .collect();
+
+        let mut visited: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut queue: std::collections::VecDeque<(String, inline::ExternalModChange)> =
+            std::collections::VecDeque::new();
+
         for (decl_file, ext) in &changed_external_mods {
-            if !ext.is_test_only || !spliced_paths.contains(decl_file.as_str()) {
+            if ext.is_test_only && spliced_by_path.contains_key(decl_file.as_str()) {
+                queue.push_back((decl_file.clone(), ext.clone()));
+            }
+        }
+        for &test_path in &copied_test_paths {
+            if !test_path.ends_with(".rs") && !rust_sources.contains(test_path) {
                 continue;
             }
+            if let Ok(bytes) =
+                git_bytes(repo, &["cat-file", "blob", &format!("{head}:{test_path}")])
+                && let Ok(src) = std::str::from_utf8(&bytes)
+                && let Ok(exts) = inline::extract_external_mods(src)
+            {
+                for ext in exts {
+                    queue.push_back((test_path.to_owned(), ext));
+                }
+            }
+        }
+
+        while let Some((decl_file, ext)) = queue.pop_front() {
             if ext.has_unresolved_path {
                 return Err(format!(
                     "{decl_file}: spliced `mod {};` uses a non-literal `#[path = ...]` attribute",
@@ -421,16 +445,43 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                 )
                 .into());
             }
-            for target in inline::external_mod_candidate_paths(decl_file, ext)? {
-                if all_files.contains(target.as_str())
-                    && !base_files.contains(target.as_str())
+            for target in inline::external_mod_candidate_paths(&decl_file, &ext)? {
+                if !all_files.contains(target.as_str()) {
+                    continue;
+                }
+                if !base_files.contains(target.as_str())
                     && !copied_test_paths.contains(target.as_str())
                 {
                     return Err(format!(
-                        "{decl_file}: spliced `mod {};` references added non-test file `{target}` which is absent on base and would fail compilation (E0583); place test modules under a dedicated test path",
+                        "{decl_file}: spliced `mod {};` transitively references added non-test file `{target}` which is absent on base and would fail compilation (E0583); place test helpers under a dedicated test path",
                         ext.name
                     )
                     .into());
+                }
+                if !visited.insert(target.clone()) {
+                    continue;
+                }
+                // Inspect the exact file version that will exist in the
+                // negative tree (spliced > copied test head > base) for
+                // transitive child `mod` declarations.
+                let neg_src: Option<String> =
+                    if let Some(&spliced) = spliced_by_path.get(target.as_str()) {
+                        Some(spliced.to_owned())
+                    } else if copied_test_paths.contains(target.as_str()) {
+                        git_bytes(repo, &["cat-file", "blob", &format!("{head}:{target}")])
+                            .ok()
+                            .and_then(|b| String::from_utf8(b).ok())
+                    } else {
+                        git_bytes(repo, &["cat-file", "blob", &format!("{base}:{target}")])
+                            .ok()
+                            .and_then(|b| String::from_utf8(b).ok())
+                    };
+                if let Some(src) = neg_src
+                    && let Ok(children) = inline::extract_external_mods(&src)
+                {
+                    for child in children {
+                        queue.push_back((target.clone(), child));
+                    }
                 }
             }
         }
@@ -494,32 +545,40 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
 
 /// Transitively discover every Rust source file in `head`, including non-`.rs`
 /// files referenced by `Cargo.toml` target `path = "..."`, `#[path = "..."]`
-/// module declarations, or `include!("...")`, plus whether any file contains a
-/// non-literal `include!(...)` that cannot be resolved statically.
+/// module declarations, `include!("...")`, cross-file `include` aliases, or
+/// `macro_rules!` wrappers around `include!`, returning `(rust_sources,
+/// extra_include_names, has_unresolved_include)`.
 fn collect_rust_source_paths(
     repo: &std::path::Path,
     head: &str,
     all_files: &std::collections::BTreeSet<&str>,
-) -> (std::collections::BTreeSet<String>, bool) {
+) -> (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+    bool,
+) {
     let mut discovered: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let mut has_unresolved_include = false;
 
     for &rel in all_files {
-        if rel.ends_with(".rs") && discovered.insert(rel.to_owned()) {
-            queue.push_back(rel.to_owned());
+        if rel.ends_with(".rs") {
+            discovered.insert(rel.to_owned());
         } else if rel == "Cargo.toml" || rel.ends_with("/Cargo.toml") {
             let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{head}:{rel}")]) else {
                 continue;
             };
             let Ok(toml_src) = std::str::from_utf8(&bytes) else {
+                has_unresolved_include = true;
                 continue;
             };
             let manifest_dir = match rel.rsplit_once('/') {
                 Some((d, _)) => d,
                 None => "",
             };
-            let (target_paths, _) = cargo::extract_cargo_paths(toml_src);
+            let (target_paths, _, ok) = cargo::extract_cargo_paths(toml_src);
+            if !ok {
+                has_unresolved_include = true;
+            }
             for target_path in target_paths {
                 let raw = if manifest_dir.is_empty() {
                     target_path
@@ -528,56 +587,81 @@ fn collect_rust_source_paths(
                 };
                 if let Some(norm) = inline::normalize_rel_path(&raw)
                     && all_files.contains(norm.as_str())
-                    && discovered.insert(norm.clone())
                 {
-                    queue.push_back(norm);
+                    discovered.insert(norm);
                 }
             }
         }
     }
 
-    while let Some(rel) = queue.pop_front() {
-        let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{head}:{rel}")]) else {
-            continue;
-        };
-        let Ok(src) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
-        if let Ok(exts) = inline::extract_external_mods(src) {
-            for ext in exts {
-                if let Ok(cands) = inline::external_mod_candidate_paths(&rel, &ext) {
-                    for cand in cands {
-                        if all_files.contains(cand.as_str()) && discovered.insert(cand.clone()) {
-                            queue.push_back(cand);
+    // Fixed-point loop: collect cross-file `include` aliases and `macro_rules!`
+    // wrappers around `include!`, then expand `mod` and `include` edges until
+    // no new Rust source files or include dispatch names appear.
+    let mut extra_include_names: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let empty_names = std::collections::BTreeSet::new();
+    loop {
+        let mut scan = inline::RepoScan::default();
+        for rel in &discovered {
+            let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{head}:{rel}")]) else {
+                continue;
+            };
+            if let Ok(src) = std::str::from_utf8(&bytes) {
+                scan.ingest_file(rel, src, &empty_names);
+            }
+        }
+        let next_names = scan.include_dispatch_names();
+        let names_grew = next_names != extra_include_names;
+        extra_include_names = next_names;
+
+        let mut added_any = false;
+        let snapshot: Vec<String> = discovered.iter().cloned().collect();
+        for rel in snapshot {
+            let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{head}:{rel}")]) else {
+                continue;
+            };
+            let Ok(src) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            if let Ok(exts) = inline::extract_external_mods(src) {
+                for ext in exts {
+                    if let Ok(cands) = inline::external_mod_candidate_paths(&rel, &ext) {
+                        for cand in cands {
+                            if all_files.contains(cand.as_str()) && discovered.insert(cand) {
+                                added_any = true;
+                            }
                         }
                     }
                 }
             }
-        }
-        let base_dir = match rel.rsplit_once('/') {
-            Some((d, _)) => d,
-            None => "",
-        };
-        let (inc_paths, unresolved) = inline::extract_include_paths(src);
-        if unresolved {
-            has_unresolved_include = true;
-        }
-        for inc in inc_paths {
-            let raw = if base_dir.is_empty() {
-                inc
-            } else {
-                format!("{base_dir}/{inc}")
+            let base_dir = match rel.rsplit_once('/') {
+                Some((d, _)) => d,
+                None => "",
             };
-            if let Some(norm) = inline::normalize_rel_path(&raw)
-                && all_files.contains(norm.as_str())
-                && discovered.insert(norm.clone())
-            {
-                queue.push_back(norm);
+            let (inc_paths, unresolved) = inline::extract_include_paths(src, &extra_include_names);
+            if unresolved {
+                has_unresolved_include = true;
             }
+            for inc in inc_paths {
+                let raw = if base_dir.is_empty() {
+                    inc
+                } else {
+                    format!("{base_dir}/{inc}")
+                };
+                if let Some(norm) = inline::normalize_rel_path(&raw)
+                    && all_files.contains(norm.as_str())
+                    && discovered.insert(norm)
+                {
+                    added_any = true;
+                }
+            }
+        }
+        if !added_any && !names_grew {
+            break;
         }
     }
 
-    (discovered, has_unresolved_include)
+    (discovered, extra_include_names, has_unresolved_include)
 }
 
 /// Read the exact tested tree, rejecting a revision unrelated to its head.

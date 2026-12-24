@@ -394,9 +394,9 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
     ]);
     assert!(!default_101.status.success());
 
-    // Opting into `--fail-exit-code 101` counts 101 as a test failure while
-    // still failing closed on unlisted exit codes such as 2.
-    let configured_101 = cn(&[
+    // Passing `--fail-exit-code 101` WITHOUT `--build` is refused because exit
+    // 101 is ambiguous between compilation failure and test failure in Cargo.
+    let bare_101_refused = cn(&[
         "judge-negative",
         "--plan",
         plan_file.to_str().unwrap(),
@@ -405,23 +405,36 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
         "--fail-exit-code",
         "101",
     ]);
-    assert!(
-        configured_101.status.success(),
-        "{}",
-        String::from_utf8_lossy(&configured_101.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&configured_101.stdout), "fail\n");
+    assert!(!bare_101_refused.status.success());
 
-    let configured_2 = cn(&[
+    // Custom unambiguous runner exit codes (e.g. 2) work without `--build`,
+    // while unlisted exit codes still fail closed.
+    let configured_2_ok = cn(&[
         "judge-negative",
         "--plan",
         plan_file.to_str().unwrap(),
         "--run",
         exit_2.to_str().unwrap(),
         "--fail-exit-code",
-        "101",
+        "2",
     ]);
-    assert!(!configured_2.status.success());
+    assert!(
+        configured_2_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&configured_2_ok.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&configured_2_ok.stdout), "fail\n");
+
+    let unlisted_101 = cn(&[
+        "judge-negative",
+        "--plan",
+        plan_file.to_str().unwrap(),
+        "--run",
+        exit_101.to_str().unwrap(),
+        "--fail-exit-code",
+        "2",
+    ]);
+    assert!(!unlisted_101.status.success());
 
     // Exit code 0 always means pass and cannot be configured as a failure code.
     let zero_rejected = cn(&[
