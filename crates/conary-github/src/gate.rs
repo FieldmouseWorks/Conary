@@ -463,13 +463,20 @@ pub fn evaluate(
                 && a.result == Outcome::Pass
                 && attest::skipped(&a.attest).is_ok_and(|s| s.is_empty())
             {
-                positive.push(VerifiedEvidence {
-                    check: run.name.clone(),
-                    run_id: run.id,
-                    result: a.result.as_str().to_owned(),
-                    url: run.html_url.clone(),
-                });
-                matched_positive = true;
+                // For R2, require the GitHub-signed OIDC `sha` claim to match
+                // the exact live candidate merge commit (binding trunk + head),
+                // preventing tree-equal reuse across trunk moves.
+                let trunk_bound = classified.class != Class::R2
+                    || attest::token_sha(&a.attest).as_deref() == pr.merge_commit_sha.as_deref();
+                if trunk_bound {
+                    positive.push(VerifiedEvidence {
+                        check: run.name.clone(),
+                        run_id: run.id,
+                        result: a.result.as_str().to_owned(),
+                        url: run.html_url.clone(),
+                    });
+                    matched_positive = true;
+                }
             }
         }
         if !matched_positive {
@@ -528,26 +535,16 @@ pub fn evaluate(
         }
     }
 
-    // Bind human approvals for R2/review to live trunk as well as exact `head`:
-    // require the review timestamp to be strictly after the live trunk commit's
-    // committer date (or, if unavailable, an explicit trunk SHA citation in the
-    // review body) so trunk advancement invalidates stale approvals.
-    let trunk_commit_date = if needs_human_approval {
-        source
-            .commit(&full, trunk_id.as_str())?
-            .commit
-            .and_then(|c| c.committer)
-            .and_then(|id| id.date)
-    } else {
-        None
-    };
-
+    // Bind human approvals for R2/review explicitly to exact `head` AND live
+    // `trunk` (or candidate `merge_commit` SHA) in the review body—never
+    // relying on commit timestamp heuristics that can be defeated by older
+    // commits landing later on trunk.
     let approvals = valid_authorized_approvals(
         &pr,
         &reviews,
         since.as_deref(),
         trunk_id.as_str(),
-        trunk_commit_date.as_deref(),
+        pr.merge_commit_sha.as_deref(),
         &options.authorized_approvers,
     );
     if needs_human_approval && approvals.is_empty() {
@@ -612,6 +609,14 @@ pub fn evaluate(
             pr: pr_number,
             expected: format!("raised={raised:?}"),
             actual: format!("raised={raised_after:?}"),
+        });
+    }
+    let since_after = ingest::retargeted(&timeline_after);
+    if since_after != since {
+        return Err(GateError::Moved {
+            pr: pr_number,
+            expected: format!("retargeted={since:?}"),
+            actual: format!("retargeted={since_after:?}"),
         });
     }
     let trunk_after = forge.branch(&full, &default_branch)?.ok_or_else(|| {
@@ -697,16 +702,23 @@ fn monotonic_raises(pr: &PullRequest, timeline: &[Event]) -> Vec<String> {
     )
 }
 
-type RunKey<'a> = (String, Option<u64>, &'a str);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SuiteKey {
+    /// Runs belonging to a known GitHub check suite: reruns in the same suite
+    /// supersede earlier runs of the same job.
+    Suite(u64),
+    /// Runs lacking check-suite metadata never collapse onto one another.
+    Run(u64),
+}
+
+type RunKey<'a> = (String, SuiteKey, &'a str);
 
 /// Select the authoritative latest check run per `(producer_app_slug,
-/// check_suite_id, name)`.
+/// suite_key, name)`.
 ///
-/// Keying by both producer app and check suite prevents one app or independent
-/// workflow suite from masking a failure from another with the same job name,
-/// while reruns within the same suite cleanly supersede earlier runs. Same-
-/// second retarget runs and undated non-completed (queued) runs are retained so
-/// ambiguous failures and pending work never vanish silently.
+/// Keying by producer app and check suite (falling back to individual run ID
+/// when suite metadata is absent) prevents one app, independent workflow suite,
+/// or suite-less check from masking a failure from another with the same name.
 fn select_latest_runs<'a>(
     check_runs: &'a [CheckRun],
     since: Option<&str>,
@@ -725,7 +737,10 @@ fn select_latest_runs<'a>(
             .as_ref()
             .map(|a| a.slug.to_lowercase())
             .unwrap_or_default();
-        let suite = run.check_suite.as_ref().map(|s| s.id);
+        let suite = match run.check_suite.as_ref() {
+            Some(s) => SuiteKey::Suite(s.id),
+            None => SuiteKey::Run(run.id),
+        };
         latest
             .entry((producer, suite, run.name.as_str()))
             .and_modify(|prev| {
@@ -795,22 +810,21 @@ fn inspect_latest(
     (failing, pending)
 }
 
-/// Authorized non-author human approvals bound to both exact candidate `head`
-/// and live `trunk`.
+/// Authorized non-author human approvals bound explicitly to exact candidate
+/// `head` AND live `trunk` (or candidate `merge_commit` SHA).
 ///
 /// Only human accounts (`type == "User"`) explicitly listed in `authorized`
 /// (matched by numeric ID) and distinct from the PR author count. For each
 /// reviewer, only their latest decisive review (`APPROVED`,
 /// `CHANGES_REQUESTED`, or `DISMISSED`) strictly after the last retarget
-/// counts, and it must be bound to live `trunk` (either submitted strictly
-/// after the trunk commit's committer date, or—when unavailable—citing the
-/// live trunk SHA explicitly in the review body).
+/// counts, and its body must explicitly name the live `trunk` SHA or the exact
+/// candidate `merge_commit` SHA so approvals never transfer across trunk moves.
 fn valid_authorized_approvals(
     pr: &PullRequest,
     reviews: &[Review],
     since: Option<&str>,
     trunk: &str,
-    trunk_commit_date: Option<&str>,
+    merge_commit: Option<&str>,
     authorized: &Accounts,
 ) -> Vec<Approval> {
     if authorized.is_empty() {
@@ -859,10 +873,10 @@ fn valid_authorized_approvals(
             if commit_id != pr.head.sha {
                 return None;
             }
-            let trunk_bound = match trunk_commit_date {
-                Some(d) => r.submitted_at.as_deref().is_some_and(|t| t > d),
-                None => r.body.as_deref().is_some_and(|b| b.contains(trunk)),
-            };
+            let trunk_bound = r
+                .body
+                .as_deref()
+                .is_some_and(|b| b.contains(trunk) || merge_commit.is_some_and(|m| b.contains(m)));
             if !trunk_bound {
                 return None;
             }

@@ -409,6 +409,17 @@ fn signed_by(token: &str, signers: &[Signer]) -> bool {
         .is_some_and(|workflow| matching_signer(workflow, signers).is_some())
 }
 
+/// The GitHub-signed `sha` claim of a verified CI OIDC token (for PR runs,
+/// GitHub's synthetic candidate merge commit binding exact trunk and head).
+pub(crate) fn token_sha(attest: &Attest) -> Option<String> {
+    match attest {
+        Attest::GithubToken { token, .. } => {
+            kept_claims(token).and_then(|c| c.get("sha").and_then(Value::as_str).map(str::to_owned))
+        }
+        Attest::Service { .. } => None,
+    }
+}
+
 /// The trusted signer matching a token's `job_workflow_ref`, at some ref.
 fn matching_signer<'a>(workflow: &str, signers: &'a [Signer]) -> Option<&'a Signer> {
     signers.iter().find(|signer| asked_by(workflow, signer))

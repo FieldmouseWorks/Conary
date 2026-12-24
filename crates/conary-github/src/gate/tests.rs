@@ -93,6 +93,10 @@ fn pr_json(head_repo: &str, labels: &[&str], merge_sha: Option<&str>) -> Value {
 }
 
 fn attest_revision(f: &Hub, run_id: u64, tree: &str, skipped: &[&str]) {
+    attest_revision_for_sha(f, run_id, MERGE, tree, skipped);
+}
+
+fn attest_revision_for_sha(f: &Hub, run_id: u64, merge_sha: &str, tree: &str, skipped: &[&str]) {
     let predicate = json!({
         "result": "pass",
         "revision": {"base": FORK, "head": HEAD},
@@ -101,7 +105,7 @@ fn attest_revision(f: &Hub, run_id: u64, tree: &str, skipped: &[&str]) {
         "log": {"sha256": "0".repeat(64), "artifact": "gate-log-1"},
     });
     let statement = format!("conary revision v1\n{FORK}\n{HEAD}\n{predicate}\n");
-    let mut claims = testing::claims(REPO, MERGE, run_id, &statement);
+    let mut claims = testing::claims(REPO, merge_sha, run_id, &statement);
     claims["event_name"] = json!("pull_request");
     f.attest(run_id, &testing::file(&statement, &testing::token(&claims)));
 }
@@ -370,9 +374,8 @@ fn r2_requires_authorized_approver_and_optional_judgment_bound_to_candidate_tree
             .any(|r| r.contains("--judgment-check"))
     );
 
-    // With configured judgment_checks + authorized approvers:
-    // an approval WITHOUT trunk binding (when commit date is absent and body
-    // does not name live trunk) does NOT qualify.
+    // With configured judgment_checks + authorized approvers AND valid judgment
+    // present, outsider/self/bot/stale-head/revoked reviews STILL do not unlock R2!
     let opts = Options {
         authorized_approvers: approvers("alice:300,bob:301"),
         judgment_checks: vec!["conary/judgment".into()],
@@ -401,14 +404,74 @@ fn r2_requires_authorized_approver_and_optional_judgment_bound_to_candidate_tree
     let mut t = trust();
     t.producers = testing::producers(&["conary/judgment"]);
 
-    // 1. Trunk commit without a committer date: an approval whose body does
-    //    NOT cite live trunk stays NeedsHuman; citing live trunk unlocks R2.
+    // Restore regression coverage for outsider/self/bot/stale/revoked WITH
+    // configured approvers and passing judgment (Astra Round-3 P2).
+    f.put_reviews(
+        REPO,
+        9,
+        json!([
+            {
+                "id": 1,
+                "state": "APPROVED",
+                "user": {"login": "random-outsider", "id": 999, "type": "User"},
+                "body": format!("approved on {BASE}"),
+                "commit_id": HEAD,
+                "submitted_at": "2026-10-27T11:20:00Z",
+            },
+            {
+                "id": 2,
+                "state": "APPROVED",
+                "user": {"login": "agent", "id": 100, "type": "User"},
+                "body": format!("approved on {BASE}"),
+                "commit_id": HEAD,
+                "submitted_at": "2026-10-27T11:21:00Z",
+            },
+            {
+                "id": 3,
+                "state": "APPROVED",
+                "user": {"login": "review-bot[bot]", "id": 200, "type": "Bot"},
+                "body": format!("approved on {BASE}"),
+                "commit_id": HEAD,
+                "submitted_at": "2026-10-27T11:22:00Z",
+            },
+            {
+                "id": 4,
+                "state": "APPROVED",
+                "user": {"login": "alice", "id": 300, "type": "User"},
+                "body": format!("approved on {BASE}"),
+                "commit_id": OLD_HEAD,
+                "submitted_at": "2026-10-27T11:23:00Z",
+            },
+            {
+                "id": 5,
+                "state": "APPROVED",
+                "user": {"login": "bob", "id": 301, "type": "User"},
+                "body": format!("approved on {BASE}"),
+                "commit_id": HEAD,
+                "submitted_at": "2026-10-27T11:24:00Z",
+            },
+            {
+                "id": 6,
+                "state": "CHANGES_REQUESTED",
+                "user": {"login": "bob", "id": 301, "type": "User"},
+                "body": "fix this",
+                "commit_id": HEAD,
+                "submitted_at": "2026-10-27T11:25:00Z",
+            },
+        ]),
+    );
+    let invalid_reviews = evaluate(&f, &f, &default_policy(), &t, &repo(), 9, &opts).unwrap();
+    assert_eq!(invalid_reviews.verdict, Verdict::NeedsHuman);
+    assert!(invalid_reviews.approvals.is_empty());
+
+    // Astra Round-3 P1 #1: approval naming OLD_TRUNK NEVER transfers to live
+    // BASE even when BASE has an older committer date than the approval!
     f.commit_response(
         BASE,
         json!({
             "sha": BASE,
             "parents": [],
-            "commit": {"committer": {"email": "t@example.invalid"}},
+            "commit": {"committer": {"email": "t@example.invalid", "date": "2026-10-27T10:00:00Z"}},
         }),
     );
     f.put_reviews(
@@ -419,16 +482,17 @@ fn r2_requires_authorized_approver_and_optional_judgment_bound_to_candidate_tree
                 "id": 8,
                 "state": "APPROVED",
                 "user": {"login": "alice", "id": 300, "type": "User"},
-                "body": "lgtm",
+                "body": format!("approved on {OLD_TRUNK}"),
                 "commit_id": HEAD,
                 "submitted_at": "2026-10-27T11:26:00Z",
             },
         ]),
     );
-    let unbound = evaluate(&f, &f, &default_policy(), &t, &repo(), 9, &opts).unwrap();
-    assert_eq!(unbound.verdict, Verdict::NeedsHuman);
-    assert!(unbound.approvals.is_empty());
+    let wrong_trunk = evaluate(&f, &f, &default_policy(), &t, &repo(), 9, &opts).unwrap();
+    assert_eq!(wrong_trunk.verdict, Verdict::NeedsHuman);
+    assert!(wrong_trunk.approvals.is_empty());
 
+    // Approval explicitly naming live trunk BASE unlocks R2.
     f.put_reviews(
         REPO,
         9,
@@ -448,30 +512,65 @@ fn r2_requires_authorized_approver_and_optional_judgment_bound_to_candidate_tree
     assert_eq!(approved.judgments.len(), 1);
     assert_eq!(approved.approvals[0].login, "alice");
 
-    // 2. Trunk commit with a committer date strictly before approval -> AllowApproved;
-    //    advancing trunk's committer date past the approval invalidates it!
-    f.commit_response(
-        BASE,
-        json!({
-            "sha": BASE,
-            "parents": [],
-            "commit": {"committer": {"email": "t@example.invalid", "date": "2026-10-27T11:00:00Z"}},
-        }),
+    // Astra Round-3 P1 #2: R2 Actions evidence whose OIDC token `sha` names an
+    // older merge commit (even with identical tree) must be rejected for R2.
+    let f_old_sha = Hub::new(REPO, BASE);
+    f_old_sha.set_signer(&[testing::SIGNER_SHA]);
+    f_old_sha.change(HEAD, BASE, "pr9");
+    f_old_sha.touch("pr9", &[".github/workflows/cargo.yml"]);
+    f_old_sha.put_commit(MERGE, &[BASE, HEAD], true);
+    let tree2 = f_old_sha.tree_at(MERGE);
+    let jstmt2 =
+        testing::service_statement(REPO, MERGE, &tree2, "conary/judgment", &"0".repeat(64));
+    let jsigned2 = service::sign(&jstmt2, &testing::producer_key());
+    f_old_sha.put_pulls(REPO, [pr_json(REPO, &[], Some(MERGE))]);
+    f_old_sha.put_checks(
+        HEAD,
+        json!([
+            actions_check(41, "attest / positive", "success"),
+            actions_check(42, "attest / negative", "success"),
+            {
+                "id": 43,
+                "name": "conary/judgment",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-10-27T11:11:00Z",
+                "check_suite": {"id": 2000},
+                "app": {"slug": "remi-judge"},
+                "output": {"text": jsigned2},
+            },
+        ]),
     );
-    let approved_by_date = evaluate(&f, &f, &default_policy(), &t, &repo(), 9, &opts).unwrap();
-    assert_eq!(approved_by_date.verdict, Verdict::AllowApproved);
-
-    f.commit_response(
-        BASE,
-        json!({
-            "sha": BASE,
-            "parents": [],
-            "commit": {"committer": {"email": "t@example.invalid", "date": "2026-10-27T12:00:00Z"}},
-        }),
+    f_old_sha.put_statuses(HEAD, json!([]));
+    f_old_sha.put_timeline_events(REPO, 9, json!([]));
+    f_old_sha.put_reviews(
+        REPO,
+        9,
+        json!([
+            {
+                "id": 9,
+                "state": "APPROVED",
+                "user": {"login": "alice", "id": 300, "type": "User"},
+                "body": format!("approved on {BASE}"),
+                "commit_id": HEAD,
+                "submitted_at": "2026-10-27T11:27:00Z",
+            },
+        ]),
     );
-    let stale_trunk_approval = evaluate(&f, &f, &default_policy(), &t, &repo(), 9, &opts).unwrap();
-    assert_eq!(stale_trunk_approval.verdict, Verdict::NeedsHuman);
-    assert!(stale_trunk_approval.approvals.is_empty());
+    attest_revision_for_sha(&f_old_sha, 41, OLD_TRUNK, &tree2, &[]);
+    attest_negative(&f_old_sha, 42, "fail");
+    let reused_tree_r2 = evaluate(
+        &f_old_sha,
+        &f_old_sha,
+        &default_policy(),
+        &t,
+        &repo(),
+        9,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(reused_tree_r2.verdict, Verdict::Blocked);
+    assert!(reused_tree_r2.positive.is_empty());
 }
 
 /// Regression for Astra P1 #5: documentation never bypasses evidence
@@ -701,6 +800,50 @@ fn check_inspection_prevents_cross_app_masking_status_inversion_and_superseded_e
     assert_eq!(cross_suite.verdict, Verdict::Blocked);
     assert!(
         cross_suite
+            .failing_checks
+            .iter()
+            .any(|c| c.contains("github-actions/cargo"))
+    );
+
+    // 5. Astra Round-3 P2: runs missing `check_suite` metadata must never
+    //    collapse into `None` and mask an earlier failure.
+    let (f5, _) = setup_green_r1(&["src/lib.rs"]);
+    f5.put_checks(
+        HEAD,
+        json!([
+            actions_check(41, "attest / positive", "success"),
+            actions_check(42, "attest / negative", "success"),
+            {
+                "id": 50,
+                "name": "cargo",
+                "status": "completed",
+                "conclusion": "failure",
+                "started_at": "2026-10-27T11:10:00Z",
+                "app": {"slug": "github-actions"},
+            },
+            {
+                "id": 99,
+                "name": "cargo",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-10-27T11:11:00Z",
+                "app": {"slug": "github-actions"},
+            },
+        ]),
+    );
+    let suiteless = evaluate(
+        &f5,
+        &f5,
+        &default_policy(),
+        &trust(),
+        &repo(),
+        9,
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(suiteless.verdict, Verdict::Blocked);
+    assert!(
+        suiteless
             .failing_checks
             .iter()
             .any(|c| c.contains("github-actions/cargo"))
@@ -1013,7 +1156,7 @@ fn final_pr_reread_catches_concurrent_close_retarget_and_r2_label() {
     }
 
     type Mutation = (&'static str, Box<dyn Fn(&Hub)>);
-    let mutations: [Mutation; 3] = [
+    let mutations: [Mutation; 4] = [
         ("closed PR", Box::new(|h| h.close(REPO, 9))),
         (
             "changed target branch name",
@@ -1022,6 +1165,16 @@ fn final_pr_reread_catches_concurrent_close_retarget_and_r2_label() {
         (
             "concurrent r2 label",
             Box::new(|h| h.label(REPO, 9, &["r2"])),
+        ),
+        (
+            "retargeted away and back",
+            Box::new(|h| {
+                h.put_timeline_events(
+                    REPO,
+                    9,
+                    json!([{"event": "base_ref_changed", "created_at": "2026-10-27T11:16:00Z"}]),
+                );
+            }),
         ),
     ];
 
