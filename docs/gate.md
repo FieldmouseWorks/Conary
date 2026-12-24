@@ -74,9 +74,24 @@ commit of `FieldmouseWorks/Conary`), runs `cn gate`, publishes the
 `conary/gate` commit status, and optionally upserts a single
 `<!-- conary-gate -->` PR summary comment.
 
-Trigger the caller workflow from default-branch events (`workflow_run` after
-your CI attestation workflow completes, `pull_request_review`,
-`pull_request_target` on label/reopen events, and `workflow_dispatch`) so a PR
-cannot modify the gate workflow that judges it. See
-[`.github/workflows/gate.yml`](../.github/workflows/gate.yml) and
-[`.conary/policy.json`](../.conary/policy.json) for Conary's own live setup.
+Trigger the caller workflow **strictly from default-branch events** so a PR
+cannot modify the gate workflow that judges it:
+
+- `workflow_run` after your CI attestation workflow completes, and after a
+  zero-privilege `pull_request_review` bridge workflow (`submitted`, `edited`,
+  `dismissed`) completes (never run a privileged gate directly on
+  `pull_request_review`, which GitHub executes from the PR merge ref)
+- `pull_request_target` on label/reopen events (without ever checking out PR
+  head code)
+- `push` to the default branch (re-evaluating open PRs so stale green statuses
+  are invalidated when trunk advances)
+- `workflow_dispatch` restricted to `refs/heads/<default-branch>`
+
+Pull requests that modify `.github/` are classified `ALWAYS_R2` and
+intentionally cannot self-attest via PR CI workflows (`trusted_caller` in
+[docs/ci-attestation.md](ci-attestation.md)); they require either a trusted
+`conary service v1` producer or owner-authorized landing after review.
+
+See [`.github/workflows/gate.yml`](../.github/workflows/gate.yml),
+[`.github/workflows/gate-review-trigger.yml`](../.github/workflows/gate-review-trigger.yml),
+and [`.conary/policy.json`](../.conary/policy.json) for Conary's live setup.

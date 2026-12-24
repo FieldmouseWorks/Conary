@@ -29,6 +29,11 @@ on:
         required: false
         type: string
         default: "9bba340d08eee81fa04e85f96d9b7cb6868b198b89c8753ef0216f5ff40a3856"
+      cn-source-ref:
+        description: "Optional pinned 40-hex commit SHA on FieldmouseWorks/Conary default branch to build cn in an isolated temp directory instead of downloading a release"
+        required: false
+        type: string
+        default: ""
       publish-sigstore:
         description: "Publish a Sigstore bundle via actions/attest: auto (public repos only), true, or false"
         required: false
@@ -52,33 +57,53 @@ jobs:
         env:
           CN_VERSION: ${{ inputs.cn-version }}
           CN_SHA256: ${{ inputs.cn-sha256 }}
+          CN_SOURCE_REF: ${{ inputs.cn-source-ref }}
         run: |
           set -euo pipefail
-          if [[ ! "$CN_VERSION" =~ ^v[A-Za-z0-9._+-]+$ ]] || [[ "$CN_VERSION" == *".."* ]]; then
-            echo "invalid cn-version: $CN_VERSION" >&2
-            exit 1
-          fi
-          if [[ ! "$CN_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
-            echo "invalid cn-sha256: expected 64 lowercase hex characters" >&2
-            exit 1
-          fi
-          arch="$(uname -m)"
-          if [ "$arch" != "x86_64" ]; then
-            echo "unsupported architecture: $arch (only x86_64 Linux releases are published)" >&2
-            exit 1
-          fi
-          stem="conary-${CN_VERSION}-x86_64-unknown-linux-gnu"
-          archive="${stem}.tar.gz"
-          url="https://github.com/FieldmouseWorks/Conary/releases/download/${CN_VERSION}/${archive}"
           work="$RUNNER_TEMP/conary-attest-tool"
           rm -rf "$work"
           mkdir -p "$work"
-          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-            -o "$work/$archive" "$url"
-          printf '%s  %s\n' "$CN_SHA256" "$work/$archive" | sha256sum -c -
-          tar -xzf "$work/$archive" -C "$work" "$stem/bin/cn"
-          install -m 0755 "$work/$stem/bin/cn" "$work/cn"
-          rm -f "$work/$archive"
+          if [ -n "$CN_SOURCE_REF" ]; then
+            if [[ ! "$CN_SOURCE_REF" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "invalid cn-source-ref: expected 40 lowercase hex characters" >&2
+              exit 1
+            fi
+            src="$RUNNER_TEMP/conary-attest-src"
+            target="$RUNNER_TEMP/conary-attest-target"
+            cargo_home="$RUNNER_TEMP/conary-attest-cargo-home"
+            rm -rf "$src"
+            mkdir -p "$src" "$cargo_home"
+            git -C "$src" init -q
+            git -C "$src" remote add origin https://github.com/FieldmouseWorks/Conary.git
+            git -C "$src" fetch --depth 1 origin "$CN_SOURCE_REF"
+            git -C "$src" checkout --detach FETCH_HEAD
+            (cd "$src" && CARGO_HOME="$cargo_home" CARGO_TARGET_DIR="$target" cargo build --release --locked --bin cn)
+            install -m 0755 "$target/release/cn" "$work/cn"
+            rm -rf "$src" "$target" "$cargo_home"
+          else
+            if [[ ! "$CN_VERSION" =~ ^v[A-Za-z0-9._+-]+$ ]] || [[ "$CN_VERSION" == *".."* ]]; then
+              echo "invalid cn-version: $CN_VERSION" >&2
+              exit 1
+            fi
+            if [[ ! "$CN_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "invalid cn-sha256: expected 64 lowercase hex characters" >&2
+              exit 1
+            fi
+            arch="$(uname -m)"
+            if [ "$arch" != "x86_64" ]; then
+              echo "unsupported architecture: $arch (only x86_64 Linux releases are published)" >&2
+              exit 1
+            fi
+            stem="conary-${CN_VERSION}-x86_64-unknown-linux-gnu"
+            archive="${stem}.tar.gz"
+            url="https://github.com/FieldmouseWorks/Conary/releases/download/${CN_VERSION}/${archive}"
+            curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+              -o "$work/$archive" "$url"
+            printf '%s  %s\n' "$CN_SHA256" "$work/$archive" | sha256sum -c -
+            tar -xzf "$work/$archive" -C "$work" "$stem/bin/cn"
+            install -m 0755 "$work/$stem/bin/cn" "$work/cn"
+            rm -f "$work/$archive"
+          fi
           echo "cn=$work/cn" >> "$GITHUB_OUTPUT"
       - name: Read candidate git objects
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

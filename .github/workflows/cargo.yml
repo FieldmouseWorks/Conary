@@ -30,17 +30,25 @@ jobs:
       - id: filter
         run: |
           if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "cargo=true" >> "$GITHUB_OUTPUT"
-            echo "ci=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "cargo=true"
+              echo "ci=false"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if ! git rev-parse --verify -q HEAD^2 >/dev/null || ! files=$(git diff --name-only --no-renames HEAD^1 HEAD) || [ -z "$files" ]; then
             echo "Could not determine changed files; running cargo job."
-            echo "cargo=true" >> "$GITHUB_OUTPUT"
-            echo "ci=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "cargo=true"
+              echo "ci=true"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          cargo=false
+          # Run cargo + negative verification for all PRs (including docs/md
+          # changes, which can affect doctests via include_str! and still need
+          # attested positive + negative evidence for `cn gate`). Track `.github/`
+          # edits so `attest` skips PRs that modify CI wiring (`trusted_caller`).
+          cargo=true
           ci=false
           while IFS= read -r f; do
             [ -z "$f" ] && continue
@@ -49,16 +57,11 @@ jobs:
                 ci=true
                 ;;
             esac
-            case "$f" in
-              *.md|docs/*|.github/workflows/house.yml|LICENSE*)
-                ;;
-              *)
-                cargo=true
-                ;;
-            esac
           done <<< "$files"
-          echo "cargo=$cargo" >> "$GITHUB_OUTPUT"
-          echo "ci=$ci" >> "$GITHUB_OUTPUT"
+          {
+            echo "cargo=$cargo"
+            echo "ci=$ci"
+          } >> "$GITHUB_OUTPUT"
           echo "Changed files:"
           echo "$files"
           echo "Selected: cargo=$cargo ci=$ci"
@@ -107,40 +110,37 @@ jobs:
     outputs:
       result: ${{ steps.judge.outputs.result }}
     steps:
+      # Build the pinned `cn` judge strictly inside $RUNNER_TEMP BEFORE checking
+      # out candidate code, so no ancestor `.cargo/config.toml` or candidate
+      # cache can ever influence the judge build.
+      - name: Build pinned cn judge binary in isolated temp directory
+        id: tool
+        shell: bash
+        env:
+          CN_SOURCE_REF: "10c7b368ad138964bd77796aee60fceddccf8fa1"
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/conary-judge-src"
+          target="$RUNNER_TEMP/conary-judge-target"
+          cargo_home="$RUNNER_TEMP/conary-judge-cargo-home"
+          work="$RUNNER_TEMP/conary-judge-tool"
+          rm -rf "$src" "$work"
+          mkdir -p "$src" "$cargo_home" "$work"
+          git -C "$src" init -q
+          git -C "$src" remote add origin https://github.com/FieldmouseWorks/Conary.git
+          git -C "$src" fetch --depth 1 origin "$CN_SOURCE_REF"
+          git -C "$src" checkout --detach FETCH_HEAD
+          (cd "$src" && CARGO_HOME="$cargo_home" CARGO_TARGET_DIR="$target" cargo build --release --locked --bin cn)
+          install -m 0755 "$target/release/cn" "$work/cn"
+          rm -rf "$src" "$target" "$cargo_home"
+          echo "cn=$work/cn" >> "$GITHUB_OUTPUT"
       - name: Checkout candidate git history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Checkout pinned Conary judge tool outside candidate tree
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: FieldmouseWorks/Conary
-          ref: 10c7b368ad138964bd77796aee60fceddccf8fa1
-          path: .conary-judge-src
-          fetch-depth: 1
-          persist-credentials: false
       - name: Verify toolchain from rust-toolchain.toml
         run: rustup show active-toolchain
-      - name: Cache Cargo builds
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: |
-            .
-            .conary-judge-src
-          key: conary-negative
-      - name: Build pinned cn judge binary
-        id: tool
-        shell: bash
-        run: |
-          set -euo pipefail
-          work="$RUNNER_TEMP/conary-judge-tool"
-          rm -rf "$work"
-          mkdir -p "$work"
-          (cd .conary-judge-src && cargo build --release --locked --bin cn)
-          install -m 0755 .conary-judge-src/target/release/cn "$work/cn"
-          rm -rf .conary-judge-src
-          echo "cn=$work/cn" >> "$GITHUB_OUTPUT"
       - name: Plan and judge negative run
         id: judge
         shell: bash

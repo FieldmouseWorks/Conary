@@ -200,11 +200,11 @@ using plain `git`.
   [the trusted planner](../crates/conary-github/src/attest/ci.rs) (`tests/`,
   `**/tests.rs`, `**/tests/**`, `*_test.*`, `*.test.*`, `*.spec.*`, etc.).
   These rules are fixed in trusted code so a PR cannot choose its own judge.
-  For Cargo/Rust repositories, `cn attest judge-negative` automatically runs
-  compiler-backed verification (`--cargo`, or whenever `Cargo.toml` exists in
-  `base_tree` or `head_tree`): it materializes `base_tree`, deletion controls,
-  `negative`, and `head_tree` directly from git objects and queries `cargo
-  metadata`, `cargo build`, `cargo test --no-run -v`, `rustc --emit=mir`, test
+  For Cargo/Rust repositories, `cn attest judge-negative` runs compiler-backed
+  verification whenever `--cargo` is passed or when `--repo` is supplied and
+  `Cargo.toml` exists in `base_tree` or `head_tree`: it materializes
+  `base_tree`, deletion controls, `negative`, and `head_tree` directly from git
+  objects and queries `cargo metadata`, `cargo build`, `cargo test --no-run -v`, `rustc --emit=mir`, test
   binary `--list` / `--list --ignored`, and workspace-unified `cargo test
   --workspace --doc -- --list`. Any added or modified inline `#[cfg(test)]` /
   `#[test]` item, doctest, custom `harness = false` target, or test-only
@@ -227,9 +227,11 @@ using plain `git`.
 - **Running and judging.** Run the test suite on the planned trees without
   `id-token: write`. `cn attest judge-negative` runs old-code controls
   (`base_tree` and any deletion controls) BEFORE compiling or executing any
-  candidate tree, requires a passing `head_tree` control, and accepts
-  repeatable `--fail-exit-code` values (defaulting to `1`; exit `101` for
-  `cargo test` requires `--build` and `--repo`). For Cargo repositories,
+  candidate tree, requires a passing `head_tree` control before attesting
+  `none` or `fail` (whereas a `pass` result on `negative` is reported directly
+  so the job fails without attesting passing evidence), and accepts repeatable
+  `--fail-exit-code` values (defaulting to `1`; exit `101` for `cargo test`
+  requires `--build` and `--repo`). For Cargo repositories,
   `judge-negative` isolates per-process test and `rustdoc --test` runs over
   anonymous pipes and a `SO_PEERCRED`-verified Unix socket, chains configured
   `.cargo/config*` target runners, binds compiled and executed artifacts to

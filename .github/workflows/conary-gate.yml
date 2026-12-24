@@ -2,9 +2,10 @@
 # Never checks out or executes untrusted PR head code: checks out only the
 # caller repository's default branch (for `.conary/policy.json`, verified
 # against live GitHub trunk by `cn gate`), runs a verified `cn` binary
-# downloaded by SHA-256 (or built from a pinned Conary default-branch commit),
-# evaluates exact-tree attested evidence, posts a `conary/gate` commit status
-# and optional PR summary comment, and exits 0 only on allow-auto/allow-approved.
+# downloaded by SHA-256 (or built in an isolated temp directory from a pinned
+# Conary default-branch commit), evaluates exact-tree attested evidence, posts
+# a `conary/gate` commit status and optional PR summary comment, and exits 0
+# only on allow-auto/allow-approved.
 name: conary-gate
 on:
   workflow_call:
@@ -183,35 +184,26 @@ jobs:
           rm -f "$work/$archive"
           echo "cn=$work/cn" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout pinned Conary source outside candidate workspace
-        if: steps.mode.outputs.source == 'build'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: FieldmouseWorks/Conary
-          ref: ${{ inputs.cn-source-ref }}
-          path: .conary-src
-          fetch-depth: 1
-          persist-credentials: false
-
-      - name: Cache Cargo build for pinned Conary source
-        if: steps.mode.outputs.source == 'build'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: .conary-src
-          key: conary-gate-cn
-
-      - name: Build pinned cn binary
+      - name: Build pinned cn binary in isolated temp directory
         if: steps.mode.outputs.source == 'build'
         id: build
         shell: bash
+        env:
+          CN_SOURCE_REF: ${{ inputs.cn-source-ref }}
         run: |
           set -euo pipefail
+          src="$RUNNER_TEMP/conary-gate-src"
+          target="$RUNNER_TEMP/conary-gate-target"
           work="$RUNNER_TEMP/conary-gate-tool"
-          rm -rf "$work"
-          mkdir -p "$work"
-          (cd .conary-src && cargo build --release --locked --bin cn)
-          install -m 0755 .conary-src/target/release/cn "$work/cn"
-          rm -rf .conary-src
+          rm -rf "$src" "$work"
+          mkdir -p "$src" "$work"
+          git -C "$src" init -q
+          git -C "$src" remote add origin https://github.com/FieldmouseWorks/Conary.git
+          git -C "$src" fetch --depth 1 origin "$CN_SOURCE_REF"
+          git -C "$src" checkout --detach FETCH_HEAD
+          (cd "$src" && CARGO_TARGET_DIR="$target" cargo build --release --locked --bin cn)
+          install -m 0755 "$target/release/cn" "$work/cn"
+          rm -rf "$src"
           echo "cn=$work/cn" >> "$GITHUB_OUTPUT"
 
       - name: Checkout caller default branch for trusted policy only
@@ -235,17 +227,20 @@ jobs:
           EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           DEFAULT_POLICY: ${{ inputs.default-policy }}
-          CONARY_SIGNER_WORKFLOWS: ${{ inputs.signer-workflows }}
-          CONARY_APPROVERS: ${{ inputs.approvers }}
-          CONARY_POSITIVE_CHECKS: ${{ inputs.positive-checks }}
-          CONARY_JUDGMENT_CHECKS: ${{ inputs.judgment-checks }}
-          CONARY_FRESH_RUNNERS: ${{ inputs.fresh-runners }}
+          INPUT_SIGNER_WORKFLOWS: ${{ inputs.signer-workflows }}
+          INPUT_APPROVERS: ${{ inputs.approvers }}
+          INPUT_POSITIVE_CHECKS: ${{ inputs.positive-checks }}
+          INPUT_JUDGMENT_CHECKS: ${{ inputs.judgment-checks }}
+          INPUT_FRESH_RUNNERS: ${{ inputs.fresh-runners }}
           PRODUCER_KEYS_JSON: ${{ secrets.producer-keys-json }}
           IGNORE_CHECKS: ${{ inputs.ignore-checks }}
           IGNORE_STATUSES: ${{ inputs.ignore-statuses }}
           STATUS_CONTEXT: ${{ inputs.status-context }}
         run: |
           set -euo pipefail
+          # Never pass empty CONARY_* env vars to clap (e.g. NonEmptyStringValueParser).
+          unset CONARY_SIGNER_WORKFLOWS CONARY_APPROVERS CONARY_POSITIVE_CHECKS CONARY_JUDGMENT_CHECKS CONARY_FRESH_RUNNERS
+
           pr="$INPUT_PR"
           if [ -z "$pr" ] || [ "$pr" = "0" ]; then
             pr="$EVENT_PR"
@@ -280,6 +275,21 @@ jobs:
           else
             git -C .conary-default rev-parse --verify "refs/remotes/origin/${DEFAULT_BRANCH}^{commit}" >/dev/null
             args+=(--repo-dir .conary-default --default-branch "$DEFAULT_BRANCH")
+          fi
+          if [ -n "$INPUT_SIGNER_WORKFLOWS" ]; then
+            export CONARY_SIGNER_WORKFLOWS="$INPUT_SIGNER_WORKFLOWS"
+          fi
+          if [ -n "$INPUT_APPROVERS" ]; then
+            export CONARY_APPROVERS="$INPUT_APPROVERS"
+          fi
+          if [ -n "$INPUT_POSITIVE_CHECKS" ]; then
+            export CONARY_POSITIVE_CHECKS="$INPUT_POSITIVE_CHECKS"
+          fi
+          if [ -n "$INPUT_JUDGMENT_CHECKS" ]; then
+            export CONARY_JUDGMENT_CHECKS="$INPUT_JUDGMENT_CHECKS"
+          fi
+          if [ -n "$INPUT_FRESH_RUNNERS" ]; then
+            export CONARY_FRESH_RUNNERS="$INPUT_FRESH_RUNNERS"
           fi
           if [ -n "$PRODUCER_KEYS_JSON" ]; then
             keys_file="$out_dir/producer-keys.json"
@@ -321,7 +331,7 @@ jobs:
             dec_head="$(jq -r '.head // ""' "$json_out")"
             trunk="$(jq -r '.trunk // ""' "$json_out")"
             cand_tree="$(jq -r '.candidate_tree // ""' "$json_out")"
-            reason="$(jq -r '(.reasons // []) | join("; ")' "$json_out")"
+            reason="$(jq -r '(.reasons // []) | join("; ")' "$json_out" | tr '\r\n' '  ')"
           else
             verdict="blocked"
             class=""
@@ -336,6 +346,7 @@ jobs:
             allows_merge="true"
           fi
 
+          reason_single="$(printf '%s' "${reason:0:120}" | tr '\r\n' '  ')"
           {
             echo "rc=$rc"
             echo "pr=$pr"
@@ -346,9 +357,7 @@ jobs:
             echo "trunk=$trunk"
             echo "candidate-tree=$cand_tree"
             echo "md_out=$md_out"
-            echo "reason<<CONARY_EOF"
-            echo "${reason:0:120}"
-            echo "CONARY_EOF"
+            echo "reason=$reason_single"
           } >> "$GITHUB_OUTPUT"
 
       - name: Publish conary/gate commit status
