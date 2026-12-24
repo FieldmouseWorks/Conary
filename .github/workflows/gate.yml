@@ -1,8 +1,9 @@
 # Dogfooded Conary PR merge gate on FieldmouseWorks/Conary.
 # Runs STRICTLY from the default branch via:
 # - workflow_run (after `cargo` CI or zero-privilege `gate-review-trigger` completes)
-# - pull_request_target (label/reopen/edit events; never checks out PR code)
-# - push to main (re-evaluates open PRs when trunk advances to invalidate stale statuses)
+# - pull_request_target (label/reopen events; never checks out PR code)
+# - push to main (re-evaluates EVERY open PR in batches when trunk advances so
+#   no stale green status can survive a trunk move)
 # - workflow_dispatch (refuses non-default branch refs)
 name: gate
 on:
@@ -36,8 +37,9 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      has-targets: ${{ steps.find.outputs.has-targets }}
-      targets: ${{ steps.find.outputs.targets }}
+      has-batches: ${{ steps.find.outputs.has-batches }}
+      batches: ${{ steps.find.outputs.batches }}
+      fail-on-block: ${{ steps.find.outputs.fail-on-block }}
     steps:
       - name: Resolve open pull requests to evaluate
         id: find
@@ -62,6 +64,7 @@ jobs:
           fi
 
           targets="[]"
+          fail_on_block="true"
           case "$EVENT_NAME" in
             workflow_dispatch)
               pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PR}")"
@@ -73,8 +76,10 @@ jobs:
               fi
               ;;
             push)
+              # Re-evaluate EVERY open PR targeting default branch without truncation.
+              fail_on_block="false"
               open_prs="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=${DEFAULT_BRANCH}&per_page=100")"
-              targets="$(jq -cs 'add | map({pr: .number, head: .head.sha}) | .[:25]' <<< "$open_prs")"
+              targets="$(jq -cs 'add | map({pr: .number, head: .head.sha})' <<< "$open_prs")"
               ;;
             workflow_run)
               if [ "$WF_EVENT" = "pull_request" ] || [ "$WF_EVENT" = "pull_request_review" ]; then
@@ -90,23 +95,31 @@ jobs:
               ;;
           esac
 
-          count="$(jq -r 'length' <<< "$targets")"
-          has_targets="false"
-          if [ "$count" -gt 0 ]; then
-            has_targets="true"
+          # Partition into batches of up to 20 PRs (supports up to 5,120 open
+          # PRs within GitHub Actions' 256-entry matrix limit, zero truncation).
+          batches="$(jq -c '[range(0; length; 20) as $i | .[$i:$i+20] | tojson]' <<< "$targets")"
+          batch_count="$(jq -r 'length' <<< "$batches")"
+          if [ "$batch_count" -gt 256 ]; then
+            echo "too many open PR batches ($batch_count > 256)" >&2
+            exit 1
+          fi
+          has_batches="false"
+          if [ "$batch_count" -gt 0 ]; then
+            has_batches="true"
           fi
           {
-            echo "has-targets=$has_targets"
-            echo "targets=$targets"
+            echo "has-batches=$has_batches"
+            echo "batches=$batches"
+            echo "fail-on-block=$fail_on_block"
           } >> "$GITHUB_OUTPUT"
 
   gate:
     needs: resolve
-    if: needs.resolve.outputs.has-targets == 'true'
+    if: needs.resolve.outputs.has-batches == 'true'
     strategy:
       fail-fast: false
       matrix:
-        target: ${{ fromJSON(needs.resolve.outputs.targets) }}
+        targets: ${{ fromJSON(needs.resolve.outputs.batches) }}
     permissions:
       contents: read
       actions: read
@@ -115,10 +128,11 @@ jobs:
       pull-requests: write
     uses: ./.github/workflows/conary-gate.yml
     with:
-      pr: ${{ matrix.target.pr }}
-      head: ${{ matrix.target.head }}
+      targets: ${{ matrix.targets }}
+      fail-on-block: ${{ needs.resolve.outputs.fail-on-block == 'true' }}
       signer-workflows: "FieldmouseWorks/Conary/.github/workflows/attest.yml"
       approvers: ${{ vars.CONARY_APPROVERS || '' }}
+      positive-checks: ${{ vars.CONARY_POSITIVE_CHECKS || '' }}
       judgment-checks: ${{ vars.CONARY_JUDGMENT_CHECKS || '' }}
       ignore-checks: "gate / gate,gate / resolve,gate-review-trigger / signal"
       ignore-statuses: "conary/gate"

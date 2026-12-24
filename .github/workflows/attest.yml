@@ -29,11 +29,11 @@ on:
         required: false
         type: string
         default: "9bba340d08eee81fa04e85f96d9b7cb6868b198b89c8753ef0216f5ff40a3856"
-      cn-source-ref:
-        description: "Optional pinned 40-hex commit SHA on FieldmouseWorks/Conary default branch to build cn in an isolated temp directory instead of downloading a release"
+      from-pinned-source:
+        description: "Build cn in an isolated temp directory from the workflow's hardcoded default-branch Conary commit instead of downloading a release tarball"
         required: false
-        type: string
-        default: ""
+        type: boolean
+        default: false
       publish-sigstore:
         description: "Publish a Sigstore bundle via actions/attest: auto (public repos only), true, or false"
         required: false
@@ -57,17 +57,15 @@ jobs:
         env:
           CN_VERSION: ${{ inputs.cn-version }}
           CN_SHA256: ${{ inputs.cn-sha256 }}
-          CN_SOURCE_REF: ${{ inputs.cn-source-ref }}
+          FROM_PINNED_SOURCE: ${{ inputs.from-pinned-source }}
         run: |
           set -euo pipefail
+          # Hardcoded trusted commit on FieldmouseWorks/Conary main (never caller-supplied).
+          pinned_source_ref="10c7b368ad138964bd77796aee60fceddccf8fa1"
           work="$RUNNER_TEMP/conary-attest-tool"
           rm -rf "$work"
           mkdir -p "$work"
-          if [ -n "$CN_SOURCE_REF" ]; then
-            if [[ ! "$CN_SOURCE_REF" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "invalid cn-source-ref: expected 40 lowercase hex characters" >&2
-              exit 1
-            fi
+          if [ "$FROM_PINNED_SOURCE" = "true" ]; then
             src="$RUNNER_TEMP/conary-attest-src"
             target="$RUNNER_TEMP/conary-attest-target"
             cargo_home="$RUNNER_TEMP/conary-attest-cargo-home"
@@ -75,7 +73,7 @@ jobs:
             mkdir -p "$src" "$cargo_home"
             git -C "$src" init -q
             git -C "$src" remote add origin https://github.com/FieldmouseWorks/Conary.git
-            git -C "$src" fetch --depth 1 origin "$CN_SOURCE_REF"
+            git -C "$src" fetch --depth 1 origin "$pinned_source_ref"
             git -C "$src" checkout --detach FETCH_HEAD
             (cd "$src" && CARGO_HOME="$cargo_home" CARGO_TARGET_DIR="$target" cargo build --release --locked --bin cn)
             install -m 0755 "$target/release/cn" "$work/cn"
@@ -124,9 +122,11 @@ jobs:
           else
             log_artifact="gate-log-${uuid}"
           fi
-          echo "uuid=${uuid}" >> "$GITHUB_OUTPUT"
-          echo "artifact_name=conary-attestation-${uuid}" >> "$GITHUB_OUTPUT"
-          echo "log_artifact=${log_artifact}" >> "$GITHUB_OUTPUT"
+          {
+            echo "uuid=${uuid}"
+            echo "artifact_name=conary-attestation-${uuid}"
+            echo "log_artifact=${log_artifact}"
+          } >> "$GITHUB_OUTPUT"
       - name: Make and sign attestation statement
         id: statement
         shell: bash

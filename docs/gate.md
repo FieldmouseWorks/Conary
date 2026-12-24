@@ -90,7 +90,15 @@ cannot modify the gate workflow that judges it:
 Pull requests that modify `.github/` are classified `ALWAYS_R2` and
 intentionally cannot self-attest via PR CI workflows (`trusted_caller` in
 [docs/ci-attestation.md](ci-attestation.md)); they require either a trusted
-`conary service v1` producer or owner-authorized landing after review.
+`conary service v1` producer (configured via repository variables
+`CONARY_POSITIVE_CHECKS` and `CONARY_JUDGMENT_CHECKS` plus secret
+`CONARY_PRODUCER_KEYS_JSON`, alongside `CONARY_APPROVERS`) or owner-authorized
+landing after review.
+
+If multiple open PRs targeting the default branch share the exact same head
+commit SHA, `conary-gate.yml` fails closed on the shared `conary/gate` commit
+status so a lower-risk PR can never overwrite a higher-risk PR's required
+approval or block.
 
 See [`.github/workflows/gate.yml`](../.github/workflows/gate.yml),
 [`.github/workflows/gate-review-trigger.yml`](../.github/workflows/gate-review-trigger.yml),

@@ -2,24 +2,35 @@
 # Never checks out or executes untrusted PR head code: checks out only the
 # caller repository's default branch (for `.conary/policy.json`, verified
 # against live GitHub trunk by `cn gate`), runs a verified `cn` binary
-# downloaded by SHA-256 (or built in an isolated temp directory from a pinned
-# Conary default-branch commit), evaluates exact-tree attested evidence, posts
-# a `conary/gate` commit status and optional PR summary comment, and exits 0
-# only on allow-auto/allow-approved.
+# downloaded by SHA-256 (or built in an isolated temp directory from this
+# workflow's hardcoded default-branch Conary commit), evaluates exact-tree
+# attested evidence, fails closed on ambiguous shared head SHAs, posts a
+# `conary/gate` commit status and optional bot-owned PR summary comment, and
+# exits 0 only on allow-auto/allow-approved (unless batch re-evaluation mode).
 name: conary-gate
 on:
   workflow_call:
     inputs:
       pr:
-        description: "Pull request number to evaluate (defaults to github.event.pull_request.number)"
+        description: "Pull request number to evaluate (single-PR mode; defaults to github.event.pull_request.number)"
         required: false
         type: number
         default: 0
       head:
-        description: "Expected PR head commit SHA (optional; defaults to PR's live head when empty)"
+        description: "Expected PR head commit SHA (single-PR mode; optional)"
         required: false
         type: string
         default: ""
+      targets:
+        description: "Optional JSON array of {pr, head} targets for batched trunk re-evaluation (when set, evaluates every entry)"
+        required: false
+        type: string
+        default: ""
+      fail-on-block:
+        description: "Exit nonzero when a PR verdict is blocked or needs-human (set false for background trunk re-evaluation)"
+        required: false
+        type: boolean
+        default: true
       signer-workflows:
         description: "Comma-separated trusted CI signer workflows (owner/repo/.github/workflows/FILE)"
         required: true
@@ -65,12 +76,12 @@ on:
         type: string
         default: "conary/gate"
       post-comment:
-        description: "Upsert a single <!-- conary-gate --> Markdown summary comment on the PR"
+        description: "Upsert a single <!-- conary-gate --> Markdown summary comment owned by github-actions[bot]"
         required: false
         type: boolean
         default: true
       cn-version:
-        description: "Conary release tag to download (e.g. v0.2.0); leave empty only when using cn-source-ref"
+        description: "Conary release tag to download (e.g. v0.2.0); when empty, builds the workflow's hardcoded default-branch Conary commit"
         required: false
         type: string
         default: ""
@@ -79,33 +90,28 @@ on:
         required: false
         type: string
         default: ""
-      cn-source-ref:
-        description: "Pinned 40-hex commit SHA on FieldmouseWorks/Conary default branch to build cn when cn-version is empty"
-        required: false
-        type: string
-        default: "10c7b368ad138964bd77796aee60fceddccf8fa1"
     secrets:
       producer-keys-json:
         description: "Optional JSON array of trusted Ed25519 service producer keys"
         required: false
     outputs:
       verdict:
-        description: "Gate verdict: allow-auto, allow-approved, needs-human, or blocked"
+        description: "Gate verdict (single-PR mode): allow-auto, allow-approved, needs-human, or blocked"
         value: ${{ jobs.gate.outputs.verdict }}
       class:
-        description: "Classified risk class: R0, R1, or R2"
+        description: "Classified risk class (single-PR mode): R0, R1, or R2"
         value: ${{ jobs.gate.outputs.class }}
       allows-merge:
-        description: "true when verdict is allow-auto or allow-approved, else false"
+        description: "true when verdict is allow-auto or allow-approved (single-PR mode), else false"
         value: ${{ jobs.gate.outputs.allows-merge }}
       head:
-        description: "Evaluated PR head commit SHA"
+        description: "Evaluated PR head commit SHA (single-PR mode)"
         value: ${{ jobs.gate.outputs.head }}
       trunk:
-        description: "Evaluated live trunk commit SHA"
+        description: "Evaluated live trunk commit SHA (single-PR mode)"
         value: ${{ jobs.gate.outputs.trunk }}
       candidate-tree:
-        description: "Evaluated candidate merge tree OID (if mergeable)"
+        description: "Evaluated candidate merge tree OID (single-PR mode)"
         value: ${{ jobs.gate.outputs.candidate-tree }}
 
 permissions:
@@ -114,7 +120,7 @@ permissions:
 jobs:
   gate:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: read
       actions: read
@@ -129,15 +135,19 @@ jobs:
       trunk: ${{ steps.eval.outputs.trunk }}
       candidate-tree: ${{ steps.eval.outputs.candidate-tree }}
     steps:
-      - name: Validate cn binary installation inputs
-        id: mode
+      - name: Install verified cn binary in isolated temp directory
+        id: tool
         shell: bash
         env:
           CN_VERSION: ${{ inputs.cn-version }}
           CN_SHA256: ${{ inputs.cn-sha256 }}
-          CN_SOURCE_REF: ${{ inputs.cn-source-ref }}
         run: |
           set -euo pipefail
+          # Hardcoded trusted commit on FieldmouseWorks/Conary main (never caller-supplied).
+          pinned_source_ref="10c7b368ad138964bd77796aee60fceddccf8fa1"
+          work="$RUNNER_TEMP/conary-gate-tool"
+          rm -rf "$work"
+          mkdir -p "$work"
           if [ -n "$CN_VERSION" ]; then
             if [[ ! "$CN_VERSION" =~ ^v[A-Za-z0-9._+-]+$ ]] || [[ "$CN_VERSION" == *".."* ]]; then
               echo "invalid cn-version: $CN_VERSION" >&2
@@ -147,63 +157,34 @@ jobs:
               echo "cn-sha256 must be 64 lowercase hex characters when cn-version is set" >&2
               exit 1
             fi
-            echo "source=release" >> "$GITHUB_OUTPUT"
-          else
-            if [[ ! "$CN_SOURCE_REF" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "either cn-version+cn-sha256 or a 40-hex cn-source-ref must be provided" >&2
+            arch="$(uname -m)"
+            if [ "$arch" != "x86_64" ]; then
+              echo "unsupported architecture: $arch (only x86_64 Linux releases are published)" >&2
               exit 1
             fi
-            echo "source=build" >> "$GITHUB_OUTPUT"
+            stem="conary-${CN_VERSION}-x86_64-unknown-linux-gnu"
+            archive="${stem}.tar.gz"
+            url="https://github.com/FieldmouseWorks/Conary/releases/download/${CN_VERSION}/${archive}"
+            curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+              -o "$work/$archive" "$url"
+            printf '%s  %s\n' "$CN_SHA256" "$work/$archive" | sha256sum -c -
+            tar -xzf "$work/$archive" -C "$work" "$stem/bin/cn"
+            install -m 0755 "$work/$stem/bin/cn" "$work/cn"
+            rm -f "$work/$archive"
+          else
+            src="$RUNNER_TEMP/conary-gate-src"
+            target="$RUNNER_TEMP/conary-gate-target"
+            cargo_home="$RUNNER_TEMP/conary-gate-cargo-home"
+            rm -rf "$src"
+            mkdir -p "$src" "$cargo_home"
+            git -C "$src" init -q
+            git -C "$src" remote add origin https://github.com/FieldmouseWorks/Conary.git
+            git -C "$src" fetch --depth 1 origin "$pinned_source_ref"
+            git -C "$src" checkout --detach FETCH_HEAD
+            (cd "$src" && CARGO_HOME="$cargo_home" CARGO_TARGET_DIR="$target" cargo build --release --locked --bin cn)
+            install -m 0755 "$target/release/cn" "$work/cn"
+            rm -rf "$src" "$target" "$cargo_home"
           fi
-
-      - name: Download verified cn release binary
-        if: steps.mode.outputs.source == 'release'
-        id: download
-        shell: bash
-        env:
-          CN_VERSION: ${{ inputs.cn-version }}
-          CN_SHA256: ${{ inputs.cn-sha256 }}
-        run: |
-          set -euo pipefail
-          arch="$(uname -m)"
-          if [ "$arch" != "x86_64" ]; then
-            echo "unsupported architecture: $arch (only x86_64 Linux releases are published)" >&2
-            exit 1
-          fi
-          stem="conary-${CN_VERSION}-x86_64-unknown-linux-gnu"
-          archive="${stem}.tar.gz"
-          url="https://github.com/FieldmouseWorks/Conary/releases/download/${CN_VERSION}/${archive}"
-          work="$RUNNER_TEMP/conary-gate-tool"
-          rm -rf "$work"
-          mkdir -p "$work"
-          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-            -o "$work/$archive" "$url"
-          printf '%s  %s\n' "$CN_SHA256" "$work/$archive" | sha256sum -c -
-          tar -xzf "$work/$archive" -C "$work" "$stem/bin/cn"
-          install -m 0755 "$work/$stem/bin/cn" "$work/cn"
-          rm -f "$work/$archive"
-          echo "cn=$work/cn" >> "$GITHUB_OUTPUT"
-
-      - name: Build pinned cn binary in isolated temp directory
-        if: steps.mode.outputs.source == 'build'
-        id: build
-        shell: bash
-        env:
-          CN_SOURCE_REF: ${{ inputs.cn-source-ref }}
-        run: |
-          set -euo pipefail
-          src="$RUNNER_TEMP/conary-gate-src"
-          target="$RUNNER_TEMP/conary-gate-target"
-          work="$RUNNER_TEMP/conary-gate-tool"
-          rm -rf "$src" "$work"
-          mkdir -p "$src" "$work"
-          git -C "$src" init -q
-          git -C "$src" remote add origin https://github.com/FieldmouseWorks/Conary.git
-          git -C "$src" fetch --depth 1 origin "$CN_SOURCE_REF"
-          git -C "$src" checkout --detach FETCH_HEAD
-          (cd "$src" && CARGO_TARGET_DIR="$target" cargo build --release --locked --bin cn)
-          install -m 0755 "$target/release/cn" "$work/cn"
-          rm -rf "$src"
           echo "cn=$work/cn" >> "$GITHUB_OUTPUT"
 
       - name: Checkout caller default branch for trusted policy only
@@ -215,16 +196,18 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Evaluate PR with cn gate
+      - name: Evaluate target PRs, publish statuses, and upsert bot comments
         id: eval
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          CN_BIN: ${{ steps.download.outputs.cn || steps.build.outputs.cn }}
+          CN_BIN: ${{ steps.tool.outputs.cn }}
           INPUT_PR: ${{ inputs.pr }}
           EVENT_PR: ${{ github.event.pull_request.number }}
           INPUT_HEAD: ${{ inputs.head }}
           EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          INPUT_TARGETS: ${{ inputs.targets }}
+          FAIL_ON_BLOCK: ${{ inputs.fail-on-block }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           DEFAULT_POLICY: ${{ inputs.default-policy }}
           INPUT_SIGNER_WORKFLOWS: ${{ inputs.signer-workflows }}
@@ -236,46 +219,12 @@ jobs:
           IGNORE_CHECKS: ${{ inputs.ignore-checks }}
           IGNORE_STATUSES: ${{ inputs.ignore-statuses }}
           STATUS_CONTEXT: ${{ inputs.status-context }}
+          POST_COMMENT: ${{ inputs.post-comment }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           # Never pass empty CONARY_* env vars to clap (e.g. NonEmptyStringValueParser).
           unset CONARY_SIGNER_WORKFLOWS CONARY_APPROVERS CONARY_POSITIVE_CHECKS CONARY_JUDGMENT_CHECKS CONARY_FRESH_RUNNERS
-
-          pr="$INPUT_PR"
-          if [ -z "$pr" ] || [ "$pr" = "0" ]; then
-            pr="$EVENT_PR"
-          fi
-          if [[ ! "$pr" =~ ^[1-9][0-9]*$ ]]; then
-            echo "valid pull request number is required (got: '$pr')" >&2
-            exit 1
-          fi
-          head_sha="${INPUT_HEAD:-$EVENT_HEAD}"
-          if [ -n "$head_sha" ] && [[ ! "$head_sha" =~ ^[0-9a-f]{40,64}$ ]]; then
-            echo "invalid head commit SHA: $head_sha" >&2
-            exit 1
-          fi
-
-          out_dir="$RUNNER_TEMP/conary-gate-out"
-          rm -rf "$out_dir"
-          mkdir -p "$out_dir"
-          json_out="$out_dir/decision.json"
-          md_out="$out_dir/summary.md"
-
-          args=(
-            gate
-            "$GITHUB_REPOSITORY"
-            "$pr"
-            --markdown-out "$md_out"
-          )
-          if [ -n "$head_sha" ]; then
-            args+=(--head "$head_sha")
-          fi
-          if [ "$DEFAULT_POLICY" = "true" ]; then
-            args+=(--default-policy)
-          else
-            git -C .conary-default rev-parse --verify "refs/remotes/origin/${DEFAULT_BRANCH}^{commit}" >/dev/null
-            args+=(--repo-dir .conary-default --default-branch "$DEFAULT_BRANCH")
-          fi
           if [ -n "$INPUT_SIGNER_WORKFLOWS" ]; then
             export CONARY_SIGNER_WORKFLOWS="$INPUT_SIGNER_WORKFLOWS"
           fi
@@ -291,17 +240,29 @@ jobs:
           if [ -n "$INPUT_FRESH_RUNNERS" ]; then
             export CONARY_FRESH_RUNNERS="$INPUT_FRESH_RUNNERS"
           fi
+
+          out_dir="$RUNNER_TEMP/conary-gate-out"
+          rm -rf "$out_dir"
+          mkdir -p "$out_dir"
+
+          base_args=()
+          if [ "$DEFAULT_POLICY" = "true" ]; then
+            base_args+=(--default-policy)
+          else
+            git -C .conary-default rev-parse --verify "refs/remotes/origin/${DEFAULT_BRANCH}^{commit}" >/dev/null
+            base_args+=(--repo-dir .conary-default --default-branch "$DEFAULT_BRANCH")
+          fi
           if [ -n "$PRODUCER_KEYS_JSON" ]; then
             keys_file="$out_dir/producer-keys.json"
             (umask 077; printf '%s\n' "$PRODUCER_KEYS_JSON" > "$keys_file")
-            args+=(--producer-keys "$keys_file")
+            base_args+=(--producer-keys "$keys_file")
           fi
           if [ -n "$IGNORE_CHECKS" ]; then
             IFS=',' read -r -a chk_arr <<< "$IGNORE_CHECKS"
             for c in "${chk_arr[@]}"; do
               c="${c#"${c%%[![:space:]]*}"}"
               c="${c%"${c##*[![:space:]]}"}"
-              [ -n "$c" ] && args+=(--ignore-check "$c")
+              [ -n "$c" ] && base_args+=(--ignore-check "$c")
             done
           fi
           if [ -n "$IGNORE_STATUSES" ]; then
@@ -309,126 +270,170 @@ jobs:
             for s in "${st_arr[@]}"; do
               s="${s#"${s%%[![:space:]]*}"}"
               s="${s%"${s##*[![:space:]]}"}"
-              [ -n "$s" ] && args+=(--ignore-status "$s")
+              [ -n "$s" ] && base_args+=(--ignore-status "$s")
             done
           fi
           if [ -n "$STATUS_CONTEXT" ]; then
-            args+=(--ignore-status "$STATUS_CONTEXT")
+            base_args+=(--ignore-status "$STATUS_CONTEXT")
           fi
 
-          set +e
-          "$CN_BIN" "${args[@]}" > "$json_out"
-          rc=$?
-          set -e
-
-          if [ -s "$md_out" ]; then
-            cat "$md_out" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-          if [ -s "$json_out" ]; then
-            verdict="$(jq -r '.verdict // "blocked"' "$json_out")"
-            class="$(jq -r '.classified.class // ""' "$json_out")"
-            dec_head="$(jq -r '.head // ""' "$json_out")"
-            trunk="$(jq -r '.trunk // ""' "$json_out")"
-            cand_tree="$(jq -r '.candidate_tree // ""' "$json_out")"
-            reason="$(jq -r '(.reasons // []) | join("; ")' "$json_out" | tr '\r\n' '  ')"
+          # Build target list: either explicit JSON batch `inputs.targets` or single PR.
+          if [ -n "$INPUT_TARGETS" ]; then
+            targets_json="$INPUT_TARGETS"
           else
-            verdict="blocked"
-            class=""
-            dec_head="$head_sha"
-            trunk=""
-            cand_tree=""
-            reason="cn gate exited $rc without decision output"
+            pr="$INPUT_PR"
+            if [ -z "$pr" ] || [ "$pr" = "0" ]; then
+              pr="$EVENT_PR"
+            fi
+            if [[ ! "$pr" =~ ^[1-9][0-9]*$ ]]; then
+              echo "valid pull request number is required (got: '$pr')" >&2
+              exit 1
+            fi
+            head_sha="${INPUT_HEAD:-$EVENT_HEAD}"
+            if [ -n "$head_sha" ] && [[ ! "$head_sha" =~ ^[0-9a-f]{40,64}$ ]]; then
+              echo "invalid head commit SHA: $head_sha" >&2
+              exit 1
+            fi
+            targets_json="$(jq -cn --argjson pr "$pr" --arg head "$head_sha" '[{pr: $pr, head: $head}]')"
           fi
 
-          allows_merge="false"
-          if [ "$rc" -eq 0 ] && { [ "$verdict" = "allow-auto" ] || [ "$verdict" = "allow-approved" ]; }; then
-            allows_merge="true"
-          fi
+          # Fetch all open PRs targeting the default branch once so we detect
+          # ambiguous shared head SHAs before publishing any commit status.
+          open_prs_json="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=${DEFAULT_BRANCH}&per_page=100" | jq -cs 'add')"
 
-          reason_single="$(printf '%s' "${reason:0:120}" | tr '\r\n' '  ')"
+          last_rc=0
+          last_verdict="blocked"
+          last_class=""
+          last_allows="false"
+          last_head=""
+          last_trunk=""
+          last_tree=""
+          any_failed=0
+
+          while IFS=$'\t' read -r pr head_sha; do
+            if [[ ! "$pr" =~ ^[1-9][0-9]*$ ]]; then
+              echo "invalid pull request number in targets: '$pr'" >&2
+              exit 1
+            fi
+            if [ -n "$head_sha" ] && [[ ! "$head_sha" =~ ^[0-9a-f]{40,64}$ ]]; then
+              echo "invalid head commit SHA in targets: '$head_sha'" >&2
+              exit 1
+            fi
+
+            json_out="$out_dir/decision-${pr}.json"
+            md_out="$out_dir/summary-${pr}.md"
+            args=(gate "$GITHUB_REPOSITORY" "$pr" --markdown-out "$md_out")
+            if [ -n "$head_sha" ]; then
+              args+=(--head "$head_sha")
+            fi
+            args+=("${base_args[@]}")
+
+            set +e
+            "$CN_BIN" "${args[@]}" > "$json_out"
+            rc=$?
+            set -e
+
+            if [ -s "$md_out" ]; then
+              cat "$md_out" >> "$GITHUB_STEP_SUMMARY"
+              printf '\n' >> "$GITHUB_STEP_SUMMARY"
+            fi
+
+            if [ -s "$json_out" ]; then
+              verdict="$(jq -r '.verdict // "blocked"' "$json_out")"
+              class="$(jq -r '.classified.class // ""' "$json_out")"
+              dec_head="$(jq -r '.head // ""' "$json_out")"
+              trunk="$(jq -r '.trunk // ""' "$json_out")"
+              cand_tree="$(jq -r '.candidate_tree // ""' "$json_out")"
+              reason="$(jq -r '(.reasons // []) | join("; ")' "$json_out" | tr '\r\n' '  ')"
+            else
+              verdict="blocked"
+              class=""
+              dec_head="$head_sha"
+              trunk=""
+              cand_tree=""
+              reason="cn gate exited $rc without decision output"
+            fi
+
+            allows_merge="false"
+            if [ "$rc" -eq 0 ] && { [ "$verdict" = "allow-auto" ] || [ "$verdict" = "allow-approved" ]; }; then
+              allows_merge="true"
+            fi
+
+            # Fail closed on ambiguous shared head SHAs: if multiple open PRs
+            # targeting the default branch share the same commit SHA, one PR's
+            # `allow-auto` must never overwrite another PR's R2/blocked status.
+            if [ -n "$dec_head" ]; then
+              shared_count="$(jq -r --arg sha "$dec_head" '[.[] | select(.head.sha == $sha)] | length' <<< "$open_prs_json")"
+              if [ "$shared_count" -gt 1 ]; then
+                verdict="blocked"
+                allows_merge="false"
+                rc=65
+                reason="ambiguous shared head SHA across ${shared_count} open PRs targeting ${DEFAULT_BRANCH}"
+              fi
+            fi
+
+            if [ -n "$STATUS_CONTEXT" ] && [ -n "$dec_head" ]; then
+              if [ "$allows_merge" = "true" ]; then
+                state="success"
+                desc="${class}: ${verdict}"
+              elif [ "$verdict" = "needs-human" ]; then
+                state="pending"
+                desc="${class}: awaiting authorized human approval"
+              else
+                state="failure"
+                desc="${class:-gate}: ${verdict}${reason:+ — $reason}"
+              fi
+              desc="$(printf '%s' "${desc:0:140}" | tr '\r\n' '  ')"
+              gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${dec_head}" \
+                -f state="$state" \
+                -f context="$STATUS_CONTEXT" \
+                -f description="$desc" \
+                -f target_url="$RUN_URL" >/dev/null
+            fi
+
+            if [ "$POST_COMMENT" = "true" ] && [ -s "$md_out" ]; then
+              body_file="$out_dir/comment-${pr}.md"
+              {
+                printf '<!-- conary-gate -->\n'
+                if [ -n "$dec_head" ] && [ "${shared_count:-0}" -gt 1 ]; then
+                  printf '> **Blocked:** %s\n\n' "$reason"
+                fi
+                cat "$md_out"
+              } > "$body_file"
+              comments_json="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${pr}/comments?per_page=100" | jq -cs 'add')"
+              existing_id="$(jq -r '[.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- conary-gate -->")))][0].id // empty' <<< "$comments_json")"
+              if [ -n "$existing_id" ]; then
+                gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing_id}" \
+                  -F "body=@${body_file}" >/dev/null
+              else
+                gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${pr}/comments" \
+                  -F "body=@${body_file}" >/dev/null
+              fi
+            fi
+
+            last_rc="$rc"
+            last_verdict="$verdict"
+            last_class="$class"
+            last_allows="$allows_merge"
+            last_head="$dec_head"
+            last_trunk="$trunk"
+            last_tree="$cand_tree"
+
+            if [ "$allows_merge" != "true" ] || [ "$rc" -ne 0 ]; then
+              any_failed=1
+            fi
+          done < <(jq -r '.[] | [(.pr | tostring), (.head // "")] | @tsv' <<< "$targets_json")
+
           {
-            echo "rc=$rc"
-            echo "pr=$pr"
-            echo "verdict=$verdict"
-            echo "class=$class"
-            echo "allows-merge=$allows_merge"
-            echo "head=$dec_head"
-            echo "trunk=$trunk"
-            echo "candidate-tree=$cand_tree"
-            echo "md_out=$md_out"
-            echo "reason=$reason_single"
+            echo "verdict=$last_verdict"
+            echo "class=$last_class"
+            echo "allows-merge=$last_allows"
+            echo "head=$last_head"
+            echo "trunk=$last_trunk"
+            echo "candidate-tree=$last_tree"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Publish conary/gate commit status
-        if: ${{ !cancelled() && inputs.status-context != '' && steps.eval.outputs.head != '' }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          STATUS_CONTEXT: ${{ inputs.status-context }}
-          HEAD_SHA: ${{ steps.eval.outputs.head }}
-          VERDICT: ${{ steps.eval.outputs.verdict }}
-          CLASS: ${{ steps.eval.outputs.class }}
-          ALLOWS_MERGE: ${{ steps.eval.outputs.allows-merge }}
-          REASON: ${{ steps.eval.outputs.reason }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          if [ "$ALLOWS_MERGE" = "true" ]; then
-            state="success"
-            desc="${CLASS}: ${VERDICT}"
-          elif [ "$VERDICT" = "needs-human" ]; then
-            state="pending"
-            desc="${CLASS}: awaiting authorized human approval"
-          else
-            state="failure"
-            desc="${CLASS:-gate}: ${VERDICT}${REASON:+ — $REASON}"
+          if [ "$FAIL_ON_BLOCK" = "true" ] && [ "$any_failed" -ne 0 ]; then
+            echo "Conary gate did not allow merge (verdict=$last_verdict, exit=$last_rc)" >&2
+            exit "${last_rc:-65}"
           fi
-          desc="${desc:0:140}"
-          gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
-            -f state="$state" \
-            -f context="$STATUS_CONTEXT" \
-            -f description="$desc" \
-            -f target_url="$RUN_URL" >/dev/null
-
-      - name: Upsert PR gate summary comment
-        if: ${{ !cancelled() && inputs.post-comment && steps.eval.outputs.pr != '' && steps.eval.outputs.md_out != '' }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUM: ${{ steps.eval.outputs.pr }}
-          MD_OUT: ${{ steps.eval.outputs.md_out }}
-        run: |
-          set -euo pipefail
-          if [ ! -s "$MD_OUT" ]; then
-            exit 0
-          fi
-          marker="<!-- conary-gate -->"
-          body_file="$RUNNER_TEMP/conary-gate-comment.md"
-          {
-            printf '%s\n' "$marker"
-            cat "$MD_OUT"
-          } > "$body_file"
-          existing_id="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUM}/comments" \
-            --jq '.[] | select(.body | startswith("<!-- conary-gate -->")) | .id' | head -n 1 || true)"
-          if [ -n "$existing_id" ]; then
-            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing_id}" \
-              -F "body=@${body_file}" >/dev/null
-          else
-            gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUM}/comments" \
-              -F "body=@${body_file}" >/dev/null
-          fi
-
-      - name: Enforce gate verdict
-        shell: bash
-        env:
-          EVAL_RC: ${{ steps.eval.outputs.rc }}
-          VERDICT: ${{ steps.eval.outputs.verdict }}
-          ALLOWS_MERGE: ${{ steps.eval.outputs.allows-merge }}
-        run: |
-          set -euo pipefail
-          if [ "$ALLOWS_MERGE" = "true" ] && [ "$EVAL_RC" = "0" ]; then
-            exit 0
-          fi
-          echo "Conary gate did not allow merge (verdict=$VERDICT, exit=$EVAL_RC)" >&2
-          exit "${EVAL_RC:-65}"
