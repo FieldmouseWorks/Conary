@@ -101,6 +101,82 @@ commit SHA, `conary-gate.yml` fails closed on the shared `conary/gate` commit
 status so a lower-risk PR can never overwrite a higher-risk PR's required
 approval or block.
 
+## Exact-tree autonomous landing (`.github/workflows/conary-land.yml`)
+
+`conary-gate.yml` intentionally stays read-only on git contents
+(`contents: read`) and emits `landable-targets`: the exact
+`{pr, head, trunk, candidate_tree, verdict, class, status_id}` entries that
+passed both `cn gate` and the live exclusive-PR ownership check.
+
+Repositories that want `R0`/`R1` PRs (and optionally `allow-approved` `R2`
+PRs) to land automatically call
+[`.github/workflows/conary-land.yml`](../.github/workflows/conary-land.yml) in
+a downstream job gated on `vars.CONARY_AUTO_MERGE == 'true'`:
+
+- **Privilege separation & zero candidate checkout.** `conary-land.yml` never
+  checks out PR code (only the default branch for `.conary/policy.json`,
+  verified against live trunk by `cn gate`), refuses to run off
+  `refs/heads/<default-branch>`, and serializes landings per repository default
+  branch via job-level concurrency (`cancel-in-progress: false`).
+- **Server-side strict up-to-date enforcement.** Before merging any PR,
+  `conary-land.yml` affirmatively verifies an active GitHub Branch Ruleset on
+  the default branch with `strict_required_status_checks_policy: true`
+  requiring `conary/gate` (case-insensitive) **and**
+  `current_user_can_bypass == "never"` for the landing token (failing closed on
+  missing ruleset read permission, API errors, classic-only protection, or
+  bypass-capable tokens), and requires the PR branch to have `behind_by == 0`
+  and `.base.sha == <trunk>` relative to the exact evaluated `trunk`. Because
+  GitHub enforces strict up-to-date ruleset checks on `PUT /pulls/{pr}/merge`
+  (while the REST `sha` parameter pins the PR head), any concurrent trunk move
+  makes the PR out of date so GitHub rejects the merge rather than landing an
+  untested merge on a newer trunk.
+- **Live `cn gate` re-verification before landing.** Immediately before calling
+  `PUT /repos/{owner}/{repo}/pulls/{pr}/merge` with `sha=<head>`,
+  `conary-land.yml` re-checks that:
+  1. `git/ref/heads/<default-branch>` still matches the exact evaluated `trunk`
+     SHA and `compare/<trunk>...<head>` has `behind_by == 0`;
+  2. the PR is still the exclusive open PR targeting the default branch at
+     `head`;
+  3. the latest `conary/gate` commit status (case-insensitive context) still
+     has the **exact** `status_id`, `state == "success"`, and
+     `description == "<class>: <verdict>"` published by `conary-gate.yml` (so a
+     superseded status can never bypass `allow-approved` opt-in or hide a newer
+     block);
+  4. a fresh, live `cn gate` invocation against `--head <head>` and live trunk
+     re-verifies all cryptographic attestations, check runs (`filter=all`),
+     commit statuses, PR timeline events, reviews, draft status, and policy
+     with zero pre-snapshot ABA window, and returns the exact expected
+     `verdict`, `class`, `head`, `trunk`, and `candidate_tree`;
+  5. `allow-auto` never lands an `R2` target, and `allow-approved` lands only
+     when `allow-approved: true` (`CONARY_AUTO_MERGE_APPROVED=true`).
+- **GitHub Merge Queue status.** `conary-land.yml` intentionally fails closed
+  if a GitHub Merge Queue is active on the default branch because `conary/gate`
+  does not yet evaluate combined `merge_group` commits.
+- **Landing token & concurrency.** GitHub suppresses downstream
+  `push`-triggered workflows for merges performed with the default
+  `GITHUB_TOKEN`, and GitHub Actions retains at most one pending job per
+  concurrency group. Pass a **non-bypass** GitHub App installation token (with
+  `contents: write`, `pull-requests: write`, `actions: read`, `statuses: read`,
+  `checks: read`, and repository ruleset read access—e.g. `administration: read`
+  or Rulesets/Metadata read access—so `current_user_can_bypass == "never"` can
+  be verified affirmatively) via `secrets.CONARY_LAND_TOKEN` so every landing
+  verifies non-bypass enforcement and triggers `push`-based trunk invalidation
+  and re-evaluation of remaining open PRs.
+
+### Required GitHub Ruleset on `main` for autonomous landing
+
+To enforce the gate at the GitHub branch-protection layer (and satisfy
+`conary-land.yml`'s server-side exact-tree precondition):
+
+1. Require status check `conary/gate` (alongside your CI build/house checks).
+2. Enable **Require branches to be up to date before merging**
+   (`strict_required_status_checks_policy: true`).
+3. Keep `required_approving_review_count: 0` in the ruleset so `R0`/`R1` PRs
+   can auto-land once `conary/gate` passes, while `cn gate` enforces
+   authorized non-author human approvals for `R2` and `review`-raised PRs.
+4. Do not grant bypass permissions to the token used in `CONARY_LAND_TOKEN`.
+
 See [`.github/workflows/gate.yml`](../.github/workflows/gate.yml),
+[`.github/workflows/conary-land.yml`](../.github/workflows/conary-land.yml),
 [`.github/workflows/gate-review-trigger.yml`](../.github/workflows/gate-review-trigger.yml),
 and [`.conary/policy.json`](../.conary/policy.json) for Conary's live setup.

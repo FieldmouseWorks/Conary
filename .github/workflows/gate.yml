@@ -38,6 +38,7 @@ jobs:
       pull-requests: read
     outputs:
       has-batches: ${{ steps.find.outputs.has-batches }}
+      single-batch: ${{ steps.find.outputs.single-batch }}
       batches: ${{ steps.find.outputs.batches }}
       fail-on-block: ${{ steps.find.outputs.fail-on-block }}
     steps:
@@ -104,11 +105,16 @@ jobs:
             exit 1
           fi
           has_batches="false"
+          single_batch="false"
           if [ "$batch_count" -gt 0 ]; then
             has_batches="true"
           fi
+          if [ "$batch_count" -eq 1 ]; then
+            single_batch="true"
+          fi
           {
             echo "has-batches=$has_batches"
+            echo "single-batch=$single_batch"
             echo "batches=$batches"
             echo "fail-on-block=$fail_on_block"
           } >> "$GITHUB_OUTPUT"
@@ -134,9 +140,38 @@ jobs:
       approvers: ${{ vars.CONARY_APPROVERS || '' }}
       positive-checks: ${{ vars.CONARY_POSITIVE_CHECKS || '' }}
       judgment-checks: ${{ vars.CONARY_JUDGMENT_CHECKS || '' }}
-      ignore-checks: "gate / gate,gate / resolve,gate-review-trigger / signal"
+      ignore-checks: "gate / gate,gate / land,gate / resolve,gate-review-trigger / signal"
       ignore-statuses: "conary/gate"
       status-context: "conary/gate"
       post-comment: true
     secrets:
       producer-keys-json: ${{ secrets.CONARY_PRODUCER_KEYS_JSON }}
+
+  land:
+    needs: [resolve, gate]
+    if: >-
+      vars.CONARY_AUTO_MERGE == 'true'
+      && needs.resolve.outputs.single-batch == 'true'
+      && needs.gate.outputs.landable-targets != ''
+      && needs.gate.outputs.landable-targets != '[]'
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+      checks: read
+      statuses: read
+    uses: ./.github/workflows/conary-land.yml
+    with:
+      targets: ${{ needs.gate.outputs.landable-targets }}
+      signer-workflows: "FieldmouseWorks/Conary/.github/workflows/attest.yml"
+      approvers: ${{ vars.CONARY_APPROVERS || '' }}
+      positive-checks: ${{ vars.CONARY_POSITIVE_CHECKS || '' }}
+      judgment-checks: ${{ vars.CONARY_JUDGMENT_CHECKS || '' }}
+      allow-approved: ${{ vars.CONARY_AUTO_MERGE_APPROVED == 'true' }}
+      merge-method: ${{ vars.CONARY_MERGE_METHOD || 'squash' }}
+      status-context: "conary/gate"
+      ignore-checks: "gate / gate,gate / land,gate / resolve,gate-review-trigger / signal"
+      ignore-statuses: "conary/gate"
+    secrets:
+      producer-keys-json: ${{ secrets.CONARY_PRODUCER_KEYS_JSON }}
+      land-token: ${{ secrets.CONARY_LAND_TOKEN }}

@@ -113,6 +113,9 @@ on:
       candidate-tree:
         description: "Evaluated candidate merge tree OID (single-PR mode)"
         value: ${{ jobs.gate.outputs.candidate-tree }}
+      landable-targets:
+        description: "JSON array of {pr, head, trunk, candidate_tree, verdict, class} entries that passed both cn gate and live exclusive PR ownership"
+        value: ${{ jobs.gate.outputs.landable-targets }}
 
 permissions:
   contents: read
@@ -134,6 +137,7 @@ jobs:
       head: ${{ steps.eval.outputs.head }}
       trunk: ${{ steps.eval.outputs.trunk }}
       candidate-tree: ${{ steps.eval.outputs.candidate-tree }}
+      landable-targets: ${{ steps.eval.outputs.landable-targets }}
     steps:
       - name: Install verified cn binary in isolated temp directory
         id: tool
@@ -323,6 +327,8 @@ jobs:
           agg_tree=""
           any_failed=0
           pub_errors=0
+          landable_file="$out_dir/landable.jsonl"
+          : > "$landable_file"
 
           while IFS=$'\t' read -r pr head_sha; do
             if [[ ! "$pr" =~ ^[1-9][0-9]*$ ]]; then
@@ -427,6 +433,8 @@ jobs:
             cat "$effective_md" >> "$GITHUB_STEP_SUMMARY"
             printf '\n' >> "$GITHUB_STEP_SUMMARY"
 
+            status_ok="true"
+            status_id=""
             if [ -n "$STATUS_CONTEXT" ] && [ -n "$dec_head" ]; then
               if [ "$allows_merge" = "true" ]; then
                 state="success"
@@ -439,14 +447,36 @@ jobs:
                 desc="${class:-gate}: ${verdict}${reason:+ — $reason}"
               fi
               desc="$(printf '%s' "${desc:0:140}" | tr '\r\n' '  ')"
-              if ! gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${dec_head}" \
+              if status_resp="$(gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${dec_head}" \
                 -f state="$state" \
                 -f context="$STATUS_CONTEXT" \
                 -f description="$desc" \
-                -f target_url="$RUN_URL" >/dev/null; then
+                -f target_url="$RUN_URL")"; then
+                status_id="$(jq -r '.id | if type == "number" and . >= 1 and floor == . then tostring else "" end' <<< "$status_resp")"
+              else
                 echo "failed to publish commit status for PR #${pr} (${dec_head})" >&2
                 pub_errors=$((pub_errors + 1))
+                status_ok="false"
               fi
+            fi
+
+            if [ "$allows_merge" = "true" ] && [ "$rc" -eq 0 ] && [ "$status_ok" = "true" ] \
+              && [[ "$status_id" =~ ^[1-9][0-9]*$ ]] \
+              && [[ "$dec_head" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] \
+              && [[ "$trunk" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] \
+              && [[ "$cand_tree" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] \
+              && { { [ "$verdict" = "allow-auto" ] && { [ "$class" = "R0" ] || [ "$class" = "R1" ]; }; } \
+                || { [ "$verdict" = "allow-approved" ] && { [ "$class" = "R0" ] || [ "$class" = "R1" ] || [ "$class" = "R2" ]; }; }; }; then
+              jq -cn \
+                --argjson pr "$pr" \
+                --arg head "$dec_head" \
+                --arg trunk "$trunk" \
+                --arg tree "$cand_tree" \
+                --arg verdict "$verdict" \
+                --arg class "$class" \
+                --argjson status_id "$status_id" \
+                '{pr: $pr, head: $head, trunk: $trunk, candidate_tree: $tree, verdict: $verdict, class: $class, status_id: $status_id}' \
+                >> "$landable_file"
             fi
 
             if [ "$POST_COMMENT" = "true" ] && [ -s "$effective_md" ]; then
@@ -498,6 +528,9 @@ jobs:
           if [ "$pub_errors" -ne 0 ]; then
             agg_allows="false"
             agg_verdict="blocked"
+            landable_json="[]"
+          else
+            landable_json="$(jq -cs '.' "$landable_file")"
           fi
 
           {
@@ -507,6 +540,7 @@ jobs:
             echo "head=$agg_head"
             echo "trunk=$agg_trunk"
             echo "candidate-tree=$agg_tree"
+            echo "landable-targets=$landable_json"
           } >> "$GITHUB_OUTPUT"
 
           if [ "$pub_errors" -ne 0 ]; then
