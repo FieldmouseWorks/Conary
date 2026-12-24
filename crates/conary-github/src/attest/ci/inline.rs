@@ -25,6 +25,7 @@ mod attrs;
 mod repo;
 mod scan;
 mod splice;
+mod tokens;
 mod util;
 
 pub(crate) use repo::RepoScan;

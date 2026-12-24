@@ -10,8 +10,9 @@ use syn::Attribute;
 use syn::visit::{self, Visit};
 
 use super::attrs::{
-    collect_macro_callees, collect_token_attr_names, macro_def_may_emit_test_attr, matches_alias,
-    path_last_segment, tokens_declare_external_mod, unraw,
+    collect_macro_callees, collect_token_attr_names, is_dynamic_macro_bang,
+    macro_def_may_emit_test_attr, matches_alias, path_last_segment, tokens_declare_external_mod,
+    unraw,
 };
 use super::util::split_leading_prefix;
 
@@ -454,7 +455,7 @@ fn scan_macro_tokens_for_includes(
     paths: &mut Vec<String>,
     unresolved: &mut bool,
 ) {
-    use proc_macro2::{Delimiter, TokenTree};
+    use proc_macro2::TokenTree;
     if tokens_declare_external_mod(tokens) {
         *unresolved = true;
     }
@@ -473,36 +474,10 @@ fn scan_macro_tokens_for_includes(
                 }
             }
         }
-        // Catch metavariable macro dispatch (`$name!("cases.inc")` or
-        // `$($p)::*!("cases.inc")`), which can invoke `include!` indirectly.
-        if let (
-            TokenTree::Punct(dollar),
-            Some(TokenTree::Ident(_)),
-            Some(TokenTree::Punct(bang)),
-            Some(TokenTree::Group(_)),
-        ) = (&tts[i], tts.get(i + 1), tts.get(i + 2), tts.get(i + 3))
-            && dollar.as_char() == '$'
-            && bang.as_char() == '!'
-        {
-            *unresolved = true;
-        }
-        if let (
-            TokenTree::Punct(dollar),
-            Some(TokenTree::Group(rep)),
-            Some(TokenTree::Punct(op)),
-            Some(TokenTree::Punct(bang)),
-            Some(TokenTree::Group(_)),
-        ) = (
-            &tts[i],
-            tts.get(i + 1),
-            tts.get(i + 2),
-            tts.get(i + 3),
-            tts.get(i + 4),
-        ) && dollar.as_char() == '$'
-            && rep.delimiter() == Delimiter::Parenthesis
-            && matches!(op.as_char(), '*' | '+')
-            && bang.as_char() == '!'
-        {
+        // Catch metavariable macro dispatch (`$name!("cases.inc")`,
+        // `$($p)*!("cases.inc")`, `$($p)::*!("cases.inc")`), which can invoke
+        // `include!` indirectly.
+        if is_dynamic_macro_bang(&tts, i) {
             *unresolved = true;
         }
         if let TokenTree::Group(g) = &tts[i] {

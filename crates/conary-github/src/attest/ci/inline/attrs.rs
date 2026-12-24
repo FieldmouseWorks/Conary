@@ -641,17 +641,9 @@ pub(super) fn macro_def_may_emit_test_attr(
                 return true;
             }
         }
-        // Catch metavariable macro dispatch (`$m!(...)`), which can forward
-        // `include!(...)` or any test-generating macro indirectly.
-        if let (
-            TokenTree::Punct(dollar),
-            Some(TokenTree::Ident(_)),
-            Some(TokenTree::Punct(bang)),
-            Some(TokenTree::Group(_)),
-        ) = (&tts[i], tts.get(i + 1), tts.get(i + 2), tts.get(i + 3))
-            && dollar.as_char() == '$'
-            && bang.as_char() == '!'
-        {
+        // Catch metavariable macro dispatch (`$m!(...)`, `$($p)::*!(...)`),
+        // which can forward `include!(...)` or any test-generating macro.
+        if is_dynamic_macro_bang(&tts, i) {
             return true;
         }
         // Catch external `mod ...;` declarations (including `mod $m;` and
@@ -886,6 +878,41 @@ fn tokens_mention_ident(tokens: &TokenStream, target: &str) -> bool {
             TokenTree::Ident(id) if unraw(&id) == target => return true,
             TokenTree::Group(g) if tokens_mention_ident(&g.stream(), target) => return true,
             _ => {}
+        }
+    }
+    false
+}
+
+/// Return true if `tts[bang_idx]` is `!` followed by a delimited group in a
+/// dynamic metavariable macro invocation (`$m!(...)`, `$($p)*!(...)`,
+/// `$($p)::*!(...)`, `$($p),+!(...)`, etc.).
+pub(super) fn is_dynamic_macro_bang(tts: &[TokenTree], bang_idx: usize) -> bool {
+    let Some(TokenTree::Punct(bang)) = tts.get(bang_idx) else {
+        return false;
+    };
+    if bang.as_char() != '!' || !matches!(tts.get(bang_idx + 1), Some(TokenTree::Group(_))) {
+        return false;
+    }
+    if bang_idx >= 2
+        && matches!(
+            (&tts[bang_idx - 2], &tts[bang_idx - 1]),
+            (TokenTree::Punct(d), TokenTree::Ident(_)) if d.as_char() == '$'
+        )
+    {
+        return true;
+    }
+    if bang_idx >= 3
+        && matches!(&tts[bang_idx - 1], TokenTree::Punct(op) if matches!(op.as_char(), '*' | '+' | '?'))
+    {
+        for sep_len in 0..=2 {
+            if bang_idx >= 3 + sep_len {
+                let dollar_idx = bang_idx - 3 - sep_len;
+                if matches!(&tts[dollar_idx], TokenTree::Punct(d) if d.as_char() == '$')
+                    && matches!(&tts[dollar_idx + 1], TokenTree::Group(g) if g.delimiter() == Delimiter::Parenthesis)
+                {
+                    return true;
+                }
+            }
         }
     }
     false

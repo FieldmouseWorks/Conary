@@ -4567,3 +4567,117 @@ fn round25_split_imports_macro_sources_and_ordinary_macro_args() {
         assert_eq!(p.tests, vec!["src/other.rs"]);
     }
 }
+
+#[test]
+fn round26_repeated_macro_paths_split_as_attr_tt_and_with_count_cast() {
+    // P1-1: separated repetition macro path `$($p)::*!("cases.inc")` with
+    // `m!(std::include)` must fail closed when `cases.inc` is edited.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/cases.inc"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! m { ($($p:ident)::*) => { $($p)::*!(\"cases.inc\"); }; }\nm!(std::include);\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/cases.inc"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1: `$($p)::*!(\"cases.inc\")` must fail closed on non-`.rs` edit"
+        );
+    }
+
+    // P1-2: split import where invocation supplies `use ...; as case` and
+    // expansion contains no literal `as` (`pub $u $p $a $n;`).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "macro_rules! bind { ($u:ident $p:path ; $a:ident $n:ident) => { pub $u $p $a $n; }; }\nbind!(use std::prelude::v1::test; as case);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 2 }\n#[crate::defs::case]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2: split import `bind!(use ...; as case)` must fail closed"
+        );
+    }
+
+    // P1-3: attribute token-tree forwarding `emit!([test])` where macro changes
+    // from `($attr:tt) => { fn added() {} }` to `=> { # $attr fn added() {} }`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/defs.rs"), "emit!([test]);\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! emit { ($attr:tt) => { fn added() {} }; }\nmod defs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! emit { ($attr:tt) => { # $attr fn added() {} }; }\nmod defs;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-3: `# $attr` attribute token-tree forwarding must fail closed"
+        );
+    }
+
+    // P2-1: macro accepting `$i:item` and emitting a function with an ordinary
+    // `x as usize` cast invoked as `with_count!(use std::primitive::u8;)` must
+    // NOT reject unrelated production edits + inline tests.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/helpers.rs"),
+            "macro_rules! with_count {\n    ($i:item) => {\n        $i\n        pub fn count(x: u8) -> usize { x as usize }\n    };\n}\nwith_count!(use std::primitive::u8;);\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/other.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub mod helpers;\npub mod other;\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/other.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks_prod() { assert_eq!(super::prod(), 2); }\n}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let p = plan(r, &b, &h).expect(
+            "P2-1: `with_count!(use std::primitive::u8;)` with fn cast must not fail closed",
+        );
+        assert!(p.tree.is_some());
+        assert_eq!(p.tests, vec!["src/other.rs"]);
+    }
+}

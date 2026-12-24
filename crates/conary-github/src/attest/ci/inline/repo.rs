@@ -25,11 +25,12 @@ use super::attrs::{
     macro_def_may_emit_test_attr, matches_alias, path_last_segment, unraw,
 };
 use super::scan::{external_mod_candidate_paths, extract_include_paths};
-use super::util::{
-    macro_def_may_forward_items, mod_header_sig, scan_macro_def_reexports, scan_use_tokens,
-    tokens_contain_keyword, tokens_contain_pound, tokens_have_attr_metavar,
-    tokens_may_contain_test_or_activation, tokens_mention_bare_test_attr,
+use super::tokens::{
+    macro_def_may_forward_items, scan_macro_def_reexports, scan_use_tokens, tokens_contain_keyword,
+    tokens_contain_pound, tokens_have_attr_metavar, tokens_may_contain_test_or_activation,
+    tokens_mention_bare_test_attr,
 };
+use super::util::mod_header_sig;
 use super::{extract_external_mods, split_leading_prefix};
 
 struct UseRename {
@@ -249,7 +250,7 @@ impl RepoScan {
                         .push(format!("item_macro:{}:{text}", self.scope.join("::")));
                     let mut unused_wildcards = BTreeSet::new();
                     let mut unused_kw = false;
-                    let mut unused_as = false;
+                    let mut has_item_level_as = false;
                     let mut raw_renames = Vec::new();
                     scan_use_tokens(
                         &m.mac.tokens,
@@ -260,8 +261,14 @@ impl RepoScan {
                         &mut unused_wildcards,
                         &mut self.scan.has_dynamic_macro_alias,
                         &mut unused_kw,
-                        &mut unused_as,
+                        &mut has_item_level_as,
                     );
+                    if has_item_level_as && tokens_contain_keyword(&m.mac.tokens, "use") {
+                        // Split import supplying both `use` and an item-level
+                        // `as` outside `use ...;` (e.g.
+                        // `bind!(use std::prelude::v1::test; as case)`).
+                        self.scan.has_dynamic_macro_alias = true;
+                    }
                     for (orig, alias) in raw_renames {
                         self.scan.renames.push(UseRename { orig, alias });
                     }
