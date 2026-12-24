@@ -344,6 +344,22 @@ jobs:
             md_out="$out_dir/summary-${pr}.md"
             effective_md="$out_dir/effective-${pr}.md"
             rm -f "$json_out" "$md_out" "$effective_md"
+
+            # Snapshot mutable PR label events and reviews BEFORE running cn gate
+            # so downstream conary-land.yml can detect any label raise or
+            # approval revocation that occurs during or after evaluation.
+            pre_events_digest=""
+            pre_reviews_digest=""
+            if pre_events="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${pr}/events?per_page=100" | jq -cs 'add // []')"; then
+              pre_events_digest="$(jq -c '[.[] | select(.event == "labeled" or .event == "unlabeled") | {id, event, label: (.label.name // "")}] | sort_by(.id // 0)' <<< "$pre_events" | sha256sum | awk '{print $1}')"
+            else
+              echo "failed to snapshot pre-gate issue events for PR #${pr}" >&2
+            fi
+            if pre_reviews="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${pr}/reviews?per_page=100" | jq -cs 'add // []')"; then
+              pre_reviews_digest="$(jq -c '[.[] | {id, state, submitted_at: (.submitted_at // ""), commit_id: (.commit_id // ""), user_id: (.user.id // null), body: (.body // "")}] | sort_by(.id // 0)' <<< "$pre_reviews" | sha256sum | awk '{print $1}')"
+            else
+              echo "failed to snapshot pre-gate reviews for PR #${pr}" >&2
+            fi
             args=(gate "$GITHUB_REPOSITORY" "$pr" --markdown-out "$md_out")
             if [ -n "$head_sha" ]; then
               args+=(--head "$head_sha")
@@ -434,6 +450,7 @@ jobs:
             printf '\n' >> "$GITHUB_STEP_SUMMARY"
 
             status_ok="true"
+            status_id=""
             if [ -n "$STATUS_CONTEXT" ] && [ -n "$dec_head" ]; then
               if [ "$allows_merge" = "true" ]; then
                 state="success"
@@ -446,11 +463,13 @@ jobs:
                 desc="${class:-gate}: ${verdict}${reason:+ — $reason}"
               fi
               desc="$(printf '%s' "${desc:0:140}" | tr '\r\n' '  ')"
-              if ! gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${dec_head}" \
+              if status_resp="$(gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${dec_head}" \
                 -f state="$state" \
                 -f context="$STATUS_CONTEXT" \
                 -f description="$desc" \
-                -f target_url="$RUN_URL" >/dev/null; then
+                -f target_url="$RUN_URL")"; then
+                status_id="$(jq -r '.id | if type == "number" and . >= 1 and floor == . then tostring else "" end' <<< "$status_resp")"
+              else
                 echo "failed to publish commit status for PR #${pr} (${dec_head})" >&2
                 pub_errors=$((pub_errors + 1))
                 status_ok="false"
@@ -458,6 +477,9 @@ jobs:
             fi
 
             if [ "$allows_merge" = "true" ] && [ "$rc" -eq 0 ] && [ "$status_ok" = "true" ] \
+              && [[ "$status_id" =~ ^[1-9][0-9]*$ ]] \
+              && [[ "$pre_events_digest" =~ ^[0-9a-f]{64}$ ]] \
+              && [[ "$pre_reviews_digest" =~ ^[0-9a-f]{64}$ ]] \
               && [[ "$dec_head" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] \
               && [[ "$trunk" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] \
               && [[ "$cand_tree" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] \
@@ -470,7 +492,10 @@ jobs:
                 --arg tree "$cand_tree" \
                 --arg verdict "$verdict" \
                 --arg class "$class" \
-                '{pr: $pr, head: $head, trunk: $trunk, candidate_tree: $tree, verdict: $verdict, class: $class}' \
+                --argjson status_id "$status_id" \
+                --arg events_digest "$pre_events_digest" \
+                --arg reviews_digest "$pre_reviews_digest" \
+                '{pr: $pr, head: $head, trunk: $trunk, candidate_tree: $tree, verdict: $verdict, class: $class, status_id: $status_id, events_digest: $events_digest, reviews_digest: $reviews_digest}' \
                 >> "$landable_file"
             fi
 

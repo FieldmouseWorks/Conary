@@ -105,8 +105,8 @@ approval or block.
 
 `conary-gate.yml` intentionally stays read-only on git contents
 (`contents: read`) and emits `landable-targets`: the exact
-`{pr, head, trunk, candidate_tree, verdict, class}` entries that passed both
-`cn gate` and the live exclusive-PR ownership check.
+`{pr, head, trunk, candidate_tree, verdict, class, status_id, events_digest, reviews_digest}`
+entries that passed both `cn gate` and the live exclusive-PR ownership check.
 
 Repositories that want `R0`/`R1` PRs (and optionally `allow-approved` `R2`
 PRs) to land automatically call
@@ -117,39 +117,55 @@ a downstream job gated on `vars.CONARY_AUTO_MERGE == 'true'`:
   PR code, refuses to run off `refs/heads/<default-branch>`, and serializes
   landings per repository default branch via job-level concurrency
   (`cancel-in-progress: false`).
-- **Live pre-land re-verification.** Immediately before landing each target,
+- **Server-side exact-tree enforcement.** Before merging any PR,
+  `conary-land.yml` verifies that the default branch has active server-side
+  strict required status checks (`strict_required_status_checks_policy: true`
+  in a branch ruleset, or `strict: true` in classic branch protection)
+  requiring `conary/gate` (case-insensitive), refuses bypass-capable landing
+  tokens, and requires the PR branch to have `behind_by == 0` relative to the
+  exact evaluated `trunk`. Because GitHub enforces strict up-to-date status
+  checks atomically on `PUT /pulls/{pr}/merge`, any concurrent trunk move is
+  rejected server-side rather than landing an unevaluated merged tree.
+- **Live pre-land re-verification.** Immediately before calling
+  `PUT /repos/{owner}/{repo}/pulls/{pr}/merge` with `sha=<head>`,
   `conary-land.yml` re-checks that:
   1. `git/ref/heads/<default-branch>` still matches the exact evaluated `trunk`
-     SHA (skipping cleanly if trunk moved so the push-triggered gate
-     re-evaluates first);
+     SHA and `compare/<trunk>...<head>` has `behind_by == 0`;
   2. the PR is still `OPEN`, non-draft, targeting the default branch at the
      exact `head` SHA, and still the exclusive open PR on that SHA;
-  3. the latest `conary/gate` commit status on `head` is still `success`;
-  4. `allow-auto` never lands an `R2` target, and `allow-approved` lands only
+  3. the latest `conary/gate` commit status (case-insensitive context) still
+     has the **exact** `status_id`, `state == "success"`, and
+     `description == "<class>: <verdict>"` published by `conary-gate.yml` (so a
+     superseded status can never bypass `allow-approved` opt-in or hide a newer
+     block);
+  4. the live PR label-event digest and review digest still match the pre-gate
+     snapshots (catching any label raise or approval revocation that arrived
+     after evaluation);
+  5. `allow-auto` never lands an `R2` target, and `allow-approved` lands only
      when `allow-approved: true` (`CONARY_AUTO_MERGE_APPROVED=true`).
-- **Merge Queue & direct exact-head merge.** When a GitHub Merge Queue is
-  active on the default branch (`use-merge-queue: auto`), `conary-land.yml`
-  enqueues the PR via GraphQL `enqueuePullRequest` with `expectedHeadOid` and
-  CI workflows running on `merge_group` attest the exact queued tree before
-  trunk advances. Without a Merge Queue, `conary-land.yml` executes
-  `PUT /repos/{owner}/{repo}/pulls/{pr}/merge` with `sha=<head>`.
-  > **Note on `GITHUB_TOKEN` in direct mode:** GitHub suppresses downstream
-  > `push`-triggered workflows for merges performed with the default
-  > `GITHUB_TOKEN`. Enable a GitHub Merge Queue on the default branch or pass
-  > a GitHub App installation token via `secrets.CONARY_LAND_TOKEN` so
-  > post-merge trunk invalidation and CI run automatically.
+- **GitHub Merge Queue status.** `conary-land.yml` intentionally fails closed
+  if a GitHub Merge Queue is active on the default branch because `conary/gate`
+  does not yet evaluate combined `merge_group` commits.
+- **Landing token & concurrency.** GitHub suppresses downstream
+  `push`-triggered workflows for merges performed with the default
+  `GITHUB_TOKEN`, and GitHub Actions retains at most one pending job per
+  concurrency group. Pass a **non-bypass** GitHub App installation token (with
+  `contents: write`, `pull-requests: write`, `statuses: read`, `checks: read`)
+  via `secrets.CONARY_LAND_TOKEN` so every landing triggers `push`-based trunk
+  invalidation and re-evaluation of remaining open PRs.
 
-### Recommended GitHub Ruleset on `main`
+### Required GitHub Ruleset on `main` for autonomous landing
 
-To enforce the gate at the GitHub branch-protection layer:
+To enforce the gate at the GitHub branch-protection layer (and satisfy
+`conary-land.yml`'s server-side exact-tree precondition):
 
 1. Require status check `conary/gate` (alongside your CI build/house checks).
 2. Enable **Require branches to be up to date before merging**
-   (`strict_required_status_checks_policy: true`) or enable a **GitHub Merge
-   Queue** (with `cargo` running on `merge_group`).
+   (`strict_required_status_checks_policy: true`).
 3. Keep `required_approving_review_count: 0` in the ruleset so `R0`/`R1` PRs
    can auto-land once `conary/gate` passes, while `cn gate` enforces
    authorized non-author human approvals for `R2` and `review`-raised PRs.
+4. Do not grant bypass permissions to the token used in `CONARY_LAND_TOKEN`.
 
 See [`.github/workflows/gate.yml`](../.github/workflows/gate.yml),
 [`.github/workflows/conary-land.yml`](../.github/workflows/conary-land.yml),

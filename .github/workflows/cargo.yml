@@ -6,8 +6,6 @@ name: cargo
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
-  merge_group:
-    types: [checks_requested]
   push:
     branches: [main]
 concurrency:
@@ -17,7 +15,7 @@ permissions:
   contents: read
 jobs:
   changes:
-    if: github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base))
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -191,7 +189,7 @@ jobs:
 
   attest:
     needs: [changes, cargo]
-    if: always() && needs.cargo.result == 'success' && (github.event_name == 'push' || github.event_name == 'merge_group' || needs.changes.outputs.ci != 'true')
+    if: always() && needs.cargo.result == 'success' && (github.event_name == 'push' || needs.changes.outputs.ci != 'true')
     permissions:
       contents: read
       id-token: write
