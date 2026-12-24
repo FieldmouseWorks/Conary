@@ -3953,3 +3953,206 @@ fn round22_macro_wrapper_arms_macro_reexports_fixture_wrappers_and_empty_structu
         assert!(p.tree.is_some());
     }
 }
+
+#[test]
+fn round23_macro_synthesized_aliases_cross_file_gen_body_and_subdir_plan() {
+    // P1-1a: unchanged `bind!(test)` expanding to `pub use std::prelude::v1::$m as case;`
+    // with new `#[crate::defs::case] fn added() {}`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "macro_rules! bind { ($m:ident) => { pub use std::prelude::v1::$m as case; }; }\nbind!(test);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 2 }\n#[crate::defs::case]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1a: macro-synthesized `test as case` alias must fail closed"
+        );
+    }
+
+    // P1-1b: dynamic `test as $alias` macro with new `#[crate::defs::case]`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "macro_rules! bind { ($a:ident) => { pub use std::prelude::v1::test as $a; }; }\nbind!(case);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 2 }\n#[crate::defs::case]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1b: dynamic `test as $alias` macro must fail closed"
+        );
+    }
+
+    // P1-2: exported macro emitting `#[crate::defs::case]` gaining a second test
+    // while its caller stays unchanged.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "pub use std::prelude::v1::test as case;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/gen.rs"),
+            "#[macro_export]\nmacro_rules! emit { () => { #[crate::defs::case] fn old() {} }; }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/client.rs"), "crate::emit!();\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\nmod gen;\nmod client;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/gen.rs"),
+            "#[macro_export]\nmacro_rules! emit { () => { #[crate::defs::case] fn old() {} #[crate::defs::case] fn new_one() {} }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\nmod gen;\nmod client;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2: editing macro body emitting cross-file test alias must fail closed"
+        );
+    }
+
+    // P1-3: unchanged `bind!(include)` -> `pub use std::$m as load;` discovering `cases.inc`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "macro_rules! bind { ($m:ident) => { pub use std::$m as load; }; }\nbind!(include);\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/cases.inc"), "pub fn h() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\ncrate::defs::load!(\"cases.inc\");\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/cases.inc"),
+            "pub fn h() {}\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\ncrate::defs::load!(\"cases.inc\");\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let res = plan(r, &b, &h);
+        assert!(
+            matches!(res, Err(_) | Ok(Plan { tree: Some(_), .. })),
+            "P1-3: macro-synthesized include alias must never return tree: None"
+        );
+    }
+
+    // P1-4: planning from a subdirectory (`src/`) must match planning from root.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/cases.inc"), "pub fn h() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "include!(\"cases.inc\");\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/cases.inc"),
+            "pub fn h() {}\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "include!(\"cases.inc\");\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let from_root = plan(r, &b, &h).unwrap();
+        let from_subdir = plan(&r.join("src"), &b, &h).unwrap();
+        assert!(from_root.tree.is_some());
+        assert_eq!(
+            from_root.tree, from_subdir.tree,
+            "P1-4: planning from src/ subdirectory must produce identical negative tree"
+        );
+    }
+
+    // P2-5: unchanged `bind!(include_str)` -> `pub use std::$m as fixture;` with
+    // newly added `src/a.txt` absent on base must fail closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "macro_rules! bind { ($m:ident) => { pub use std::$m as fixture; }; }\nbind!(include_str);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/a.txt"), "hello\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 2 }\n#[test]\nfn ok() { let _ = crate::defs::fixture!(\"a.txt\"); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P2-5: macro-synthesized include_str alias referencing added fixture must fail closed"
+        );
+    }
+}

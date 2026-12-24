@@ -14,6 +14,7 @@ pub(super) struct DiscoveredSources {
     pub(super) extra_data_include_names: BTreeSet<String>,
     pub(super) extra_data_wrapper_names: BTreeSet<String>,
     pub(super) has_unresolved_include: bool,
+    pub(super) has_dynamic_macro_alias: bool,
 }
 
 fn record_alias(aliases: &mut BTreeMap<String, Vec<String>>, target: &str, logical: &str) -> bool {
@@ -173,6 +174,7 @@ pub(super) fn collect_rust_source_paths(
     let mut extra_include_names: BTreeSet<String> = BTreeSet::new();
     let mut extra_data_include_names: BTreeSet<String> = BTreeSet::new();
     let mut extra_data_wrapper_names: BTreeSet<String> = BTreeSet::new();
+    let mut has_dynamic_macro_alias = false;
     let empty_names = BTreeSet::new();
     loop {
         let mut scan = inline::RepoScan::default();
@@ -184,6 +186,10 @@ pub(super) fn collect_rust_source_paths(
                 let logical = logical_aliases.get(rel).map(Vec::as_slice).unwrap_or(&[]);
                 scan.ingest_file(rel, logical, src, &empty_names, tree_idx);
             }
+        }
+        if scan.has_dynamic_macro_alias() {
+            has_dynamic_macro_alias = true;
+            has_unresolved_include = true;
         }
         let next_names = scan.include_dispatch_names();
         let (next_data_names, next_data_wrappers) = scan.data_include_dispatch_names();
@@ -265,6 +271,7 @@ pub(super) fn collect_rust_source_paths(
         extra_data_include_names,
         extra_data_wrapper_names,
         has_unresolved_include,
+        has_dynamic_macro_alias,
     })
 }
 
@@ -285,10 +292,16 @@ pub(super) fn validate_negative_tree_deps(
     extra_include_names: &BTreeSet<String>,
     extra_data_include_names: &BTreeSet<String>,
     extra_data_wrapper_names: &BTreeSet<String>,
+    has_dynamic_macro_alias: bool,
     changes: &[removal::Change],
     changed_external_mods: &[(String, inline::ExternalModChange)],
     spliced_by_path: &BTreeMap<&str, &str>,
 ) -> Result<()> {
+    if has_dynamic_macro_alias {
+        return Err(
+            "repository defines a macro synthesizing dynamic `use ... as $alias` re-exports whose compile-time test dependencies cannot be verified on base".into(),
+        );
+    }
     let copied_test_paths: BTreeSet<&str> = changes
         .iter()
         .filter(|c| !c.deletes)

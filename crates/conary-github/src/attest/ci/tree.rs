@@ -45,7 +45,7 @@ fn record_parent_dirs(path: &str, dirs: &mut BTreeSet<String>) {
 
 impl TreeIndex {
     pub(super) fn load(repo: &Path, rev: &str) -> Result<Self> {
-        let ls = git(repo, &["ls-tree", "-r", "-z", rev])?;
+        let ls = git(repo, &["ls-tree", "-r", "-z", "--full-tree", rev])?;
         let mut files = BTreeSet::new();
         let mut symlinks = BTreeMap::new();
         let mut dirs = BTreeSet::new();

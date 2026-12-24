@@ -145,6 +145,14 @@ fn adds_tests(tests: &[removal::Change]) -> bool {
 pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     oid(base)?;
     oid(head)?;
+    // Normalize non-bare subdirectory paths (e.g. `repo = checkout/src`) to
+    // the repository root so `git diff-tree` pathspecs (`:(glob)tests/**`) and
+    // `git ls-tree` always see full repository-relative paths.
+    let normalized_repo = git(repo, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .map(|s| std::path::PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty());
+    let repo = normalized_repo.as_deref().unwrap_or(repo);
     let base = git(repo, &["merge-base", base, head])?.trim().to_owned();
     let changes = removal::changes(repo, &base, head, true)?;
     let all = removal::changes(repo, &base, head, false)?;
@@ -168,6 +176,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         extra_data_include_names,
         extra_data_wrapper_names,
         has_unresolved_include,
+        has_dynamic_macro_alias,
     } = discover::collect_rust_source_paths(repo, head, &head_tree)?;
 
     let mut pending_inline = Vec::new();
@@ -617,6 +626,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             &extra_include_names,
             &extra_data_include_names,
             &extra_data_wrapper_names,
+            has_dynamic_macro_alias,
             &changes,
             &changed_external_mods,
             &spliced_by_path,

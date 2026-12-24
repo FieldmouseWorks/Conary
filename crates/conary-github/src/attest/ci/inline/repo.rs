@@ -110,6 +110,18 @@ fn walk_use_tree(prefix: &mut Vec<String>, tree: &UseTree, scan: &mut RepoScan) 
     }
 }
 
+fn tokens_contain_pound(tokens: &TokenStream) -> bool {
+    use proc_macro2::TokenTree;
+    for tt in tokens.clone() {
+        match tt {
+            TokenTree::Punct(p) if p.as_char() == '#' => return true,
+            TokenTree::Group(g) if tokens_contain_pound(&g.stream()) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn scan_macro_def_reexports(
     tokens: &TokenStream,
     renames: &mut Vec<UseRename>,
@@ -247,7 +259,11 @@ impl RepoScan {
                         &mut self.scan.has_dynamic_macro_alias,
                         &mut mentions_binding_kw,
                     );
-                    if !callees.is_empty() || direct_test || mentions_binding_kw {
+                    if !callees.is_empty()
+                        || direct_test
+                        || mentions_binding_kw
+                        || tokens_contain_pound(&m.mac.tokens)
+                    {
                         let body = m.mac.tokens.to_string();
                         self.sig.push(format!(
                             "macro_rules:{}:{name}:{exported}:{eff_cfg:?}:{body}",
@@ -368,7 +384,8 @@ impl RepoScan {
         .into_iter()
         .map(str::to_owned)
         .collect();
-        let mut derived_aliases = BTreeSet::new();
+        let mut derived_aliases: BTreeSet<String> = self.wildcard_aliases.clone();
+        tainted.extend(self.wildcard_aliases.iter().cloned());
         loop {
             let mut changed = false;
             for b in &self.renames {
@@ -391,11 +408,6 @@ impl RepoScan {
             if macro_def_may_emit_test_attr(&m.tokens, &derived_aliases) {
                 test_gen[idx] = true;
                 test_names.insert(m.name.clone());
-            }
-        }
-        if !test_names.is_empty() || !derived_aliases.is_empty() {
-            for alias in &self.wildcard_aliases {
-                test_names.insert(alias.clone());
             }
         }
         loop {
@@ -436,7 +448,11 @@ impl RepoScan {
     }
 
     fn dispatch_names_from(&self, seeds: &[&str]) -> (BTreeSet<String>, BTreeSet<String>) {
-        let mut direct: BTreeSet<String> = seeds.iter().map(|s| (*s).to_owned()).collect();
+        let mut direct: BTreeSet<String> = seeds
+            .iter()
+            .map(|s| (*s).to_owned())
+            .chain(self.wildcard_aliases.iter().cloned())
+            .collect();
         let mut wrappers: BTreeSet<String> = BTreeSet::new();
         loop {
             let mut changed = false;
@@ -491,7 +507,8 @@ impl RepoScan {
         .into_iter()
         .map(str::to_owned)
         .collect();
-        let mut derived_aliases = BTreeSet::new();
+        let mut derived_aliases: BTreeSet<String> = self.wildcard_aliases.clone();
+        tainted.extend(self.wildcard_aliases.iter().cloned());
         loop {
             let mut changed = false;
             for b in &self.renames {
@@ -507,6 +524,12 @@ impl RepoScan {
             if !changed {
                 break;
             }
+        }
+
+        if self.has_dynamic_macro_alias && (!needed_attrs.is_empty() || !needed_macros.is_empty()) {
+            return Some(
+                "repository defines a macro synthesizing dynamic `use ... as $alias` re-exports that cannot be resolved statically".into(),
+            );
         }
 
         for attr in needed_attrs {
