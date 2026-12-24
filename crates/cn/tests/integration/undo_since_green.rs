@@ -18,14 +18,17 @@ struct MockState {
     default_branch: String,
     refs: HashMap<String, String>,
     trees: HashMap<String, String>,
-    commits: HashMap<String, (Option<String>, String)>,
+    commits: HashMap<String, (Vec<String>, String)>,
     check_runs: HashMap<String, Vec<Value>>,
     statuses: HashMap<String, Vec<Value>>,
     commit_pulls: HashMap<String, Vec<u64>>,
     pulls: HashMap<u64, Value>,
     pulls_from: HashMap<String, Vec<u64>>,
     move_trunk_on_create: Option<String>,
+    delete_trunk_on_create: bool,
     merge_status: Option<u16>,
+    merge_tree: Option<String>,
+    fail_with_503: bool,
     next_pr: u64,
     next_commit: u64,
     opened: Vec<(String, String, String)>,
@@ -42,11 +45,14 @@ impl MockState {
     }
 
     fn add_commit(&mut self, sha: &str, tree: &str, parent: Option<&str>, message: &str) {
+        let parents = parent.map(|p| vec![p.to_owned()]).unwrap_or_default();
+        self.add_commit_parents(sha, tree, parents, message);
+    }
+
+    fn add_commit_parents(&mut self, sha: &str, tree: &str, parents: Vec<String>, message: &str) {
         self.trees.insert(sha.to_owned(), tree.to_owned());
-        self.commits.insert(
-            sha.to_owned(),
-            (parent.map(str::to_owned), message.to_owned()),
-        );
+        self.commits
+            .insert(sha.to_owned(), (parents, message.to_owned()));
     }
 
     fn set_branch(&mut self, branch: &str, sha: &str) {
@@ -162,142 +168,153 @@ fn handle(mut stream: TcpStream, state: &Mutex<MockState>) {
 
     let (status, payload): (u16, String) = {
         let mut st = state.lock().unwrap();
-        match (method, rel) {
-            ("GET", "") => (
-                200,
-                json!({"default_branch": st.default_branch}).to_string(),
-            ),
-            ("GET", r) if r.starts_with("/git/ref/heads/") => {
-                let branch = &r["/git/ref/heads/".len()..];
-                match st.refs.get(branch) {
-                    Some(sha) => (200, json!({"object": {"sha": sha}}).to_string()),
-                    None => (404, json!({"message": "Not Found"}).to_string()),
-                }
-            }
-            ("GET", r) if r.starts_with("/git/commits/") => {
-                let sha = &r["/git/commits/".len()..];
-                match st.trees.get(sha) {
-                    Some(tree) => (200, json!({"tree": {"sha": tree}}).to_string()),
-                    None => (404, json!({"message": "Not Found"}).to_string()),
-                }
-            }
-            ("GET", r) if r.starts_with("/commits/") && r.ends_with("/check-runs") => {
-                let sha = &r["/commits/".len()..r.len() - "/check-runs".len()];
-                let runs = st.check_runs.get(sha).cloned().unwrap_or_default();
-                (
+        if st.fail_with_503 {
+            (503, json!({"message": "Service Unavailable"}).to_string())
+        } else {
+            match (method, rel) {
+                ("GET", "") => (
                     200,
-                    json!({"total_count": runs.len(), "check_runs": runs}).to_string(),
-                )
-            }
-            ("GET", r) if r.starts_with("/commits/") && r.ends_with("/statuses") => {
-                let sha = &r["/commits/".len()..r.len() - "/statuses".len()];
-                let list = st.statuses.get(sha).cloned().unwrap_or_default();
-                (200, Value::Array(list).to_string())
-            }
-            ("GET", r) if r.starts_with("/commits/") && r.ends_with("/pulls") => {
-                let sha = &r["/commits/".len()..r.len() - "/pulls".len()];
-                let nums: Vec<Value> = st
-                    .commit_pulls
-                    .get(sha)
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|n| json!({"number": n}))
-                    .collect();
-                (200, Value::Array(nums).to_string())
-            }
-            ("GET", r) if r.starts_with("/commits/") => {
-                let sha = &r["/commits/".len()..];
-                match st.commits.get(sha) {
-                    Some((parent, msg)) => {
-                        let parents: Vec<Value> =
-                            parent.iter().map(|p| json!({"sha": p})).collect();
+                    json!({"default_branch": st.default_branch}).to_string(),
+                ),
+                ("GET", r) if r.starts_with("/git/ref/heads/") => {
+                    let branch = &r["/git/ref/heads/".len()..];
+                    match st.refs.get(branch) {
+                        Some(sha) => (200, json!({"object": {"sha": sha}}).to_string()),
+                        None => (404, json!({"message": "Not Found"}).to_string()),
+                    }
+                }
+                ("GET", r) if r.starts_with("/git/commits/") => {
+                    let sha = &r["/git/commits/".len()..];
+                    match st.trees.get(sha) {
+                        Some(tree) => (200, json!({"tree": {"sha": tree}}).to_string()),
+                        None => (404, json!({"message": "Not Found"}).to_string()),
+                    }
+                }
+                ("GET", r) if r.starts_with("/commits/") && r.ends_with("/check-runs") => {
+                    let sha = &r["/commits/".len()..r.len() - "/check-runs".len()];
+                    let runs = st.check_runs.get(sha).cloned().unwrap_or_default();
+                    (
+                        200,
+                        json!({"total_count": runs.len(), "check_runs": runs}).to_string(),
+                    )
+                }
+                ("GET", r) if r.starts_with("/commits/") && r.ends_with("/statuses") => {
+                    let sha = &r["/commits/".len()..r.len() - "/statuses".len()];
+                    let list = st.statuses.get(sha).cloned().unwrap_or_default();
+                    (200, Value::Array(list).to_string())
+                }
+                ("GET", r) if r.starts_with("/commits/") && r.ends_with("/pulls") => {
+                    let sha = &r["/commits/".len()..r.len() - "/pulls".len()];
+                    let nums: Vec<Value> = st
+                        .commit_pulls
+                        .get(sha)
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|n| json!({"number": n}))
+                        .collect();
+                    (200, Value::Array(nums).to_string())
+                }
+                ("GET", r) if r.starts_with("/commits/") => {
+                    let sha = &r["/commits/".len()..];
+                    match st.commits.get(sha) {
+                        Some((parent_list, msg)) => {
+                            let parents: Vec<Value> =
+                                parent_list.iter().map(|p| json!({"sha": p})).collect();
+                            (
+                                200,
+                                json!({
+                                    "sha": sha,
+                                    "parents": parents,
+                                    "commit": {"message": msg},
+                                })
+                                .to_string(),
+                            )
+                        }
+                        None => (404, json!({"message": "Not Found"}).to_string()),
+                    }
+                }
+                ("GET", "/pulls") => {
+                    let head_param = query
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix("head="))
+                        .unwrap_or("");
+                    let branch = head_param
+                        .split_once(':')
+                        .map(|(_, b)| b)
+                        .unwrap_or(head_param);
+                    let nums: Vec<Value> = st
+                        .pulls_from
+                        .get(branch)
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|n| json!({"number": n}))
+                        .collect();
+                    (200, Value::Array(nums).to_string())
+                }
+                ("GET", r) if r.starts_with("/pulls/") => {
+                    let num: u64 = r["/pulls/".len()..].parse().unwrap_or(0);
+                    match st.pulls.get(&num) {
+                        Some(pr) => (200, pr.to_string()),
+                        None => (404, json!({"message": "Not Found"}).to_string()),
+                    }
+                }
+                ("POST", "/git/commits") => {
+                    let req: Value = serde_json::from_slice(&body).unwrap();
+                    let tree = req["tree"].as_str().unwrap().to_owned();
+                    let parent = req["parents"][0].as_str().unwrap().to_owned();
+                    let msg = req["message"].as_str().unwrap().to_owned();
+                    let new_sha = format!("{:040x}", st.next_commit + 0x1000);
+                    st.next_commit += 1;
+                    st.add_commit(&new_sha, &tree, Some(&parent), &msg);
+                    (201, json!({"sha": new_sha}).to_string())
+                }
+                ("POST", "/git/refs") => {
+                    let req: Value = serde_json::from_slice(&body).unwrap();
+                    let ref_name = req["ref"].as_str().unwrap();
+                    let branch = ref_name.strip_prefix("refs/heads/").unwrap_or(ref_name);
+                    let sha = req["sha"].as_str().unwrap().to_owned();
+                    st.refs.insert(branch.to_owned(), sha);
+                    if let Some(moved) = st.move_trunk_on_create.take() {
+                        let def = st.default_branch.clone();
+                        st.refs.insert(def, moved);
+                    }
+                    if st.delete_trunk_on_create {
+                        let def = st.default_branch.clone();
+                        st.refs.remove(&def);
+                    }
+                    (201, "{}".to_owned())
+                }
+                ("POST", "/merges") => match st.merge_status.take().unwrap_or(204) {
+                    409 => (409, json!({"message": "Merge conflict"}).to_string()),
+                    204 => (204, String::new()),
+                    _ => {
+                        let tree = st.merge_tree.take().unwrap_or_else(|| hex('f'));
                         (
-                            200,
-                            json!({
-                                "sha": sha,
-                                "parents": parents,
-                                "commit": {"message": msg},
-                            })
-                            .to_string(),
+                            201,
+                            json!({"sha": hex('e'), "commit": {"tree": {"sha": tree}}}).to_string(),
                         )
                     }
-                    None => (404, json!({"message": "Not Found"}).to_string()),
+                },
+                ("POST", "/pulls") => {
+                    let req: Value = serde_json::from_slice(&body).unwrap();
+                    let head = req["head"].as_str().unwrap().to_owned();
+                    let base = req["base"].as_str().unwrap().to_owned();
+                    let title = req["title"].as_str().unwrap().to_owned();
+                    let pr_body = req["body"].as_str().unwrap().to_owned();
+                    let num = st.next_pr;
+                    st.next_pr += 1;
+                    st.add_pr(num, &head, &base, "open", false);
+                    st.pulls_from.entry(head.clone()).or_default().push(num);
+                    st.opened.push((head, title, pr_body));
+                    (201, json!({"number": num}).to_string())
                 }
-            }
-            ("GET", "/pulls") => {
-                let head_param = query
-                    .split('&')
-                    .find_map(|kv| kv.strip_prefix("head="))
-                    .unwrap_or("");
-                let branch = head_param
-                    .split_once(':')
-                    .map(|(_, b)| b)
-                    .unwrap_or(head_param);
-                let nums: Vec<Value> = st
-                    .pulls_from
-                    .get(branch)
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|n| json!({"number": n}))
-                    .collect();
-                (200, Value::Array(nums).to_string())
-            }
-            ("GET", r) if r.starts_with("/pulls/") => {
-                let num: u64 = r["/pulls/".len()..].parse().unwrap_or(0);
-                match st.pulls.get(&num) {
-                    Some(pr) => (200, pr.to_string()),
-                    None => (404, json!({"message": "Not Found"}).to_string()),
-                }
-            }
-            ("POST", "/git/commits") => {
-                let req: Value = serde_json::from_slice(&body).unwrap();
-                let tree = req["tree"].as_str().unwrap().to_owned();
-                let parent = req["parents"][0].as_str().unwrap().to_owned();
-                let msg = req["message"].as_str().unwrap().to_owned();
-                let new_sha = format!("{:040x}", st.next_commit + 0x1000);
-                st.next_commit += 1;
-                st.add_commit(&new_sha, &tree, Some(&parent), &msg);
-                (201, json!({"sha": new_sha}).to_string())
-            }
-            ("POST", "/git/refs") => {
-                let req: Value = serde_json::from_slice(&body).unwrap();
-                let ref_name = req["ref"].as_str().unwrap();
-                let branch = ref_name.strip_prefix("refs/heads/").unwrap_or(ref_name);
-                let sha = req["sha"].as_str().unwrap().to_owned();
-                st.refs.insert(branch.to_owned(), sha);
-                if let Some(moved) = st.move_trunk_on_create.take() {
-                    let def = st.default_branch.clone();
-                    st.refs.insert(def, moved);
-                }
-                (201, "{}".to_owned())
-            }
-            ("POST", "/merges") => match st.merge_status.take().unwrap_or(204) {
-                409 => (409, json!({"message": "Merge conflict"}).to_string()),
-                204 => (204, String::new()),
                 _ => (
-                    201,
-                    json!({"sha": hex('e'), "commit": {"tree": {"sha": hex('f')}}}).to_string(),
+                    404,
+                    json!({"message": format!("unhandled {method} {raw_path}")}).to_string(),
                 ),
-            },
-            ("POST", "/pulls") => {
-                let req: Value = serde_json::from_slice(&body).unwrap();
-                let head = req["head"].as_str().unwrap().to_owned();
-                let base = req["base"].as_str().unwrap().to_owned();
-                let title = req["title"].as_str().unwrap().to_owned();
-                let pr_body = req["body"].as_str().unwrap().to_owned();
-                let num = st.next_pr;
-                st.next_pr += 1;
-                st.add_pr(num, &head, &base, "open", false);
-                st.pulls_from.entry(head.clone()).or_default().push(num);
-                st.opened.push((head, title, pr_body));
-                (201, json!({"number": num}).to_string())
             }
-            _ => (
-                404,
-                json!({"message": format!("unhandled {method} {raw_path}")}).to_string(),
-            ),
         }
     };
 
@@ -319,6 +336,8 @@ fn handle(mut stream: TcpStream, state: &Mutex<MockState>) {
 fn run_cn(api: &str, extra: &[&str]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cn"));
     cmd.env("GH_TOKEN", "test-token")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("CONARY_TOKEN_COMMAND")
         .env_remove("CONARY_ANCHOR_REPO")
         .env_remove("CONARY_LEDGER")
         .args(["undo", "--since-green", "--repo", REPO, "--api", api])
@@ -647,4 +666,233 @@ fn undo_since_green_conflict_handoff_closed_attempt_and_check_filtering() {
     assert_eq!(v["status"], "dry-run");
     assert_eq!(v["green"], hex('1'));
     assert_eq!(v["commits"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn undo_since_green_round1_hardening_recovery_utf8_merges_and_status_codes() {
+    // 1. P1: Existing 2-parent merge head on rollback branch must be refused (exit 65).
+    let mut st = MockState::new();
+    st.add_commit(&hex('1'), &hex('a'), None, "good");
+    st.add_commit(&hex('2'), &hex('b'), Some(&hex('1')), "bad");
+    st.add_commit(&hex('4'), &hex('a'), Some(&hex('2')), "prior rollback");
+    st.add_commit_parents(
+        &hex('5'),
+        &hex('d'),
+        vec![hex('4'), hex('9')],
+        "tampered merge head",
+    );
+    st.set_branch("main", &hex('2'));
+    let branch = format!("conary/undo-green/{}-{}", &hex('2')[..12], &hex('1')[..12]);
+    st.set_branch(&branch, &hex('5'));
+    st.add_check(
+        &hex('1'),
+        1,
+        "cargo",
+        "completed",
+        Some("success"),
+        "github-actions",
+    );
+    st.add_check(
+        &hex('2'),
+        2,
+        "cargo",
+        "completed",
+        Some("failure"),
+        "github-actions",
+    );
+    let (api, shared) = start_server(st);
+    let out = run_cn(&api, &["--reason", "red"]);
+    assert_eq!(out.status.code(), Some(65));
+    assert!(shared.lock().unwrap().opened.is_empty());
+
+    // Valid single-parent branch with exact (trunk, green_tree) recovers cleanly.
+    shared.lock().unwrap().set_branch(&branch, &hex('4'));
+    let out = run_cn(&api, &["--reason", "recover"]);
+    assert!(out.status.success());
+    assert_eq!(shared.lock().unwrap().opened.len(), 1);
+
+    // 2. P2-1: UTF-8 boundary on byte 18 in commit message must not panic.
+    let mut st = MockState::new();
+    st.add_commit(&hex('1'), &hex('a'), None, "good");
+    st.add_commit(
+        &hex('2'),
+        &hex('b'),
+        Some(&hex('1')),
+        "12345678901234567🔥 emoji",
+    );
+    st.set_branch("main", &hex('2'));
+    st.add_check(
+        &hex('1'),
+        1,
+        "cargo",
+        "completed",
+        Some("success"),
+        "github-actions",
+    );
+    st.add_check(
+        &hex('2'),
+        2,
+        "cargo",
+        "completed",
+        Some("failure"),
+        "github-actions",
+    );
+    let (api, _) = start_server(st);
+    let out = run_cn(&api, &["--reason", "utf8", "--dry-run"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 3. P2-2: Completed check with null conclusion is Pending (exit 65), not Red.
+    let mut st = MockState::new();
+    st.add_commit(&hex('1'), &hex('a'), None, "good");
+    st.add_commit(&hex('2'), &hex('b'), Some(&hex('1')), "null conclusion");
+    st.set_branch("main", &hex('2'));
+    st.add_check(
+        &hex('1'),
+        1,
+        "cargo",
+        "completed",
+        Some("success"),
+        "github-actions",
+    );
+    st.add_check(&hex('2'), 2, "cargo", "completed", None, "github-actions");
+    let (api, _) = start_server(st);
+    let out = run_cn(&api, &["--reason", "null conclusion"]);
+    assert_eq!(out.status.code(), Some(65));
+
+    // 4. P2-3: Default branch disappearing AFTER branch creation exits 1 (not 65).
+    let mut st = MockState::new();
+    st.add_commit(&hex('1'), &hex('a'), None, "good");
+    st.add_commit(&hex('2'), &hex('b'), Some(&hex('1')), "bad");
+    st.set_branch("main", &hex('2'));
+    st.delete_trunk_on_create = true;
+    st.add_check(
+        &hex('1'),
+        1,
+        "cargo",
+        "completed",
+        Some("success"),
+        "github-actions",
+    );
+    st.add_check(
+        &hex('2'),
+        2,
+        "cargo",
+        "completed",
+        Some("failure"),
+        "github-actions",
+    );
+    let (api, _) = start_server(st);
+    let out = run_cn(&api, &["--reason", "vanished branch"]);
+    assert_eq!(out.status.code(), Some(1));
+
+    // 5. P2-4: Successful concurrent merge reports resulting_tree separately,
+    //    and refuses (exit 1) if merged tree equals live trunk tree.
+    let mut st = MockState::new();
+    st.add_commit(&hex('1'), &hex('a'), None, "good");
+    st.add_commit(&hex('2'), &hex('b'), Some(&hex('1')), "bad");
+    st.add_commit(&hex('3'), &hex('c'), Some(&hex('2')), "concurrent");
+    st.set_branch("main", &hex('2'));
+    st.move_trunk_on_create = Some(hex('3'));
+    st.merge_status = Some(201);
+    st.merge_tree = Some(hex('f'));
+    st.add_check(
+        &hex('1'),
+        1,
+        "cargo",
+        "completed",
+        Some("success"),
+        "github-actions",
+    );
+    st.add_check(
+        &hex('2'),
+        2,
+        "cargo",
+        "completed",
+        Some("failure"),
+        "github-actions",
+    );
+    let (api, _) = start_server(st);
+    let out = run_cn(&api, &["--reason", "concurrent merge"]);
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["green_tree"], hex('a'));
+    assert_eq!(v["resulting_tree"], hex('f'));
+
+    let mut st = MockState::new();
+    st.add_commit(&hex('1'), &hex('a'), None, "good");
+    st.add_commit(&hex('2'), &hex('b'), Some(&hex('1')), "bad");
+    st.add_commit(
+        &hex('3'),
+        &hex('c'),
+        Some(&hex('2')),
+        "concurrent already reverted",
+    );
+    st.set_branch("main", &hex('2'));
+    st.move_trunk_on_create = Some(hex('3'));
+    st.merge_status = Some(201);
+    st.merge_tree = Some(hex('c'));
+    st.add_check(
+        &hex('1'),
+        1,
+        "cargo",
+        "completed",
+        Some("success"),
+        "github-actions",
+    );
+    st.add_check(
+        &hex('2'),
+        2,
+        "cargo",
+        "completed",
+        Some("failure"),
+        "github-actions",
+    );
+    let (api, _) = start_server(st);
+    let out = run_cn(&api, &["--reason", "no-op concurrent merge"]);
+    assert_eq!(out.status.code(), Some(1));
+
+    // 6. P2-5: Blank --check is refused upfront (exit 65).
+    let (api, _) = start_server(MockState::new());
+    let out = run_cn(&api, &["--reason", "blank check", "--check", "  "]);
+    assert_eq!(out.status.code(), Some(65));
+
+    // 7. Multi-parent merge walks first-parent only + HTTP 503 maps to exit 75.
+    let mut st = MockState::new();
+    st.add_commit(&hex('1'), &hex('a'), None, "first-parent green");
+    st.add_commit(&hex('8'), &hex('8'), None, "side branch");
+    st.add_commit_parents(&hex('2'), &hex('b'), vec![hex('1'), hex('8')], "merge PR");
+    st.set_branch("main", &hex('2'));
+    st.add_check(
+        &hex('1'),
+        1,
+        "cargo",
+        "completed",
+        Some("success"),
+        "github-actions",
+    );
+    st.add_check(
+        &hex('8'),
+        2,
+        "cargo",
+        "completed",
+        Some("failure"),
+        "github-actions",
+    );
+    st.add_status(&hex('2'), "ci", "failure");
+    st.add_status(&hex('2'), "ci", "success");
+    let (api, _) = start_server(st);
+    let out = run_cn(&api, &["--reason", "merge history", "--dry-run"]);
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["green"], hex('1'));
+
+    let mut st = MockState::new();
+    st.fail_with_503 = true;
+    let (api, _) = start_server(st);
+    let out = run_cn(&api, &["--reason", "outage"]);
+    assert_eq!(out.status.code(), Some(75));
 }

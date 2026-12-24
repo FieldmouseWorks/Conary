@@ -17,14 +17,18 @@ use crate::api::{ApiError, CheckRun, Source, Status};
 use crate::branches::{BRANCHES, Branches, Merged};
 use crate::undo::Reverts;
 
+mod format;
+
+use format::{build_commit_message, build_pr_body, render_markdown};
+
 /// Prefix for branches owned by stateless red-trunk rollbacks.
 pub const UNDO_GREEN_PREFIX: &str = "conary/undo-green/";
 
 /// HTML comment prefix embedding machine-readable rollback metadata in the PR body.
-const MARKER_PREFIX: &str = "<!-- conary-undo-green: ";
+pub(super) const MARKER_PREFIX: &str = "<!-- conary-undo-green: ";
 
 /// Commit message trailer marking a rollback commit for loop protection.
-const TRAILER_PREFIX: &str = "Conary-Undo-Green:";
+pub(super) const TRAILER_PREFIX: &str = "Conary-Undo-Green:";
 
 /// Default maximum number of first-parent commits walked when searching for
 /// the last green trunk commit.
@@ -102,7 +106,8 @@ pub enum Outcome {
         commits: Vec<CulpritCommit>,
         prs: Vec<u64>,
     },
-    /// Opened a new rollback PR restoring `green_tree`.
+    /// Opened a new rollback PR restoring `green_tree` (or merging it with
+    /// concurrent trunk commits into `resulting_tree`).
     Opened {
         repo: String,
         default_branch: String,
@@ -113,6 +118,7 @@ pub enum Outcome {
         trunk: String,
         green: String,
         green_tree: String,
+        resulting_tree: String,
         failures: Vec<String>,
         commits: Vec<CulpritCommit>,
         prs: Vec<u64>,
@@ -151,94 +157,7 @@ pub enum Outcome {
 impl Outcome {
     /// Render a concise Markdown summary suitable for GitHub Actions job summaries.
     pub fn markdown(&self) -> String {
-        match self {
-            Self::AlreadyGreen {
-                repo,
-                branch,
-                trunk,
-            } => format!(
-                "### Conary Auto-Undo — Already Green\n\n`{repo}` `{branch}` (`{}`) is already green; no rollback needed.\n",
-                short(trunk)
-            ),
-            Self::DryRun {
-                repo,
-                default_branch,
-                trunk,
-                green,
-                green_tree,
-                rollback_branch,
-                failures,
-                commits,
-                prs,
-            } => {
-                let mut out = String::new();
-                out.push_str("### Conary Auto-Undo — Dry Run\n\n");
-                out.push_str(&format!(
-                    "- **Repo:** `{repo}` (`{default_branch}`)\n- **Red trunk:** `{}`\n- **Last green:** `{}` (tree `{}`)\n- **Planned branch:** `{rollback_branch}`\n",
-                    short(trunk),
-                    short(green),
-                    short(green_tree)
-                ));
-                append_details(&mut out, failures, commits, prs);
-                out
-            }
-            Self::Opened {
-                repo,
-                default_branch,
-                pr,
-                url,
-                rollback_branch,
-                commit: _,
-                trunk,
-                green,
-                green_tree,
-                failures,
-                commits,
-                prs,
-                conflicts,
-            } => {
-                let mut out = String::new();
-                if *conflicts {
-                    out.push_str(&format!(
-                        "### Conary Auto-Undo — Opened PR #{pr} (Conflict Handoff Required)\n\n"
-                    ));
-                } else {
-                    out.push_str(&format!("### Conary Auto-Undo — Opened PR #{pr}\n\n"));
-                }
-                out.push_str(&format!(
-                    "- **PR:** {url}\n- **Repo:** `{repo}` (`{default_branch}`)\n- **Branch:** `{rollback_branch}`\n- **Red trunk:** `{}`\n- **Last green:** `{}` (tree `{}`)\n- **Conflicts with live trunk:** `{conflicts}`\n",
-                    short(trunk),
-                    short(green),
-                    short(green_tree)
-                ));
-                append_details(&mut out, failures, commits, prs);
-                out
-            }
-            Self::Existing {
-                pr,
-                url,
-                trunk,
-                green,
-                ..
-            } => format!(
-                "### Conary Auto-Undo — Existing PR #{pr}\n\nRollback PR {url} is already open for `{}` -> `{}`.\n",
-                short(trunk),
-                short(green)
-            ),
-            Self::AlreadyAttempted {
-                pr,
-                url,
-                merged,
-                trunk,
-                green,
-                ..
-            } => format!(
-                "### Conary Auto-Undo — Already Attempted (PR #{pr})\n\nRollback PR {url} for `{}` -> `{}` is already {}; skipping duplicate rollback.\n",
-                short(trunk),
-                short(green),
-                if *merged { "merged" } else { "closed" }
-            ),
-        }
+        render_markdown(self)
     }
 }
 
@@ -248,19 +167,36 @@ pub enum SinceGreenError {
     Api(ApiError),
     InvalidOptions(String),
     MissingDefaultBranch(String),
-    Moved { expected: String, actual: String },
-    NotRed { trunk: String },
-    AlreadyRollback { trunk: String },
-    NoGreenFound { trunk: String, scanned: usize },
-    NoTreeChange { trunk: String, green: String },
-    BranchConflict { branch: String },
+    Moved {
+        expected: String,
+        actual: String,
+    },
+    NotRed {
+        trunk: String,
+    },
+    AlreadyRollback {
+        trunk: String,
+    },
+    NoGreenFound {
+        trunk: String,
+        scanned: usize,
+    },
+    NoTreeChange {
+        trunk: String,
+        green: String,
+    },
+    BranchConflict {
+        branch: String,
+    },
+    /// A failure occurred after writes started (never exits 65).
+    PostWriteFailure(String),
 }
 
 impl SinceGreenError {
     /// Whether this error is a clean refusal before writing (exit 65) rather
-    /// than a transient GitHub or unexpected runtime error.
+    /// than a transient GitHub or post-write runtime error.
     pub fn refused(&self) -> bool {
-        !matches!(self, Self::Api(_))
+        !matches!(self, Self::Api(_) | Self::PostWriteFailure(_))
     }
 }
 
@@ -301,6 +237,7 @@ impl fmt::Display for SinceGreenError {
                 f,
                 "rollback branch `{branch}` already exists with unexpected commit history; refusing to overwrite"
             ),
+            Self::PostWriteFailure(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -318,16 +255,6 @@ impl From<ApiError> for SinceGreenError {
     fn from(e: ApiError) -> Self {
         Self::Api(e)
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct RollbackMarker {
-    trunk: String,
-    green: String,
-    green_tree: String,
-    commits: Vec<String>,
-    prs: Vec<u64>,
-    conflicts: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -370,6 +297,21 @@ where
         return Err(SinceGreenError::InvalidOptions(format!(
             "invalid expected trunk commit SHA: `{expected}`"
         )));
+    }
+    if opts.required_checks.iter().any(|c| c.trim().is_empty()) {
+        return Err(SinceGreenError::InvalidOptions(
+            "required check name must not be blank".into(),
+        ));
+    }
+    if opts.ignore_checks.iter().any(|c| c.trim().is_empty()) {
+        return Err(SinceGreenError::InvalidOptions(
+            "ignored check name must not be blank".into(),
+        ));
+    }
+    if opts.ignore_statuses.iter().any(|s| s.trim().is_empty()) {
+        return Err(SinceGreenError::InvalidOptions(
+            "ignored status context must not be blank".into(),
+        ));
     }
 
     let repo_owned = repo.to_string();
@@ -589,9 +531,12 @@ where
     // If trunk moved while we created the rollback commit, merge live trunk
     // into our rollback branch and surface any merge conflict for handoff.
     let mut conflicts = false;
-    let live_trunk = branches
-        .branch(repo_str, &default_branch)?
-        .ok_or_else(|| SinceGreenError::MissingDefaultBranch(default_branch.clone()))?;
+    let mut resulting_tree = green_tree.clone();
+    let live_trunk = branches.branch(repo_str, &default_branch)?.ok_or_else(|| {
+        SinceGreenError::PostWriteFailure(format!(
+            "default branch `{default_branch}` disappeared after creating rollback branch `{rollback_branch}`"
+        ))
+    })?;
     if live_trunk != trunk_head {
         match branches.merge(
             repo_str,
@@ -599,7 +544,23 @@ where
             &live_trunk,
             &format!("Merge {default_branch} into {rollback_branch}"),
         )? {
-            Merged::Commit { sha, .. } => commit_sha = sha,
+            Merged::Commit { sha, tree } => {
+                if !is_valid_oid(&tree) {
+                    return Err(SinceGreenError::PostWriteFailure(format!(
+                        "GitHub returned invalid merged tree OID `{tree}` on `{rollback_branch}`"
+                    )));
+                }
+                let live_trunk_tree = branches.tree(repo_str, &live_trunk)?;
+                if tree == live_trunk_tree {
+                    return Err(SinceGreenError::PostWriteFailure(format!(
+                        "merging concurrent `{default_branch}` ({}) into `{rollback_branch}` left no rollback diff (tree `{}`)",
+                        short(&live_trunk),
+                        short(&tree)
+                    )));
+                }
+                commit_sha = sha;
+                resulting_tree = tree;
+            }
             Merged::Already => {}
             Merged::Conflict => conflicts = true,
         }
@@ -615,6 +576,7 @@ where
         &trunk_head,
         &green_sha,
         &green_tree,
+        &resulting_tree,
         &failures,
         &culprits,
         &all_prs,
@@ -633,6 +595,7 @@ where
         trunk: trunk_head,
         green: green_sha,
         green_tree,
+        resulting_tree,
         failures,
         commits: culprits,
         prs: all_prs,
@@ -661,20 +624,8 @@ where
 {
     let commit = source.commit(repo, existing_sha)?;
     let tree = branches.tree(repo, existing_sha)?;
-    let first_parent = commit.parents.first().map(|p| p.sha.as_str());
-    if tree == green_tree && first_parent == Some(trunk_head) {
+    if tree == green_tree && commit.parents.len() == 1 && commit.parents[0].sha == trunk_head {
         return Ok(());
-    }
-    if commit.parents.len() == 2
-        && let Some(p0) = first_parent
-    {
-        let p0_commit = source.commit(repo, p0)?;
-        let p0_tree = branches.tree(repo, p0)?;
-        if p0_tree == green_tree
-            && p0_commit.parents.first().map(|p| p.sha.as_str()) == Some(trunk_head)
-        {
-            return Ok(());
-        }
     }
     Err(SinceGreenError::BranchConflict {
         branch: branch.to_owned(),
@@ -690,8 +641,9 @@ fn is_rollback_commit<S: Source + ?Sized>(
     if let Some(msg) = commit.commit.as_ref().and_then(|d| d.message.as_deref())
         && msg.lines().any(|line| {
             let trimmed = line.trim();
-            trimmed.len() >= TRAILER_PREFIX.len()
-                && trimmed[..TRAILER_PREFIX.len()].eq_ignore_ascii_case(TRAILER_PREFIX)
+            trimmed
+                .get(..TRAILER_PREFIX.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(TRAILER_PREFIX))
         })
     {
         return Ok(true);
@@ -786,7 +738,8 @@ fn classify_commit<S: Source + ?Sized>(
         match run.conclusion.as_deref() {
             Some("success") => any_pass = true,
             Some("neutral" | "skipped") => {}
-            other => failures.push(format!("{}: {}", run.name, other.unwrap_or("unknown"))),
+            None => any_pending = true,
+            Some(other) => failures.push(format!("{}: {other}", run.name)),
         }
     }
 
@@ -820,7 +773,7 @@ fn classify_commit<S: Source + ?Sized>(
 
         for run in latest_runs.values().filter(|r| r.name == *req) {
             matched_any = true;
-            if run.status != "completed" {
+            if run.status != "completed" || run.conclusion.is_none() {
                 matched_pending = true;
             } else if run.conclusion.as_deref() == Some("success") {
                 matched_pass = true;
@@ -842,120 +795,12 @@ fn classify_commit<S: Source + ?Sized>(
     Ok(CommitHealth::Green)
 }
 
-fn build_commit_message(
-    default_branch: &str,
-    trunk: &str,
-    green: &str,
-    reason: &str,
-    commits: &[CulpritCommit],
-    prs: &[u64],
-) -> String {
-    let mut msg = format!(
-        "undo: revert {default_branch} to {} after red CI\n\n{reason}\n\n",
-        short(green)
-    );
-    if !prs.is_empty() {
-        let pr_list = prs
-            .iter()
-            .map(|n| format!("#{n}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        msg.push_str(&format!("Reverted PRs: {pr_list}\n"));
-    }
-    msg.push_str("Reverted commits (newest first):\n");
-    for c in commits {
-        if c.subject.is_empty() {
-            msg.push_str(&format!("- {}\n", short(&c.sha)));
-        } else {
-            msg.push_str(&format!("- {} {}\n", short(&c.sha), c.subject));
-        }
-    }
-    msg.push_str(&format!("\n{TRAILER_PREFIX} {trunk} -> {green}\n"));
-    msg
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_pr_body(
-    reason: &str,
-    default_branch: &str,
-    trunk: &str,
-    green: &str,
-    green_tree: &str,
-    failures: &[String],
-    commits: &[CulpritCommit],
-    prs: &[u64],
-    conflicts: bool,
-) -> String {
-    let mut body = String::new();
-    body.push_str(reason);
-    body.push_str("\n\n");
-    body.push_str(&format!(
-        "| Field | Value |\n|---|---|\n| Branch | `{default_branch}` |\n| Red trunk | `{trunk}` |\n| Last green | `{green}` |\n| Restored tree | `{green_tree}` |\n| Conflicts with live trunk | `{conflicts}` |\n"
-    ));
-    append_details(&mut body, failures, commits, prs);
-    if conflicts {
-        body.push_str("\n### Conflict handoff required\n\n");
-        body.push_str(
-            "Trunk advanced while preparing this rollback and conflicted with restoring the last green tree. Resolve the conflicts on this branch against live trunk (or land a forward fix) and close this PR if superseded.\n",
-        );
-    }
-    let marker = RollbackMarker {
-        trunk: trunk.to_owned(),
-        green: green.to_owned(),
-        green_tree: green_tree.to_owned(),
-        commits: commits.iter().map(|c| c.sha.clone()).collect(),
-        prs: prs.to_vec(),
-        conflicts,
-    };
-    let json = serde_json::to_string(&marker).expect("rollback marker serializes");
-    body.push_str(&format!("\n{MARKER_PREFIX}{json} -->\n"));
-    body
-}
-
-fn append_details(out: &mut String, failures: &[String], commits: &[CulpritCommit], prs: &[u64]) {
-    if !failures.is_empty() {
-        out.push_str("\n**Failing checks on red trunk:**\n");
-        for f in failures {
-            out.push_str(&format!("- `{f}`\n"));
-        }
-    }
-    if !prs.is_empty() {
-        let list = prs
-            .iter()
-            .map(|n| format!("#{n}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        out.push_str(&format!("\n**Reverted PRs:** {list}\n"));
-    }
-    if !commits.is_empty() {
-        out.push_str("\n**Reverted commits (newest first):**\n");
-        for c in commits {
-            let pr_suffix = if c.prs.is_empty() {
-                String::new()
-            } else {
-                let list = c
-                    .prs
-                    .iter()
-                    .map(|n| format!("#{n}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!(" ({list})")
-            };
-            if c.subject.is_empty() {
-                out.push_str(&format!("- `{}`{pr_suffix}\n", short(&c.sha)));
-            } else {
-                out.push_str(&format!("- `{}` {}{pr_suffix}\n", short(&c.sha), c.subject));
-            }
-        }
-    }
-}
-
 fn first_line(message: &str) -> String {
     let line = message.lines().next().unwrap_or("").trim();
     line.chars().take(120).collect()
 }
 
-fn short(sha: &str) -> &str {
+pub(super) fn short(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
 }
 
