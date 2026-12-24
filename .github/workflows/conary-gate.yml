@@ -296,15 +296,20 @@ jobs:
             fi
             targets_json="$(jq -cn --argjson pr "$pr" --arg head "$head_sha" '[{pr: $pr, head: $head}]')"
           fi
-          jq -e '
-            type == "array" and length > 0 and all(.[];
+          jq -se '
+            length == 1
+            and (.[0] | type == "array" and length > 0 and all(.[];
               type == "object"
               and (.pr | type == "number" and . >= 1 and floor == .)
-              and ((.head // "") | type == "string" and (. == "" or test("^[0-9a-f]{40,64}$")))
-            )
+              and (
+                (has("head") | not)
+                or .head == null
+                or (.head | type == "string" and (. == "" or test("^[0-9a-f]{40,64}$")))
+              )
+            ))
           ' <<< "$targets_json" >/dev/null
           targets_tsv="$out_dir/targets.tsv"
-          jq -r '.[] | [(.pr | tostring), (.head // "")] | @tsv' <<< "$targets_json" > "$targets_tsv"
+          jq -sr '.[0][] | [(.pr | tostring), (.head // "")] | @tsv' <<< "$targets_json" > "$targets_tsv"
 
           agg_rc=0
           agg_verdict=""
@@ -339,11 +344,6 @@ jobs:
             rc=$?
             set -e
 
-            if [ -s "$md_out" ]; then
-              cat "$md_out" >> "$GITHUB_STEP_SUMMARY"
-              printf '\n' >> "$GITHUB_STEP_SUMMARY"
-            fi
-
             if [ -s "$json_out" ]; then
               verdict="$(jq -r '.verdict // "blocked"' "$json_out")"
               class="$(jq -r '.classified.class // ""' "$json_out")"
@@ -365,29 +365,62 @@ jobs:
               allows_merge="true"
             fi
 
-            # Live per-head shared-PR recheck immediately before publishing status:
-            # if >1 open PR targeting the default branch shares `dec_head`, fail
-            # closed so a lower-risk PR never overwrites another PR's block/R2 gate.
-            shared_count=0
+            # Live per-head exclusive-PR ownership recheck immediately before publishing:
+            # require `dec_head` to belong exclusively to open PR #$pr targeting
+            # `$DEFAULT_BRANCH` so a shared, moved, or closed PR can never publish
+            # `success` or `pending` onto another PR's commit SHA.
+            override_reason=""
             if [ -n "$dec_head" ]; then
               if shared_prs="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${dec_head}/pulls?per_page=100" | jq -cs 'add // []')"; then
-                shared_count="$(jq -r --arg base "$DEFAULT_BRANCH" --arg sha "$dec_head" \
-                  '[.[] | select(.state == "open" and .base.ref == $base and .head.sha == $sha)] | length' <<< "$shared_prs")"
+                matching_prs="$(jq -c --arg base "$DEFAULT_BRANCH" --arg sha "$dec_head" \
+                  '[.[] | select(.state == "open" and .base.ref == $base and .head.sha == $sha) | .number] | unique' <<< "$shared_prs")"
+                shared_count="$(jq -r 'length' <<< "$matching_prs")"
+                sole_owner="$(jq -r --argjson pr "$pr" 'length == 1 and .[0] == $pr' <<< "$matching_prs")"
                 if [ "$shared_count" -gt 1 ]; then
                   verdict="blocked"
                   allows_merge="false"
                   rc=65
-                  reason="ambiguous shared head SHA across ${shared_count} open PRs targeting ${DEFAULT_BRANCH}"
+                  override_reason="ambiguous shared head SHA across ${shared_count} open PRs targeting ${DEFAULT_BRANCH} (${matching_prs})"
+                  reason="$override_reason"
+                elif [ "$sole_owner" != "true" ] && [ "$verdict" != "blocked" ]; then
+                  verdict="blocked"
+                  allows_merge="false"
+                  rc=65
+                  override_reason="head SHA ${dec_head} is not exclusively owned by open PR #${pr} targeting ${DEFAULT_BRANCH} (matching open PRs: ${matching_prs})"
+                  reason="$override_reason"
                 fi
               else
                 echo "failed to verify live shared-head PR ownership for ${dec_head}" >&2
                 verdict="blocked"
                 allows_merge="false"
                 rc=75
-                reason="failed to verify live shared-head PR ownership"
+                override_reason="failed to verify live PR ownership for head SHA ${dec_head}"
+                reason="$override_reason"
                 pub_errors=$((pub_errors + 1))
               fi
             fi
+
+            # Render effective markdown from the post-ownership-check verdict so
+            # neither the step summary nor the PR comment ever shows a stale ALLOW.
+            effective_md="$out_dir/effective-${pr}.md"
+            if [ -n "$override_reason" ]; then
+              {
+                printf '### Conary Gate — blocked (PR #%s)\n\n' "$pr"
+                printf '> **Blocked:** %s\n\n' "$override_reason"
+                printf -- '- **Head:** %s\n' "${dec_head:-unknown}"
+                printf -- '- **Effective verdict:** blocked (live head-ownership guard superseded pre-check evaluation)\n'
+              } > "$effective_md"
+            elif [ -s "$md_out" ]; then
+              cp "$md_out" "$effective_md"
+            else
+              {
+                printf '### Conary Gate — %s (PR #%s)\n\n' "${verdict:-blocked}" "$pr"
+                printf '> **Blocked:** %s\n' "${reason:-evaluation failed}"
+              } > "$effective_md"
+            fi
+
+            cat "$effective_md" >> "$GITHUB_STEP_SUMMARY"
+            printf '\n' >> "$GITHUB_STEP_SUMMARY"
 
             if [ -n "$STATUS_CONTEXT" ] && [ -n "$dec_head" ]; then
               if [ "$allows_merge" = "true" ]; then
@@ -411,14 +444,11 @@ jobs:
               fi
             fi
 
-            if [ "$POST_COMMENT" = "true" ] && [ -s "$md_out" ]; then
+            if [ "$POST_COMMENT" = "true" ] && [ -s "$effective_md" ]; then
               body_file="$out_dir/comment-${pr}.md"
               {
                 printf '<!-- conary-gate -->\n'
-                if [ -n "$dec_head" ] && [ "$shared_count" -gt 1 ]; then
-                  printf '> **Blocked:** %s\n\n' "$reason"
-                fi
-                cat "$md_out"
+                cat "$effective_md"
               } > "$body_file"
               if comments_json="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${pr}/comments?per_page=100" | jq -cs 'add // []')"; then
                 existing_id="$(jq -r '[.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- conary-gate -->")))][0].id // empty' <<< "$comments_json")"
