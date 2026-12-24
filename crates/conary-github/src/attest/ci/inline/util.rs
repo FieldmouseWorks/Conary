@@ -57,7 +57,7 @@ pub(super) const BUILTIN_DERIVES: &[&str] = &[
 
 /// Crate/attribute roots whose shadowing invalidates rustc's built-in `#[test]`
 /// or `#[core|std::prelude::*::test]` classification.
-pub(super) const BUILTIN_TEST_ROOTS: &[&str] = &["test", "core", "std"];
+pub(super) const BUILTIN_TEST_ROOTS: &[&str] = &["test", "core", "std", "ignore", "should_panic"];
 
 pub(super) fn is_exemptible_shadow_name(name: &str) -> bool {
     super::tokens::TOOL_NAMESPACES.contains(&name)
@@ -82,10 +82,11 @@ pub(in crate::attest::ci) fn insert_all_exemptible_names(out: &mut BTreeSet<Stri
     }
 }
 
-/// Extract non-builtin attribute and `#[derive(...)]` trait names from `# [...]`
-/// attribute brackets inside a local `macro_rules!` definition's token stream
-/// so invoking the local macro propagates proc-macro derives/attributes into
-/// `unknown_attrs` (e.g. `macro_rules! gen { () => { #[derive(markers::Case)] struct S; }; }`).
+/// Extract non-builtin attribute and `#[derive(...)]` trait names from attribute
+/// brackets inside a local `macro_rules!` definition's token stream (including
+/// brackets split across repetition groups such as
+/// `# $([derive(markers::Debug)] ...)*`) so invoking the local macro propagates
+/// proc-macro derives/attributes into `unknown_attrs`.
 pub(super) fn collect_macro_body_attr_names(
     tokens: &proc_macro2::TokenStream,
     local_namespaces: &BTreeSet<String>,
@@ -95,38 +96,201 @@ pub(super) fn collect_macro_body_attr_names(
     use proc_macro2::{Delimiter, TokenTree};
     let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
     for i in 0..tts.len() {
-        if let TokenTree::Punct(p) = &tts[i]
-            && p.as_char() == '#'
-        {
-            let bracket_idx = match tts.get(i + 1) {
-                Some(TokenTree::Punct(bang)) if bang.as_char() == '!' => i + 2,
-                _ => i + 1,
-            };
-            if let Some(TokenTree::Group(g)) = tts.get(bracket_idx)
-                && g.delimiter() == Delimiter::Bracket
-            {
-                if let Ok(meta) = syn::parse2::<syn::Meta>(g.stream()) {
+        if let TokenTree::Group(g) = &tts[i] {
+            if g.delimiter() == Delimiter::Bracket {
+                let inner = g.stream();
+                if let Ok(meta) = syn::parse2::<syn::Meta>(inner.clone()) {
                     collect_unknown_meta_names(&meta, local_namespaces, has_glob_use, out);
                 } else {
-                    super::attrs::collect_token_attr_names(&g.stream(), out);
+                    let inner_tts: Vec<TokenTree> = inner.clone().into_iter().collect();
+                    let preceded_by_hash_or_metavar = (i >= 1
+                        && matches!(&tts[i - 1], TokenTree::Punct(p) if p.as_char() == '#'))
+                        || (i >= 2
+                            && matches!(&tts[i - 2], TokenTree::Punct(p) if p.as_char() == '#')
+                            && matches!(&tts[i - 1], TokenTree::Punct(p) if p.as_char() == '!'))
+                        || (i >= 2
+                            && matches!(&tts[i - 2], TokenTree::Punct(p) if p.as_char() == '$')
+                            && matches!(&tts[i - 1], TokenTree::Ident(_)));
+                    let looks_like_attr_or_derive = matches!(
+                        inner_tts.first(),
+                        Some(TokenTree::Ident(id))
+                            if matches!(unraw(id).as_str(), "derive" | "cfg_attr")
+                    ) || matches!(
+                        inner_tts.first(),
+                        Some(TokenTree::Punct(p)) if p.as_char() == '$'
+                    ) || matches!(
+                        (inner_tts.first(), inner_tts.get(1)),
+                        (Some(TokenTree::Ident(_)), Some(TokenTree::Punct(p)))
+                            if p.as_char() == ':'
+                    );
+                    if preceded_by_hash_or_metavar || looks_like_attr_or_derive {
+                        super::attrs::collect_token_attr_names(&inner, out);
+                    }
                 }
             }
-        } else if let TokenTree::Punct(p) = &tts[i]
-            && p.as_char() == '$'
-            && matches!(tts.get(i + 1), Some(TokenTree::Ident(_)))
-            && let Some(TokenTree::Group(g)) = tts.get(i + 2)
-            && g.delimiter() == Delimiter::Bracket
-        {
-            if let Ok(meta) = syn::parse2::<syn::Meta>(g.stream()) {
-                collect_unknown_meta_names(&meta, local_namespaces, has_glob_use, out);
-            } else {
-                super::attrs::collect_token_attr_names(&g.stream(), out);
-            }
-        }
-        if let TokenTree::Group(g) = &tts[i] {
             collect_macro_body_attr_names(&g.stream(), local_namespaces, has_glob_use, out);
         }
     }
+}
+
+/// Collect canonical signatures of all Rust doc-comment blocks (`///`, `//!`,
+/// `/** */`, `#[doc = "..."]`, `#[doc = include_str!(...)]`, and `cfg_attr`
+/// docs) in `file` that contain Markdown code fences (`` ``` `` or `~~~`),
+/// 4-space/tab indented code lines, or non-literal doc expressions — i.e.,
+/// blocks that `rustdoc --test` may execute as doctests.
+pub(super) fn collect_doctest_blocks(clean: &str, file: &syn::File) -> Vec<String> {
+    struct DocCollector<'a> {
+        clean: &'a str,
+        blocks: Vec<String>,
+    }
+    impl DocCollector<'_> {
+        fn inspect_attrs(&mut self, attrs: &[Attribute]) {
+            let mut doc_lines: Vec<String> = Vec::new();
+            let mut has_dynamic_doc = false;
+            for attr in attrs {
+                collect_doc_attr_values(
+                    self.clean,
+                    &attr.meta,
+                    &mut doc_lines,
+                    &mut has_dynamic_doc,
+                );
+            }
+            if has_dynamic_doc {
+                self.blocks
+                    .push(format!("dynamic:{}", doc_lines.join("\n")));
+                return;
+            }
+            if doc_lines.is_empty() {
+                return;
+            }
+            let combined = doc_lines.join("\n");
+            let may_have_doctest = combined.lines().any(|line| {
+                // `/// foo` produces `" foo"` (one leading space from rustc);
+                // strip at most one leading space before checking Markdown
+                // 4-space indented code blocks or fenced code blocks.
+                let stripped = line.strip_prefix(' ').unwrap_or(line);
+                let trimmed = stripped.trim_start();
+                trimmed.starts_with("```")
+                    || trimmed.starts_with("~~~")
+                    || stripped.starts_with("    ")
+                    || stripped.starts_with('\t')
+            });
+            if may_have_doctest {
+                self.blocks.push(combined);
+            }
+        }
+    }
+    impl<'ast> Visit<'ast> for DocCollector<'_> {
+        fn visit_file(&mut self, f: &'ast syn::File) {
+            self.inspect_attrs(&f.attrs);
+            visit::visit_file(self, f);
+        }
+        fn visit_item(&mut self, i: &'ast Item) {
+            self.inspect_attrs(outer_attrs(i));
+            if let Item::Mod(m) = i {
+                self.inspect_attrs(&m.attrs);
+            }
+            visit::visit_item(self, i);
+        }
+        fn visit_impl_item(&mut self, i: &'ast syn::ImplItem) {
+            let attrs = match i {
+                syn::ImplItem::Const(x) => &x.attrs[..],
+                syn::ImplItem::Fn(x) => &x.attrs[..],
+                syn::ImplItem::Type(x) => &x.attrs[..],
+                syn::ImplItem::Macro(x) => &x.attrs[..],
+                _ => &[],
+            };
+            self.inspect_attrs(attrs);
+            visit::visit_impl_item(self, i);
+        }
+        fn visit_trait_item(&mut self, i: &'ast syn::TraitItem) {
+            let attrs = match i {
+                syn::TraitItem::Const(x) => &x.attrs[..],
+                syn::TraitItem::Fn(x) => &x.attrs[..],
+                syn::TraitItem::Type(x) => &x.attrs[..],
+                syn::TraitItem::Macro(x) => &x.attrs[..],
+                _ => &[],
+            };
+            self.inspect_attrs(attrs);
+            visit::visit_trait_item(self, i);
+        }
+        fn visit_variant(&mut self, v: &'ast syn::Variant) {
+            self.inspect_attrs(&v.attrs);
+            visit::visit_variant(self, v);
+        }
+        fn visit_field(&mut self, f: &'ast syn::Field) {
+            self.inspect_attrs(&f.attrs);
+            visit::visit_field(self, f);
+        }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            let s = mac.tokens.to_string();
+            if s.contains("```") || s.contains("~~~") {
+                self.blocks.push(format!("macro_doc:{s}"));
+            }
+            visit::visit_macro(self, mac);
+        }
+    }
+    let mut c = DocCollector {
+        clean,
+        blocks: Vec::new(),
+    };
+    c.visit_file(file);
+    c.blocks
+}
+
+fn collect_doc_attr_values(
+    clean: &str,
+    meta: &syn::Meta,
+    out: &mut Vec<String>,
+    has_dynamic: &mut bool,
+) {
+    let path = meta.path();
+    let is_doc = path.leading_colon.is_none()
+        && path.segments.len() == 1
+        && unraw(&path.segments[0].ident) == "doc";
+    if is_doc {
+        if let syn::Meta::NameValue(nv) = meta {
+            if let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(s),
+                ..
+            }) = &nv.value
+            {
+                out.push(s.value());
+            } else {
+                // e.g. `#[doc = include_str!("README.md")]`
+                *has_dynamic = true;
+                out.push(clean[nv.value.span().byte_range()].trim().to_owned());
+            }
+        }
+        return;
+    }
+    if path.leading_colon.is_none()
+        && path.segments.len() == 1
+        && unraw(&path.segments[0].ident) == "cfg_attr"
+        && let syn::Meta::List(list) = meta
+    {
+        let s = list.tokens.to_string();
+        if s.contains("doc") {
+            *has_dynamic = true;
+            out.push(s);
+        }
+    }
+}
+
+/// Return true if `head_blocks` adds or modifies any potential doctest block
+/// compared to `base_blocks` (multiset containment).
+pub(super) fn has_added_or_changed_doctest(base_blocks: &[String], head_blocks: &[String]) -> bool {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for b in base_blocks {
+        *counts.entry(b.as_str()).or_default() += 1;
+    }
+    for h in head_blocks {
+        match counts.get_mut(h.as_str()) {
+            Some(c) if *c > 0 => *c -= 1,
+            _ => return true,
+        }
+    }
+    false
 }
 
 /// Split any leading UTF-8 BOM and valid Rust shebang (`#!` NOT followed by

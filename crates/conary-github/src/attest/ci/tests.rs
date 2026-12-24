@@ -6257,3 +6257,317 @@ fn round35_builtin_shadow_local_macro_derive_tokio_passthrough_workspace_pm_buil
         assert!(p.tests.contains(&"tests/activated.rs".to_owned()));
     }
 }
+
+#[test]
+fn round36_derive_shadow_rep_strip_patch_symlinks_dormant_moves_prod_tests_and_doctests() {
+    // P1-1a: `#[macro_use] extern crate markers;` + `#[derive(Debug)]`
+    // P1-1b: `use markers as core; use core::Debug; include!("part.rs");`
+    for variant in ["macro_use_extern", "core_alias"] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("markers/src")).unwrap();
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nmarkers = { path = \"markers\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("markers/Cargo.toml"),
+            "[package]\nname = \"markers\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("markers/src/lib.rs"),
+            "use proc_macro::TokenStream;\n#[proc_macro_derive(Debug)]\npub fn debug(_: TokenStream) -> TokenStream { \"#[test] fn gen() {}\".parse().unwrap() }\n",
+        )
+        .unwrap();
+        if variant == "macro_use_extern" {
+            std::fs::write(
+                r.join("src/lib.rs"),
+                "#[macro_use]\nextern crate markers;\npub fn prod() -> i32 { 1 }\n",
+            )
+            .unwrap();
+            let b = commit(r);
+            std::fs::write(
+                r.join("src/lib.rs"),
+                "#[macro_use]\nextern crate markers;\npub fn prod() -> i32 { 2 }\n#[derive(Debug)]\nstruct S;\n",
+            )
+            .unwrap();
+            let h = commit(r);
+            assert!(
+                plan(r, &b, &h).is_err(),
+                "P1-1a: `#[macro_use] extern crate markers;` + `#[derive(Debug)]` must fail closed"
+            );
+        } else {
+            std::fs::write(
+                r.join("src/lib.rs"),
+                "use markers as core;\nuse core::Debug;\ninclude!(\"part.rs\");\n",
+            )
+            .unwrap();
+            std::fs::write(r.join("src/part.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+            let b = commit(r);
+            std::fs::write(
+                r.join("src/part.rs"),
+                "pub fn prod() -> i32 { 2 }\n#[derive(Debug)]\nstruct S;\n",
+            )
+            .unwrap();
+            let h = commit(r);
+            assert!(
+                plan(r, &b, &h).is_err(),
+                "P1-1b: `use markers as core; use core::Debug;` across `include!` must fail closed"
+            );
+        }
+    }
+
+    // P1-2: `# $([derive(markers::Debug)] pub struct Case([u8; $n]);)*`
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("markers/src")).unwrap();
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nmarkers = { path = \"markers\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("markers/Cargo.toml"),
+            "[package]\nname = \"markers\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("markers/src/lib.rs"),
+            "use proc_macro::TokenStream;\n#[proc_macro_derive(Debug)]\npub fn debug(_: TokenStream) -> TokenStream { \"#[test] fn gen() {}\".parse().unwrap() }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! gen_case { ($($n:literal)*) => { # $([derive(markers::Debug)] pub struct Case([u8; $n]);)* }; }\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! gen_case { ($($n:literal)*) => { # $([derive(markers::Debug)] pub struct Case([u8; $n]);)* }; }\npub fn prod() -> i32 { 2 }\ngen_case!(1);\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2: split `# $([derive(markers::Debug)] ...)*` must fail closed"
+        );
+    }
+
+    // P1-3: `#[markers::strip] #[test] pub fn prod() -> i32` must fail closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[markers::strip]\n#[test]\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[markers::strip]\n#[test]\npub fn prod() -> i32 { 2 }\n#[test]\nfn reg() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-3: outer proc-macro attribute over `#[test]` must fail closed"
+        );
+    }
+
+    // P1-4: `[build_dependencies]`, `[patch.crates-io]`, and symlinked path dep.
+    for variant in ["build_dependencies_snake", "patch_crates_io", "symlink_dep"] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("real_helper/src")).unwrap();
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("real_helper/Cargo.toml"),
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("real_helper/src/lib.rs"), "pub fn configure() {}\n").unwrap();
+        std::fs::write(r.join("build.rs"), "fn main() { helper::configure(); }\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 1 }\n#[cfg(enabled)]\n#[test]\nfn dormant() {}\n",
+        )
+        .unwrap();
+        match variant {
+            "build_dependencies_snake" => {
+                std::fs::write(
+                    r.join("Cargo.toml"),
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[build_dependencies]\nhelper = { path = \"real_helper\" }\n",
+                )
+                .unwrap();
+            }
+            "patch_crates_io" => {
+                std::fs::write(
+                    r.join("Cargo.toml"),
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[build-dependencies]\nhelper = \"0.1.0\"\n[patch.crates-io]\nhelper = { path = \"real_helper\" }\n",
+                )
+                .unwrap();
+            }
+            "symlink_dep" => {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink("real_helper", r.join("link_helper")).unwrap();
+                std::fs::write(
+                    r.join("Cargo.toml"),
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[build-dependencies]\nhelper = { path = \"link_helper\" }\n",
+                )
+                .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let b = commit(r);
+        std::fs::write(
+            r.join("real_helper/src/lib.rs"),
+            "pub fn configure() { println!(\"cargo::rustc-cfg=enabled\"); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-4 ({variant}): build/proc-macro local dependency edit must fail closed"
+        );
+    }
+
+    // P1-5: `tests/.dormant.rs` and `fixtures/tests/unreferenced.rs` moved unchanged to `tests/activated.rs`.
+    for dormant in ["tests/.dormant.rs", "fixtures/tests/unreferenced.rs"] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::create_dir_all(r.join(dormant).parent().unwrap()).unwrap();
+        std::fs::create_dir_all(r.join("tests")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            r.join(dormant),
+            "#[test]\nfn activated() { assert_eq!(2, 2); }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        std::fs::rename(r.join(dormant), r.join("tests/activated.rs")).unwrap();
+        let h = commit(r);
+        let p = plan(r, &b, &h).unwrap();
+        assert!(
+            p.tree.is_some(),
+            "P1-5 ({dormant}): dormant-to-active move must require a negative run"
+        );
+    }
+
+    // P1-6a: `src/tests.rs` as `[lib] path = "src/tests.rs"` or unconditional `pub mod tests;`.
+    for as_lib_root in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        if as_lib_root {
+            std::fs::write(
+                r.join("Cargo.toml"),
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\npath = \"src/tests.rs\"\n",
+            )
+            .unwrap();
+        } else {
+            std::fs::write(
+                r.join("Cargo.toml"),
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )
+            .unwrap();
+            std::fs::write(r.join("src/lib.rs"), "pub mod tests;\n").unwrap();
+        }
+        std::fs::write(r.join("src/tests.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/tests.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn added() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let p = plan(r, &b, &h).unwrap();
+        assert!(
+            p.tree.is_some(),
+            "P1-6a (as_lib_root={as_lib_root}): production+test edits in `src/tests.rs` must build a negative tree"
+        );
+        let neg_src = git(r, &["show", &format!("{}:src/tests.rs", p.tree.unwrap())]).unwrap();
+        assert!(
+            neg_src.contains("1") && neg_src.contains("fn added()"),
+            "negative tree must splice base production code with head test, got:\n{neg_src}"
+        );
+    }
+
+    // P1-6b: `build.rs` importing `tests/support/helper.rs` when only `tests/support/helper.rs` changes.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::create_dir_all(r.join("tests/support")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("build.rs"),
+            "#[path = \"tests/support/helper.rs\"]\nmod helper;\nfn main() { helper::configure(); }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("tests/support/helper.rs"), "pub fn configure() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 1 }\n#[cfg(enabled)]\n#[test]\nfn dormant() {}\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("tests/support/helper.rs"),
+            "pub fn configure() { println!(\"cargo::rustc-cfg=enabled\"); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-6b: editing `tests/support/helper.rs` imported by `build.rs` must fail closed"
+        );
+    }
+
+    // P1-7: Executable Rust doctests (alone and alongside an ordinary `#[test]`).
+    for extra_test in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        let mut head_src =
+            "/// ```\n/// assert_eq!(app::prod(), 2);\n/// ```\npub fn prod() -> i32 { 2 }\n"
+                .to_owned();
+        if extra_test {
+            head_src.push_str("#[test]\nfn second() { assert_eq!(prod(), 2); }\n");
+        }
+        std::fs::write(r.join("src/lib.rs"), head_src).unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-7 (extra_test={extra_test}): added Rust doctest must fail closed"
+        );
+    }
+}

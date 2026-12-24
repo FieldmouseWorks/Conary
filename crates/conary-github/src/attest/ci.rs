@@ -113,12 +113,26 @@ const TESTS: &[&str] = &[
     ":(glob)src/test/**",
 ];
 
+fn is_valid_cargo_target_stem(stem: &str) -> bool {
+    let mut chars = stem.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first == '_' || first.is_alphabetic())
+        && chars.all(|c| c == '_' || c == '-' || c.is_alphanumeric())
+}
+
 /// Whether `path` is a Cargo auto-discovered integration-test binary root
-/// (`tests/<name>.rs` or `tests/<name>/main.rs`, at repo root or under a
-/// workspace crate directory). Moving a non-root file (such as
-/// `tests/fixtures/dormant.rs`) into an auto-discovered root activates a new
-/// Cargo test binary even when the file is byte-identical.
-fn is_cargo_integration_test_root(path: &str) -> bool {
+/// (`tests/<ident>.rs` or `tests/<ident>/main.rs` directly under a Cargo
+/// package root containing `Cargo.toml`, or repo root when no `Cargo.toml`
+/// exists). Moving a non-root file (such as `tests/fixtures/dormant.rs`,
+/// `tests/.dormant.rs`, or `fixtures/tests/unreferenced.rs`) into an
+/// auto-discovered root activates a new Cargo test binary even when the file
+/// is byte-identical.
+fn is_cargo_integration_test_root(
+    path: &str,
+    manifest_dirs: &std::collections::BTreeSet<String>,
+) -> bool {
     let (prefix, after_tests) = if let Some(rest) = path.strip_prefix("tests/") {
         ("", rest)
     } else if let Some((pref, rest)) = path.rsplit_once("/tests/") {
@@ -126,20 +140,22 @@ fn is_cargo_integration_test_root(path: &str) -> bool {
     } else {
         return false;
     };
-    // Cargo never auto-discovers integration tests beneath a `src/` tree
-    // (e.g. `src/a/checks/tests/unit.rs`).
-    if prefix == "src"
-        || prefix.starts_with("src/")
-        || prefix.contains("/src/")
-        || prefix.ends_with("/src")
-    {
+    if manifest_dirs.is_empty() {
+        if !prefix.is_empty() {
+            return false;
+        }
+    } else if !manifest_dirs.contains(prefix) {
         return false;
     }
-    if !after_tests.ends_with(".rs") {
+    let Some(rest) = after_tests.strip_suffix(".rs") else {
         return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    match parts.as_slice() {
+        [stem] => is_valid_cargo_target_stem(stem),
+        [dir, "main"] => is_valid_cargo_target_stem(dir),
+        _ => false,
     }
-    let parts: Vec<&str> = after_tests.split('/').collect();
-    parts.len() == 1 || (parts.len() == 2 && parts[1] == "main.rs")
 }
 
 /// Whether the test changes add or change a test beyond pure moves. An
@@ -147,16 +163,20 @@ fn is_cargo_integration_test_root(path: &str) -> bool {
 /// path with the identical mode, blob ID, and Cargo integration-test root
 /// class, each deletion accounting for one addition at most. No similarity
 /// score: a file edited as it moved, moved in from a non-test path, or
-/// promoted from a nested fixture into an auto-discovered `tests/*.rs` root
+/// promoted from a dormant fixture into an auto-discovered `tests/*.rs` root
 /// still counts.
-fn adds_tests(tests: &[removal::Change]) -> bool {
+fn adds_tests(
+    tests: &[removal::Change],
+    base_manifest_dirs: &std::collections::BTreeSet<String>,
+    head_manifest_dirs: &std::collections::BTreeSet<String>,
+) -> bool {
     let mut deleted = std::collections::HashMap::<(&str, &str, bool), usize>::new();
     for change in tests.iter().filter(|c| c.deletes) {
         *deleted
             .entry((
                 &change.was_mode,
                 &change.was_id,
-                is_cargo_integration_test_root(&change.path),
+                is_cargo_integration_test_root(&change.path, base_manifest_dirs),
             ))
             .or_default() += 1;
     }
@@ -170,7 +190,7 @@ fn adds_tests(tests: &[removal::Change]) -> bool {
         match deleted.get_mut(&(
             change.mode.as_str(),
             change.id.as_str(),
-            is_cargo_integration_test_root(&change.path),
+            is_cargo_integration_test_root(&change.path, head_manifest_dirs),
         )) {
             Some(left) if *left > 0 => {
                 *left -= 1;
@@ -197,7 +217,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         .filter(|p| !p.as_os_str().is_empty());
     let repo = normalized_repo.as_deref().unwrap_or(repo);
     let base = git(repo, &["merge-base", base, head])?.trim().to_owned();
-    let changes = removal::changes(repo, &base, head, true)?;
+    let mut changes = removal::changes(repo, &base, head, true)?;
     let all = removal::changes(repo, &base, head, false)?;
 
     struct PendingInline<'a> {
@@ -207,6 +227,17 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         removed_control: Option<String>,
         restored_tree: Option<String>,
     }
+    let base_tree = tree::TreeIndex::load(repo, &base)?;
+    let base_manifest_dirs: std::collections::BTreeSet<String> = base_tree
+        .all_paths()
+        .filter(|rel| *rel == "Cargo.toml" || rel.ends_with("/Cargo.toml"))
+        .map(|rel| {
+            rel.rsplit_once('/')
+                .map(|(d, _)| d)
+                .unwrap_or("")
+                .to_owned()
+        })
+        .collect();
     let head_tree = tree::TreeIndex::load(repo, head)?;
     // Discover ALL Rust source files in `head` regardless of extension: every
     // `.rs` file (including symlinks) plus any non-`.rs` target referenced via
@@ -214,6 +245,8 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     // cross-file `include` aliases, or `macro_rules!` wrappers around `include!`.
     let discover::DiscoveredSources {
         rust_sources,
+        prod_reachable_sources,
+        manifest_dirs: head_manifest_dirs,
         logical_aliases,
         extra_include_names,
         extra_include_wrappers,
@@ -225,6 +258,45 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         has_unresolved_include,
         has_dynamic_macro_alias,
     } = discover::collect_rust_source_paths(repo, head, &head_tree)?;
+
+    // Any path matching `is_test_path` (e.g. `src/tests.rs`) that is actually
+    // compiled into production (via `[lib] path = ...`, `[[bin]]`, or an
+    // unconditional non-`#[cfg(test)]` `mod` / `include!`) and modifies
+    // non-test Rust items must be analyzed as a production+test source rather
+    // than copied wholesale from `head` or skipped as tests-only.
+    let mut prod_test_overrides = std::collections::BTreeSet::new();
+    for c in &changes {
+        if !c.added
+            && !c.deletes
+            && c.path.ends_with(".rs")
+            && prod_reachable_sources.contains(&c.path)
+        {
+            let Ok(base_bytes) = git_bytes(repo, &["cat-file", "blob", &c.was_id]) else {
+                continue;
+            };
+            let Ok(head_bytes) = git_bytes(repo, &["cat-file", "blob", &c.id]) else {
+                continue;
+            };
+            let (Ok(base_src), Ok(head_src)) = (
+                std::str::from_utf8(&base_bytes),
+                std::str::from_utf8(&head_bytes),
+            ) else {
+                continue;
+            };
+            match inline::analyze_with_namespaces(base_src, head_src, &shadowed_tool_namespaces) {
+                Ok(analysis) if analysis.changes_non_test => {
+                    prod_test_overrides.insert(c.path.clone());
+                }
+                Err(e) if !e.contains("failed to parse Rust file") => {
+                    prod_test_overrides.insert(c.path.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    if !prod_test_overrides.is_empty() {
+        changes.retain(|c| !prod_test_overrides.contains(&c.path));
+    }
 
     let mut pending_inline = Vec::new();
     let mut inline_adds_tests = false;
@@ -335,7 +407,8 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     // 3. Cargo manifest (`Cargo.toml`), `.cargo/config*` (and its `include`),
     //    and `build.rs` test/feature/cfg activation guard when claiming `none`.
     let base_tree = tree::TreeIndex::load(repo, &base)?;
-    let has_any_negative_test = adds_tests(&changes) || inline_adds_tests;
+    let has_any_negative_test =
+        adds_tests(&changes, &base_manifest_dirs, &head_manifest_dirs) || inline_adds_tests;
     let spliced_paths: std::collections::BTreeSet<&str> = pending_inline
         .iter()
         .map(|p| p.change.path.as_str())
@@ -367,7 +440,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                     (
                         c.was_mode.as_str(),
                         c.was_id.as_str(),
-                        is_cargo_integration_test_root(&c.path),
+                        is_cargo_integration_test_root(&c.path, &base_manifest_dirs),
                     )
                 })
                 .collect();
@@ -378,7 +451,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                         && deleted_test_blobs.contains(&(
                             c.mode.as_str(),
                             c.id.as_str(),
-                            is_cargo_integration_test_root(&c.path),
+                            is_cargo_integration_test_root(&c.path, &head_manifest_dirs),
                         ))
                 })
                 .map(|c| c.path.as_str())
@@ -669,6 +742,12 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             &extra_include_wrappers,
             has_unresolved_include,
         )?;
+    }
+
+    // Always inspect Cargo manifests, `.cargo/config*`, build scripts, build
+    // dependencies, and proc-macro crate helpers even when all edited paths
+    // matched `is_test_path` (e.g. `build.rs` importing `tests/support/helper.rs`).
+    if !all.is_empty() {
         cargo::check_cargo_and_config_manifests(
             repo,
             &base,
@@ -680,6 +759,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             &proc_macro_files,
             &changes,
             &all,
+            has_non_test_change,
         )?;
     }
 

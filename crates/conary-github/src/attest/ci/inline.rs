@@ -47,9 +47,10 @@ use splice::{
 };
 use tokens::collect_macro_callees;
 use util::{
-    collect_macro_body_attr_names, collect_test_mod_inner, collect_use_bindings,
-    is_macro_rules_item, item_byte_range, item_key, item_namespaces, mod_header_sig,
-    nested_test_item_error, outer_attrs, test_use_bindings,
+    collect_doctest_blocks, collect_macro_body_attr_names, collect_test_mod_inner,
+    collect_use_bindings, has_added_or_changed_doctest, is_macro_rules_item, item_byte_range,
+    item_key, item_namespaces, mod_header_sig, nested_test_item_error, outer_attrs,
+    test_use_bindings,
 };
 
 /// Rust item namespaces (value, type, macro) used for accurate production/test
@@ -206,6 +207,7 @@ pub(super) struct ParsedFile {
     /// Added/present item-level `include!(...)` invocations `(scope, effective_cfg, text)`.
     include_invocations: Vec<IncludeInv>,
     pub(super) unknown_attrs: BTreeSet<String>,
+    doctest_blocks: Vec<String>,
 }
 
 /// Scan an added `.rs` file for inline tests, external module declarations,
@@ -239,6 +241,11 @@ pub(crate) fn scan_added_with_namespaces(
     }
     if let Some((_, _, why)) = parsed.suspicious_prod_items.first() {
         return Err(why.clone());
+    }
+    if !parsed.doctest_blocks.is_empty() {
+        return Err(
+            "added Rust file contains doc-comment code blocks (potential doctests) that cannot be verified in a negative tree; move regression tests into a dedicated test file".into(),
+        );
     }
     Ok(AddedScan {
         has_inline_tests: false,
@@ -331,6 +338,11 @@ pub(crate) fn analyze_with_namespaces(
         return Err(why.clone());
     }
 
+    if has_added_or_changed_doctest(&base_info.doctest_blocks, &head_info.doctest_blocks) {
+        return Err(
+            "modified Rust file adds or edits doc-comment code blocks (potential doctests) that cannot be verified in a negative tree; move regression tests into a dedicated test file".into(),
+        );
+    }
     let changes_non_test = base_info.non_test_sig != head_info.non_test_sig;
 
     // Collect external `mod name;` declarations that were added or changed
@@ -493,6 +505,7 @@ pub(super) fn parse_and_index(
         invoked_local_macros: Vec::new(),
         include_invocations: Vec::new(),
         unknown_attrs: BTreeSet::new(),
+        doctest_blocks: collect_doctest_blocks(clean, &file),
     };
 
     if let Some(sb) = shebang {

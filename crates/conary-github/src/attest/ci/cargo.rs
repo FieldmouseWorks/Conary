@@ -73,7 +73,13 @@ pub(super) fn extract_cargo_tool_deps(src: &str) -> BTreeSet<String> {
             }
         }
     };
-    for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
+    for key in [
+        "dependencies",
+        "dev-dependencies",
+        "dev_dependencies",
+        "build-dependencies",
+        "build_dependencies",
+    ] {
         if let Some(v) = root.get(key) {
             scan_dep_table(v);
         }
@@ -86,7 +92,13 @@ pub(super) fn extract_cargo_tool_deps(src: &str) -> BTreeSet<String> {
     if let Some(TomlValue::Table(targets)) = root.get("target") {
         for cfg_val in targets.values() {
             if let TomlValue::Table(cfg_tbl) = cfg_val {
-                for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                for key in [
+                    "dependencies",
+                    "dev-dependencies",
+                    "dev_dependencies",
+                    "build-dependencies",
+                    "build_dependencies",
+                ] {
                     if let Some(v) = cfg_tbl.get(key) {
                         scan_dep_table(v);
                     }
@@ -109,9 +121,29 @@ struct ManifestGraph {
     explicit_build_scripts: Vec<String>,
     target_paths: Vec<String>,
     workspace_path_deps: BTreeMap<String, String>,
+    patch_path_deps: Vec<String>,
     normal_deps: Vec<CargoDepRef>,
     build_deps: Vec<CargoDepRef>,
     parse_ok: bool,
+}
+
+/// Extract production Cargo target paths (`[lib]`, `[[bin]]`, `[[example]]`)
+/// declared in a `Cargo.toml` so files matching `is_test_path` (like
+/// `[lib] path = "src/tests.rs"`) are still analyzed as production sources.
+pub(super) fn extract_cargo_prod_targets(src: &str) -> Vec<String> {
+    let Ok(root) = parse_toml(src) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(lib) = root.get("lib") {
+        collect_table_path(lib, &mut out);
+    }
+    for key in ["bin", "example"] {
+        if let Some(val) = root.get(key) {
+            collect_table_path(val, &mut out);
+        }
+    }
+    out
 }
 
 /// Inspect a `Cargo.toml` for `[lib] proc-macro = true` (or `proc_macro = true`).
@@ -135,6 +167,7 @@ fn extract_manifest_graph(src: &str, manifest_dir: &str) -> ManifestGraph {
             explicit_build_scripts: Vec::new(),
             target_paths: Vec::new(),
             workspace_path_deps: BTreeMap::new(),
+            patch_path_deps: Vec::new(),
             normal_deps: Vec::new(),
             build_deps: Vec::new(),
             parse_ok: false,
@@ -176,9 +209,28 @@ fn extract_manifest_graph(src: &str, manifest_dir: &str) -> ManifestGraph {
             if let TomlValue::Table(tbl) = v
                 && let Some(TomlValue::Str(p)) = tbl.get("path")
                 && !p.is_empty()
-                && let Some(norm) = normalize_rel_dir(manifest_dir, p)
             {
-                workspace_path_deps.insert(k.clone(), norm);
+                let raw = if manifest_dir.is_empty() {
+                    p.clone()
+                } else {
+                    format!("{manifest_dir}/{p}")
+                };
+                workspace_path_deps.insert(k.clone(), raw);
+            }
+        }
+    }
+    let mut patch_path_deps = Vec::new();
+    if let Some(TomlValue::Table(patches)) = root.get("patch") {
+        for source_tbl in patches.values() {
+            if let TomlValue::Table(deps) = source_tbl {
+                for v in deps.values() {
+                    if let TomlValue::Table(tbl) = v
+                        && let Some(TomlValue::Str(p)) = tbl.get("path")
+                        && !p.is_empty()
+                    {
+                        patch_path_deps.push(p.clone());
+                    }
+                }
             }
         }
     }
@@ -205,8 +257,10 @@ fn extract_manifest_graph(src: &str, manifest_dir: &str) -> ManifestGraph {
     if let Some(v) = root.get("dependencies") {
         collect_deps(v, &mut normal_deps);
     }
-    if let Some(v) = root.get("build-dependencies") {
-        collect_deps(v, &mut build_deps);
+    for key in ["build-dependencies", "build_dependencies"] {
+        if let Some(v) = root.get(key) {
+            collect_deps(v, &mut build_deps);
+        }
     }
     if let Some(TomlValue::Table(targets)) = root.get("target") {
         for cfg_val in targets.values() {
@@ -214,8 +268,10 @@ fn extract_manifest_graph(src: &str, manifest_dir: &str) -> ManifestGraph {
                 if let Some(v) = cfg_tbl.get("dependencies") {
                     collect_deps(v, &mut normal_deps);
                 }
-                if let Some(v) = cfg_tbl.get("build-dependencies") {
-                    collect_deps(v, &mut build_deps);
+                for key in ["build-dependencies", "build_dependencies"] {
+                    if let Some(v) = cfg_tbl.get(key) {
+                        collect_deps(v, &mut build_deps);
+                    }
                 }
             }
         }
@@ -226,6 +282,7 @@ fn extract_manifest_graph(src: &str, manifest_dir: &str) -> ManifestGraph {
         explicit_build_scripts,
         target_paths,
         workspace_path_deps,
+        patch_path_deps,
         normal_deps,
         build_deps,
         parse_ok: true,
@@ -249,23 +306,53 @@ fn normalize_rel_dir(base_dir: &str, rel: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+fn resolve_raw_crate_dir(
+    raw: &str,
+    rev_tree: &tree::TreeIndex,
+) -> std::result::Result<Option<String>, ()> {
+    let manifest_probe = if raw.is_empty() {
+        "Cargo.toml".to_owned()
+    } else {
+        format!("{raw}/Cargo.toml")
+    };
+    match rev_tree.resolve(&manifest_probe) {
+        Ok(Some(resolved_manifest)) => {
+            let dir = resolved_manifest
+                .rsplit_once('/')
+                .map(|(d, _)| d.to_owned())
+                .unwrap_or_default();
+            Ok(Some(dir))
+        }
+        Ok(None) => Ok(normalize_rel_dir("", raw)),
+        Err(_) => Err(()),
+    }
+}
+
 fn resolve_dep_dir(
     manifest_dir: &str,
     dep: &CargoDepRef,
     manifests: &BTreeMap<String, ManifestGraph>,
-) -> Option<String> {
+    rev_tree: &tree::TreeIndex,
+) -> std::result::Result<Option<String>, ()> {
     match dep {
-        CargoDepRef::Path(p) => normalize_rel_dir(manifest_dir, p),
+        CargoDepRef::Path(p) => {
+            let raw = if manifest_dir.is_empty() {
+                p.clone()
+            } else {
+                format!("{manifest_dir}/{p}")
+            };
+            resolve_raw_crate_dir(&raw, rev_tree)
+        }
         CargoDepRef::Workspace(key) => {
             let mut cur = manifest_dir;
             loop {
                 if let Some(m) = manifests.get(cur)
-                    && let Some(resolved) = m.workspace_path_deps.get(key)
+                    && let Some(raw) = m.workspace_path_deps.get(key)
                 {
-                    return Some(resolved.clone());
+                    return resolve_raw_crate_dir(raw, rev_tree);
                 }
                 if cur.is_empty() {
-                    return None;
+                    return Ok(None);
                 }
                 cur = cur.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
             }
@@ -335,6 +422,7 @@ pub(super) fn check_cargo_and_config_manifests(
     proc_macro_files: &BTreeSet<String>,
     test_changes: &[removal::Change],
     all: &[removal::Change],
+    has_non_test_change: bool,
 ) -> Result<()> {
     let CargoEntrySources {
         build_script_sources,
@@ -352,7 +440,7 @@ pub(super) fn check_cargo_and_config_manifests(
         extra_data_wrapper_names,
         proc_macro_files,
     );
-    if has_unresolved {
+    if has_unresolved && has_non_test_change {
         return Err(
             "repository contains an unparseable Cargo manifest/config, unresolvable Cargo/config symlink, or a build-script/proc-macro crate with unresolvable `include!(...)`/`#[path]`/macro/IO dependencies that can activate tests without negative verification".into(),
         );
@@ -548,25 +636,58 @@ fn collect_cargo_entry_sources(
             }
         }
 
-        // Compute the transitive local-crate closure of all proc-macro crates
-        // and all `[build-dependencies]` of crates that have a build script
-        // (resolving both direct `path = "..."` and `workspace = true`).
+        // Compute the transitive local-crate closure of all proc-macro crates,
+        // all `[build-dependencies]` / `[build_dependencies]` of crates that
+        // have a build script, and any `[patch.*]` local path redirects when a
+        // build script or proc-macro exists (resolving both tracked symlinks
+        // and `workspace = true`).
         let mut rev_code_gen_dirs: BTreeSet<String> = BTreeSet::new();
         let mut dir_queue: VecDeque<String> = VecDeque::new();
+        let mut rev_has_build_or_pm =
+            !implicit_build_dirs.is_empty() || !proc_macro_files.is_empty();
         for (dir, m) in &manifests {
-            if m.is_proc_macro && rev_code_gen_dirs.insert(dir.clone()) {
-                dir_queue.push_back(dir.clone());
+            if m.is_proc_macro {
+                rev_has_build_or_pm = true;
+                if rev_code_gen_dirs.insert(dir.clone()) {
+                    dir_queue.push_back(dir.clone());
+                }
             }
             let has_build = !m.build_disabled
                 && (!m.explicit_build_scripts.is_empty() || implicit_build_dirs.contains(dir));
             if has_build {
+                rev_has_build_or_pm = true;
                 for dep in &m.build_deps {
-                    if let Some(target_dir) = resolve_dep_dir(dir, dep, &manifests) {
-                        if rev_code_gen_dirs.insert(target_dir.clone()) {
-                            dir_queue.push_back(target_dir);
+                    match resolve_dep_dir(dir, dep, &manifests, &rev_tree) {
+                        Ok(Some(target_dir)) => {
+                            if rev_code_gen_dirs.insert(target_dir.clone()) {
+                                dir_queue.push_back(target_dir);
+                            }
                         }
-                    } else if matches!(dep, CargoDepRef::Path(_)) {
-                        has_unresolved = true;
+                        Ok(None) => {
+                            if matches!(dep, CargoDepRef::Path(_)) {
+                                has_unresolved = true;
+                            }
+                        }
+                        Err(()) => has_unresolved = true,
+                    }
+                }
+            }
+        }
+        if rev_has_build_or_pm {
+            for (dir, m) in &manifests {
+                for p in &m.patch_path_deps {
+                    let raw = if dir.is_empty() {
+                        p.clone()
+                    } else {
+                        format!("{dir}/{p}")
+                    };
+                    match resolve_raw_crate_dir(&raw, &rev_tree) {
+                        Ok(Some(target_dir)) => {
+                            if rev_code_gen_dirs.insert(target_dir.clone()) {
+                                dir_queue.push_back(target_dir);
+                            }
+                        }
+                        Ok(None) | Err(()) => has_unresolved = true,
                     }
                 }
             }
@@ -574,12 +695,18 @@ fn collect_cargo_entry_sources(
         while let Some(dir) = dir_queue.pop_front() {
             if let Some(m) = manifests.get(&dir) {
                 for dep in m.normal_deps.iter().chain(&m.build_deps) {
-                    if let Some(target_dir) = resolve_dep_dir(&dir, dep, &manifests) {
-                        if rev_code_gen_dirs.insert(target_dir.clone()) {
-                            dir_queue.push_back(target_dir);
+                    match resolve_dep_dir(&dir, dep, &manifests, &rev_tree) {
+                        Ok(Some(target_dir)) => {
+                            if rev_code_gen_dirs.insert(target_dir.clone()) {
+                                dir_queue.push_back(target_dir);
+                            }
                         }
-                    } else if matches!(dep, CargoDepRef::Path(_)) {
-                        has_unresolved = true;
+                        Ok(None) => {
+                            if matches!(dep, CargoDepRef::Path(_)) {
+                                has_unresolved = true;
+                            }
+                        }
+                        Err(()) => has_unresolved = true,
                     }
                 }
             }
@@ -793,7 +920,13 @@ fn strip_non_activating(root: &mut BTreeMap<String, TomlValue>, has_build_script
             }
         }
     }
-    for dep_key in ["dependencies", "dev-dependencies", "build-dependencies"] {
+    for dep_key in [
+        "dependencies",
+        "dev-dependencies",
+        "dev_dependencies",
+        "build-dependencies",
+        "build_dependencies",
+    ] {
         if let Some(TomlValue::Table(deps)) = root.get_mut(dep_key) {
             strip_safe_deps(deps);
         }
@@ -837,7 +970,13 @@ fn strip_safe_deps(deps: &mut BTreeMap<String, TomlValue>) {
         TomlValue::Table(spec) => spec.keys().any(|k| {
             matches!(
                 k.as_str(),
-                "features" | "default-features" | "optional" | "path" | "workspace" | "package"
+                "features"
+                    | "default-features"
+                    | "default_features"
+                    | "optional"
+                    | "path"
+                    | "workspace"
+                    | "package"
             )
         }),
         _ => true,

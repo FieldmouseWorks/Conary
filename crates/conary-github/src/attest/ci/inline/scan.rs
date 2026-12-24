@@ -688,9 +688,15 @@ pub(crate) fn extract_external_mods(src: &str) -> Result<Vec<super::ExternalModC
         }
         return Ok(Vec::new());
     };
+    let empty = BTreeSet::new();
+    let file_cfg_test = matches!(
+        super::attrs::classify_attrs(&file.attrs, &empty, &empty),
+        Ok(super::attrs::ItemClass::TestOnly { .. })
+    );
     struct ModFinder {
         scope: Vec<String>,
         ancestor_path_dirs: Vec<Vec<String>>,
+        in_cfg_test: bool,
         out: Vec<super::ExternalModChange>,
         unresolved_path: bool,
     }
@@ -701,6 +707,12 @@ pub(crate) fn extract_external_mods(src: &str) -> Result<Vec<super::ExternalModC
             if unresolved {
                 self.unresolved_path = true;
             }
+            let empty = BTreeSet::new();
+            let this_test_only = self.in_cfg_test
+                || matches!(
+                    super::attrs::classify_attrs(&m.attrs, &empty, &empty),
+                    Ok(super::attrs::ItemClass::TestOnly { .. })
+                );
             if m.content.is_some() {
                 let mut seg_opts = vec![name.clone()];
                 for p in path_attrs {
@@ -708,11 +720,14 @@ pub(crate) fn extract_external_mods(src: &str) -> Result<Vec<super::ExternalModC
                         seg_opts.push(p);
                     }
                 }
+                let prev_test = self.in_cfg_test;
+                self.in_cfg_test = this_test_only;
                 self.scope.push(name);
                 self.ancestor_path_dirs.push(seg_opts);
                 visit::visit_item_mod(self, m);
                 self.ancestor_path_dirs.pop();
                 self.scope.pop();
+                self.in_cfg_test = prev_test;
             } else {
                 self.out.push(super::ExternalModChange {
                     scope: self.scope.clone(),
@@ -721,7 +736,7 @@ pub(crate) fn extract_external_mods(src: &str) -> Result<Vec<super::ExternalModC
                     effective_cfg: enclosing_cfg_signature(&m.attrs),
                     path_attrs,
                     has_unresolved_path: unresolved,
-                    is_test_only: false,
+                    is_test_only: this_test_only,
                     is_pure_repath: false,
                     was_path_attrs: None,
                 });
@@ -740,6 +755,7 @@ pub(crate) fn extract_external_mods(src: &str) -> Result<Vec<super::ExternalModC
     let mut finder = ModFinder {
         scope: Vec::new(),
         ancestor_path_dirs: Vec::new(),
+        in_cfg_test: file_cfg_test,
         out: Vec::new(),
         unresolved_path: false,
     };

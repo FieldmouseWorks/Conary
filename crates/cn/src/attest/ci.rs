@@ -130,10 +130,27 @@ pub fn judge(args: &JudgeArgs) -> Result<()> {
         }
         eprintln!("running the negative command on tree {tree}");
         // Its output is never this command's, which is the result.
-        let status = std::process::Command::new(&args.run)
-            .arg(tree)
-            .stdout(std::io::stderr())
-            .status()?;
+        let status = if fail_codes.contains(&101) {
+            let output = std::process::Command::new(&args.run).arg(tree).output()?;
+            use std::io::Write as _;
+            let _ = std::io::stderr().write_all(&output.stdout);
+            let _ = std::io::stderr().write_all(&output.stderr);
+            if output.status.code() == Some(101)
+                && (output_has_compile_failure(&output.stdout)
+                    || output_has_compile_failure(&output.stderr))
+            {
+                return Err(format!(
+                    "the negative command failed to compile on tree {tree} (e.g. doctest or test compilation error) rather than failing at test runtime"
+                )
+                .into());
+            }
+            output.status
+        } else {
+            std::process::Command::new(&args.run)
+                .arg(tree)
+                .stdout(std::io::stderr())
+                .status()?
+        };
         match status.code() {
             Some(0) => Ok(true),
             Some(code) if fail_codes.contains(&code) => Ok(false),
@@ -146,6 +163,31 @@ pub fn judge(args: &JudgeArgs) -> Result<()> {
         removal::Outcome::Unsure(why) => return Err(format!("can't tell: {why}").into()),
     }
     Ok(())
+}
+
+/// Detect rustc/rustdoc/Cargo compilation errors (including doctest compilation
+/// failures that `cargo test --no-run` does not build) in captured command
+/// output after stripping ANSI color escapes.
+fn output_has_compile_failure(raw: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(raw);
+    let mut clean = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            clean.push(c);
+        }
+    }
+    clean.contains("Couldn't compile the test.")
+        || clean.contains("error: could not compile ")
+        || clean.contains("error: failed to compile ")
+        || clean.contains("error: aborting due to ")
 }
 
 pub fn attest(cli: &Cli, args: &CiArgs) -> Result<()> {

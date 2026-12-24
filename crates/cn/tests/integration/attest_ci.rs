@@ -488,4 +488,32 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
         String::from_utf8_lossy(&build_ok_then_fail.stdout),
         "fail\n"
     );
+
+    // Even when `--build` exits 0 (as `cargo test --no-run` does because it
+    // skips doctests), an exit 101 whose output reports a rustdoc/rustc
+    // compilation error (`Couldn't compile the test.`) must be refused rather
+    // than attested as `fail`.
+    let doctest_compile_err = crate::write_executable(
+        dir.path(),
+        "run-doctest-compile-err",
+        &format!(
+            "#!{}\necho 'error[E0425]: cannot find function `head_only`'\necho \"Couldn't compile the test.\"\nexit 101\n",
+            bash.display()
+        ),
+    );
+    let doctest_err_rejected = cn(&[
+        "judge-negative",
+        "--plan",
+        plan_file.to_str().unwrap(),
+        "--build",
+        build_ok.to_str().unwrap(),
+        "--run",
+        doctest_compile_err.to_str().unwrap(),
+        "--fail-exit-code",
+        "101",
+    ]);
+    assert!(
+        !doctest_err_rejected.status.success(),
+        "doctest compilation error on exit 101 must be refused"
+    );
 }

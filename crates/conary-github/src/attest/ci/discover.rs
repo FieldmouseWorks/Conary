@@ -9,6 +9,8 @@ use super::{Result, cargo, git_bytes, inline, removal, tree};
 /// Result of transitively discovering all Rust source files in a revision.
 pub(super) struct DiscoveredSources {
     pub(super) rust_sources: BTreeSet<String>,
+    pub(super) prod_reachable_sources: BTreeSet<String>,
+    pub(super) manifest_dirs: BTreeSet<String>,
     pub(super) logical_aliases: BTreeMap<String, Vec<String>>,
     pub(super) extra_include_names: BTreeSet<String>,
     pub(super) extra_include_wrappers: BTreeSet<String>,
@@ -146,6 +148,8 @@ pub(super) fn collect_rust_source_paths(
     tree_idx: &tree::TreeIndex,
 ) -> Result<DiscoveredSources> {
     let mut discovered: BTreeSet<String> = BTreeSet::new();
+    let mut prod_reachable_sources: BTreeSet<String> = BTreeSet::new();
+    let mut manifest_dirs: BTreeSet<String> = BTreeSet::new();
     let mut logical_aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut shadowed_tool_namespaces: BTreeSet<String> = BTreeSet::new();
     let mut proc_macro_files: BTreeSet<String> = BTreeSet::new();
@@ -160,6 +164,11 @@ pub(super) fn collect_rust_source_paths(
                 discovered.insert(res.target);
             }
         } else if rel == "Cargo.toml" || rel.ends_with("/Cargo.toml") {
+            let manifest_dir = match rel.rsplit_once('/') {
+                Some((d, _)) => d,
+                None => "",
+            };
+            manifest_dirs.insert(manifest_dir.to_owned());
             let Some(resolved_manifest) = tree_idx.resolve(rel)? else {
                 continue;
             };
@@ -173,10 +182,6 @@ pub(super) fn collect_rust_source_paths(
                 has_unresolved_include = true;
                 continue;
             };
-            let manifest_dir = match rel.rsplit_once('/') {
-                Some((d, _)) => d,
-                None => "",
-            };
             let (target_paths, _, ok) = cargo::extract_cargo_paths(toml_src);
             if !ok {
                 has_unresolved_include = true;
@@ -184,6 +189,16 @@ pub(super) fn collect_rust_source_paths(
             shadowed_tool_namespaces.extend(cargo::extract_cargo_tool_deps(toml_src));
             if cargo::is_cargo_proc_macro(toml_src) {
                 has_local_proc_macro = true;
+            }
+            for prod_target in cargo::extract_cargo_prod_targets(toml_src) {
+                let raw = if manifest_dir.is_empty() {
+                    prod_target
+                } else {
+                    format!("{manifest_dir}/{prod_target}")
+                };
+                if let Some(res) = tree_idx.resolve_with_links(&raw)? {
+                    prod_reachable_sources.insert(res.target);
+                }
             }
             for target_path in target_paths {
                 let raw = if manifest_dir.is_empty() {
@@ -226,7 +241,7 @@ pub(super) fn collect_rust_source_paths(
             has_local_proc_macro = true;
         }
         proc_macro_files.extend(scan.proc_macro_files().iter().cloned());
-        shadowed_tool_namespaces.extend(scan.shadowed_tool_namespaces().iter().cloned());
+        shadowed_tool_namespaces.extend(scan.shadowed_tool_namespaces());
         let (next_names, next_wrappers) = scan.include_dispatch_names();
         let (next_data_names, next_data_wrappers) = scan.data_include_dispatch_names();
         let names_grew = next_names != extra_include_names
@@ -278,6 +293,9 @@ pub(super) fn collect_rust_source_paths(
                                             ) {
                                                 added_any = true;
                                             }
+                                            if !ext.is_test_only {
+                                                prod_reachable_sources.insert(res.target.clone());
+                                            }
                                             if discovered.insert(res.target) {
                                                 added_any = true;
                                             }
@@ -311,6 +329,7 @@ pub(super) fn collect_rust_source_paths(
                         if record_alias(&mut logical_aliases, &res.target, &res.logical) {
                             added_any = true;
                         }
+                        prod_reachable_sources.insert(res.target.clone());
                         if discovered.insert(res.target) {
                             added_any = true;
                         }
@@ -333,6 +352,8 @@ pub(super) fn collect_rust_source_paths(
 
     Ok(DiscoveredSources {
         rust_sources: discovered,
+        prod_reachable_sources,
+        manifest_dirs,
         logical_aliases,
         extra_include_names,
         extra_include_wrappers,

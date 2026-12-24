@@ -56,6 +56,8 @@ pub(crate) struct RepoScan {
     has_unresolved_include: bool,
     imported_idents: BTreeSet<String>,
     shadowed_tool_namespaces: BTreeSet<String>,
+    std_core_imported_derives: BTreeSet<String>,
+    has_macro_use_extern_crate: bool,
     has_local_proc_macro: bool,
     proc_macro_files: BTreeSet<String>,
     mod_children: BTreeMap<String, BTreeSet<String>>,
@@ -145,6 +147,8 @@ fn walk_use_tree(
                     || (BUILTIN_DERIVES.contains(&bound.as_str()) && !from_std_or_core)
                 {
                     scan.shadowed_tool_namespaces.insert(bound.clone());
+                } else if BUILTIN_DERIVES.contains(&bound.as_str()) && from_std_or_core {
+                    scan.std_core_imported_derives.insert(bound.clone());
                 }
                 scan.imported_idents.insert(bound);
             }
@@ -236,6 +240,7 @@ impl RepoScan {
             fn visit_item_extern_crate(&mut self, ec: &'ast syn::ItemExternCrate) {
                 if has_macro_use_attr(&ec.attrs) {
                     self.scan.has_macro_use = true;
+                    self.scan.has_macro_use_extern_crate = true;
                 }
                 if unraw(&ec.ident) == "proc_macro" {
                     self.scan.has_local_proc_macro = true;
@@ -486,8 +491,14 @@ impl RepoScan {
         &self.structural_items
     }
 
-    pub(crate) fn shadowed_tool_namespaces(&self) -> &BTreeSet<String> {
-        &self.shadowed_tool_namespaces
+    pub(crate) fn shadowed_tool_namespaces(&self) -> BTreeSet<String> {
+        let mut out = self.shadowed_tool_namespaces.clone();
+        if self.has_macro_use_extern_crate {
+            insert_all_exemptible_names(&mut out);
+        } else if out.contains("core") || out.contains("std") {
+            out.extend(self.std_core_imported_derives.iter().cloned());
+        }
+        out
     }
 
     pub(crate) fn has_local_proc_macro(&self) -> bool {

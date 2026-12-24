@@ -559,6 +559,34 @@ pub(super) fn classify_attrs(
         }
     }
 
+    if has_cfg_test || has_unconditional_test {
+        let mut extra = BTreeSet::new();
+        for attr in attrs {
+            if matches!(
+                classify_meta(&attr.meta, aliases, local_namespaces)?,
+                AttrEffect::CfgTestOnly | AttrEffect::UnconditionalTestEntry
+            ) {
+                continue;
+            }
+            let path = attr.meta.path();
+            let is_builtin_test_helper =
+                path.leading_colon.is_none() && path.segments.len() == 1 && {
+                    let name = unraw(&path.segments[0].ident);
+                    matches!(name.as_str(), "ignore" | "should_panic")
+                        && !local_namespaces.contains(&name)
+                };
+            if is_builtin_test_helper {
+                continue;
+            }
+            collect_unknown_meta_names(&attr.meta, local_namespaces, false, &mut extra);
+        }
+        if let Some(first) = extra.into_iter().next() {
+            return Ok(ItemClass::AmbiguousMixed(format!(
+                "item mixes `#[test]`/`#[cfg(test)]` with non-builtin attribute `#[{first}]` that can strip or rewrite test semantics; separate tests from production code"
+            )));
+        }
+    }
+
     if has_cfg_test {
         Ok(ItemClass::TestOnly {
             is_test_entry: has_unconditional_test || ambiguous.is_some(),
