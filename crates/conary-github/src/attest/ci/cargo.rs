@@ -79,22 +79,24 @@ pub(super) fn check_cargo_and_config_manifests(
     extra_include_names: &BTreeSet<String>,
     all: &[removal::Change],
 ) -> Result<()> {
-    let (build_script_sources, has_unresolved_build_dep) =
-        collect_build_script_sources(repo, base, head, extra_include_names);
-    if has_unresolved_build_dep {
+    let CargoEntrySources {
+        build_script_sources,
+        cargo_config_targets,
+        cargo_manifest_targets,
+        has_unresolved,
+    } = collect_cargo_entry_sources(repo, base, head, extra_include_names);
+    if has_unresolved {
         return Err(
-            "repository contains an unparseable Cargo manifest or a build script with unresolvable `include!(...)`/`#[path]`/macro dependencies that can activate tests without negative verification".into(),
+            "repository contains an unparseable Cargo manifest, unresolvable Cargo/config symlink, or a build script with unresolvable `include!(...)`/`#[path]`/macro/IO dependencies that can activate tests without negative verification".into(),
         );
     }
     let has_any_build_script = !build_script_sources.is_empty();
     for a in all {
-        let is_cargo_config = a.path == ".cargo/config.toml"
-            || a.path == ".cargo/config"
-            || a.path.ends_with("/.cargo/config.toml")
-            || a.path.ends_with("/.cargo/config");
+        let is_cargo_config =
+            is_cargo_config_path(&a.path) || cargo_config_targets.contains(a.path.as_str());
         if is_cargo_config {
             return Err(format!(
-                "{}: Cargo config changes (including deletions) can activate `#[cfg]` tests without negative verification",
+                "{}: Cargo config changes (including deletions and symlink targets) can activate `#[cfg]` tests without negative verification",
                 a.path
             )
             .into());
@@ -109,16 +111,15 @@ pub(super) fn check_cargo_and_config_manifests(
             )
             .into());
         }
-        if a.deletes {
-            continue;
-        }
-        let is_manifest = a.path == "Cargo.toml" || a.path.ends_with("/Cargo.toml");
+        let is_manifest = a.path == "Cargo.toml"
+            || a.path.ends_with("/Cargo.toml")
+            || cargo_manifest_targets.contains(a.path.as_str());
         if !is_manifest {
             continue;
         }
-        if a.added {
+        if a.deletes || a.added {
             return Err(format!(
-                "{}: added Cargo manifest can declare `[[test]]` targets or features without negative verification",
+                "{}: added or removed Cargo manifest (or symlink target) can change test targets or features without negative verification",
                 a.path
             )
             .into());
@@ -142,17 +143,34 @@ pub(super) fn check_cargo_and_config_manifests(
     Ok(())
 }
 
+fn is_cargo_config_path(path: &str) -> bool {
+    path == ".cargo/config.toml"
+        || path == ".cargo/config"
+        || path.ends_with("/.cargo/config.toml")
+        || path.ends_with("/.cargo/config")
+}
+
+struct CargoEntrySources {
+    build_script_sources: BTreeSet<String>,
+    cargo_config_targets: BTreeSet<String>,
+    cargo_manifest_targets: BTreeSet<String>,
+    has_unresolved: bool,
+}
+
 /// Transitively collect every build script (`build.rs` and manifest-declared
-/// `[package]`/`[project] build = "..."`) and all its `mod` / `include!` helper
-/// source files across both `base` and `head`, plus whether any manifest failed
-/// to parse or any build script had unresolvable `mod`/`include!` dependencies.
-fn collect_build_script_sources(
+/// `[package]`/`[project] build = "..."`, including symlinked entry points like
+/// `build.rs -> scripts/build.inc`), all its `mod` / `include!` / `include_str!`
+/// helper files, and resolved targets of any symlinked `.cargo/config*` or
+/// `Cargo.toml` across both `base` and `head`.
+fn collect_cargo_entry_sources(
     repo: &Path,
     base: &str,
     head: &str,
     extra_include_names: &BTreeSet<String>,
-) -> (BTreeSet<String>, bool) {
+) -> CargoEntrySources {
     let mut all_build_sources = BTreeSet::new();
+    let mut cargo_config_targets = BTreeSet::new();
+    let mut cargo_manifest_targets = BTreeSet::new();
     let mut has_unresolved = false;
     for rev in [base, head] {
         let Ok(rev_tree) = tree::TreeIndex::load(repo, rev) else {
@@ -160,14 +178,62 @@ fn collect_build_script_sources(
             continue;
         };
         let mut seen = BTreeSet::new();
-        let mut queue = VecDeque::new();
+        // Queue entries carry `(logical_path, resolved_blob_path)` so `mod` /
+        // `include!` inside a symlinked `build.rs -> scripts/build.inc` check
+        // relative to BOTH the symlink's directory and the target's directory.
+        let mut queue: VecDeque<(String, String)> = VecDeque::new();
 
-        for rel in &rev_tree.files {
-            if (rel == "build.rs" || rel.ends_with("/build.rs")) && seen.insert(rel.clone()) {
-                queue.push_back(rel.clone());
+        for rel in rev_tree.all_paths() {
+            if is_cargo_config_path(rel) {
+                match rev_tree.resolve(rel) {
+                    Ok(Some(resolved)) => {
+                        cargo_config_targets.insert(resolved);
+                    }
+                    Ok(None) => {}
+                    Err(_) => has_unresolved = true,
+                }
+            }
+            if rel == ".cargo" || rel.ends_with("/.cargo") {
+                for suffix in ["config.toml", "config"] {
+                    let cand = format!("{rel}/{suffix}");
+                    match rev_tree.resolve(&cand) {
+                        Ok(Some(resolved)) => {
+                            cargo_config_targets.insert(resolved);
+                        }
+                        Ok(None) => {}
+                        Err(_) => has_unresolved = true,
+                    }
+                }
+            }
+            if rel == "build.rs" || rel.ends_with("/build.rs") {
+                all_build_sources.insert(rel.clone());
+                match rev_tree.resolve(rel) {
+                    Ok(Some(resolved)) => {
+                        if seen.insert((rel.clone(), resolved.clone())) {
+                            queue.push_back((rel.clone(), resolved));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => has_unresolved = true,
+                }
             } else if rel == "Cargo.toml" || rel.ends_with("/Cargo.toml") {
-                let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{rev}:{rel}")])
-                else {
+                let resolved_manifest = match rev_tree.resolve(rel) {
+                    Ok(Some(r)) => {
+                        if r != *rel {
+                            cargo_manifest_targets.insert(r.clone());
+                        }
+                        r
+                    }
+                    Ok(None) => continue,
+                    Err(_) => {
+                        has_unresolved = true;
+                        continue;
+                    }
+                };
+                let Ok(bytes) = git_bytes(
+                    repo,
+                    &["cat-file", "blob", &format!("{rev}:{resolved_manifest}")],
+                ) else {
                     continue;
                 };
                 let Ok(src) = std::str::from_utf8(&bytes) else {
@@ -188,33 +254,38 @@ fn collect_build_script_sources(
                     } else {
                         format!("{dir}/{script}")
                     };
-                    if let Some(norm) = inline::normalize_rel_path(&raw) {
-                        match rev_tree.resolve(&norm) {
-                            Ok(Some(resolved)) => {
-                                if seen.insert(resolved.clone()) {
-                                    queue.push_back(resolved);
-                                }
+                    match rev_tree.resolve(&raw) {
+                        Ok(Some(resolved)) => {
+                            if seen.insert((raw.clone(), resolved.clone())) {
+                                queue.push_back((raw, resolved));
                             }
-                            Ok(None) => {
-                                if seen.insert(norm.clone()) {
-                                    queue.push_back(norm);
-                                }
-                            }
-                            Err(_) => has_unresolved = true,
                         }
+                        Ok(None) => {
+                            all_build_sources.insert(raw);
+                        }
+                        Err(_) => has_unresolved = true,
                     }
                 }
             }
         }
 
-        while let Some(rel) = queue.pop_front() {
-            all_build_sources.insert(rel.clone());
-            let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{rev}:{rel}")]) else {
+        while let Some((logical, resolved_path)) = queue.pop_front() {
+            all_build_sources.insert(resolved_path.clone());
+            all_build_sources.insert(logical.clone());
+            let Ok(bytes) = git_bytes(
+                repo,
+                &["cat-file", "blob", &format!("{rev}:{resolved_path}")],
+            ) else {
                 continue;
             };
             let Ok(src) = std::str::from_utf8(&bytes) else {
                 has_unresolved = true;
                 continue;
+            };
+            let base_paths: Vec<&str> = if logical == resolved_path {
+                vec![resolved_path.as_str()]
+            } else {
+                vec![logical.as_str(), resolved_path.as_str()]
             };
             match inline::extract_external_mods(src) {
                 Ok(exts) => {
@@ -222,45 +293,47 @@ fn collect_build_script_sources(
                         if ext.has_unresolved_path {
                             has_unresolved = true;
                         }
-                        if let Ok(cands) = inline::external_mod_candidate_paths(&rel, &ext) {
-                            for cand in cands {
-                                match rev_tree.resolve(&cand) {
-                                    Ok(Some(resolved)) => {
-                                        if seen.insert(resolved.clone()) {
-                                            queue.push_back(resolved);
+                        for bp in &base_paths {
+                            if let Ok(cands) = inline::external_mod_candidate_paths(bp, &ext) {
+                                for cand in cands {
+                                    match rev_tree.resolve(&cand) {
+                                        Ok(Some(resolved)) => {
+                                            if seen.insert((cand.clone(), resolved.clone())) {
+                                                queue.push_back((cand, resolved));
+                                            }
                                         }
+                                        Ok(None) => {}
+                                        Err(_) => has_unresolved = true,
                                     }
-                                    Ok(None) => {}
-                                    Err(_) => has_unresolved = true,
                                 }
+                            } else {
+                                has_unresolved = true;
                             }
-                        } else {
-                            has_unresolved = true;
                         }
                     }
                 }
                 Err(_) => has_unresolved = true,
             }
-            let dir = match rel.rsplit_once('/') {
-                Some((d, _)) => d,
-                None => "",
-            };
             let (inc_paths, unresolved_inc, parse_ok) =
                 inline::extract_include_paths(src, extra_include_names);
             if unresolved_inc || !parse_ok {
                 has_unresolved = true;
             }
-            for inc in inc_paths {
-                let raw = if dir.is_empty() {
-                    inc
-                } else {
-                    format!("{dir}/{inc}")
+            for bp in &base_paths {
+                let dir = match bp.rsplit_once('/') {
+                    Some((d, _)) => d,
+                    None => "",
                 };
-                if let Some(norm) = inline::normalize_rel_path(&raw) {
-                    match rev_tree.resolve(&norm) {
+                for inc in &inc_paths {
+                    let raw = if dir.is_empty() {
+                        inc.clone()
+                    } else {
+                        format!("{dir}/{inc}")
+                    };
+                    match rev_tree.resolve(&raw) {
                         Ok(Some(resolved)) => {
-                            if seen.insert(resolved.clone()) {
-                                queue.push_back(resolved);
+                            if seen.insert((raw.clone(), resolved.clone())) {
+                                queue.push_back((raw, resolved));
                             }
                         }
                         Ok(None) => {}
@@ -268,21 +341,22 @@ fn collect_build_script_sources(
                     }
                 }
             }
-            // Also scan build scripts and their helpers for nested
-            // `include_str!` / `include_bytes!`, filesystem/stdout/command IO,
-            // and macros emitting `mod ...;`.
             let (data_files, unresolved_build) = inline::scan_build_script_file(src);
             if unresolved_build {
                 has_unresolved = true;
             }
-            for df in data_files {
-                let raw = if dir.is_empty() {
-                    df
-                } else {
-                    format!("{dir}/{df}")
+            for bp in &base_paths {
+                let dir = match bp.rsplit_once('/') {
+                    Some((d, _)) => d,
+                    None => "",
                 };
-                if let Some(norm) = inline::normalize_rel_path(&raw) {
-                    match rev_tree.resolve(&norm) {
+                for df in &data_files {
+                    let raw = if dir.is_empty() {
+                        df.clone()
+                    } else {
+                        format!("{dir}/{df}")
+                    };
+                    match rev_tree.resolve(&raw) {
                         Ok(Some(resolved)) => {
                             all_build_sources.insert(resolved);
                         }
@@ -293,7 +367,12 @@ fn collect_build_script_sources(
             }
         }
     }
-    (all_build_sources, has_unresolved)
+    CargoEntrySources {
+        build_script_sources: all_build_sources,
+        cargo_config_targets,
+        cargo_manifest_targets,
+        has_unresolved,
+    }
 }
 
 /// Conservative structural TOML diff for `Cargo.toml`: parses both manifests

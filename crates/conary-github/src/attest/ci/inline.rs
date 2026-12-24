@@ -23,21 +23,23 @@ use syn::spanned::Spanned;
 
 mod attrs;
 mod repo;
+mod scan;
 mod splice;
 mod util;
 
 pub(crate) use repo::RepoScan;
-pub(super) use util::split_leading_prefix;
-pub(crate) use util::{
+pub(crate) use scan::{
     external_mod_candidate_paths, extract_include_paths, file_mentions_macro_or_attr,
-    normalize_rel_path, scan_build_script_file,
+    scan_build_script_file,
 };
+pub(super) use util::split_leading_prefix;
 
 use attrs::{
     ItemClass, classify_attrs, collect_file_bindings, collect_macro_callees,
     collect_token_attr_names, collect_unknown_attr_names, enclosing_cfg_signature,
     has_macro_use_attr, macro_def_may_emit_test_attr, macro_invocation_mentions_test,
-    mod_path_attrs, path_last_segment, tokens_declare_external_mod, unraw,
+    mod_path_attrs, path_last_segment, tokens_declare_external_mod, tokens_mention_mod_keyword,
+    unraw,
 };
 use splice::{
     build_deletion_controls, diff_test_items, splice_scopes, validate_enclosing_and_file_cfg,
@@ -841,11 +843,13 @@ fn walk_items(
                                 out.item_macros.insert(callee);
                             }
                         }
-                        if tokens_declare_external_mod(&mac.mac.tokens) {
+                        if tokens_declare_external_mod(&mac.mac.tokens)
+                            || tokens_mention_mod_keyword(&mac.mac.tokens)
+                        {
                             out.suspicious_prod_items.push((
                                 scope.clone(),
                                 text.clone(),
-                                "item-level macro invocation contains an external `mod <ident>;` declaration that can activate tests; move tests into a dedicated test file".into(),
+                                "item-level macro invocation contains a `mod` declaration/keyword that can activate tests; move tests into a dedicated test file".into(),
                             ));
                         }
                         if macro_invocation_mentions_test(&mac.mac.tokens, aliases) {

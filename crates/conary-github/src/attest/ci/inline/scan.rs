@@ -1,0 +1,456 @@
+//! Source scanning helpers for inline Rust negative planning:
+//! - macro/attribute mention scanning (`file_mentions_macro_or_attr`)
+//! - build-script data/IO scanning (`scan_build_script_file`)
+//! - `include!(...)` extraction with token-stream fallback (`extract_include_paths`)
+//! - external `mod` candidate path generation (`external_mod_candidate_paths`)
+
+use std::collections::BTreeSet;
+
+use syn::Attribute;
+use syn::visit::{self, Visit};
+
+use super::attrs::{
+    collect_macro_callees, collect_token_attr_names, macro_def_may_emit_test_attr,
+    path_last_segment, unraw,
+};
+use super::util::split_leading_prefix;
+
+/// Return true if `src` anywhere (including inside `#[cfg(test)] mod`,
+/// functions, macro invocation inputs, or files containing `include!`) invokes
+/// a macro or carries an attribute whose path mentions any identifier in
+/// `targets`. Fails closed (returns `true`) if `src` cannot be parsed as Rust.
+pub(crate) fn file_mentions_macro_or_attr(src: &str, targets: &BTreeSet<String>) -> bool {
+    let (_, _, clean) = split_leading_prefix(src);
+    let Ok(file) = syn::parse_file(clean) else {
+        return true;
+    };
+    struct MentionFinder<'a> {
+        targets: &'a BTreeSet<String>,
+        found: bool,
+    }
+    impl<'ast> Visit<'ast> for MentionFinder<'_> {
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if self.found {
+                return;
+            }
+            if !mac.path.is_ident("macro_rules") {
+                if mac
+                    .path
+                    .segments
+                    .iter()
+                    .any(|seg| self.targets.contains(&unraw(&seg.ident)))
+                {
+                    self.found = true;
+                    return;
+                }
+                let mut nested = BTreeSet::new();
+                collect_macro_callees(&mac.tokens, &mut nested);
+                collect_token_attr_names(&mac.tokens, &mut nested);
+                if nested.iter().any(|c| self.targets.contains(c)) {
+                    self.found = true;
+                    return;
+                }
+            }
+            visit::visit_macro(self, mac);
+        }
+        fn visit_attribute(&mut self, attr: &'ast Attribute) {
+            if self.found {
+                return;
+            }
+            if meta_mentions_target(&attr.meta, self.targets) {
+                self.found = true;
+                return;
+            }
+            visit::visit_attribute(self, attr);
+        }
+    }
+    let mut finder = MentionFinder {
+        targets,
+        found: false,
+    };
+    finder.visit_file(&file);
+    finder.found
+}
+
+fn meta_mentions_target(meta: &syn::Meta, targets: &BTreeSet<String>) -> bool {
+    if meta
+        .path()
+        .segments
+        .iter()
+        .any(|seg| targets.contains(&unraw(&seg.ident)))
+    {
+        return true;
+    }
+    if path_last_segment(meta.path()) == "cfg_attr"
+        && let syn::Meta::List(list) = meta
+    {
+        let mut names = BTreeSet::new();
+        collect_token_attr_names(&list.tokens, &mut names);
+        if names.iter().any(|n| targets.contains(n)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scan a build script or build-script helper for any data-dependent or
+/// cfg-emitting behavior (including nested `include_str!` / `include_bytes!`,
+/// filesystem reads like `std::fs::read_to_string`, `env` / `Command`, dynamic
+/// stdout printing like `println!`, or macros emitting `mod ...;` / `$m!(...)`).
+/// Ordinary static `println!("cargo::rerun-if-changed=...")` directives are
+/// permitted so unrelated production edits do not fail closed.
+/// Returns `(literal_included_files, has_unresolved_or_dynamic_dep)`.
+pub(crate) fn scan_build_script_file(src: &str) -> (Vec<String>, bool) {
+    let (_, _, clean) = split_leading_prefix(src);
+    let Ok(ts) = clean.parse::<proc_macro2::TokenStream>() else {
+        return (Vec::new(), true);
+    };
+    let mut included_files = Vec::new();
+    let mut unresolved = false;
+    scan_build_tokens(&ts, &mut included_files, &mut unresolved);
+    if let Ok(file) = syn::parse_file(clean) {
+        let empty = BTreeSet::new();
+        struct MacroCheck<'a> {
+            empty: &'a BTreeSet<String>,
+            unresolved: bool,
+        }
+        impl<'ast> Visit<'ast> for MacroCheck<'_> {
+            fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+                if mac.path.is_ident("macro_rules")
+                    && macro_def_may_emit_test_attr(&mac.tokens, self.empty)
+                {
+                    self.unresolved = true;
+                }
+                visit::visit_macro(self, mac);
+            }
+        }
+        let mut mc = MacroCheck {
+            empty: &empty,
+            unresolved: false,
+        };
+        mc.visit_file(&file);
+        if mc.unresolved {
+            unresolved = true;
+        }
+    } else {
+        unresolved = true;
+    }
+    (included_files, unresolved)
+}
+
+fn scan_build_tokens(
+    tokens: &proc_macro2::TokenStream,
+    included_files: &mut Vec<String>,
+    unresolved: &mut bool,
+) {
+    use proc_macro2::TokenTree;
+    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    for i in 0..tts.len() {
+        match &tts[i] {
+            TokenTree::Ident(id) => {
+                let name = unraw(id);
+                if matches!(name.as_str(), "include_str" | "include_bytes")
+                    && let Some(TokenTree::Punct(bang)) = tts.get(i + 1)
+                    && bang.as_char() == '!'
+                    && let Some(TokenTree::Group(args)) = tts.get(i + 2)
+                {
+                    if let Ok(lit) = syn::parse2::<syn::LitStr>(args.stream()) {
+                        included_files.push(lit.value());
+                    } else {
+                        *unresolved = true;
+                    }
+                } else if matches!(name.as_str(), "println" | "print")
+                    && let Some(TokenTree::Punct(bang)) = tts.get(i + 1)
+                    && bang.as_char() == '!'
+                    && let Some(TokenTree::Group(args)) = tts.get(i + 2)
+                {
+                    // Allow ordinary static Cargo directives such as
+                    // `println!("cargo::rerun-if-changed=build.rs")` without
+                    // format placeholders; fail closed on dynamic prints or
+                    // any `rustc-cfg` / `rustc-env` directive.
+                    let is_safe_static_directive = syn::parse2::<syn::LitStr>(args.stream())
+                        .is_ok_and(|lit| {
+                            let s = lit.value();
+                            !s.contains('{')
+                                && !s.contains('\n')
+                                && !s.contains('\r')
+                                && !s.contains("rustc-cfg")
+                                && !s.contains("rustc-env")
+                                && (s.starts_with("cargo:rerun-if-")
+                                    || s.starts_with("cargo::rerun-if-")
+                                    || s.starts_with("cargo:rustc-link-")
+                                    || s.starts_with("cargo::rustc-link-"))
+                        });
+                    if !is_safe_static_directive {
+                        *unresolved = true;
+                    }
+                } else if matches!(
+                    name.as_str(),
+                    "fs" | "File"
+                        | "OpenOptions"
+                        | "read_to_string"
+                        | "read_dir"
+                        | "Command"
+                        | "stdout"
+                        | "writeln"
+                        | "write"
+                ) {
+                    *unresolved = true;
+                }
+            }
+            TokenTree::Literal(lit) => {
+                if lit.to_string().contains("rustc-cfg") {
+                    *unresolved = true;
+                }
+            }
+            TokenTree::Group(g) => scan_build_tokens(&g.stream(), included_files, unresolved),
+            _ => {}
+        }
+    }
+}
+
+/// Extract literal file paths from `include!("...")` (including local and
+/// cross-file `use std::include as load;` aliases AND `macro_rules!` wrappers
+/// around `include!`), returning `(paths, unresolved_include, parse_ok)`.
+/// When `syn::parse_file` fails (e.g. an expression-position `include!`
+/// fragment like `{ use std::include as load; load!(concat!("more", ".inc")) }`),
+/// falls back to a token-stream scan that also resolves local `as` aliases.
+pub(crate) fn extract_include_paths(
+    src: &str,
+    extra_include_names: &BTreeSet<String>,
+) -> (Vec<String>, bool, bool) {
+    let (_, _, clean) = split_leading_prefix(src);
+    let Ok(file) = syn::parse_file(clean) else {
+        let mut paths = Vec::new();
+        let mut unresolved = false;
+        let mut local_aliases = BTreeSet::new();
+        if let Ok(ts) = clean.parse::<proc_macro2::TokenStream>() {
+            collect_token_include_aliases(&ts, extra_include_names, &mut local_aliases);
+            scan_macro_tokens_for_includes(
+                &ts,
+                &local_aliases,
+                extra_include_names,
+                &mut paths,
+                &mut unresolved,
+            );
+        }
+        return (paths, unresolved, false);
+    };
+    let mut aliases = BTreeSet::new();
+    let mut local_namespaces = BTreeSet::new();
+    super::attrs::collect_file_bindings(&file, &mut aliases, &mut local_namespaces);
+    struct IncludeFinder<'a> {
+        aliases: &'a BTreeSet<String>,
+        extra: &'a BTreeSet<String>,
+        paths: Vec<String>,
+        unresolved: bool,
+    }
+    impl<'ast> Visit<'ast> for IncludeFinder<'_> {
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if mac.path.is_ident("macro_rules") {
+                scan_macro_tokens_for_includes(
+                    &mac.tokens,
+                    self.aliases,
+                    self.extra,
+                    &mut self.paths,
+                    &mut self.unresolved,
+                );
+                return;
+            }
+            let name = path_last_segment(&mac.path);
+            if name == "include" || self.aliases.contains(&name) || self.extra.contains(&name) {
+                if let Ok(lit) = syn::parse2::<syn::LitStr>(mac.tokens.clone()) {
+                    self.paths.push(lit.value());
+                } else {
+                    self.unresolved = true;
+                }
+            } else {
+                scan_macro_tokens_for_includes(
+                    &mac.tokens,
+                    self.aliases,
+                    self.extra,
+                    &mut self.paths,
+                    &mut self.unresolved,
+                );
+            }
+            visit::visit_macro(self, mac);
+        }
+    }
+    let mut finder = IncludeFinder {
+        aliases: &aliases,
+        extra: extra_include_names,
+        paths: Vec::new(),
+        unresolved: false,
+    };
+    finder.visit_file(&file);
+    (finder.paths, finder.unresolved, true)
+}
+
+fn collect_token_include_aliases(
+    tokens: &proc_macro2::TokenStream,
+    extra: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    let mut pairs = Vec::new();
+    collect_as_pairs(tokens, &mut pairs);
+    loop {
+        let mut changed = false;
+        for (orig, alias) in &pairs {
+            if (orig == "include" || extra.contains(orig) || out.contains(orig))
+                && out.insert(alias.clone())
+            {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn collect_as_pairs(tokens: &proc_macro2::TokenStream, pairs: &mut Vec<(String, String)>) {
+    use proc_macro2::TokenTree;
+    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    for i in 0..tts.len() {
+        if let (TokenTree::Ident(orig), Some(TokenTree::Ident(kw)), Some(TokenTree::Ident(alias))) =
+            (&tts[i], tts.get(i + 1), tts.get(i + 2))
+            && unraw(kw) == "as"
+        {
+            let a = unraw(alias);
+            if a != "_" {
+                pairs.push((unraw(orig), a));
+            }
+        }
+        if let TokenTree::Group(g) = &tts[i] {
+            collect_as_pairs(&g.stream(), pairs);
+        }
+    }
+}
+
+fn scan_macro_tokens_for_includes(
+    tokens: &proc_macro2::TokenStream,
+    aliases: &BTreeSet<String>,
+    extra: &BTreeSet<String>,
+    paths: &mut Vec<String>,
+    unresolved: &mut bool,
+) {
+    use proc_macro2::TokenTree;
+    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    for i in 0..tts.len() {
+        if let (TokenTree::Ident(id), Some(TokenTree::Punct(bang)), Some(TokenTree::Group(args))) =
+            (&tts[i], tts.get(i + 1), tts.get(i + 2))
+            && bang.as_char() == '!'
+        {
+            let name = unraw(id);
+            if name == "include" || aliases.contains(&name) || extra.contains(&name) {
+                if let Ok(lit) = syn::parse2::<syn::LitStr>(args.stream()) {
+                    paths.push(lit.value());
+                } else {
+                    *unresolved = true;
+                }
+            }
+        }
+        if let TokenTree::Ident(id) = &tts[i]
+            && unraw(id) == "mod"
+            && let Some(TokenTree::Ident(_)) = tts.get(i + 1)
+            && let Some(TokenTree::Punct(p)) = tts.get(i + 2)
+            && p.as_char() == ';'
+        {
+            *unresolved = true;
+        }
+        if let TokenTree::Group(g) = &tts[i] {
+            scan_macro_tokens_for_includes(&g.stream(), aliases, extra, paths, unresolved);
+        }
+    }
+}
+
+/// Compute candidate raw paths (preserving `..` segments so `TreeIndex::resolve`
+/// expands tracked symlinks BEFORE collapsing `..`, matching POSIX semantics)
+/// that an external `mod name;` declaration inside `decl_file` can resolve to
+/// under Rust's module path rules.
+pub(crate) fn external_mod_candidate_paths(
+    decl_file: &str,
+    ext: &super::ExternalModChange,
+) -> Result<Vec<String>, String> {
+    let base_dir = match decl_file.rsplit_once('/') {
+        Some((dir, _)) => dir.to_owned(),
+        None => String::new(),
+    };
+    let file_name = decl_file.rsplit('/').next().unwrap_or(decl_file);
+    let stem = file_name.strip_suffix(".rs").unwrap_or(file_name);
+
+    let join_raw = |prefix: &str, sub: &str| -> Result<String, String> {
+        if sub.starts_with('/') {
+            return Err(format!(
+                "{decl_file}: changed `mod {};` has absolute `#[path = \"{sub}\"]` outside repository root",
+                ext.name
+            ));
+        }
+        Ok(if prefix.is_empty() {
+            sub.to_owned()
+        } else {
+            format!("{prefix}/{sub}")
+        })
+    };
+
+    // Only `mod.rs` is unambiguously a directory module root; `lib.rs` and
+    // `main.rs` can ALSO be nested submodules (e.g. `src/parent/main.rs` with
+    // `src/parent/main/child.rs`), so conservatively check both `<stem>/` and
+    // `base_dir` for every file other than `mod.rs`.
+    let mut start_dirs = Vec::new();
+    if stem == "mod" {
+        start_dirs.push(base_dir.clone());
+    } else {
+        start_dirs.push(join_raw(&base_dir, stem)?);
+        if !start_dirs.contains(&base_dir) {
+            start_dirs.push(base_dir.clone());
+        }
+    }
+
+    let mut dirs = start_dirs;
+    for seg_options in &ext.ancestor_path_dirs {
+        let mut next = Vec::new();
+        for cur in &dirs {
+            for seg in seg_options {
+                let p = join_raw(cur, seg)?;
+                if !next.contains(&p) {
+                    next.push(p);
+                }
+            }
+        }
+        for seg in seg_options {
+            let p = join_raw(&base_dir, seg)?;
+            if !next.contains(&p) {
+                next.push(p);
+            }
+        }
+        if !next.is_empty() {
+            dirs = next;
+        }
+    }
+
+    let mut out = Vec::new();
+    if !ext.path_attrs.is_empty() {
+        for custom in &ext.path_attrs {
+            for d in &dirs {
+                let p = join_raw(d, custom)?;
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+            let p = join_raw(&base_dir, custom)?;
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    for d in &dirs {
+        for cand in [format!("{}.rs", ext.name), format!("{}/mod.rs", ext.name)] {
+            let p = join_raw(d, &cand)?;
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    Ok(out)
+}

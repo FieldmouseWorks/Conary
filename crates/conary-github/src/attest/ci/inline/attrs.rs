@@ -763,20 +763,23 @@ fn collect_meta_paths(meta: &Meta, out: &mut Vec<String>, unresolved: &mut bool)
 }
 
 /// Return true if an arbitrary token stream contains an external module
-/// declaration (`mod <ident>;`, `mod $m;`, `mod $($t)*;`, etc. — any `mod`
-/// followed by `;` rather than `{ ... }`), which can load an external file
-/// when expanded by a macro.
+/// declaration (`mod <ident>;`, `mod $m;`, `mod $($t)*;`, or `mod $...`
+/// without an inline `{ ... }` body) that can load an external file when
+/// expanded by a macro.
 pub(super) fn tokens_declare_external_mod(tokens: &TokenStream) -> bool {
     let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
     for i in 0..tts.len() {
         if let TokenTree::Ident(id) = &tts[i]
             && unraw(id) == "mod"
         {
-            // Scan forward across module name tokens (ident, raw ident,
-            // `$ident`, or macro repetition `$(...)*`) until we hit `;`
-            // (external module!) or `{` (inline module) or another delimiter.
+            // Scan forward across module name tokens (ident, `$ident`, or
+            // repetition `$(...)*`). Only an inline `mod <ident> { ... }`
+            // (with a concrete identifier followed by `{`) is unambiguously
+            // NOT an external module declaration; `mod ...;` and `mod $...`
+            // (which can receive `;` from the invocation) return `true`.
             let mut j = i + 1;
             let mut saw_name = false;
+            let mut saw_meta = false;
             while let Some(tt) = tts.get(j) {
                 match tt {
                     TokenTree::Punct(p) if p.as_char() == ';' => {
@@ -785,12 +788,20 @@ pub(super) fn tokens_declare_external_mod(tokens: &TokenStream) -> bool {
                         }
                         break;
                     }
-                    TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => break,
+                    TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => {
+                        saw_meta = false;
+                        break;
+                    }
                     TokenTree::Ident(_) => {
                         saw_name = true;
                         j += 1;
                     }
-                    TokenTree::Punct(p) if matches!(p.as_char(), '$' | '*' | '+' | '?' | ':') => {
+                    TokenTree::Punct(p) if p.as_char() == '$' => {
+                        saw_name = true;
+                        saw_meta = true;
+                        j += 1;
+                    }
+                    TokenTree::Punct(p) if matches!(p.as_char(), '*' | '+' | '?' | ':') => {
                         saw_name = true;
                         j += 1;
                     }
@@ -800,6 +811,9 @@ pub(super) fn tokens_declare_external_mod(tokens: &TokenStream) -> bool {
                     }
                     _ => break,
                 }
+            }
+            if saw_meta {
+                return true;
             }
         }
         if let TokenTree::Group(g) = &tts[i]
@@ -811,65 +825,34 @@ pub(super) fn tokens_declare_external_mod(tokens: &TokenStream) -> bool {
     false
 }
 
-/// Collect unrecognized attribute identifier names inside `# [...]` / `#! [...]`
-/// groups within an arbitrary macro invocation's token stream (e.g.
-/// `items! { #[crate::attrs::case] fn added() {} }`) so cross-file test/cfg
-/// aliases inside macro inputs still reach `RepoScan`.
-pub(super) fn collect_token_attr_names(tokens: &TokenStream, out: &mut BTreeSet<String>) {
-    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
-    let mut i = 0;
-    while i < tts.len() {
-        if let TokenTree::Punct(p) = &tts[i]
-            && p.as_char() == '#'
-        {
-            let mut next = i + 1;
-            if let Some(TokenTree::Punct(bang)) = tts.get(next)
-                && bang.as_char() == '!'
-            {
-                next += 1;
-            }
-            if let Some(TokenTree::Group(g)) = tts.get(next)
-                && g.delimiter() == Delimiter::Bracket
-            {
-                collect_bracket_idents(&g.stream(), out);
-            }
+/// Return true if a macro invocation's input tokens contain the `mod` keyword
+/// (e.g. `m!(mod cases)` or `items! { mod cases; }`).
+pub(super) fn tokens_mention_mod_keyword(tokens: &TokenStream) -> bool {
+    for tt in tokens.clone() {
+        match tt {
+            TokenTree::Ident(id) if unraw(&id) == "mod" => return true,
+            TokenTree::Group(g) if tokens_mention_mod_keyword(&g.stream()) => return true,
+            _ => {}
         }
-        if let TokenTree::Group(g) = &tts[i] {
-            collect_token_attr_names(&g.stream(), out);
-        }
-        i += 1;
     }
+    false
 }
 
-fn collect_bracket_idents(tokens: &TokenStream, out: &mut BTreeSet<String>) {
+/// Collect identifier names within an arbitrary macro invocation's token
+/// stream (both inside `# [...]` attribute brackets AND top-level macro
+/// arguments like `m!(crate::attrs::case)`) so cross-file test/cfg aliases
+/// (including built-in-looking names like `#[crate::attrs::inline]`) still
+/// reach `RepoScan`.
+pub(super) fn collect_token_attr_names(tokens: &TokenStream, out: &mut BTreeSet<String>) {
     for tt in tokens.clone() {
         match tt {
             TokenTree::Ident(id) => {
                 let name = unraw(&id);
-                if !matches!(
-                    name.as_str(),
-                    "allow"
-                        | "warn"
-                        | "deny"
-                        | "forbid"
-                        | "expect"
-                        | "cfg"
-                        | "cfg_attr"
-                        | "doc"
-                        | "derive"
-                        | "inline"
-                        | "must_use"
-                        | "cold"
-                        | "deprecated"
-                        | "repr"
-                        | "crate"
-                        | "super"
-                        | "self"
-                ) {
+                if !matches!(name.as_str(), "crate" | "super" | "self") {
                     out.insert(name);
                 }
             }
-            TokenTree::Group(g) => collect_bracket_idents(&g.stream(), out),
+            TokenTree::Group(g) => collect_token_attr_names(&g.stream(), out),
             _ => {}
         }
     }

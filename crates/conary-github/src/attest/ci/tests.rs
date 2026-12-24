@@ -2359,3 +2359,302 @@ fn round15_inline_mod_reexports_nested_attr_aliases_build_io_repetition_mod_syml
         );
     }
 }
+
+#[test]
+fn round16_reexports_nested_attrs_macros_symlinks_and_build_directives() {
+    // P1-1: same-name re-export swap (`defs::a::make` -> `defs::b::make`),
+    // explicit `as make`, complementary `#[cfg]` swaps, AND chained alias
+    // propagation (`mid::make` -> unchanged `top::build` -> unchanged caller).
+    for (base_alias, head_alias, desc) in [
+        (
+            "pub use crate::defs::a::make;\n",
+            "pub use crate::defs::b::make;\n",
+            "same-name re-export swap",
+        ),
+        (
+            "pub use crate::defs::a::make as make;\n",
+            "pub use crate::defs::b::make as make;\n",
+            "explicit `as make` swap",
+        ),
+        (
+            "#[cfg(unix)]\npub use crate::defs::a::make;\n#[cfg(windows)]\npub use crate::defs::b::make;\n",
+            "#[cfg(windows)]\npub use crate::defs::a::make;\n#[cfg(unix)]\npub use crate::defs::b::make;\n",
+            "complementary #[cfg] swap",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "pub mod a { #[macro_export] macro_rules! noop_m { () => {}; } pub use noop_m as make; }\n\
+             pub mod b { #[macro_export] macro_rules! gen_m { () => { #[test] fn added() {} }; } pub use gen_m as make; }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/alias.rs"), base_alias).unwrap();
+        std::fs::write(
+            r.join("src/top.rs"),
+            "pub use crate::alias::make as build;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\nmod alias;\nmod top;\ntop::build!();\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/alias.rs"), head_alias).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\nmod alias;\nmod top;\ntop::build!();\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1 ({desc}) must fail closed when activating unchanged caller"
+        );
+    }
+
+    // P1-2: cross-file test alias named `inline` inside macro input AND
+    // `$a:meta` macro invoked with `crate::attrs::case`.
+    for (attrs_src, lib_base, lib_head, desc) in [
+        (
+            "pub use core::prelude::v1::test as inline;\n",
+            "mod attrs;\nmacro_rules! items { ($($t:tt)*) => { $($t)* }; }\npub fn prod() -> i32 { 1 }\n",
+            "mod attrs;\nmacro_rules! items { ($($t:tt)*) => { $($t)* }; }\nitems! { #[crate::attrs::inline] fn added() {} }\npub fn prod() -> i32 { 2 }\n",
+            "builtin-named cross-file alias inside macro input",
+        ),
+        (
+            "pub use core::prelude::v1::test as case;\n",
+            "mod attrs;\nmacro_rules! m { ($a:meta) => { #[$a] fn added() {} }; }\npub fn prod() -> i32 { 1 }\n",
+            "mod attrs;\nmacro_rules! m { ($a:meta) => { #[$a] fn added() {} }; }\nm!(crate::attrs::case);\npub fn prod() -> i32 { 2 }\n",
+            "$a:meta macro with cross-file alias argument",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/attrs.rs"), attrs_src).unwrap();
+        std::fs::write(r.join("src/lib.rs"), lib_base).unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/lib.rs"), lib_head).unwrap();
+        let h = commit(r);
+        assert!(plan(r, &b, &h).is_err(), "P1-2 ({desc}) must fail closed");
+    }
+
+    // P1-3: macro repetition receiving `;` from invocation AND metavariable
+    // emitting `mod` keyword.
+    for (lib_base, lib_head, desc) in [
+        (
+            "macro_rules! m { ($($t:tt)*) => { mod $($t)* }; }\npub fn prod() -> i32 { 1 }\n",
+            "macro_rules! m { ($($t:tt)*) => { mod $($t)* }; }\nm!(cases;);\npub fn prod() -> i32 { 2 }\n",
+            "macro repetition receiving semicolon from invocation",
+        ),
+        (
+            "macro_rules! m { ($kw:ident $n:ident) => { $kw $n; }; }\npub fn prod() -> i32 { 1 }\n",
+            "macro_rules! m { ($kw:ident $n:ident) => { $kw $n; }; }\nm!(mod cases);\npub fn prod() -> i32 { 2 }\n",
+            "metavariable emitting `mod` keyword",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/cases.rs"), "#[test]\nfn added() {}\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), lib_base).unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/lib.rs"), lib_head).unwrap();
+        let h = commit(r);
+        assert!(plan(r, &b, &h).is_err(), "P1-3 ({desc}) must fail closed");
+    }
+
+    // P1-4, P1-5, P2-1a: Unix symlink tests (retargeting, `current/../cases.rs`,
+    // symlinked `src/lib.rs`, `build.rs`, `.cargo/config.toml`, and negative-tree
+    // traversal of newly added symlink).
+    #[cfg(unix)]
+    {
+        // P1-4a: retargeting `src/current` from safe dir to test dir.
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/safe")).unwrap();
+        std::fs::create_dir_all(r.join("src/real")).unwrap();
+        std::fs::write(r.join("src/safe/cases.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(r.join("src/real/cases.rs"), "#[test]\nfn added() {}\n").unwrap();
+        std::os::unix::fs::symlink("safe", r.join("src/current")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[path = \"current/cases.rs\"]\nmod cases;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::remove_file(r.join("src/current")).unwrap();
+        std::os::unix::fs::symlink("real", r.join("src/current")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[path = \"current/cases.rs\"]\nmod cases;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-4a: retargeting symlink to test-bearing directory must fail closed"
+        );
+
+        // P1-4b: `#[path = "current/../cases.rs"]` expands `src/current -> a/b`
+        // BEFORE collapsing `..` to resolve `src/a/cases.rs`.
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/a/b")).unwrap();
+        std::fs::write(r.join("src/a/cases.rs"), "#[test]\nfn added() {}\n").unwrap();
+        std::os::unix::fs::symlink("a/b", r.join("src/current")).unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[path = \"current/../cases.rs\"]\nmod cases;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-4b: symlink expansion before `..` must detect src/a/cases.rs"
+        );
+
+        // P1-5a: symlinked `src/lib.rs -> lib.inc`.
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::write(r.join("src/lib.inc"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::os::unix::fs::symlink("lib.inc", r.join("src/lib.rs")).unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.inc"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).unwrap().tree.is_some(),
+            "P1-5a: symlinked src/lib.rs -> lib.inc must discover src/lib.inc"
+        );
+
+        // P1-5b: symlinked `build.rs -> scripts/build.inc`.
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::create_dir_all(r.join("scripts")).unwrap();
+        std::fs::write(r.join("scripts/build.inc"), "fn main() {}\n").unwrap();
+        std::os::unix::fs::symlink("scripts/build.inc", r.join("build.rs")).unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("scripts/build.inc"),
+            "fn main() { println!(\"cargo::rustc-cfg=extra\"); }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-5b: symlinked build.rs -> scripts/build.inc must fail closed when edited"
+        );
+
+        // P1-5c: symlinked `.cargo/config.toml -> ../cfg.inc`.
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::create_dir_all(r.join(".cargo")).unwrap();
+        std::fs::write(r.join("cfg.inc"), "[build]\n").unwrap();
+        std::os::unix::fs::symlink("../cfg.inc", r.join(".cargo/config.toml")).unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("cfg.inc"),
+            "[build]\nrustflags = [\"--cfg\", \"extra\"]\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-5c: symlinked .cargo/config.toml -> ../cfg.inc must fail closed when edited"
+        );
+
+        // P2-1a: spliced negative tree traversing newly added symlink absent on base.
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/real")).unwrap();
+        std::fs::write(r.join("src/real/helper.rs"), "pub fn h() {}\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::os::unix::fs::symlink("real", r.join("src/link")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[cfg(test)]\nmod checks {\n    #[path = \"link/helper.rs\"]\n    mod helper;\n    #[test]\n    fn ok() { helper::h(); }\n}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P2-1a: spliced negative tree traversing added symlink absent on base must fail closed"
+        );
+    }
+
+    // P2-1b: expression fragment containing local `use std::include as load;`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/expr.inc"),
+            "{ use std::include as load; load!(concat!(\"more\", \".inc\")) }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/more.inc"), "42\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn ok() { let _: i32 = include!(\"expr.inc\"); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P2-1b: expression fragment with local `use std::include as load;` must fail closed"
+        );
+    }
+
+    // P2-2: unchanged `build.rs` with ONLY `println!("cargo::rerun-if-changed=build.rs");`
+    // allows an unrelated production-only edit to return `tree: None`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("build.rs"),
+            "fn main() {\n    println!(\"cargo::rerun-if-changed=build.rs\");\n}\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        let h = commit(r);
+        let p = plan(r, &b, &h).expect("static rerun-if-changed build.rs must not block prod edit");
+        assert!(
+            p.tree.is_none(),
+            "P2-2: unrelated prod-only edit with static rerun-if-changed build.rs needs no negative"
+        );
+    }
+}
