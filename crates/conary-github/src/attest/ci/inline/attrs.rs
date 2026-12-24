@@ -163,7 +163,7 @@ pub(super) fn matches_alias(name: &str, aliases: &BTreeSet<String>) -> bool {
     aliases.contains(name) || (!name.is_ascii() && aliases.iter().any(|a| !a.is_ascii()))
 }
 
-fn is_test_attr_name(name: &str) -> bool {
+pub(super) fn is_test_attr_name(name: &str) -> bool {
     matches!(
         name,
         "test" | "wasm_bindgen_test" | "rstest" | "test_case" | "quickcheck" | "proptest"

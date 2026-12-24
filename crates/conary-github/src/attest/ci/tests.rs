@@ -4156,3 +4156,270 @@ fn round23_macro_synthesized_aliases_cross_file_gen_body_and_subdir_plan() {
         );
     }
 }
+
+#[test]
+fn round24_forwarded_imports_item_emit_casts_and_trailing_space_repo() {
+    // P1-1a: `macro_rules! bind { ($($p:tt)*) => { pub use $($p)*; }; }`
+    // forwarding `std::prelude::v1::test as case` must fail closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "macro_rules! bind { ($($p:tt)*) => { pub use $($p)*; }; }\nbind!(std::prelude::v1::test as case);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 2 }\n#[crate::defs::case]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1a: forwarded `test as case` import must fail closed"
+        );
+    }
+
+    // P1-1b: `bind!(std::include as load)` + edited `.inc` file with `#[test]`
+    // must fail closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "macro_rules! bind { ($($p:tt)*) => { pub use $($p)*; }; }\nbind!(std::include as load);\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/cases.inc"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\ncrate::defs::load!(\"cases.inc\");\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/cases.inc"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1b: forwarded `include as load` with edited `.inc` must fail closed"
+        );
+    }
+
+    // P1-1c: `bind!(std::include_str as fixture)` + new inline test referencing
+    // added fixture file must fail closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "macro_rules! bind { ($($p:tt)*) => { pub use $($p)*; }; }\nbind!(std::include_str as fixture);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/a.txt"), "hello\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 2 }\n#[test]\nfn added() { let _ = crate::defs::fixture!(\"a.txt\"); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1c: forwarded `include_str as fixture` with added fixture must fail closed"
+        );
+    }
+
+    // P1-1d: generic passthrough macro forwarding `pub use ... as case;` must
+    // also register the rename and fail closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "macro_rules! pass { ($($t:tt)*) => { $($t)* }; }\npass! { pub use std::prelude::v1::test as case; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 2 }\n#[crate::defs::case]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1d: passthrough macro forwarding `pub use ... as case;` must fail closed"
+        );
+    }
+
+    // P1-2a: changing an exported item-forwarding macro from discarding to
+    // emitting activates an unchanged `crate::emit! { #[test] fn added() {} }`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "#[macro_export]\nmacro_rules! emit { ($i:item) => {}; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/client.rs"),
+            "crate::emit! { #[test] fn added() {} }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\nmod client;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "#[macro_export]\nmacro_rules! emit { ($i:item) => { $i }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\nmod client;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2a: changing discard macro to emit `$i` with unchanged `#[test]` caller must fail closed"
+        );
+    }
+
+    // P1-2b: renamed caller `use crate::emit as run; run! { #[test] fn added() {} }`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "#[macro_export]\nmacro_rules! emit { ($i:item) => {}; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/client.rs"),
+            "use crate::emit as run;\nrun! { #[test] fn added() {} }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\nmod client;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "#[macro_export]\nmacro_rules! emit { ($i:item) => { $i }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\nmod client;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2b: renamed item-forwarding macro caller must fail closed when macro body changes"
+        );
+    }
+
+    // P2-1: ordinary expression casts (`((x) & 0x1f) as usize` and `$x as $ty`)
+    // inside `macro_rules!` must NOT be misclassified as dynamic imports or
+    // wildcard aliases (nor taint `usize` in `thread_local!`).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::create_dir_all(r.join("tests")).unwrap();
+        std::fs::write(
+            r.join("src/id.rs"),
+            "macro_rules! cast_helpers {\n    ($x:expr, $t:ty) => {{\n        let a = (($x) & 0x1f) as usize;\n        let b = ($x as $t) as usize;\n        a + b\n    }};\n}\npub fn val() -> usize { cast_helpers!(3u32, u64) }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/git.rs"),
+            "thread_local! { static COUNT: usize = 0; }\npub fn prod() -> usize { COUNT.with(|c| *c) + 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub mod git;\npub mod id;\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/git.rs"),
+            "use std::cell::Cell;\nthread_local! { static COUNT: Cell<usize> = const { Cell::new(0) }; }\npub fn prod() -> usize { COUNT.with(|c| c.get()) + 2 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("tests/smoke.rs"),
+            "#[test]\nfn checks_prod() { assert_eq!(2, 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let p = plan(r, &b, &h).expect(
+            "P2-1: ordinary casts inside macro_rules! must not block unrelated negative runs",
+        );
+        assert!(p.tree.is_some());
+        assert_eq!(p.tests, vec!["tests/smoke.rs"]);
+    }
+
+    // P2-2: repository checkout whose root directory name ends with a trailing
+    // space must plan cleanly from a subdirectory without corrupting the path.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path().join("my repo ");
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        run(&r, &["init", "-q"]);
+        std::fs::write(r.join("src/cases.inc"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "include!(\"cases.inc\");\n").unwrap();
+        let b = commit(&r);
+        std::fs::write(
+            r.join("src/cases.inc"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(&r);
+        let root_plan = plan(&r, &b, &h).unwrap();
+        let sub_plan = plan(&r.join("src"), &b, &h)
+            .expect("P2-2: planning from subdirectory inside trailing-space repo must succeed");
+        assert!(sub_plan.tree.is_some());
+        assert_eq!(sub_plan.tree, root_plan.tree);
+        assert_eq!(sub_plan.tests, root_plan.tests);
+    }
+}

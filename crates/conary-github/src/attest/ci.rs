@@ -150,7 +150,11 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     // `git ls-tree` always see full repository-relative paths.
     let normalized_repo = git(repo, &["rev-parse", "--show-toplevel"])
         .ok()
-        .map(|s| std::path::PathBuf::from(s.trim()))
+        .map(|s| {
+            let trimmed = s.strip_suffix('\n').unwrap_or(&s);
+            let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+            std::path::PathBuf::from(trimmed)
+        })
         .filter(|p| !p.as_os_str().is_empty());
     let repo = normalized_repo.as_deref().unwrap_or(repo);
     let base = git(repo, &["merge-base", base, head])?.trim().to_owned();

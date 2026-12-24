@@ -22,7 +22,8 @@ use syn::{Attribute, UseTree};
 use super::super::tree::TreeIndex;
 use super::attrs::{
     collect_macro_callees, enclosing_cfg_signature, has_macro_export_attr, has_macro_use_attr,
-    macro_def_may_emit_test_attr, matches_alias, unraw,
+    is_test_attr_name, macro_def_may_emit_test_attr, matches_alias, path_last_segment,
+    tokens_declare_external_mod, unraw,
 };
 use super::scan::{external_mod_candidate_paths, extract_include_paths};
 use super::util::mod_header_sig;
@@ -42,6 +43,7 @@ pub(crate) struct RepoScan {
     wildcard_aliases: BTreeSet<String>,
     has_dynamic_macro_alias: bool,
     macros: Vec<RepoMacroDef>,
+    macro_calls: Vec<RepoMacroCall>,
     structural_items: BTreeMap<String, Vec<String>>,
     has_macro_use: bool,
     has_unresolved_include: bool,
@@ -55,6 +57,11 @@ struct RepoMacroDef {
     exported: bool,
     tokens: TokenStream,
     callees: BTreeSet<String>,
+}
+
+struct RepoMacroCall {
+    callee: String,
+    tokens: TokenStream,
 }
 
 fn span_with_attrs(span: proc_macro2::Span, attrs: &[Attribute]) -> Range<usize> {
@@ -122,6 +129,65 @@ fn tokens_contain_pound(tokens: &TokenStream) -> bool {
     false
 }
 
+fn macro_def_may_forward_items(tokens: &TokenStream) -> bool {
+    use proc_macro2::TokenTree;
+    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    for i in 0..tts.len() {
+        if i >= 2
+            && let (
+                Some(TokenTree::Punct(dollar)),
+                Some(TokenTree::Ident(_)),
+                TokenTree::Punct(colon),
+                Some(TokenTree::Ident(spec)),
+            ) = (tts.get(i - 2), tts.get(i - 1), &tts[i], tts.get(i + 1))
+            && dollar.as_char() == '$'
+            && colon.as_char() == ':'
+            && matches!(
+                spec.to_string().as_str(),
+                "item" | "tt" | "stmt" | "block" | "meta"
+            )
+        {
+            return true;
+        }
+        if let TokenTree::Group(g) = &tts[i]
+            && macro_def_may_forward_items(&g.stream())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn tokens_may_contain_test_or_activation(
+    tokens: &TokenStream,
+    derived_aliases: &BTreeSet<String>,
+    test_names: &BTreeSet<String>,
+) -> bool {
+    if tokens_declare_external_mod(tokens) {
+        return true;
+    }
+    let mut stack = vec![tokens.clone()];
+    while let Some(ts) = stack.pop() {
+        for tt in ts {
+            match tt {
+                proc_macro2::TokenTree::Ident(id) => {
+                    let s = unraw(&id);
+                    if is_test_attr_name(&s)
+                        || matches!(s.as_str(), "cfg" | "cfg_attr" | "path" | "include" | "use")
+                        || matches_alias(&s, derived_aliases)
+                        || matches_alias(&s, test_names)
+                    {
+                        return true;
+                    }
+                }
+                proc_macro2::TokenTree::Group(g) => stack.push(g.stream()),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 fn scan_macro_def_reexports(
     tokens: &TokenStream,
     renames: &mut Vec<UseRename>,
@@ -131,49 +197,131 @@ fn scan_macro_def_reexports(
 ) {
     use proc_macro2::TokenTree;
     let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
-    for i in 0..tts.len() {
-        if let TokenTree::Ident(id) = &tts[i] {
-            let s = unraw(id);
-            if matches!(s.as_str(), "use" | "mod" | "extern") {
-                *mentions_binding_kw = true;
-            }
-            if s == "as" {
-                // `orig as alias`, `$m as alias`, or `... as $alias`.
-                match tts.get(i + 1) {
-                    Some(TokenTree::Ident(alias)) => {
-                        let a = unraw(alias);
-                        if a != "_" {
-                            if i >= 2
-                                && matches!(tts.get(i - 2), Some(TokenTree::Punct(p)) if p.as_char() == '$')
-                            {
-                                wildcard_aliases.insert(a);
-                            } else if i >= 1
-                                && let Some(TokenTree::Ident(orig)) = tts.get(i - 1)
-                            {
-                                renames.push(UseRename {
-                                    orig: unraw(orig),
-                                    alias: a,
-                                });
-                            } else {
-                                wildcard_aliases.insert(a);
-                            }
-                        }
-                    }
-                    Some(TokenTree::Punct(p)) if p.as_char() == '$' => {
-                        *has_dynamic_alias = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if let TokenTree::Group(g) = &tts[i] {
-            scan_macro_def_reexports(
-                &g.stream(),
+    let mut found_arrow = false;
+    let mut i = 0;
+    while i < tts.len() {
+        if let (TokenTree::Punct(eq), Some(TokenTree::Punct(gt)), Some(TokenTree::Group(expansion))) =
+            (&tts[i], tts.get(i + 1), tts.get(i + 2))
+            && eq.as_char() == '='
+            && gt.as_char() == '>'
+        {
+            found_arrow = true;
+            scan_use_tokens(
+                &expansion.stream(),
+                false,
+                true,
                 renames,
                 wildcard_aliases,
                 has_dynamic_alias,
                 mentions_binding_kw,
             );
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    if !found_arrow {
+        scan_use_tokens(
+            tokens,
+            false,
+            true,
+            renames,
+            wildcard_aliases,
+            has_dynamic_alias,
+            mentions_binding_kw,
+        );
+    }
+}
+
+fn scan_use_tokens(
+    tokens: &TokenStream,
+    mut in_use: bool,
+    is_macro_def: bool,
+    renames: &mut Vec<UseRename>,
+    wildcard_aliases: &mut BTreeSet<String>,
+    has_dynamic_alias: &mut bool,
+    mentions_binding_kw: &mut bool,
+) {
+    use proc_macro2::{Delimiter, TokenTree};
+    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    for i in 0..tts.len() {
+        match &tts[i] {
+            TokenTree::Punct(p) => {
+                if p.as_char() == ';' {
+                    in_use = false;
+                } else if is_macro_def && in_use && p.as_char() == '$' {
+                    // `$m as concrete_alias` is tracked precisely via
+                    // `wildcard_aliases`; any other metavariable or repetition
+                    // inside `use ...;` (such as `pub use $($p)*;` or
+                    // `pub use ... as $a;`) can synthesize arbitrary aliases.
+                    let is_fixed_alias_metavar = matches!(
+                        (tts.get(i + 1), tts.get(i + 2), tts.get(i + 3)),
+                        (
+                            Some(TokenTree::Ident(_)),
+                            Some(TokenTree::Ident(as_kw)),
+                            Some(TokenTree::Ident(alias)),
+                        ) if as_kw == "as" && unraw(alias) != "_"
+                    );
+                    if !is_fixed_alias_metavar {
+                        *has_dynamic_alias = true;
+                    }
+                }
+            }
+            TokenTree::Ident(id) => {
+                if id == "use" || id == "mod" || id == "extern" {
+                    *mentions_binding_kw = true;
+                }
+                if id == "use" {
+                    in_use = true;
+                } else if in_use && id == "as" {
+                    // Strictly inside `use ...;`: extract `orig as alias`,
+                    // `$m as alias`, or `... as $alias` without misclassifying
+                    // expression casts like `x as usize` or `$x as $ty`.
+                    match tts.get(i + 1) {
+                        Some(TokenTree::Ident(alias)) => {
+                            let a = unraw(alias);
+                            if a != "_" {
+                                if is_macro_def
+                                    && i >= 2
+                                    && matches!(tts.get(i - 2), Some(TokenTree::Punct(p)) if p.as_char() == '$')
+                                {
+                                    wildcard_aliases.insert(a);
+                                } else if i >= 1
+                                    && let Some(TokenTree::Ident(orig)) = tts.get(i - 1)
+                                {
+                                    renames.push(UseRename {
+                                        orig: unraw(orig),
+                                        alias: a,
+                                    });
+                                } else if is_macro_def {
+                                    wildcard_aliases.insert(a);
+                                }
+                            }
+                        }
+                        Some(TokenTree::Punct(p)) if is_macro_def && p.as_char() == '$' => {
+                            *has_dynamic_alias = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            TokenTree::Group(g) => {
+                let child_in_use = in_use
+                    && (g.delimiter() == Delimiter::Brace
+                        || (is_macro_def
+                            && i >= 1
+                            && matches!(tts.get(i - 1), Some(TokenTree::Punct(p)) if p.as_char() == '$')));
+                scan_use_tokens(
+                    &g.stream(),
+                    child_in_use,
+                    is_macro_def,
+                    renames,
+                    wildcard_aliases,
+                    has_dynamic_alias,
+                    mentions_binding_kw,
+                );
+            }
+            TokenTree::Literal(_) => {}
         }
     }
 }
@@ -263,6 +411,7 @@ impl RepoScan {
                         || direct_test
                         || mentions_binding_kw
                         || tokens_contain_pound(&m.mac.tokens)
+                        || macro_def_may_forward_items(&m.mac.tokens)
                     {
                         let body = m.mac.tokens.to_string();
                         self.sig.push(format!(
@@ -285,10 +434,30 @@ impl RepoScan {
                 } else {
                     // Record every item-level macro invocation (such as
                     // `include!(...)` or `bind!(gen_m);`) so changing its
-                    // arguments or path invalidates the structural signature.
+                    // arguments or path invalidates the structural signature,
+                    // extract any `use ... as ...;` re-exports forwarded
+                    // through passthrough macros, and keep invocation tokens
+                    // so item-forwarding macros whose callers pass `#[test]`
+                    // enter `dangerous_symbols()`.
                     let text = self.clean[span_with_attrs(m.span(), &m.attrs)].trim();
                     self.sig
                         .push(format!("item_macro:{}:{text}", self.scope.join("::")));
+                    let mut unused_wildcards = BTreeSet::new();
+                    let mut unused_dynamic = false;
+                    let mut unused_kw = false;
+                    scan_use_tokens(
+                        &m.mac.tokens,
+                        false,
+                        false,
+                        &mut self.scan.renames,
+                        &mut unused_wildcards,
+                        &mut unused_dynamic,
+                        &mut unused_kw,
+                    );
+                    self.scan.macro_calls.push(RepoMacroCall {
+                        callee: path_last_segment(&m.mac.path),
+                        tokens: m.mac.tokens.clone(),
+                    });
                 }
                 visit::visit_item_macro(self, m);
             }
@@ -402,6 +571,21 @@ impl RepoScan {
                 break;
             }
         }
+        let mut local_macro_names: BTreeSet<String> =
+            self.macros.iter().map(|m| m.name.clone()).collect();
+        loop {
+            let mut changed = false;
+            for b in &self.renames {
+                if matches_alias(&b.orig, &local_macro_names)
+                    && local_macro_names.insert(b.alias.clone())
+                {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         let mut test_gen = vec![false; self.macros.len()];
         let mut test_names = BTreeSet::new();
         for (idx, m) in self.macros.iter().enumerate() {
@@ -422,6 +606,39 @@ impl RepoScan {
                     test_gen[idx] = true;
                     test_names.insert(m.name.clone());
                     changed = true;
+                }
+            }
+            for call in &self.macro_calls {
+                if !tokens_may_contain_test_or_activation(
+                    &call.tokens,
+                    &derived_aliases,
+                    &test_names,
+                ) {
+                    continue;
+                }
+                let mut hit = Vec::new();
+                if matches_alias(&call.callee, &local_macro_names) {
+                    hit.push(call.callee.clone());
+                } else {
+                    let mut nested = BTreeSet::new();
+                    collect_macro_callees(&call.tokens, &mut nested);
+                    for c in nested {
+                        if matches_alias(&c, &local_macro_names) {
+                            hit.push(c);
+                        }
+                    }
+                }
+                for name in hit {
+                    if !matches_alias(&name, &test_names) && test_names.insert(name) {
+                        changed = true;
+                        for b in &self.renames {
+                            if matches_alias(&b.alias, &test_names)
+                                && test_names.insert(b.orig.clone())
+                            {
+                                changed = true;
+                            }
+                        }
+                    }
                 }
             }
             if !changed {

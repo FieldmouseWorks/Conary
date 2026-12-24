@@ -59,7 +59,7 @@ pub(super) fn check_newly_dangerous_reexports(
         }
     }
     let head_symbols = head_scan.dangerous_symbols();
-    if head_symbols.is_empty() {
+    if head_symbols.is_empty() && !head_scan.has_dynamic_macro_alias() {
         return Ok(());
     }
 
