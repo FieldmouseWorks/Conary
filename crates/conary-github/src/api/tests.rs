@@ -675,6 +675,34 @@ fn comparison_omitting_files_and_incomplete_check_runs_fail_closed() {
         err4.to_string().contains("conflicting check-run payload"),
         "{err4}"
     );
+
+    // Astra Round-7 P2 #9: shrinking `total_count` across check-run pagination
+    // pages must fail closed instead of accepting an inconsistent snapshot.
+    let shrink_p1 = serde_json::json!({
+        "total_count": 2,
+        "check_runs": [
+            {"id": 100, "name": "cargo", "status": "completed", "conclusion": "success"},
+        ],
+    })
+    .to_string();
+    let shrink_p2 = serde_json::json!({
+        "total_count": 1,
+        "check_runs": [],
+    })
+    .to_string();
+    let (base5, _h5) = github(vec![
+        whole("200 OK", &shrink_p1).leak(),
+        whole("200 OK", &shrink_p2).leak(),
+    ]);
+    let api5 = Api::new(&base5, Tokens::given("t"));
+    let err5 = api5
+        .check_runs("o/r", "1111111111111111111111111111111111111111")
+        .unwrap_err();
+    assert!(
+        err5.to_string()
+            .contains("inconsistent check-runs total_count"),
+        "{err5}"
+    );
 }
 
 #[test]

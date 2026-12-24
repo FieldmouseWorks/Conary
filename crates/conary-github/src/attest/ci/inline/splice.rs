@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use super::{ParsedFile, TestItem, TestModInfo, parse_and_index};
+use super::{Namespace, ParsedFile, TestItem, TestModInfo, parse_and_index};
 
 /// Compare `base` and `head` test items to decide:
 /// - `tests_changed`: whether any inline test item changed/was added/was removed.
@@ -174,60 +174,59 @@ pub(super) fn validate_enclosing_and_file_cfg(
 pub(super) fn validate_splice_safety(base: &ParsedFile, head: &ParsedFile) -> Result<(), String> {
     validate_enclosing_and_file_cfg(base, head)?;
 
-    // Refuse splicing whenever the file defines ANY `macro_rules!` (production,
-    // top-level test, or inside `#[cfg(test)] mod`) alongside modified inline
-    // tests: textual `macro_rules!` scoping/shadowing cannot be safely
-    // preserved across arbitrary inline splices or restorations.
-    if base.has_any_macro_rules || head.has_any_macro_rules {
+    // Refuse splicing whenever the file defines ANY `macro_rules!` OR carries
+    // `#[macro_use]` (which introduces lexically order-dependent macros from
+    // sibling modules or crates) alongside modified inline tests.
+    if base.has_any_macro_rules
+        || head.has_any_macro_rules
+        || base.has_macro_use
+        || head.has_macro_use
+    {
         return Err(
-            "file defines `macro_rules!` alongside modified inline tests; move tests into a dedicated test file so macro lexical scoping is preserved".into(),
+            "file defines `macro_rules!` or uses `#[macro_use]` alongside modified inline tests; move tests into a dedicated test file so macro lexical scoping is preserved".into(),
         );
     }
 
-    // Refuse duplicate keyed test items (top-level AND recursively inside
-    // `#[cfg(test)] mod` blocks, such as conditional `#[cfg(unix)]`/`#[cfg(windows)]`
-    // helper pairs) in either base or head.
+    // Refuse duplicate names within the same Rust namespace (top-level AND
+    // recursively inside `#[cfg(test)] mod` blocks) in either base or head.
     for (side, info) in [("base", base), ("head", head)] {
-        let mut seen_keys: BTreeSet<(&[String], &str, &str)> = BTreeSet::new();
+        let mut seen_ns: BTreeSet<(&[String], Namespace, &str)> = BTreeSet::new();
         for item in &info.test_items {
-            if let Some((kind, name)) = &item.key
-                && !seen_keys.insert((item.scope.as_slice(), kind.as_str(), name.as_str()))
-            {
-                return Err(format!(
-                    "ambiguous duplicate inline test {kind} `{name}` in {side}; move conditional test modules into dedicated test files"
-                ));
+            for (ns, name) in &item.namespaces {
+                if !seen_ns.insert((item.scope.as_slice(), *ns, name.as_str())) {
+                    return Err(format!(
+                        "ambiguous duplicate inline test item `{name}` in {side}; move conditional test items into dedicated test files"
+                    ));
+                }
             }
             if let (Some(tmod), Some((_, mod_name))) = (&item.test_mod, &item.key) {
-                let mut seen_inner: BTreeSet<(&[String], &str, &str)> = BTreeSet::new();
+                let mut seen_inner: BTreeSet<(&[String], Namespace, &str)> = BTreeSet::new();
                 for inner in &tmod.inner_items {
-                    if let Some((kind, name)) = &inner.key
-                        && !seen_inner.insert((
-                            inner.sub_path.as_slice(),
-                            kind.as_str(),
-                            name.as_str(),
-                        ))
-                    {
-                        return Err(format!(
-                            "ambiguous duplicate {kind} `{name}` inside inline test module `{mod_name}` in {side}; move conditional helpers into a dedicated test file"
-                        ));
+                    for (ns, name) in &inner.namespaces {
+                        if !seen_inner.insert((inner.sub_path.as_slice(), *ns, name.as_str())) {
+                            return Err(format!(
+                                "ambiguous duplicate item `{name}` inside inline test module `{mod_name}` in {side}; move conditional helpers into a dedicated test file"
+                            ));
+                        }
                     }
                 }
             }
         }
     }
 
-    // Refuse if ANY head test item collides in `(scope, kind, name)` with a
-    // `base` production item (e.g. converting production `fn helper()` into
-    // `#[cfg(test)] fn helper()` would create duplicate definitions `E0428`).
+    // Refuse if ANY head test item collides in Rust's `(scope, Namespace, name)`
+    // with a `base` production item (e.g. `const added` vs `#[test] fn added`
+    // in the Value namespace, or `type t` vs `#[cfg(test)] mod t` in Type).
     for h in &head.test_items {
-        if let Some((kind, name)) = &h.key
-            && base
-                .prod_item_keys
-                .contains(&(h.scope.clone(), kind.clone(), name.clone()))
-        {
-            return Err(format!(
-                "inline test {kind} `{name}` collides with an existing base production {kind}; move tests into a dedicated test file"
-            ));
+        for (ns, name) in &h.namespaces {
+            if base
+                .prod_namespaces
+                .contains(&(h.scope.clone(), *ns, name.clone()))
+            {
+                return Err(format!(
+                    "inline test item `{name}` collides in Rust's {ns:?} namespace with an existing base production item; move tests into a dedicated test file"
+                ));
+            }
         }
     }
 

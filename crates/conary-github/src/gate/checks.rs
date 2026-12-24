@@ -118,18 +118,24 @@ fn md_code(s: &str) -> String {
     format!("`{clean}`")
 }
 
+fn non_blank(ts: Option<&str>) -> Option<&str> {
+    ts.map(str::trim).filter(|t| !t.is_empty())
+}
+
 /// Strictly greater than `since` so ambiguous same-second timestamps on
 /// GitHub's 1-second-granularity API never count as positive evidence or
 /// approvals after a retarget.
 pub(super) fn strictly_after_retarget(at: Option<&str>, since: Option<&str>) -> bool {
-    since.is_none_or(|s| at.is_some_and(|t| t > s))
+    let at = non_blank(at);
+    non_blank(since).is_none_or(|s| at.is_some_and(|t| t > s))
 }
 
 /// Strictly before `since`: only events strictly before a retarget are
 /// discarded as obsolete; same-second ambiguous failures still block while
 /// same-second passes cannot count as evidence.
 fn strictly_before_retarget(at: Option<&str>, since: Option<&str>) -> bool {
-    since.is_some_and(|s| at.is_some_and(|t| t < s))
+    let at = non_blank(at);
+    non_blank(since).is_some_and(|s| at.is_some_and(|t| t < s))
 }
 
 /// Return true if the timeline contains any `base_ref_changed` retarget event
@@ -229,7 +235,18 @@ pub(super) fn inspect_latest(
         latest_statuses
             .entry(st.context.as_str())
             .and_modify(|prev| {
-                if st.created_at > prev.created_at {
+                let replace = match (
+                    non_blank(st.created_at.as_deref()),
+                    non_blank(prev.created_at.as_deref()),
+                ) {
+                    (Some(a), Some(b)) => a > b,
+                    // When either status lacks a non-blank timestamp,
+                    // chronology is ambiguous: preserve a blocking status and
+                    // never let a dated `"success"` overwrite an undated
+                    // failure/pending entry from GitHub's newest-first list.
+                    _ => prev.state == "success" && st.state != "success",
+                };
+                if replace {
                     *prev = st;
                 }
             })
@@ -308,10 +325,7 @@ pub(super) fn valid_authorized_approvals(
         // revocations are retained so missing timestamps cannot hide a
         // higher-ID revocation.
         if state == "APPROVED" {
-            if review
-                .submitted_at
-                .as_deref()
-                .is_none_or(|t| t.trim().is_empty())
+            if non_blank(review.submitted_at.as_deref()).is_none()
                 || !strictly_after_retarget(review.submitted_at.as_deref(), since)
             {
                 continue;
@@ -322,14 +336,19 @@ pub(super) fn valid_authorized_approvals(
         latest_by_user
             .entry(user.id)
             .and_modify(|prev| {
-                let newer = match (review.submitted_at.as_deref(), prev.submitted_at.as_deref()) {
-                    (Some(a), Some(b)) => a > b || (a == b && review.id > prev.id),
-                    // When either review lacks a timestamp, compare by GitHub's
-                    // monotonic review ID (and fail closed if IDs are missing
-                    // and the candidate is a revocation).
+                let prev_is_approval = prev.state.as_deref() == Some("APPROVED");
+                let cur_is_approval = state == "APPROVED";
+                let newer = match (
+                    non_blank(review.submitted_at.as_deref()),
+                    non_blank(prev.submitted_at.as_deref()),
+                ) {
+                    (Some(a), Some(b)) if a != b => a > b,
+                    // Same-second or missing/blank timestamps: compare
+                    // monotonic GitHub review IDs; if either ID is missing,
+                    // fail closed so a revocation always beats an approval.
                     _ => match (review.id, prev.id) {
-                        (Some(a), Some(b)) => a > b,
-                        _ => state != "APPROVED",
+                        (Some(a), Some(b)) if a != b => a > b,
+                        _ => !cur_is_approval && prev_is_approval,
                     },
                 };
                 if newer {

@@ -1748,6 +1748,102 @@ fn final_pr_reread_catches_concurrent_close_retarget_and_r2_label() {
     assert_eq!(revoked_undated.verdict, Verdict::NeedsHuman);
     assert!(revoked_undated.approvals.is_empty());
 
+    // Astra Round-7 P1 #1: blank revocation timestamps (`""`, `" "`) and
+    // same-second revocations with missing ID (`id: null`) must ALL revoke
+    // earlier approvals.
+    for (case, rev) in [
+        (
+            "empty submitted_at",
+            json!({
+                "id": 10,
+                "state": "CHANGES_REQUESTED",
+                "user": {"login": "alice", "id": 300, "type": "User"},
+                "body": "hold",
+                "commit_id": HEAD,
+                "submitted_at": "",
+            }),
+        ),
+        (
+            "whitespace submitted_at",
+            json!({
+                "id": 10,
+                "state": "CHANGES_REQUESTED",
+                "user": {"login": "alice", "id": 300, "type": "User"},
+                "body": "hold",
+                "commit_id": HEAD,
+                "submitted_at": " ",
+            }),
+        ),
+        (
+            "same-second missing id",
+            json!({
+                "id": null,
+                "state": "CHANGES_REQUESTED",
+                "user": {"login": "alice", "id": 300, "type": "User"},
+                "body": "hold",
+                "commit_id": HEAD,
+                "submitted_at": "2026-10-27T11:20:00Z",
+            }),
+        ),
+    ] {
+        let hub_rev = make_approved_r2();
+        hub_rev.put_reviews(
+            REPO,
+            9,
+            json!([
+                {
+                    "id": 9,
+                    "state": "APPROVED",
+                    "user": {"login": "alice", "id": 300, "type": "User"},
+                    "body": format!("conary-approve: trunk={BASE}"),
+                    "commit_id": HEAD,
+                    "submitted_at": "2026-10-27T11:20:00Z",
+                },
+                rev,
+            ]),
+        );
+        let got = evaluate(
+            &hub_rev,
+            &hub_rev,
+            &default_policy(),
+            &t_r2,
+            &repo(),
+            9,
+            &r2_opts,
+        )
+        .unwrap();
+        assert_eq!(got.verdict, Verdict::NeedsHuman, "{case}");
+        assert!(got.approvals.is_empty(), "{case}");
+    }
+
+    // Astra Round-7 P1 #2: undated (`null` or `""`) failing commit status ahead
+    // of an older dated `"success"` in newest-first order must stay `Blocked`.
+    for bad_ts in [json!(null), json!(""), json!(" ")] {
+        let (hub_st, _) = setup_green_r1(&["src/lib.rs"]);
+        hub_st.put_statuses(
+            HEAD,
+            json!([
+                {"context": "build", "state": "failure", "created_at": bad_ts},
+                {"context": "build", "state": "success", "created_at": "2026-10-27T11:20:00Z"},
+            ]),
+        );
+        let got = evaluate(
+            &hub_st,
+            &hub_st,
+            &default_policy(),
+            &trust(),
+            &repo(),
+            9,
+            &Options::default(),
+        )
+        .unwrap();
+        assert_eq!(got.verdict, Verdict::Blocked, "created_at={bad_ts}");
+        assert!(
+            got.failing_checks.iter().any(|c| c.contains("build")),
+            "created_at={bad_ts}"
+        );
+    }
+
     let (hub_undated_retarget, _) = setup_green_r1(&["src/lib.rs"]);
     hub_undated_retarget.put_timeline_events(
         REPO,

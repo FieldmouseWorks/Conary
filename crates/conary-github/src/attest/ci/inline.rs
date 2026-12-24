@@ -25,16 +25,35 @@ use syn::{Attribute, Item};
 mod attrs;
 mod splice;
 
-pub(crate) use attrs::sibling_file_exposes_test_helper;
+pub(crate) use attrs::RepoScan;
 use attrs::{
-    ItemClass, classify_attrs, collect_file_bindings, collect_unknown_attr_names,
-    enclosing_cfg_signature, macro_def_may_emit_test_attr, macro_invocation_mentions_test,
-    path_last_segment, unraw,
+    ItemClass, classify_attrs, collect_file_bindings, collect_macro_callees,
+    collect_unknown_attr_names, enclosing_cfg_signature, has_macro_use_attr,
+    macro_def_may_emit_test_attr, macro_invocation_mentions_test, mod_path_attr, path_last_segment,
+    unraw,
 };
 use splice::{
     build_deletion_controls, diff_test_items, splice_scopes, validate_enclosing_and_file_cfg,
     validate_splice_safety,
 };
+
+/// Rust item namespaces (value, type, macro) used for accurate production/test
+/// collision detection (e.g. `const added` colliding with `#[test] fn added`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Namespace {
+    Value,
+    Type,
+    Macro,
+}
+
+/// An external module declaration (`mod name;`) that was added or changed its
+/// `#[cfg]` / `#[path]` attributes between `base` and `head`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExternalModChange {
+    pub scope: Vec<String>,
+    pub name: String,
+    pub path_attr: Option<String>,
+}
 
 /// Result of comparing `base` and `head` versions of a non-test `.rs` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,11 +74,14 @@ pub(crate) struct Analysis {
     /// the removal or by `head`'s new tests.
     pub restored_tree: Option<String>,
     /// Unqualified names of non-test item-level macro invocations in `head`
-    /// (e.g. `make` from `make!(added);`) to verify against sibling `.rs` files.
+    /// that are NOT satisfied by a local `macro_rules!` in the same file.
     pub item_macros: BTreeSet<String>,
-    /// Unrecognized attribute last-segments on items in `head` (e.g. `check`
-    /// from `#[attrs::check]`) to verify against sibling `.rs` files.
+    /// Unrecognized attribute last-segments on items in `head` (including
+    /// inside `#[cfg_attr(...)]`) to verify against cross-file aliases.
     pub unknown_attrs: BTreeSet<String>,
+    /// External `mod name;` declarations added or whose `#[cfg]`/`#[path]`
+    /// changed between `base` and `head`.
+    pub changed_external_mods: Vec<ExternalModChange>,
 }
 
 /// Result of scanning an added `.rs` file for inline tests and cross-file
@@ -77,6 +99,7 @@ pub(super) struct TestItem {
     pub(super) span: Range<usize>,
     pub(super) text: String,
     pub(super) key: Option<(String, String)>,
+    pub(super) namespaces: Vec<(Namespace, String)>,
     pub(super) cfg_sig: Vec<(String, String)>,
     /// For `#[cfg(test)] mod name { ... }`: normalized module header (attrs +
     /// visibility + inner attrs) and recursively collected inner items.
@@ -99,6 +122,7 @@ pub(super) struct InnerTestItem {
     /// e.g. `[]` for direct children, `["inner"]` for `fixtures::inner::helper`.
     pub(super) sub_path: Vec<String>,
     pub(super) key: Option<(String, String)>,
+    pub(super) namespaces: Vec<(Namespace, String)>,
     pub(super) span: Range<usize>,
     pub(super) text: String,
     pub(super) is_mod_container: bool,
@@ -112,6 +136,8 @@ pub(super) struct NonTestScope {
     pub(super) cfg_sig: Vec<(String, String)>,
 }
 
+type ExternalModValue = (Vec<(String, String)>, Option<String>);
+
 pub(super) struct ParsedFile {
     pub(super) file_level_test: bool,
     /// Normalized `#![cfg]` / `#![cfg_attr]` inner attributes at file root.
@@ -123,25 +149,36 @@ pub(super) struct ParsedFile {
     /// Count of ALL inline modules (both non-test and test-only) per
     /// `(parent_scope, unraw_name)` to detect duplicate module declarations.
     pub(super) mod_counts: BTreeMap<(Vec<String>, String), usize>,
-    /// True if ANY `macro_rules!` definition appears anywhere in the file
-    /// (production, top-level test, or inside a `#[cfg(test)] mod`).
+    /// External `mod name;` declarations keyed by `(scope, unraw_name)` ->
+    /// `(cfg_sig, optional #[path = "..."])`.
+    pub(super) external_mods: BTreeMap<(Vec<String>, String), ExternalModValue>,
+    /// True if ANY `macro_rules!` definition appears anywhere in the file.
     pub(super) has_any_macro_rules: bool,
-    /// `(scope, kind, name)` of every keyed production item in the file, used
-    /// to detect production->test conversions that would collide (`E0428`) on
-    /// splice.
-    pub(super) prod_item_keys: BTreeSet<(Vec<String>, String, String)>,
+    /// True if ANY item in the file carries `#[macro_use]` (which introduces
+    /// lexically order-dependent macros from sibling modules or crates).
+    pub(super) has_macro_use: bool,
+    /// `(scope, Namespace, name)` of every production item in the file, used
+    /// to detect cross-kind production/test collisions (e.g. `const` vs `fn`).
+    pub(super) prod_namespaces: BTreeSet<(Vec<String>, Namespace, String)>,
     /// Canonical production-only AST signature for exact `changes_non_test`.
     pub(super) non_test_sig: Vec<String>,
     /// Items with `AmbiguousMixed` attributes (`#[cfg_attr(windows, test)]`,
     /// `#[cfg_attr(test, test)]`, etc.), keyed by `(scope, trimmed_text)` with
     /// their error message.
     pub(super) ambiguous_items: Vec<(Vec<String>, String, String)>,
-    /// Non-test items containing a macro with `#[test]`/`#[cfg(test)]`/`#[$meta]`
-    /// or a nested `#[test]`/`#[cfg(test)]` item inside a `fn`/`const`/`static`/`impl`.
+    /// Non-test items containing a test-generating macro or a nested `#[test]`
+    /// inside a production `fn`/`const`/`static`/`impl`.
     pub(super) suspicious_prod_items: Vec<(Vec<String>, String, String)>,
-    /// Unqualified names of non-test item-level macro invocations (excluding
-    /// `macro_rules!`).
+    /// Local `macro_rules!` definitions `(name, directly_test_gen, callees)`
+    /// for local transitive forwarding checks and shadowing resolution.
+    local_macros: Vec<(String, bool, BTreeSet<String>)>,
+    /// Unqualified names of non-test item-level macro invocations that may
+    /// resolve outside this file (i.e. qualified invocations, or unqualified
+    /// invocations not shadowed by a local `macro_rules!` in this file).
     pub(super) item_macros: BTreeSet<String>,
+    /// Raw item-level macro invocations `(last_segment, is_qualified)` before
+    /// filtering out locally defined non-test macros.
+    raw_item_macros: Vec<(String, bool)>,
     /// Unrecognized attribute last-segments on items in this file.
     pub(super) unknown_attrs: BTreeSet<String>,
 }
@@ -181,6 +218,7 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
             restored_tree: None,
             item_macros: BTreeSet::new(),
             unknown_attrs: BTreeSet::new(),
+            changed_external_mods: Vec::new(),
         });
     }
 
@@ -196,8 +234,6 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
         );
     }
 
-    // Refuse if `head` introduces or modifies any `AmbiguousMixed` item
-    // (e.g. `#[cfg_attr(windows, test)] pub fn prod()`, `#[p::test]`).
     let base_ambig: BTreeSet<(&[String], &str)> = base_info
         .ambiguous_items
         .iter()
@@ -209,9 +245,6 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
         }
     }
 
-    // Never exempt non-test macros containing `#[test]`/`#[cfg(test)]`/`#[$meta]`
-    // even if the macro definition itself is unchanged: a new invocation of an
-    // unchanged test-generating macro would otherwise escape detection.
     if let Some((_, _, why)) = head_info
         .suspicious_prod_items
         .first()
@@ -222,10 +255,20 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
 
     let changes_non_test = base_info.non_test_sig != head_info.non_test_sig;
 
-    // If either revision has ANY inline tests OR ambiguous conditional test
-    // items, check file-level and enclosing module `#[cfg]`/`#[cfg_attr]`
-    // stability BEFORE any fast path (catches flipping `#[cfg(windows)]` to
-    // `#[cfg(unix)]` around an unchanged test or `#[cfg_attr(test, test)]`).
+    // Collect external `mod name;` declarations that were added or changed
+    // their `#[cfg]`/`#[path]` attributes (e.g. `#[cfg(windows)] mod cases;`
+    // flipped to `#[cfg(unix)] mod cases;`).
+    let mut changed_external_mods = Vec::new();
+    for ((scope, name), val) in &head_info.external_mods {
+        if base_info.external_mods.get(&(scope.clone(), name.clone())) != Some(val) {
+            changed_external_mods.push(ExternalModChange {
+                scope: scope.clone(),
+                name: name.clone(),
+                path_attr: val.1.clone(),
+            });
+        }
+    }
+
     if !base_info.test_items.is_empty()
         || !head_info.test_items.is_empty()
         || !base_info.ambiguous_items.is_empty()
@@ -234,7 +277,6 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
         validate_enclosing_and_file_cfg(&base_info, &head_info)?;
     }
 
-    // Fast path: neither revision has any inline tests.
     if base_info.test_items.is_empty() && head_info.test_items.is_empty() {
         return Ok(Analysis {
             changes_non_test,
@@ -244,11 +286,10 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
             restored_tree: None,
             item_macros: head_info.item_macros,
             unknown_attrs: head_info.unknown_attrs,
+            changed_external_mods,
         });
     }
 
-    // Determine whether inline tests changed at all, and whether any test was
-    // added/modified (as opposed to pure deletion).
     let (tests_changed, adds_tests) = diff_test_items(&base_info.test_items, &head_info.test_items);
     if !tests_changed {
         return Ok(Analysis {
@@ -259,6 +300,7 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
             restored_tree: None,
             item_macros: head_info.item_macros,
             unknown_attrs: head_info.unknown_attrs,
+            changed_external_mods,
         });
     }
 
@@ -292,6 +334,7 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
         restored_tree: restored_tree.map(wrap_prefix),
         item_macros: head_info.item_macros,
         unknown_attrs: head_info.unknown_attrs,
+        changed_external_mods,
     })
 }
 
@@ -316,12 +359,30 @@ pub(super) fn split_leading_prefix(src: &str) -> (&str, Option<&str>, &str) {
     (&src[..bom_len], None, without_bom)
 }
 
-/// Skip Rust whitespace, `// ...` line comments, and nested `/* ... */` block
-/// comments, matching `rustc_lexer::strip_shebang` so `#! /* ok */ [attr]` is
-/// recognized as an inner attribute rather than a shebang.
+/// Exact Rust `Pattern_White_Space` set (`rustc_lexer::is_whitespace`),
+/// including bidi marks `U+200E` / `U+200F` that `str::trim_start` misses.
+fn is_rust_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{0085}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
+/// Skip Rust `Pattern_White_Space`, `// ...` line comments, and nested
+/// `/* ... */` block comments, matching `rustc_lexer::strip_shebang`.
 fn skip_ws_and_comments(mut s: &str) -> &str {
     loop {
-        s = s.trim_start();
+        s = s.trim_start_matches(is_rust_whitespace);
         if let Some(rest) = s.strip_prefix("//") {
             match rest.find('\n') {
                 Some(nl) => s = &rest[nl + 1..],
@@ -376,12 +437,16 @@ pub(super) fn parse_and_index(clean: &str, shebang: Option<&str>) -> Result<Pars
         test_items: Vec::new(),
         non_test_scopes: BTreeMap::new(),
         mod_counts: BTreeMap::new(),
+        external_mods: BTreeMap::new(),
         has_any_macro_rules: false,
-        prod_item_keys: BTreeSet::new(),
+        has_macro_use: false,
+        prod_namespaces: BTreeSet::new(),
         non_test_sig: Vec::new(),
         ambiguous_items: Vec::new(),
         suspicious_prod_items: Vec::new(),
+        local_macros: Vec::new(),
         item_macros: BTreeSet::new(),
+        raw_item_macros: Vec::new(),
         unknown_attrs: BTreeSet::new(),
     };
 
@@ -403,6 +468,44 @@ pub(super) fn parse_and_index(clean: &str, shebang: Option<&str>) -> Result<Pars
         &mut scope,
         &mut parsed,
     )?;
+
+    // Resolve local transitive macro forwarding (e.g. `a!() => b!() => #[test]`)
+    // and filter `item_macros` so locally defined non-test macros are not
+    // falsely matched against unrelated sibling files.
+    let mut local_test_macros = BTreeSet::new();
+    let mut local_macro_names = BTreeSet::new();
+    for (name, direct, _) in &parsed.local_macros {
+        local_macro_names.insert(name.clone());
+        if *direct {
+            local_test_macros.insert(name.clone());
+        }
+    }
+    loop {
+        let mut changed = false;
+        for (name, _, callees) in &parsed.local_macros {
+            if !local_test_macros.contains(name)
+                && callees.iter().any(|c| local_test_macros.contains(c))
+            {
+                local_test_macros.insert(name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (name, is_qualified) in &parsed.raw_item_macros {
+        if !is_qualified && local_test_macros.contains(name) {
+            parsed.suspicious_prod_items.push((
+                Vec::new(),
+                name.clone(),
+                format!("local macro `{name}!` transitively generates `#[test]`/`#[cfg(test)]` items; move tests into a dedicated test file"),
+            ));
+        } else if *is_qualified || !local_macro_names.contains(name) {
+            parsed.item_macros.insert(name.clone());
+        }
+    }
+
     Ok(parsed)
 }
 
@@ -422,12 +525,24 @@ fn walk_items(
         if is_macro_rules_item(item) {
             out.has_any_macro_rules = true;
         }
+        if has_macro_use_attr(item_attrs) {
+            out.has_macro_use = true;
+        }
 
         // External `mod foo;` declarations (no `{ ... }` inline body) are
-        // module pointers whose tests live in separate files handled by `ci.rs`.
+        // module pointers whose tests live in separate files handled by `ci.rs`,
+        // but we record their `(cfg_sig, #[path])` so flipping `#[cfg(windows)]`
+        // to `#[cfg(unix)]` on an external test module is still caught.
         if let Item::Mod(m) = item
             && m.content.is_none()
         {
+            let name = unraw(&m.ident);
+            out.external_mods.insert(
+                (scope.clone(), name.clone()),
+                (enclosing_cfg_signature(&m.attrs), mod_path_attr(&m.attrs)),
+            );
+            out.prod_namespaces
+                .insert((scope.clone(), Namespace::Type, name));
             out.non_test_sig.push(text);
             continue;
         }
@@ -490,6 +605,7 @@ fn walk_items(
                     span,
                     text,
                     key,
+                    namespaces: item_namespaces(item),
                     cfg_sig,
                     test_mod,
                 });
@@ -507,12 +623,18 @@ fn walk_items(
             }
             ItemClass::Production => {
                 collect_unknown_attr_names(item_attrs, &mut out.unknown_attrs);
-                if let Some((kind, name)) = item_key(item) {
-                    out.prod_item_keys.insert((scope.clone(), kind, name));
+                for (ns, name) in item_namespaces(item) {
+                    out.prod_namespaces.insert((scope.clone(), ns, name));
                 }
                 if let Item::Macro(mac) = item {
                     if is_macro_rules_item(item) {
-                        if macro_def_may_emit_test_attr(&mac.mac.tokens, aliases) {
+                        let direct = macro_def_may_emit_test_attr(&mac.mac.tokens, aliases);
+                        if let Some(id) = &mac.ident {
+                            let mut callees = BTreeSet::new();
+                            collect_macro_callees(&mac.mac.tokens, &mut callees);
+                            out.local_macros.push((unraw(id), direct, callees));
+                        }
+                        if direct {
                             out.suspicious_prod_items.push((
                                 scope.clone(),
                                 text.clone(),
@@ -520,7 +642,10 @@ fn walk_items(
                             ));
                         }
                     } else {
-                        out.item_macros.insert(path_last_segment(&mac.mac.path));
+                        let is_qualified =
+                            mac.mac.path.leading_colon.is_some() || mac.mac.path.segments.len() > 1;
+                        out.raw_item_macros
+                            .push((path_last_segment(&mac.mac.path), is_qualified));
                         if macro_invocation_mentions_test(&mac.mac.tokens, aliases) {
                             out.suspicious_prod_items.push((
                                 scope.clone(),
@@ -591,6 +716,7 @@ fn collect_test_mod_inner(
             out.push(InnerTestItem {
                 sub_path: sub_path.clone(),
                 key,
+                namespaces: item_namespaces(item),
                 span,
                 text,
                 is_mod_container: true,
@@ -615,6 +741,7 @@ fn collect_test_mod_inner(
             out.push(InnerTestItem {
                 sub_path: sub_path.clone(),
                 key,
+                namespaces: item_namespaces(item),
                 span,
                 text,
                 is_mod_container: false,
@@ -680,6 +807,35 @@ fn item_key(item: &Item) -> Option<(String, String)> {
             }
         }
         Item::Use(_) | Item::Impl(_) | Item::ForeignMod(_) | _ => None,
+    }
+}
+
+fn item_namespaces(item: &Item) -> Vec<(Namespace, String)> {
+    match item {
+        Item::Fn(i) => vec![(Namespace::Value, unraw(&i.sig.ident))],
+        Item::Const(i) => vec![(Namespace::Value, unraw(&i.ident))],
+        Item::Static(i) => vec![(Namespace::Value, unraw(&i.ident))],
+        Item::Struct(i) => {
+            let name = unraw(&i.ident);
+            if matches!(i.fields, syn::Fields::Unit | syn::Fields::Unnamed(_)) {
+                vec![(Namespace::Type, name.clone()), (Namespace::Value, name)]
+            } else {
+                vec![(Namespace::Type, name)]
+            }
+        }
+        Item::Mod(i) => vec![(Namespace::Type, unraw(&i.ident))],
+        Item::Enum(i) => vec![(Namespace::Type, unraw(&i.ident))],
+        Item::Union(i) => vec![(Namespace::Type, unraw(&i.ident))],
+        Item::Trait(i) => vec![(Namespace::Type, unraw(&i.ident))],
+        Item::TraitAlias(i) => vec![(Namespace::Type, unraw(&i.ident))],
+        Item::Type(i) => vec![(Namespace::Type, unraw(&i.ident))],
+        Item::ExternCrate(i) => vec![(Namespace::Type, unraw(&i.ident))],
+        Item::Macro(i) if is_macro_rules_item(item) => i
+            .ident
+            .as_ref()
+            .map(|id| vec![(Namespace::Macro, unraw(id))])
+            .unwrap_or_default(),
+        _ => Vec::new(),
     }
 }
 

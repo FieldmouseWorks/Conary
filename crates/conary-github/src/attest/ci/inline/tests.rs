@@ -391,3 +391,28 @@ fn round6_regressions_comment_shebang_shadowed_tool_metavar_macro_cfg_flip_and_b
     let got_bool = analyze(base_bool, head_bool).unwrap();
     assert!(got_bool.changes_non_test && got_bool.adds_tests);
 }
+
+#[test]
+fn round7_regressions_bidi_shebang_indirect_macro_macro_use_and_namespace_collision() {
+    // P1-3: Rust `Pattern_White_Space` (`U+200E`) between `#!` and `[` is an
+    // inner attribute, NOT a shebang.
+    let base_bidi = "pub fn prod() -> i32 { 1 }\n";
+    let head_bidi = "#!\u{200E}[allow(unused)] #[test] fn added() {}\npub fn prod() -> i32 { 2 }\n";
+    let got_bidi = analyze(base_bidi, head_bidi).unwrap();
+    assert!(got_bidi.changes_non_test && got_bidi.adds_tests);
+
+    // P1-5a: indirect `macro_rules! make { () => { make!(test); }; ... }` + `make!();` fails closed.
+    let base_ind = "macro_rules! make { () => { make!(test); }; ($a:meta) => { #[$a] fn added() {} }; }\npub fn prod() -> i32 { 1 }\n";
+    let head_ind = "macro_rules! make { () => { make!(test); }; ($a:meta) => { #[$a] fn added() {} }; }\npub fn prod() -> i32 { 2 }\nmake!();\n";
+    assert!(analyze(base_ind, head_ind).is_err());
+
+    // P1-7: external `#[macro_use]` imports with inline test splicing fail closed.
+    let base_mu = "#[macro_use]\nmod a;\n#[macro_use]\nmod b;\npub fn prod() -> i32 { 1 }\n";
+    let head_mu = "#[macro_use]\nmod a;\n#[test]\nfn added() { assert_eq!(v!(), 1); }\n#[macro_use]\nmod b;\npub fn prod() -> i32 { 2 }\n";
+    assert!(analyze(base_mu, head_mu).is_err());
+
+    // P1-8: cross-kind Rust Value-namespace collision (`const added` vs `#[test] fn added`) fails closed.
+    let base_ns = "const added: i32 = 0;\npub fn prod() -> i32 { 1 }\n";
+    let head_ns = "#[test]\nfn added() {}\npub fn prod() -> i32 { 2 }\n";
+    assert!(analyze(base_ns, head_ns).is_err());
+}

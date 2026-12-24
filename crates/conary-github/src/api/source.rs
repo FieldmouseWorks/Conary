@@ -57,9 +57,21 @@ impl Source for Api {
         // runs while `total_count` still indicates unread entries.
         let path = format!("/repos/{repo}/commits/{sha}/check-runs?filter=all");
         let mut seen: std::collections::HashMap<u64, CheckRun> = std::collections::HashMap::new();
+        let mut expected_total: Option<usize> = None;
         paged(&path, self.read_for, |page, left| {
             let got: CheckRuns =
                 self.get_within(&format!("{path}&per_page=100&page={page}"), left)?;
+            match expected_total {
+                None => expected_total = Some(got.total_count),
+                Some(prev_total) if got.total_count != prev_total => {
+                    return Err(ApiError::new(format!(
+                        "{}{path}: inconsistent check-runs total_count across pagination pages (was {prev_total}, now {})",
+                        self.base, got.total_count
+                    )));
+                }
+                Some(_) => {}
+            }
+            let total = expected_total.unwrap_or(got.total_count);
             let mut fresh = Vec::with_capacity(got.check_runs.len());
             for run in got.check_runs {
                 if let Some(prev) = seen.get(&run.id) {
@@ -74,15 +86,14 @@ impl Source for Api {
                 seen.insert(run.id, run.clone());
                 fresh.push(run);
             }
-            if fresh.is_empty() && seen.len() < got.total_count {
+            if fresh.is_empty() && seen.len() < total {
                 return Err(ApiError::new(format!(
-                    "{}{path}: incomplete check-runs response ({} unique of {} read)",
+                    "{}{path}: incomplete check-runs response ({} unique of {total} read)",
                     self.base,
                     seen.len(),
-                    got.total_count
                 )));
             }
-            let more = seen.len() < got.total_count;
+            let more = seen.len() < total;
             Ok(Page { items: fresh, more })
         })
     }

@@ -488,4 +488,110 @@ fn cross_file_test_attribute_alias_and_macro_use_macro_fail_closed() {
         err2.to_string().contains("can generate `#[test]`"),
         "{err2}"
     );
+
+    // Astra Round-7 P1 #4: cross-file `#[cfg_attr(test, attrs::check)]` and
+    // transitive `use attrs::check as examine; #[examine]` fail closed.
+    for head_code in [
+        "mod attrs;\npub fn prod() -> i32 { 2 }\n#[cfg_attr(test, attrs::check)]\nfn added() {}\n",
+        "mod attrs;\nuse attrs::check as examine;\npub fn prod() -> i32 { 2 }\n#[examine]\nfn added() {}\n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/attrs.rs"),
+            "pub use core::prelude::v1::test as check;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod attrs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/lib.rs"), head_code).unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "cross-file alias must fail closed: {head_code}"
+        );
+    }
+
+    // Astra Round-7 P1 #5b: sibling `make!` forwarding to `inner!` which emits `#[test]`.
+    let dir3 = tempfile::tempdir().unwrap();
+    let r3 = dir3.path();
+    run(r3, &["init", "-q"]);
+    std::fs::create_dir(r3.join("src")).unwrap();
+    std::fs::write(
+        r3.join("src/macros.rs"),
+        "macro_rules! inner { ($n:ident) => { #[test] fn $n() {} }; }\nmacro_rules! make { ($n:ident) => { inner!($n); }; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        r3.join("src/lib.rs"),
+        "#[macro_use]\nmod macros;\npub fn prod() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    let b3 = commit(r3);
+    std::fs::write(
+        r3.join("src/lib.rs"),
+        "#[macro_use]\nmod macros;\npub fn prod() -> i32 { 2 }\nmake!(added);\n",
+    )
+    .unwrap();
+    let h3 = commit(r3);
+    assert!(plan(r3, &b3, &h3).is_err());
+
+    // Astra Round-7 P1 #6: flipping `#[cfg(windows)] mod cases;` to `#[cfg(unix)] mod cases;`
+    // activating an unchanged `cases.rs` containing `#[test]` fails closed.
+    let dir4 = tempfile::tempdir().unwrap();
+    let r4 = dir4.path();
+    run(r4, &["init", "-q"]);
+    std::fs::create_dir(r4.join("src")).unwrap();
+    std::fs::write(r4.join("src/cases.rs"), "#[test]\nfn added() {}\n").unwrap();
+    std::fs::write(
+        r4.join("src/lib.rs"),
+        "#[cfg(windows)]\nmod cases;\npub fn prod() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    let b4 = commit(r4);
+    std::fs::write(
+        r4.join("src/lib.rs"),
+        "#[cfg(unix)]\nmod cases;\npub fn prod() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    let h4 = commit(r4);
+    let err4 = plan(r4, &b4, &h4)
+        .err()
+        .expect("flipping external mod cfg activating unchanged test file must fail closed");
+    assert!(err4.to_string().contains("activates unchanged"), "{err4}");
+
+    // Astra Round-7 P2 #10: local non-test `macro_rules! make` in `lib.rs` must
+    // NOT be rejected because an unrelated unreferenced sibling file defines a
+    // test-generating `macro_rules! make`.
+    let dir5 = tempfile::tempdir().unwrap();
+    let r5 = dir5.path();
+    run(r5, &["init", "-q"]);
+    std::fs::create_dir(r5.join("src")).unwrap();
+    std::fs::write(
+        r5.join("src/unrelated.rs"),
+        "macro_rules! make { ($n:ident) => { #[test] fn $n() {} }; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        r5.join("src/lib.rs"),
+        "macro_rules! make { ($n:ident) => { pub fn $n() -> i32 { 1 } }; }\nmake!(prod);\n",
+    )
+    .unwrap();
+    let b5 = commit(r5);
+    std::fs::write(
+        r5.join("src/lib.rs"),
+        "macro_rules! make { ($n:ident) => { pub fn $n() -> i32 { 2 } }; }\nmake!(prod);\n",
+    )
+    .unwrap();
+    let h5 = commit(r5);
+    assert!(
+        plan(r5, &b5, &h5).unwrap().tree.is_none(),
+        "local non-test macro should not collide with unrelated sibling file"
+    );
 }

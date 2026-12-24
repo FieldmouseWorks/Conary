@@ -157,6 +157,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     let mut has_non_test_change = false;
     let mut needed_macros = std::collections::BTreeSet::new();
     let mut needed_attrs = std::collections::BTreeSet::new();
+    let mut changed_external_mods: Vec<(String, inline::ExternalModChange)> = Vec::new();
 
     for a in &all {
         if changes.iter().any(|c| c.path == a.path) {
@@ -208,6 +209,9 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             }
             needed_macros.extend(analysis.item_macros);
             needed_attrs.extend(analysis.unknown_attrs);
+            for ext in analysis.changed_external_mods {
+                changed_external_mods.push((a.path.clone(), ext));
+            }
             if let Some(spliced) = analysis.spliced {
                 pending_inline.push(PendingInline {
                     change: a,
@@ -222,24 +226,83 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         has_non_test_change = true;
     }
 
-    // Cross-file check: if any added/modified non-test `.rs` file invokes an
-    // item-level macro (e.g. `make!(added);`) or an unrecognized attribute
-    // (e.g. `#[attrs::check]`), scan `.rs` files in `head` so cross-file
-    // `#[macro_use]` test-generating macros and `pub use ...::test as check`
-    // re-exports fail closed instead of returning `tree: null`.
-    if !needed_macros.is_empty() || !needed_attrs.is_empty() {
+    // Cross-file checks:
+    // 1. Transitive cross-file test/cfg alias closure and reachable
+    //    test-generating macro call graph across `.rs` files in `head`.
+    // 2. External `mod name;` declarations whose `#[cfg]`/`#[path]` changed
+    //    (e.g. `#[cfg(windows)] mod cases;` -> `#[cfg(unix)] mod cases;`)
+    //    activating an unchanged `.rs` file that contains tests when the PR
+    //    would otherwise claim `none`.
+    let check_external =
+        !changed_external_mods.is_empty() && !(adds_tests(&changes) || inline_adds_tests);
+    if !needed_macros.is_empty() || !needed_attrs.is_empty() || check_external {
         let ls = git(repo, &["ls-tree", "-r", "-z", "--name-only", head])?;
-        for rel in ls.split('\0').filter(|p| p.ends_with(".rs")) {
-            let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{head}:{rel}")]) else {
-                continue;
-            };
-            let Ok(src) = std::str::from_utf8(&bytes) else {
-                continue;
-            };
-            if let Some(why) =
-                inline::sibling_file_exposes_test_helper(src, &needed_macros, &needed_attrs)
-            {
-                return Err(format!("{rel}: {why}; move tests into a dedicated test file").into());
+        let rs_files: Vec<&str> = ls.split('\0').filter(|p| p.ends_with(".rs")).collect();
+
+        if !needed_macros.is_empty() || !needed_attrs.is_empty() {
+            let mut repo_scan = inline::RepoScan::default();
+            for &rel in &rs_files {
+                let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{head}:{rel}")])
+                else {
+                    continue;
+                };
+                if let Ok(src) = std::str::from_utf8(&bytes) {
+                    repo_scan.ingest_file(rel, src);
+                }
+            }
+            if let Some(why) = repo_scan.check(&needed_macros, &needed_attrs) {
+                return Err(format!("{why}; move tests into a dedicated test file").into());
+            }
+        }
+
+        if check_external {
+            let changed_paths: std::collections::BTreeSet<&str> =
+                all.iter().map(|c| c.path.as_str()).collect();
+            for (decl_file, ext) in &changed_external_mods {
+                let candidates = external_mod_candidate_paths(decl_file, ext);
+                for target in candidates {
+                    if changed_paths.contains(target.as_str()) {
+                        continue;
+                    }
+                    if !rs_files.contains(&target.as_str()) {
+                        continue;
+                    }
+                    let is_rust_test_path = target == "tests.rs"
+                        || target.ends_with("/tests.rs")
+                        || target.starts_with("tests/")
+                        || target.contains("/tests/")
+                        || target.ends_with("_test.rs");
+                    if is_rust_test_path {
+                        return Err(format!(
+                            "{decl_file}: changed `mod {};` declaration activates unchanged test file `{target}` without negative verification",
+                            ext.name
+                        )
+                        .into());
+                    }
+                    let Ok(bytes) =
+                        git_bytes(repo, &["cat-file", "blob", &format!("{head}:{target}")])
+                    else {
+                        continue;
+                    };
+                    let Ok(src) = std::str::from_utf8(&bytes) else {
+                        return Err(format!(
+                            "{decl_file}: changed `mod {};` declaration activates non-UTF-8 file `{target}`",
+                            ext.name
+                        )
+                        .into());
+                    };
+                    let has_tests = match inline::scan_added(src) {
+                        Ok(s) => s.has_inline_tests,
+                        Err(_) => true,
+                    };
+                    if has_tests {
+                        return Err(format!(
+                            "{decl_file}: changed `mod {};` declaration activates unchanged file `{target}` containing tests without negative verification",
+                            ext.name
+                        )
+                        .into());
+                    }
+                }
             }
         }
     }
@@ -307,6 +370,65 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         tests,
         judging,
     })
+}
+
+/// Compute candidate `.rs` paths that an external `mod name;` declaration
+/// inside `decl_file` can resolve to under Rust's module path rules.
+fn external_mod_candidate_paths(decl_file: &str, ext: &inline::ExternalModChange) -> Vec<String> {
+    let mut base_dir = match decl_file.rsplit_once('/') {
+        Some((dir, _)) => dir.to_owned(),
+        None => String::new(),
+    };
+    let file_name = decl_file.rsplit('/').next().unwrap_or(decl_file);
+    let stem = file_name.strip_suffix(".rs").unwrap_or(file_name);
+    let is_mod_root = matches!(stem, "lib" | "main" | "mod");
+
+    let join = |prefix: &str, sub: &str| -> String {
+        if prefix.is_empty() {
+            sub.to_owned()
+        } else {
+            format!("{prefix}/{sub}")
+        }
+    };
+
+    let mut dirs = Vec::new();
+    if is_mod_root {
+        let mut cur = base_dir.clone();
+        for seg in &ext.scope {
+            cur = join(&cur, seg);
+        }
+        dirs.push(cur);
+    } else {
+        let mut cur = join(&base_dir, stem);
+        for seg in &ext.scope {
+            cur = join(&cur, seg);
+        }
+        dirs.push(cur);
+        // Also check sibling dir when `#[path]` is relative to parent.
+        if ext.scope.is_empty() {
+            dirs.push(base_dir.clone());
+        }
+    }
+
+    let mut out = Vec::new();
+    if let Some(custom) = &ext.path_attr {
+        let cleaned = custom.trim_start_matches("./");
+        for d in &dirs {
+            out.push(join(d, cleaned));
+        }
+        if !base_dir.is_empty() {
+            out.push(join(&base_dir, cleaned));
+        } else {
+            out.push(cleaned.to_owned());
+        }
+    } else {
+        for d in &dirs {
+            out.push(join(d, &format!("{}.rs", ext.name)));
+            out.push(join(d, &format!("{}/mod.rs", ext.name)));
+        }
+    }
+    let _ = &mut base_dir;
+    out
 }
 
 /// Read the exact tested tree, rejecting a revision unrelated to its head.

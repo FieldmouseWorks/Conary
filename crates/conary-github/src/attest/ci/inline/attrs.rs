@@ -493,59 +493,74 @@ pub(super) fn classify_attrs(
     }
 }
 
-/// Record any unrecognized attribute names on an item (e.g. `#[attrs::check]`
-/// or `#[check]`) so `ci.rs` can verify whether any `.rs` file in `head`
-/// re-exports `test` under that name.
+/// Record any unrecognized attribute names on an item (including applied
+/// attributes nested inside `#[cfg_attr(pred, ...)]`) so `ci.rs` can verify
+/// whether any `.rs` file in `head` transitively re-exports `test` under that
+/// name.
 pub(super) fn collect_unknown_attr_names(attrs: &[Attribute], out: &mut BTreeSet<String>) {
     for attr in attrs {
-        let path = attr.meta.path();
-        let segs: Vec<String> = path.segments.iter().map(|s| unraw(&s.ident)).collect();
-        let Some(first) = segs.first().map(String::as_str) else {
-            continue;
-        };
-        let Some(last) = segs.last().map(String::as_str) else {
-            continue;
-        };
-        if matches!(
-            first,
-            "allow"
-                | "warn"
-                | "deny"
-                | "forbid"
-                | "expect"
-                | "cfg"
-                | "cfg_attr"
-                | "doc"
-                | "derive"
-                | "inline"
-                | "must_use"
-                | "cold"
-                | "deprecated"
-                | "repr"
-                | "no_mangle"
-                | "export_name"
-                | "link_section"
-                | "track_caller"
-                | "automatically_derived"
-                | "non_exhaustive"
-                | "macro_export"
-                | "macro_use"
-                | "path"
-                | "serde"
-                | "clap"
-                | "arg"
-                | "command"
-                | "value"
-                | "tokio"
-                | "tracing"
-                | "rustfmt"
-                | "rust_analyzer"
-                | "diagnostic"
-        ) {
-            continue;
-        }
-        out.insert(last.to_owned());
+        collect_unknown_meta_names(&attr.meta, out);
     }
+}
+
+fn collect_unknown_meta_names(meta: &Meta, out: &mut BTreeSet<String>) {
+    let path = meta.path();
+    if is_single_ident(path, "cfg_attr")
+        && let Meta::List(list) = meta
+        && let Ok(parsed) = list.parse_args::<CfgAttrArgs>()
+    {
+        for applied in &parsed.applied {
+            collect_unknown_meta_names(applied, out);
+        }
+        return;
+    }
+
+    let segs: Vec<String> = path.segments.iter().map(|s| unraw(&s.ident)).collect();
+    let Some(first) = segs.first().map(String::as_str) else {
+        return;
+    };
+    let Some(last) = segs.last().map(String::as_str) else {
+        return;
+    };
+    if matches!(
+        first,
+        "allow"
+            | "warn"
+            | "deny"
+            | "forbid"
+            | "expect"
+            | "cfg"
+            | "cfg_attr"
+            | "doc"
+            | "derive"
+            | "inline"
+            | "must_use"
+            | "cold"
+            | "deprecated"
+            | "repr"
+            | "no_mangle"
+            | "export_name"
+            | "link_section"
+            | "track_caller"
+            | "automatically_derived"
+            | "non_exhaustive"
+            | "macro_export"
+            | "macro_use"
+            | "path"
+            | "serde"
+            | "clap"
+            | "arg"
+            | "command"
+            | "value"
+            | "tokio"
+            | "tracing"
+            | "rustfmt"
+            | "rust_analyzer"
+            | "diagnostic"
+    ) {
+        return;
+    }
+    out.insert(last.to_owned());
 }
 
 /// Normalized signature of all `#[cfg(...)]` and `#[cfg_attr(...)]` attributes
@@ -564,8 +579,8 @@ pub(super) fn enclosing_cfg_signature(attrs: &[Attribute]) -> Vec<(String, Strin
 }
 
 /// Return true if a non-test `macro_rules!` body contains `#[test]`,
-/// `#[cfg(test)]`, an aliased test/cfg attribute, OR a metavariable attribute
-/// `#[$meta]` (which can expand to `#[test]` when invoked as `make!(test)`).
+/// `#[cfg(test)]`, an aliased test/cfg attribute, OR an inner macro invocation
+/// passing `test` or a test alias (e.g. `() => { make!(test); }`).
 pub(super) fn macro_def_may_emit_test_attr(
     tokens: &TokenStream,
     aliases: &BTreeSet<String>,
@@ -589,6 +604,16 @@ pub(super) fn macro_def_may_emit_test_attr(
                 return true;
             }
         }
+        // Catch indirect macro forwarding passing `test` as a meta argument,
+        // e.g. `() => { make!(test); }`.
+        if let (TokenTree::Ident(id), Some(TokenTree::Punct(bang)), Some(TokenTree::Group(args))) =
+            (&tts[i], tts.get(i + 1), tts.get(i + 2))
+            && bang.as_char() == '!'
+            && unraw(id) != "macro_rules"
+            && macro_invocation_mentions_test(&args.stream(), aliases)
+        {
+            return true;
+        }
         if let TokenTree::Group(g) = &tts[i]
             && macro_def_may_emit_test_attr(&g.stream(), aliases)
         {
@@ -597,6 +622,49 @@ pub(super) fn macro_def_may_emit_test_attr(
         i += 1;
     }
     false
+}
+
+/// Collect unqualified names of all `<ident>!(...)` macro invocations inside a
+/// `macro_rules!` token stream (for transitive macro call-graph propagation).
+pub(super) fn collect_macro_callees(tokens: &TokenStream, out: &mut BTreeSet<String>) {
+    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    for i in 0..tts.len() {
+        if let (TokenTree::Ident(id), Some(TokenTree::Punct(bang)), Some(TokenTree::Group(_))) =
+            (&tts[i], tts.get(i + 1), tts.get(i + 2))
+            && bang.as_char() == '!'
+        {
+            let name = unraw(id);
+            if name != "macro_rules" {
+                out.insert(name);
+            }
+        }
+        if let TokenTree::Group(g) = &tts[i] {
+            collect_macro_callees(&g.stream(), out);
+        }
+    }
+}
+
+/// Return true if any item attribute is `#[macro_use]`.
+pub(super) fn has_macro_use_attr(attrs: &[Attribute]) -> bool {
+    attrs
+        .iter()
+        .any(|a| is_single_ident(a.meta.path(), "macro_use"))
+}
+
+/// Extract the string value of `#[path = "..."]` if present on a module.
+pub(super) fn mod_path_attr(attrs: &[Attribute]) -> Option<String> {
+    for attr in attrs {
+        if is_single_ident(attr.meta.path(), "path")
+            && let Meta::NameValue(nv) = &attr.meta
+            && let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(s),
+                ..
+            }) = &nv.value
+        {
+            return Some(s.value());
+        }
+    }
+    None
 }
 
 /// Return true if a non-test item-level macro invocation (e.g. `make!(test)`)
@@ -622,75 +690,185 @@ pub(super) fn macro_invocation_mentions_test(
     false
 }
 
-/// Inspect a sibling `.rs` file in the repository to detect:
-/// - any `macro_rules! <name>` (matching `needed_macros`) that may emit a test
-///   attribute (catches cross-file `#[macro_use] mod macros; make!(added);`), or
-/// - any transitive `use ...::test as <alias>` matching `needed_attrs` (catches
-///   cross-file `mod attrs { pub use core::prelude::v1::test as check; }` + `#[attrs::check]`).
-pub(crate) fn sibling_file_exposes_test_helper(
-    src: &str,
-    needed_macros: &BTreeSet<String>,
-    needed_attrs: &BTreeSet<String>,
-) -> Option<String> {
-    let (_, _, clean) = super::split_leading_prefix(src);
-    let Ok(file) = syn::parse_file(clean) else {
-        return None;
-    };
-    let mut aliases = BTreeSet::new();
-    let mut namespaces = BTreeSet::new();
-    collect_file_bindings(&file, &mut aliases, &mut namespaces);
+/// Repo-wide index of cross-file `use ... as ...` renames and `macro_rules!`
+/// definitions collected from `.rs` files in `head`, used to resolve
+/// transitive cross-file attribute aliases and indirect macro-forwarding chains
+/// while respecting reachability and local macro shadowing.
+#[derive(Default)]
+pub(crate) struct RepoScan {
+    renames: Vec<(String, String)>,
+    macros: Vec<RepoMacroDef>,
+    has_macro_use: bool,
+    imported_idents: BTreeSet<String>,
+}
 
-    for attr in needed_attrs {
-        if aliases.contains(attr) {
-            return Some(format!(
-                "attribute `#[{attr}]` resolves to a cross-file test/cfg alias"
-            ));
-        }
-    }
+struct RepoMacroDef {
+    file: String,
+    name: String,
+    exported: bool,
+    tokens: TokenStream,
+    callees: BTreeSet<String>,
+}
 
-    if !needed_macros.is_empty() {
-        struct MacroFinder<'a> {
-            needed: &'a BTreeSet<String>,
-            aliases: &'a BTreeSet<String>,
-            hit: Option<String>,
+impl RepoScan {
+    pub(crate) fn ingest_file(&mut self, rel_path: &str, src: &str) {
+        let (_, _, clean) = super::split_leading_prefix(src);
+        let Ok(file) = syn::parse_file(clean) else {
+            return;
+        };
+        struct Collector<'a> {
+            rel_path: &'a str,
+            scan: &'a mut RepoScan,
         }
-        impl<'ast> Visit<'ast> for MacroFinder<'_> {
-            fn visit_item_macro(&mut self, m: &'ast syn::ItemMacro) {
-                if self.hit.is_some() {
-                    return;
+        impl<'ast> Visit<'ast> for Collector<'_> {
+            fn visit_use_tree(&mut self, tree: &'ast UseTree) {
+                match tree {
+                    UseTree::Rename(r) => {
+                        let orig = unraw(&r.ident);
+                        let alias = unraw(&r.rename);
+                        if alias != "_" {
+                            self.scan.renames.push((orig, alias.clone()));
+                            self.scan.imported_idents.insert(alias);
+                        }
+                    }
+                    UseTree::Name(n) => {
+                        self.scan.imported_idents.insert(unraw(&n.ident));
+                    }
+                    _ => {}
                 }
+                visit::visit_use_tree(self, tree);
+            }
+            fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
+                if has_macro_use_attr(&m.attrs) {
+                    self.scan.has_macro_use = true;
+                }
+                visit::visit_item_mod(self, m);
+            }
+            fn visit_item_extern_crate(&mut self, ec: &'ast syn::ItemExternCrate) {
+                if has_macro_use_attr(&ec.attrs) {
+                    self.scan.has_macro_use = true;
+                }
+                visit::visit_item_extern_crate(self, ec);
+            }
+            fn visit_item_macro(&mut self, m: &'ast syn::ItemMacro) {
                 if m.mac.path.is_ident("macro_rules")
                     && let Some(id) = &m.ident
                 {
                     let name = unraw(id);
-                    if self.needed.contains(&name)
-                        && macro_def_may_emit_test_attr(&m.mac.tokens, self.aliases)
-                    {
-                        self.hit = Some(format!(
-                            "macro `{name}!` defined in another file can generate `#[test]` items"
-                        ));
-                        return;
-                    }
+                    let exported = m
+                        .attrs
+                        .iter()
+                        .any(|a| is_single_ident(a.meta.path(), "macro_export"));
+                    let mut callees = BTreeSet::new();
+                    collect_macro_callees(&m.mac.tokens, &mut callees);
+                    self.scan.macros.push(RepoMacroDef {
+                        file: self.rel_path.to_owned(),
+                        name,
+                        exported,
+                        tokens: m.mac.tokens.clone(),
+                        callees,
+                    });
                 }
                 visit::visit_item_macro(self, m);
             }
         }
-        let mut finder = MacroFinder {
-            needed: needed_macros,
-            aliases: &aliases,
-            hit: None,
+        let mut collector = Collector {
+            rel_path,
+            scan: self,
         };
-        finder.visit_file(&file);
-        if finder.hit.is_some() {
-            return finder.hit;
-        }
+        collector.visit_file(&file);
     }
 
-    // Also detect `pub use ...::test;` inside a module whose name matches a
-    // shadowed tool namespace or attribute prefix (e.g. `mod attrs { pub use core::prelude::v1::test as check; }`
-    // already caught above, or `pub use core::prelude::v1::test;` caught by `#[attrs::test]` via `AmbiguousMixed`).
-    let _ = Item::Verbatim;
-    None
+    /// Check `needed_attrs` against the transitive repo-wide alias closure and
+    /// `needed_macros` against the transitive reachable macro call graph.
+    pub(crate) fn check(
+        &self,
+        needed_macros: &BTreeSet<String>,
+        needed_attrs: &BTreeSet<String>,
+    ) -> Option<String> {
+        // 1. Transitive cross-file alias closure from test/cfg seed names.
+        let mut tainted: BTreeSet<String> = [
+            "test",
+            "cfg",
+            "cfg_attr",
+            "wasm_bindgen_test",
+            "rstest",
+            "test_case",
+            "quickcheck",
+            "proptest",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let mut derived_aliases = BTreeSet::new();
+        loop {
+            let mut changed = false;
+            for (orig, alias) in &self.renames {
+                if tainted.contains(orig) {
+                    if derived_aliases.insert(alias.clone()) {
+                        changed = true;
+                    }
+                    if tainted.insert(alias.clone()) {
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        for attr in needed_attrs {
+            if derived_aliases.contains(attr) {
+                return Some(format!(
+                    "attribute `#[{attr}]` resolves to a cross-file test/cfg alias"
+                ));
+            }
+        }
+
+        // 2. Transitive test-generating macro propagation (catches multi-hop
+        //    forwarding `wrapper!() => inner!() => #[test]`), filtered to
+        //    macros that are actually reachable across files.
+        if !needed_macros.is_empty() {
+            let mut test_gen = vec![false; self.macros.len()];
+            let mut test_names = BTreeSet::new();
+            for (idx, m) in self.macros.iter().enumerate() {
+                if macro_def_may_emit_test_attr(&m.tokens, &derived_aliases) {
+                    test_gen[idx] = true;
+                    test_names.insert(m.name.clone());
+                }
+            }
+            loop {
+                let mut changed = false;
+                for (idx, m) in self.macros.iter().enumerate() {
+                    if !test_gen[idx] && m.callees.iter().any(|c| test_names.contains(c)) {
+                        test_gen[idx] = true;
+                        test_names.insert(m.name.clone());
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            for (idx, m) in self.macros.iter().enumerate() {
+                if !test_gen[idx] || !needed_macros.contains(&m.name) {
+                    continue;
+                }
+                let reachable =
+                    m.exported || self.has_macro_use || self.imported_idents.contains(&m.name);
+                if reachable {
+                    return Some(format!(
+                        "{}: macro `{}!` can generate `#[test]` items",
+                        m.file, m.name
+                    ));
+                }
+            }
+        }
+
+        let _ = Item::Verbatim;
+        None
+    }
 }
 
 fn bracket_tokens_may_be_test(tokens: &TokenStream, aliases: &BTreeSet<String>) -> bool {
