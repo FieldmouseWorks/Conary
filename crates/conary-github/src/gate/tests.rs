@@ -16,6 +16,7 @@ use conary_core::policy::{Class, Policy};
 
 use super::*;
 use crate::account::Accounts;
+use crate::api::{CheckRun, Event, PullRequest, Review, Status};
 use crate::attest::{Trust, service, testing};
 use crate::sim::Hub;
 
@@ -111,8 +112,12 @@ fn attest_revision_for_sha(f: &Hub, run_id: u64, merge_sha: &str, tree: &str, sk
 }
 
 fn attest_negative(f: &Hub, run_id: u64, result: &str) {
+    attest_negative_for_sha(f, run_id, MERGE, result);
+}
+
+fn attest_negative_for_sha(f: &Hub, run_id: u64, merge_sha: &str, result: &str) {
     let statement = testing::negative_statement(FORK, HEAD, result);
-    let mut claims = testing::claims(REPO, MERGE, run_id, &statement);
+    let mut claims = testing::claims(REPO, merge_sha, run_id, &statement);
     claims["event_name"] = json!("pull_request");
     f.attest(run_id, &testing::file(&statement, &testing::token(&claims)));
 }
@@ -350,7 +355,7 @@ fn r2_requires_authorized_approver_and_optional_judgment_bound_to_candidate_tree
                 "id": 7,
                 "state": "APPROVED",
                 "user": {"login": "alice", "id": 300, "type": "User"},
-                "body": format!("approved on trunk {BASE}"),
+                "body": format!("conary-approve: trunk={BASE}"),
                 "commit_id": HEAD,
                 "submitted_at": "2026-10-27T11:26:00Z",
             },
@@ -414,7 +419,7 @@ fn r2_requires_authorized_approver_and_optional_judgment_bound_to_candidate_tree
                 "id": 1,
                 "state": "APPROVED",
                 "user": {"login": "random-outsider", "id": 999, "type": "User"},
-                "body": format!("approved on {BASE}"),
+                "body": format!("conary-approve: trunk={BASE}"),
                 "commit_id": HEAD,
                 "submitted_at": "2026-10-27T11:20:00Z",
             },
@@ -422,7 +427,7 @@ fn r2_requires_authorized_approver_and_optional_judgment_bound_to_candidate_tree
                 "id": 2,
                 "state": "APPROVED",
                 "user": {"login": "agent", "id": 100, "type": "User"},
-                "body": format!("approved on {BASE}"),
+                "body": format!("conary-approve: trunk={BASE}"),
                 "commit_id": HEAD,
                 "submitted_at": "2026-10-27T11:21:00Z",
             },
@@ -430,7 +435,7 @@ fn r2_requires_authorized_approver_and_optional_judgment_bound_to_candidate_tree
                 "id": 3,
                 "state": "APPROVED",
                 "user": {"login": "review-bot[bot]", "id": 200, "type": "Bot"},
-                "body": format!("approved on {BASE}"),
+                "body": format!("conary-approve: trunk={BASE}"),
                 "commit_id": HEAD,
                 "submitted_at": "2026-10-27T11:22:00Z",
             },
@@ -438,7 +443,7 @@ fn r2_requires_authorized_approver_and_optional_judgment_bound_to_candidate_tree
                 "id": 4,
                 "state": "APPROVED",
                 "user": {"login": "alice", "id": 300, "type": "User"},
-                "body": format!("approved on {BASE}"),
+                "body": format!("conary-approve: trunk={BASE}"),
                 "commit_id": OLD_HEAD,
                 "submitted_at": "2026-10-27T11:23:00Z",
             },
@@ -446,7 +451,7 @@ fn r2_requires_authorized_approver_and_optional_judgment_bound_to_candidate_tree
                 "id": 5,
                 "state": "APPROVED",
                 "user": {"login": "bob", "id": 301, "type": "User"},
-                "body": format!("approved on {BASE}"),
+                "body": format!("conary-approve: trunk={BASE}"),
                 "commit_id": HEAD,
                 "submitted_at": "2026-10-27T11:24:00Z",
             },
@@ -464,8 +469,9 @@ fn r2_requires_authorized_approver_and_optional_judgment_bound_to_candidate_tree
     assert_eq!(invalid_reviews.verdict, Verdict::NeedsHuman);
     assert!(invalid_reviews.approvals.is_empty());
 
-    // Astra Round-3 P1 #1: approval naming OLD_TRUNK NEVER transfers to live
-    // BASE even when BASE has an older committer date than the approval!
+    // Astra Round-3 P1 #1 & Round-4 P1 #5: approvals naming OLD_TRUNK or
+    // ambiguous prose ("Approved only on OLD_TRUNK, not on BASE") or duplicate
+    // directives NEVER unlock R2.
     f.commit_response(
         BASE,
         json!({
@@ -474,94 +480,113 @@ fn r2_requires_authorized_approver_and_optional_judgment_bound_to_candidate_tree
             "commit": {"committer": {"email": "t@example.invalid", "date": "2026-10-27T10:00:00Z"}},
         }),
     );
-    f.put_reviews(
-        REPO,
-        9,
-        json!([
-            {
-                "id": 8,
-                "state": "APPROVED",
-                "user": {"login": "alice", "id": 300, "type": "User"},
-                "body": format!("approved on {OLD_TRUNK}"),
-                "commit_id": HEAD,
-                "submitted_at": "2026-10-27T11:26:00Z",
-            },
-        ]),
-    );
-    let wrong_trunk = evaluate(&f, &f, &default_policy(), &t, &repo(), 9, &opts).unwrap();
-    assert_eq!(wrong_trunk.verdict, Verdict::NeedsHuman);
-    assert!(wrong_trunk.approvals.is_empty());
+    for bad_body in [
+        format!("conary-approve: trunk={OLD_TRUNK}"),
+        format!("Approved only on {OLD_TRUNK}, not on {BASE}"),
+        format!("not conary-approve: trunk={BASE}"),
+        format!("conary-approve: trunk={OLD_TRUNK}\nconary-approve: trunk={BASE}"),
+    ] {
+        f.put_reviews(
+            REPO,
+            9,
+            json!([
+                {
+                    "id": 8,
+                    "state": "APPROVED",
+                    "user": {"login": "alice", "id": 300, "type": "User"},
+                    "body": bad_body,
+                    "commit_id": HEAD,
+                    "submitted_at": "2026-10-27T11:26:00Z",
+                },
+            ]),
+        );
+        let rejected = evaluate(&f, &f, &default_policy(), &t, &repo(), 9, &opts).unwrap();
+        assert_eq!(rejected.verdict, Verdict::NeedsHuman, "{bad_body}");
+        assert!(rejected.approvals.is_empty(), "{bad_body}");
+    }
 
-    // Approval explicitly naming live trunk BASE unlocks R2.
-    f.put_reviews(
-        REPO,
-        9,
-        json!([
-            {
-                "id": 9,
-                "state": "APPROVED",
-                "user": {"login": "alice", "id": 300, "type": "User"},
-                "body": format!("approved on {BASE}"),
-                "commit_id": HEAD,
-                "submitted_at": "2026-10-27T11:27:00Z",
-            },
-        ]),
-    );
-    let approved = evaluate(&f, &f, &default_policy(), &t, &repo(), 9, &opts).unwrap();
-    assert_eq!(approved.verdict, Verdict::AllowApproved);
-    assert_eq!(approved.judgments.len(), 1);
-    assert_eq!(approved.approvals[0].login, "alice");
+    // Standalone structured `conary-approve: trunk=<BASE>` or
+    // `conary-approve: candidate=<MERGE>` unlocks R2.
+    for good_body in [
+        format!("LGTM.\n\nconary-approve: trunk={BASE}"),
+        format!("LGTM.\nconary-approve: candidate={MERGE}"),
+    ] {
+        f.put_reviews(
+            REPO,
+            9,
+            json!([
+                {
+                    "id": 9,
+                    "state": "APPROVED",
+                    "user": {"login": "alice", "id": 300, "type": "User"},
+                    "body": good_body,
+                    "commit_id": HEAD,
+                    "submitted_at": "2026-10-27T11:27:00Z",
+                },
+            ]),
+        );
+        let approved = evaluate(&f, &f, &default_policy(), &t, &repo(), 9, &opts).unwrap();
+        assert_eq!(approved.verdict, Verdict::AllowApproved, "{good_body}");
+        assert_eq!(approved.judgments.len(), 1);
+        assert_eq!(approved.approvals[0].login, "alice");
+    }
 
-    // Astra Round-3 P1 #2: R2 Actions evidence whose OIDC token `sha` names an
-    // older merge commit (even with identical tree) must be rejected for R2.
-    let f_old_sha = Hub::new(REPO, BASE);
-    f_old_sha.set_signer(&[testing::SIGNER_SHA]);
-    f_old_sha.change(HEAD, BASE, "pr9");
-    f_old_sha.touch("pr9", &[".github/workflows/cargo.yml"]);
-    f_old_sha.put_commit(MERGE, &[BASE, HEAD], true);
-    let tree2 = f_old_sha.tree_at(MERGE);
-    let jstmt2 =
-        testing::service_statement(REPO, MERGE, &tree2, "conary/judgment", &"0".repeat(64));
-    let jsigned2 = service::sign(&jstmt2, &testing::producer_key());
-    f_old_sha.put_pulls(REPO, [pr_json(REPO, &[], Some(MERGE))]);
-    f_old_sha.put_checks(
-        HEAD,
-        json!([
-            actions_check(41, "attest / positive", "success"),
-            actions_check(42, "attest / negative", "success"),
-            {
-                "id": 43,
-                "name": "conary/judgment",
-                "status": "completed",
-                "conclusion": "success",
-                "started_at": "2026-10-27T11:11:00Z",
-                "check_suite": {"id": 2000},
-                "app": {"slug": "remi-judge"},
-                "output": {"text": jsigned2},
-            },
-        ]),
-    );
-    f_old_sha.put_statuses(HEAD, json!([]));
-    f_old_sha.put_timeline_events(REPO, 9, json!([]));
-    f_old_sha.put_reviews(
-        REPO,
-        9,
-        json!([
-            {
-                "id": 9,
-                "state": "APPROVED",
-                "user": {"login": "alice", "id": 300, "type": "User"},
-                "body": format!("approved on {BASE}"),
-                "commit_id": HEAD,
-                "submitted_at": "2026-10-27T11:27:00Z",
-            },
-        ]),
-    );
-    attest_revision_for_sha(&f_old_sha, 41, OLD_TRUNK, &tree2, &[]);
-    attest_negative(&f_old_sha, 42, "fail");
-    let reused_tree_r2 = evaluate(
-        &f_old_sha,
-        &f_old_sha,
+    // Astra Round-3 P1 #2 & Round-4 P1 #2: R2 Actions evidence (both positive
+    // AND negative) whose OIDC token `sha` names an older merge commit must be
+    // rejected for R2.
+    let make_r2_hub = |pos_sha: &str, neg_sha: &str| {
+        let fh = Hub::new(REPO, BASE);
+        fh.set_signer(&[testing::SIGNER_SHA]);
+        fh.change(HEAD, BASE, "pr9");
+        fh.touch("pr9", &[".github/workflows/cargo.yml"]);
+        fh.put_commit(MERGE, &[BASE, HEAD], true);
+        let tree2 = fh.tree_at(MERGE);
+        let jstmt2 =
+            testing::service_statement(REPO, MERGE, &tree2, "conary/judgment", &"0".repeat(64));
+        let jsigned2 = service::sign(&jstmt2, &testing::producer_key());
+        fh.put_pulls(REPO, [pr_json(REPO, &[], Some(MERGE))]);
+        fh.put_checks(
+            HEAD,
+            json!([
+                actions_check(41, "attest / positive", "success"),
+                actions_check(42, "attest / negative", "success"),
+                {
+                    "id": 43,
+                    "name": "conary/judgment",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": "2026-10-27T11:11:00Z",
+                    "check_suite": {"id": 2000},
+                    "app": {"slug": "remi-judge"},
+                    "output": {"text": jsigned2},
+                },
+            ]),
+        );
+        fh.put_statuses(HEAD, json!([]));
+        fh.put_timeline_events(REPO, 9, json!([]));
+        fh.put_reviews(
+            REPO,
+            9,
+            json!([
+                {
+                    "id": 9,
+                    "state": "APPROVED",
+                    "user": {"login": "alice", "id": 300, "type": "User"},
+                    "body": format!("conary-approve: trunk={BASE}"),
+                    "commit_id": HEAD,
+                    "submitted_at": "2026-10-27T11:27:00Z",
+                },
+            ]),
+        );
+        attest_revision_for_sha(&fh, 41, pos_sha, &tree2, &[]);
+        attest_negative_for_sha(&fh, 42, neg_sha, "fail");
+        fh
+    };
+
+    let f_old_pos = make_r2_hub(OLD_TRUNK, MERGE);
+    let reused_pos = evaluate(
+        &f_old_pos,
+        &f_old_pos,
         &default_policy(),
         &t,
         &repo(),
@@ -569,8 +594,151 @@ fn r2_requires_authorized_approver_and_optional_judgment_bound_to_candidate_tree
         &opts,
     )
     .unwrap();
-    assert_eq!(reused_tree_r2.verdict, Verdict::Blocked);
-    assert!(reused_tree_r2.positive.is_empty());
+    assert_eq!(reused_pos.verdict, Verdict::Blocked);
+    assert!(reused_pos.positive.is_empty());
+
+    let f_old_neg = make_r2_hub(MERGE, OLD_TRUNK);
+    let reused_neg = evaluate(
+        &f_old_neg,
+        &f_old_neg,
+        &default_policy(),
+        &t,
+        &repo(),
+        9,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(reused_neg.verdict, Verdict::Blocked);
+    assert!(reused_neg.negative.is_empty());
+}
+
+/// Regression for Astra Round-4 P1 #3 & P1 #4: an unrelated trusted service
+/// check (e.g. `review`) signed for exact `(MERGE, merge_tree)` must NOT
+/// satisfy mandatory positive CI unless explicitly configured via
+/// `positive_checks`, and a signed negative `fail` with `tree: null` / empty
+/// `tests`/`checks` / non-empty `unrun` must NOT count as negative proof.
+#[test]
+fn unrelated_service_check_and_empty_negative_fail_never_allow_auto() {
+    let f = Hub::new(REPO, BASE);
+    f.set_signer(&[testing::SIGNER_SHA]);
+    f.change(HEAD, BASE, "pr9");
+    f.touch("pr9", &["src/lib.rs"]);
+    f.put_commit(MERGE, &[BASE, HEAD], true);
+    let merge_tree = f.tree_at(MERGE);
+
+    let review_stmt =
+        testing::service_statement(REPO, MERGE, &merge_tree, "review", &"0".repeat(64));
+    let review_signed = service::sign(&review_stmt, &testing::producer_key());
+    f.put_pulls(REPO, [pr_json(REPO, &[], Some(MERGE))]);
+    f.put_checks(
+        HEAD,
+        json!([
+            {
+                "id": 71,
+                "name": "review",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-10-27T11:10:00Z",
+                "check_suite": {"id": 2100},
+                "app": {"slug": "remi-service"},
+                "output": {"text": review_signed},
+            },
+            actions_check(42, "attest / negative", "success"),
+        ]),
+    );
+    f.put_statuses(HEAD, json!([]));
+    f.put_reviews(REPO, 9, json!([]));
+    f.put_timeline_events(REPO, 9, json!([]));
+    attest_negative(&f, 42, "fail");
+
+    let mut t = trust();
+    t.producers = testing::producers(&["review", "ci-build"]);
+    let unconfigured = evaluate(
+        &f,
+        &f,
+        &default_policy(),
+        &t,
+        &repo(),
+        9,
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(unconfigured.verdict, Verdict::Blocked);
+    assert!(unconfigured.positive.is_empty());
+
+    // Explicitly configuring `positive_checks: ["ci-build"]` accepts `ci-build`
+    // while still ignoring `review`.
+    let build_stmt =
+        testing::service_statement(REPO, MERGE, &merge_tree, "ci-build", &"0".repeat(64));
+    let build_signed = service::sign(&build_stmt, &testing::producer_key());
+    f.put_checks(
+        HEAD,
+        json!([
+            {
+                "id": 72,
+                "name": "ci-build",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-10-27T11:10:00Z",
+                "check_suite": {"id": 2101},
+                "app": {"slug": "remi-service"},
+                "output": {"text": build_signed},
+            },
+            actions_check(42, "attest / negative", "success"),
+        ]),
+    );
+    let configured = evaluate(
+        &f,
+        &f,
+        &default_policy(),
+        &t,
+        &repo(),
+        9,
+        &Options {
+            positive_checks: vec!["ci-build".into()],
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(configured.verdict, Verdict::AllowAuto);
+    assert_eq!(configured.positive[0].check, "ci-build");
+
+    // Malformed signed negative `fail` (`tree: null`, empty `tests`/`checks`,
+    // `unrun: ["tests/new.rs"]`) must be rejected.
+    let (f_bad_neg, _) = setup_green_r1(&["src/lib.rs", "tests/new.rs"]);
+    f_bad_neg.put_checks(
+        HEAD,
+        json!([
+            actions_check(41, "attest / positive", "success"),
+            actions_check(44, "attest / negative", "success"),
+        ]),
+    );
+    let bad_pred = json!({
+        "result": "fail",
+        "revision": {"base": FORK, "head": HEAD},
+        "tree": null,
+        "tests": [],
+        "checks": [],
+        "skipped": [],
+        "unrun": ["tests/new.rs"],
+        "log": {"sha256": "0".repeat(64), "artifact": "negative-log-1"},
+    });
+    let bad_stmt = format!("conary negative v1\n{FORK}\n{HEAD}\n{bad_pred}\n");
+    let mut bad_claims = testing::claims(REPO, MERGE, 44, &bad_stmt);
+    bad_claims["event_name"] = json!("pull_request");
+    f_bad_neg.attest(44, &testing::file(&bad_stmt, &testing::token(&bad_claims)));
+    let blocked_bad_neg = evaluate(
+        &f_bad_neg,
+        &f_bad_neg,
+        &default_policy(),
+        &trust(),
+        &repo(),
+        9,
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(blocked_bad_neg.verdict, Verdict::Blocked);
+    assert!(blocked_bad_neg.negative.is_empty());
 }
 
 /// Regression for Astra P1 #5: documentation never bypasses evidence
@@ -1200,4 +1368,166 @@ fn final_pr_reread_catches_concurrent_close_retarget_and_r2_label() {
             "{case}: {err}"
         );
     }
+
+    // Astra Round-4 P1 #1: dismissing an approval, adding a failing positive
+    // rerun, or adding a pending status during the final PR read must NEVER
+    // return an allow verdict.
+    let make_approved_r2 = || {
+        let (hub, merge_tree) = setup_green_r1(&[".github/workflows/cargo.yml"]);
+        let jstmt = testing::service_statement(
+            REPO,
+            MERGE,
+            &merge_tree,
+            "conary/judgment",
+            &"0".repeat(64),
+        );
+        let jsigned = service::sign(&jstmt, &testing::producer_key());
+        hub.put_checks(
+            HEAD,
+            json!([
+                actions_check(41, "attest / positive", "success"),
+                actions_check(42, "attest / negative", "success"),
+                {
+                    "id": 43,
+                    "name": "conary/judgment",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": "2026-10-27T11:11:00Z",
+                    "check_suite": {"id": 2000},
+                    "app": {"slug": "remi-judge"},
+                    "output": {"text": jsigned},
+                },
+            ]),
+        );
+        hub.put_reviews(
+            REPO,
+            9,
+            json!([
+                {
+                    "id": 9,
+                    "state": "APPROVED",
+                    "user": {"login": "alice", "id": 300, "type": "User"},
+                    "body": format!("conary-approve: trunk={BASE}"),
+                    "commit_id": HEAD,
+                    "submitted_at": "2026-10-27T11:20:00Z",
+                },
+            ]),
+        );
+        hub
+    };
+
+    let mut t_r2 = trust();
+    t_r2.producers = testing::producers(&["conary/judgment"]);
+    let r2_opts = Options {
+        authorized_approvers: approvers("alice:300"),
+        judgment_checks: vec!["conary/judgment".into()],
+        ..Options::default()
+    };
+
+    // 1. Dismiss authorized approval on second pull -> NeedsHuman.
+    let dismissed = MutateOnSecondPull {
+        hub: make_approved_r2(),
+        pulls: Cell::new(0),
+        on_second: Box::new(|h| {
+            h.put_reviews(
+                REPO,
+                9,
+                json!([
+                    {
+                        "id": 9,
+                        "state": "DISMISSED",
+                        "user": {"login": "alice", "id": 300, "type": "User"},
+                        "body": format!("conary-approve: trunk={BASE}"),
+                        "commit_id": HEAD,
+                        "submitted_at": "2026-10-27T11:20:00Z",
+                    },
+                ]),
+            );
+        }),
+    };
+    let d1 = evaluate(
+        &dismissed,
+        &dismissed.hub,
+        &default_policy(),
+        &t_r2,
+        &repo(),
+        9,
+        &r2_opts,
+    )
+    .unwrap();
+    assert_eq!(d1.verdict, Verdict::NeedsHuman);
+    assert!(d1.approvals.is_empty());
+
+    // 2. Add failing positive rerun on second pull -> Blocked.
+    let rerun_fail = MutateOnSecondPull {
+        hub: make_approved_r2(),
+        pulls: Cell::new(0),
+        on_second: Box::new(|h| {
+            let merge_tree = h.tree_at(MERGE);
+            let jstmt = testing::service_statement(
+                REPO,
+                MERGE,
+                &merge_tree,
+                "conary/judgment",
+                &"0".repeat(64),
+            );
+            let jsigned = service::sign(&jstmt, &testing::producer_key());
+            h.put_checks(
+                HEAD,
+                json!([
+                    actions_check(41, "attest / positive", "success"),
+                    actions_check(141, "attest / positive", "failure"),
+                    actions_check(42, "attest / negative", "success"),
+                    {
+                        "id": 43,
+                        "name": "conary/judgment",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "started_at": "2026-10-27T11:11:00Z",
+                        "check_suite": {"id": 2000},
+                        "app": {"slug": "remi-judge"},
+                        "output": {"text": jsigned},
+                    },
+                ]),
+            );
+        }),
+    };
+    let d2 = evaluate(
+        &rerun_fail,
+        &rerun_fail.hub,
+        &default_policy(),
+        &t_r2,
+        &repo(),
+        9,
+        &r2_opts,
+    )
+    .unwrap();
+    assert_eq!(d2.verdict, Verdict::Blocked);
+
+    // 3. Add pending status on second pull -> Blocked.
+    let pending_st = MutateOnSecondPull {
+        hub: make_approved_r2(),
+        pulls: Cell::new(0),
+        on_second: Box::new(|h| {
+            h.put_statuses(
+                HEAD,
+                json!([{
+                    "context": "deploy/check",
+                    "state": "pending",
+                    "created_at": "2026-10-27T11:25:00Z",
+                }]),
+            );
+        }),
+    };
+    let d3 = evaluate(
+        &pending_st,
+        &pending_st.hub,
+        &default_policy(),
+        &t_r2,
+        &repo(),
+        9,
+        &r2_opts,
+    )
+    .unwrap();
+    assert_eq!(d3.verdict, Verdict::Blocked);
 }

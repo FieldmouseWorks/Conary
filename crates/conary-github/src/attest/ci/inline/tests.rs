@@ -15,34 +15,41 @@ fn splices_head_inline_cfg_test_onto_base_non_test_code() {
 }
 
 #[test]
-fn detects_spaced_raw_unicode_decomposed_and_cfg_attr_all_tests() {
-    assert!(has_inline_tests("# [test]\nfn spaced() {}\n"));
-    assert!(has_inline_tests("#[r#test]\nfn raw_attr() {}\n"));
-    assert!(has_inline_tests(
-        "mod café {\n    #[test]\n    fn u() {}\n}\n"
-    ));
-    // Astra Round-3 P1 #3: decomposed Unicode combining mark `cafe\u{301}` and `#[cfg_attr(all(), test)]`.
-    assert!(has_inline_tests(
-        "mod cafe\u{301} {\n    #[test]\n    fn u() {}\n}\n"
-    ));
-    assert!(has_inline_tests("#[cfg_attr(test, test)]\nfn ca() {}\n"));
-    assert!(has_inline_tests(
-        "#[cfg_attr(all(), test)]\nfn always() {}\n"
-    ));
+fn detects_spaced_raw_unicode_bom_aliased_and_nested_tests() {
+    assert!(has_inline_tests("# [test]\nfn spaced() {}\n").unwrap());
+    assert!(has_inline_tests("#[r#test]\nfn raw_attr() {}\n").unwrap());
+    assert!(has_inline_tests("mod café {\n    #[test]\n    fn u() {}\n}\n").unwrap());
+    assert!(has_inline_tests("mod cafe\u{301} {\n    #[test]\n    fn u() {}\n}\n").unwrap());
+    // Astra Round-4 P1 #7: U+00B7 middle dot, UTF-8 BOM, and aliased `use ...::test as check`.
+    assert!(has_inline_tests("mod a\u{00b7}b {\n    #[test]\n    fn u() {}\n}\n").unwrap());
+    assert!(has_inline_tests("\u{feff}#[test]\nfn bom_test() {}\n").unwrap());
+    assert!(
+        has_inline_tests("use core::prelude::v1::test as check;\n#[check]\nfn aliased() {}\n")
+            .is_err()
+    );
+    assert!(has_inline_tests("#[cfg_attr(test, test)]\nfn ca() {}\n").unwrap());
+    assert!(has_inline_tests("#[cfg_attr(all(), test)]\nfn always() {}\n").unwrap());
+    // Nested `#[test]` inside a production function fails closed.
+    assert!(
+        has_inline_tests("pub fn prod() -> u32 {\n    #[test]\n    fn sneaky() {}\n    2\n}\n")
+            .is_err()
+    );
 }
 
 #[test]
-fn cfg_attr_with_allow_or_cfg_test_preserves_production_code() {
-    // Astra Round-2 P1 #6 & Round-3 P1 #4: both `#[cfg_attr(test, allow(...))]`
-    // and `#[cfg_attr(test, cfg(test))]` leave their function compiled in
-    // production when `not(test)`, so editing them MUST mark `changes_non_test`.
+fn cfg_attr_preserves_production_code_and_refuses_conditional_mixed_test_attrs() {
+    // Astra Round-2 P1 #6, Round-3 P1 #4 & Round-4 P1 #6:
+    // `#[cfg_attr(test, allow(...))]`, `#[cfg_attr(test, cfg(test))]`, and
+    // `#[cfg_attr(not(all()), test)]` leave their function compiled in
+    // production, so editing them MUST mark `changes_non_test`.
     for attr in [
         "#[cfg_attr(test, allow(dead_code))]",
         "#[cfg_attr(test, cfg(test))]",
+        "#[cfg_attr(not(all()), test)]",
     ] {
         let base = format!("{attr}\npub fn prod() -> u32 {{ 1 }}\n");
         let head = format!(
-            "{attr}\npub fn prod() -> u32 {{ 2 }}\n\n#[cfg(test)]\nmod tests {{ #[test] fn t() {{ assert_eq!(super::prod(), 2); }} }}\n"
+            "{attr}\npub fn prod() -> u32 {{ 2 }}\n\n#[test]\nfn added() {{ assert_eq!(prod(), 2); }}\n"
         );
         let got = analyze(&base, &head).unwrap();
         assert!(got.adds_tests, "{attr}");
@@ -51,21 +58,72 @@ fn cfg_attr_with_allow_or_cfg_test_preserves_production_code() {
         assert!(spliced.contains("pub fn prod() -> u32 { 1 }"), "{attr}");
         assert!(!spliced.contains("pub fn prod() -> u32 { 2 }"), "{attr}");
     }
+
+    // Astra Round-4 P1 #6: `#[cfg_attr(windows, test)] pub fn prod() -> u32 { 2 }`
+    // mixes production and test semantics and MUST fail closed (never return tree: null).
+    let base_win = "#[cfg_attr(windows, test)]\npub fn prod() -> u32 { 1 }\n";
+    let head_win = "#[cfg_attr(windows, test)]\npub fn prod() -> u32 { 2 }\n#[test]\nfn added() { assert_eq!(prod(), 2); }\n";
+    assert!(
+        analyze(base_win, head_win).is_err(),
+        "conditional #[cfg_attr(windows, test)] edit must fail closed"
+    );
+
+    // Astra Round-4 P1 #7 in `analyze`: aliased `test`, BOM, and U+00B7 module.
+    let base_alias = "pub fn prod() -> u32 { 1 }\n";
+    let head_alias = "use core::prelude::v1::test as check;\npub fn prod() -> u32 { 2 }\n#[check]\nfn added() {}\n";
+    assert!(analyze(base_alias, head_alias).is_err());
+
+    let base_bom = "\u{feff}pub fn prod() -> u32 { 1 }\n";
+    let head_bom =
+        "\u{feff}#[test]\nfn added() { assert_eq!(prod(), 2); }\npub fn prod() -> u32 { 2 }\n";
+    let got_bom = analyze(base_bom, head_bom).unwrap();
+    assert!(got_bom.adds_tests && got_bom.changes_non_test);
+
+    let base_dot = "mod a\u{00b7}b {\n    pub fn prod() -> u32 { 1 }\n}\n";
+    let head_dot = "mod a\u{00b7}b {\n    pub fn prod() -> u32 { 2 }\n    #[test]\n    fn added() { assert_eq!(prod(), 2); }\n}\n";
+    let got_dot = analyze(base_dot, head_dot).unwrap();
+    assert!(got_dot.adds_tests && got_dot.changes_non_test);
+    assert!(got_dot.spliced.unwrap().contains("fn added()"));
 }
 
 #[test]
-fn separating_blank_line_before_added_test_is_tests_only() {
-    // Astra Round-3 P2: adding `\n\n#[cfg(test)]\nmod tests { ... }` to an
-    // untouched production file must keep `changes_non_test == false`.
+fn adding_test_at_eof_or_between_unchanged_items_is_tests_only() {
+    // Astra Round-3 P2: blank line before added test at EOF.
     let base = "pub fn f() -> u32 { 1 }\n";
     let head = "pub fn f() -> u32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert_eq!(super::f(), 1); }\n}\n";
     let got = analyze(base, head).unwrap();
     assert!(got.adds_tests);
     assert!(!got.changes_non_test);
+
+    // Astra Round-4 P2 #10: inserting a test between two unchanged production items.
+    let base_mid = "pub fn a() -> u32 { 1 }\n\npub fn b() -> u32 { 2 }\n";
+    let head_mid = "pub fn a() -> u32 { 1 }\n\n#[test]\nfn t() { assert_eq!(a() + b(), 3); }\n\npub fn b() -> u32 { 2 }\n";
+    let got_mid = analyze(base_mid, head_mid).unwrap();
+    assert!(got_mid.adds_tests);
+    assert!(
+        !got_mid.changes_non_test,
+        "inserting test between unchanged functions must remain tests-only"
+    );
 }
 
 #[test]
-fn partial_helper_deletion_top_level_and_inside_retained_test_mod_emits_control_trees() {
+fn pure_inner_test_deletion_is_not_classified_as_test_addition() {
+    // Astra Round-4 P2 #11: removing one of two tests inside an otherwise
+    // unchanged `#[cfg(test)] mod tests` alongside a prod change qualifies for
+    // the deletion-only exemption (`adds_tests == false`).
+    let base = "pub fn prod() -> u32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn keep() {}\n    #[test]\n    fn drop_me() {}\n}\n";
+    let head =
+        "pub fn prod() -> u32 { 2 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn keep() {}\n}\n";
+    let got = analyze(base, head).unwrap();
+    assert!(got.changes_non_test);
+    assert!(
+        !got.adds_tests,
+        "pure deletion of an inner test must not set adds_tests"
+    );
+}
+
+#[test]
+fn partial_helper_deletion_top_level_single_and_deeply_nested_emits_control_trees() {
     // Top-level helper deletion beside retained test.
     let base = "pub fn f() -> u32 { 1 }\n#[cfg(test)]\nfn helper() -> u32 { 1 }\n#[cfg(test)]\n#[test]\nfn kept() { assert_eq!(helper(), 1); }\n";
     let head = "pub fn f() -> u32 { 2 }\n#[cfg(test)]\n#[test]\nfn kept() { assert_eq!(2, 2); }\n";
@@ -79,7 +137,7 @@ fn partial_helper_deletion_top_level_and_inside_retained_test_mod_emits_control_
     assert!(restored.contains("fn helper()"));
     assert!(restored.contains("assert_eq!(2, 2)"));
 
-    // Astra Round-3 P1 #5: helper deleted INSIDE a retained `#[cfg(test)] mod fixtures`.
+    // Single-level helper deleted INSIDE a retained `#[cfg(test)] mod fixtures`.
     let base_mod = "pub fn f() -> u32 { 1 }\n#[cfg(test)]\nmod fixtures {\n    pub fn helper() -> u32 { 1 }\n    #[test]\n    fn a() { assert_eq!(helper(), 1); }\n}\n";
     let head_mod = "pub fn f() -> u32 { 2 }\n#[cfg(test)]\nmod fixtures {\n    #[test]\n    fn a() { assert_eq!(2, 2); }\n}\n";
     let got_mod = analyze(base_mod, head_mod).unwrap();
@@ -92,26 +150,51 @@ fn partial_helper_deletion_top_level_and_inside_retained_test_mod_emits_control_
     let mod_restored = got_mod.restored_tree.expect("must emit restored_tree");
     assert!(mod_restored.contains("pub fn helper()"));
     assert!(mod_restored.contains("assert_eq!(2, 2)"));
+
+    // Astra Round-4 P1 #8: deeply nested helper deletion (`fixtures::inner::helper`)
+    // when `prod()` calls `#[cfg(test)] fixtures::inner::helper()`.
+    let base_deep = "pub fn prod() -> u32 {\n    #[cfg(test)] fixtures::inner::helper();\n    1\n}\n#[cfg(test)]\nmod fixtures {\n    pub mod inner {\n        pub fn helper() {}\n    }\n}\n";
+    let head_deep = "pub fn prod() -> u32 {\n    2\n}\n#[cfg(test)]\nmod fixtures {\n    pub mod inner {}\n    #[test]\n    fn added() {}\n}\n";
+    let got_deep = analyze(base_deep, head_deep).unwrap();
+    assert!(got_deep.adds_tests && got_deep.changes_non_test);
+    let deep_removed = got_deep
+        .removed_control
+        .expect("deeply nested helper removal must emit removed_control");
+    assert!(deep_removed.contains("fixtures::inner::helper();"));
+    assert!(!deep_removed.contains("pub fn helper()"));
+    let deep_restored = got_deep.restored_tree.expect("must emit restored_tree");
+    assert!(deep_restored.contains("pub fn helper()"));
+    assert!(deep_restored.contains("fn added()"));
 }
 
 #[test]
-fn unchanged_macro_rules_stays_above_its_callers_when_splicing() {
-    // Astra Round-3 P1 #7: unchanged `#[cfg(test)] macro_rules!` must remain
-    // in place above its callers rather than being relocated to EOF.
+fn existing_and_newly_added_macro_rules_stay_above_their_callers() {
+    // Astra Round-3 P1 #7: unchanged `#[cfg(test)] macro_rules!` stays above callers.
     let base = "#[cfg(test)]\nmacro_rules! check_val { ($x:expr) => { assert_eq!($x, 1); }; }\n\npub fn f() -> u32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() { check_val!(super::f()); }\n}\n";
     let head = "#[cfg(test)]\nmacro_rules! check_val { ($x:expr) => { assert_eq!($x, 1); }; }\n\npub fn f() -> u32 { 2 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() { check_val!(super::f()); }\n    #[test]\n    fn b() { assert_eq!(super::f(), 2); }\n}\n";
     let got = analyze(base, head).unwrap();
     let spliced = got.spliced.unwrap();
-    let macro_pos = spliced.find("macro_rules! check_val").unwrap();
-    let caller_pos = spliced.find("check_val!(super::f())").unwrap();
     assert!(
-        macro_pos < caller_pos,
-        "macro_rules! must stay above its callers:\n{spliced}"
+        spliced.find("macro_rules! check_val").unwrap()
+            < spliced.find("check_val!(super::f())").unwrap()
+    );
+
+    // Astra Round-4 P1 #9: NEW `#[cfg(test)] macro_rules! check` added BEFORE
+    // an edited existing test MUST stay before that test in `spliced`.
+    let base_new_mac =
+        "pub fn prod() -> u32 { 1 }\n\n#[test]\nfn existing() { assert_eq!(prod(), 1); }\n";
+    let head_new_mac = "pub fn prod() -> u32 { 2 }\n\n#[cfg(test)]\nmacro_rules! check { ($e:expr) => { assert_eq!($e, 2); }; }\n\n#[test]\nfn existing() { check!(prod()); }\n";
+    let got_new = analyze(base_new_mac, head_new_mac).unwrap();
+    let spliced_new = got_new.spliced.unwrap();
+    assert!(
+        spliced_new.find("macro_rules! check").unwrap()
+            < spliced_new.find("check!(prod())").unwrap(),
+        "new macro_rules! must precede its caller:\n{spliced_new}"
     );
 }
 
 #[test]
-fn refuses_new_nested_scope_and_duplicate_scopes_in_base_or_head() {
+fn refuses_new_nested_duplicate_cfg_changed_and_raw_duplicate_scopes() {
     let base_no_mod = "pub fn root() {}\n";
     let head_new_mod =
         "pub fn root() {}\nmod fresh {\n    #[cfg(test)]\n    mod t { #[test] fn k() {} }\n}\n";
@@ -127,13 +210,31 @@ fn refuses_new_nested_scope_and_duplicate_scopes_in_base_or_head() {
             .contains("ambiguous duplicate nested module")
     );
 
-    // Astra Round-3 P1 #6: single base module split into duplicate modules in head.
+    // Single base module split into duplicate modules in head (including `mod imp` + `mod r#imp`).
     let base_one = "mod imp {\n    pub fn f() -> u32 { 1 }\n}\n";
-    let head_split = "#[cfg(unix)]\nmod imp {\n    pub fn f() -> u32 { 2 }\n    #[cfg(test)]\n    mod t { #[test] fn k() {} }\n}\n#[cfg(windows)]\nmod imp {\n    pub fn f() -> u32 { 2 }\n    #[cfg(test)]\n    mod t { #[test] fn k() {} }\n}\n";
+    let head_split = "#[cfg(unix)]\nmod imp {\n    pub fn f() -> u32 { 2 }\n    #[cfg(test)]\n    mod t { #[test] fn k() {} }\n}\n#[cfg(windows)]\nmod r#imp {\n    pub fn f() -> u32 { 2 }\n    #[cfg(test)]\n    mod t { #[test] fn k() {} }\n}\n";
     assert!(
         analyze(base_one, head_split)
             .unwrap_err()
             .contains("ambiguous duplicate nested module")
+    );
+
+    // Astra Round-4 P1 #9: enclosing non-test module changes `#[cfg]` attributes.
+    let base_cfg = "mod imp {\n    pub fn f() -> u32 { 1 }\n}\n";
+    let head_cfg = "#[cfg(windows)]\nmod imp {\n    pub fn f() -> u32 { 2 }\n    #[test]\n    fn t() { assert_eq!(f(), 2); }\n}\n";
+    assert!(
+        analyze(base_cfg, head_cfg)
+            .unwrap_err()
+            .contains("changed its #[cfg]/#[cfg_attr]")
+    );
+
+    // Astra Round-4 P1 #8: duplicate `#[cfg(all(test, unix))]` + `#[cfg(all(test, windows))]` test modules.
+    let base_dup_test = "pub fn f() -> u32 { 1 }\n#[cfg(all(test, unix))]\nmod tests { #[test] fn a() {} }\n#[cfg(all(test, windows))]\nmod tests { #[test] fn b() {} }\n";
+    let head_dup_test = "pub fn f() -> u32 { 2 }\n#[cfg(all(test, unix))]\nmod tests { #[test] fn a() {} #[test] fn c() {} }\n#[cfg(all(test, windows))]\nmod tests { #[test] fn b() {} }\n";
+    assert!(
+        analyze(base_dup_test, head_dup_test)
+            .unwrap_err()
+            .contains("ambiguous duplicate inline test")
     );
 }
 

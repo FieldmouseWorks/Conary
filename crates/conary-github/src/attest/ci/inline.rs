@@ -1,690 +1,619 @@
-//! Inline Rust test extraction for negative-run planning (`docs/ci-attestation.md`).
+//! Inline Rust `#[cfg(test)]` / `#[test]` AST analyzer and splicer for
+//! negative-run planning.
 //!
-//! Pure lexical scanning over git blob bytes: no candidate code, macros, or
-//! external parsers run. Extracts inline test items (`#[cfg(test)]`,
-//! `#[cfg(all(..., test, ...))]`, `#[cfg_attr(..., test)]`, `#[test]`,
-//! `#[*::test]`) while leaving external `mod foo;` declarations untouched for
-//! `removal.rs`.
-//!
-//! Unchanged `base` inline items remain in place at their original byte offsets
-//! (preserving `macro_rules!` visibility), edited items are replaced in place,
-//! and both top-level and inner-module helper deletions emit deletion control
-//! trees for `removal.rs`.
+//! Built on `syn::parse_file` + `proc_macro2` byte-range spans so:
+//! - Valid Rust syntax (spaced attributes, raw `#[r#test]`, Unicode module
+//!   identifiers including `a·b` and combining marks, UTF-8 BOMs) is parsed
+//!   faithfully, and unparseable/aliased/ambiguous constructs fail closed.
+//! - Non-test diffing compares AST production items directly so inserting tests
+//!   with blank lines between unchanged production items stays tests-only.
+//! - Leaf-level comparison inside retained `#[cfg(test)] mod` blocks preserves
+//!   the deletion-only exemption while generating `removed_control` and
+//!   `restored_tree` judging pairs for deleted helpers at arbitrary nesting depth.
+//! - Order-preserving splicing keeps both existing and newly added
+//!   `#[cfg(test)] macro_rules!` definitions above their callers.
+//! - Duplicate module scopes (including `mod imp` vs `mod r#imp`), duplicate
+//!   test items, and enclosing non-test `#[cfg(...)]` changes fail closed.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-mod lex;
-use lex::*;
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
+use syn::{Attribute, Item};
 
-/// What changed in a non-test `.rs` file between `base` and `head`.
+mod attrs;
+mod splice;
+
+use attrs::{
+    ItemClass, classify_attrs, collect_suspicious_aliases, enclosing_cfg_signature,
+    macro_tokens_contain_test_attr, unraw,
+};
+use splice::{build_deletion_controls, diff_test_items, splice_scopes, validate_splice_safety};
+
+/// Result of comparing `base` and `head` versions of a non-test `.rs` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Analysis {
-    /// Whether `head` adds or modifies at least one inline test item compared
-    /// to `base` (pure deletions and identical items do not count).
-    pub(super) adds_tests: bool,
-    /// Whether any non-test code in the file changed.
-    pub(super) changes_non_test: bool,
-    /// When inline test items changed (added, edited, or deleted), the file
-    /// formed from `base`'s non-test code spliced with `head`'s inline test
-    /// items. `None` when inline tests are unchanged.
-    pub(super) spliced: Option<String>,
-    /// When at least one named `base` inline test item (top-level or inside a
-    /// retained `#[cfg(test)] mod`) was removed, `base` with ONLY those removed
-    /// items stripped and ZERO new tests—for `removal.rs` deletion control.
-    pub(super) removed_control: Option<String>,
-    /// Paired with `removed_control`: `spliced` with the removed `base` items
-    /// put back beside `head`'s inline tests.
-    pub(super) restored_tree: Option<String>,
+pub(crate) struct Analysis {
+    /// True if any non-test (production) code changed between `base` and `head`.
+    pub changes_non_test: bool,
+    /// True if `head` adds or modifies any inline test item compared to `base`.
+    pub adds_tests: bool,
+    /// When inline test items changed, `base`'s non-test code with `head`'s
+    /// inline test items spliced into matching scopes.
+    pub spliced: Option<String>,
+    /// When `head` deletes any `base` inline test item (top-level or nested
+    /// inside a `#[cfg(test)] mod`), `base` with those deleted items removed
+    /// and NO new tests from `head`.
+    pub removed_control: Option<String>,
+    /// When `removed_control` is set, `spliced` with the deleted `base` items
+    /// restored so `removal::judge` can verify whether a failure is caused by
+    /// the removal or by `head`'s new tests.
+    pub restored_tree: Option<String>,
 }
 
-/// Whether `src` contains at least one inline test item.
-pub(super) fn has_inline_tests(src: &str) -> bool {
-    !scan_file(src).items.is_empty()
+#[derive(Debug, Clone)]
+pub(super) struct TestItem {
+    pub(super) scope: Vec<String>,
+    pub(super) span: Range<usize>,
+    pub(super) text: String,
+    pub(super) key: Option<(String, String)>,
+    pub(super) is_macro_rules: bool,
+    /// For `#[cfg(test)] mod name { ... }`: normalized module header (attrs +
+    /// visibility + inner attrs) and recursively collected inner items.
+    pub(super) test_mod: Option<TestModInfo>,
 }
 
-/// An inline test item and the inline module path enclosing it (`[]` for file root).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct InlineItem {
-    scope: Vec<String>,
-    identity: Option<(String, String)>,
-    span: Range<usize>,
-    /// For `mod <name> { ... }` test items, the byte range of the inner body
-    /// `(open_brace + 1 .. close_brace)` so inner helper deletions can be tracked.
-    body_range: Option<Range<usize>>,
+#[derive(Debug, Clone)]
+pub(super) struct TestModInfo {
+    pub(super) header_sig: String,
+    pub(super) inner_items: Vec<InnerTestItem>,
+    /// Closing-brace byte offsets of all nested inline modules inside this
+    /// test module, keyed by relative module path (e.g. `[]` for this mod,
+    /// `["inner"]` for `mod inner { ... }`).
+    pub(super) mod_close_offsets: BTreeMap<Vec<String>, usize>,
 }
 
-/// A named item inside a `#[cfg(test)] mod { ... }` body.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct InnerItem {
-    identity: Option<(String, String)>,
-    span: Range<usize>,
+#[derive(Debug, Clone)]
+pub(super) struct InnerTestItem {
+    /// Path of nested modules inside the top-level `#[cfg(test)] mod`,
+    /// e.g. `[]` for direct children, `["inner"]` for `fixtures::inner::helper`.
+    pub(super) sub_path: Vec<String>,
+    pub(super) key: Option<(String, String)>,
+    pub(super) span: Range<usize>,
+    pub(super) text: String,
+    pub(super) is_mod_container: bool,
+    pub(super) header_sig: Option<String>,
 }
 
-/// A non-test inline `mod <name> { ... }` block, recording where new inline
-/// tests for that scope should be inserted (right before its closing `}`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ModBlock {
-    scope: Vec<String>,
-    close_brace: usize,
+#[derive(Debug, Clone)]
+pub(super) struct NonTestScope {
+    pub(super) open_brace: usize,
+    pub(super) close_brace: usize,
+    pub(super) cfg_sig: Vec<(String, String)>,
 }
 
-/// Compare `base` and `head` versions of a non-test `.rs` file.
-/// Fails closed if `head` places inline tests inside a nested module scope
-/// that did not exist in `base` or is ambiguous due to duplicate modules in
-/// either `base` or `head`.
-pub(super) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
-    let base_scan = scan_file(base);
-    let head_scan = scan_file(head);
+pub(super) struct ParsedFile {
+    pub(super) file_level_test: bool,
+    pub(super) test_items: Vec<TestItem>,
+    /// Exact byte offsets of `{` / `}` and normalized `#[cfg]`/`#[cfg_attr]`
+    /// signature for each non-test inline `mod` scope.
+    pub(super) non_test_scopes: BTreeMap<Vec<String>, NonTestScope>,
+    /// Count of ALL inline modules (both non-test and test-only) per
+    /// `(parent_scope, unraw_name)` to detect duplicate module declarations.
+    pub(super) mod_counts: BTreeMap<(Vec<String>, String), usize>,
+    /// Canonical production-only AST signature for exact `changes_non_test`.
+    pub(super) non_test_sig: Vec<String>,
+    /// Items with `AmbiguousMixed` attributes (`#[cfg_attr(windows, test)]`,
+    /// `#[cfg_attr(test, test)]`, etc.), keyed by `(scope, trimmed_text)` with
+    /// their error message.
+    pub(super) ambiguous_items: Vec<(Vec<String>, String, String)>,
+    /// Non-test items containing a macro with `#[test]`/`#[cfg(test)]` or a
+    /// nested `#[test]`/`#[cfg(test)]` item inside a `fn`/`const`/`static`/`impl`.
+    pub(super) suspicious_prod_items: Vec<(Vec<String>, String, String)>,
+}
 
-    let base_non_test = strip_test_spans_normalized(base, &base_scan.items);
-    let head_non_test = strip_test_spans_normalized(head, &head_scan.items);
-    let changes_non_test = base_non_test != head_non_test;
+/// Return true if an added `.rs` file contains any inline tests or ambiguous
+/// conditional test attributes; returns `Err` on unparseable Rust or aliased
+/// test/cfg attributes so added files fail closed.
+pub(crate) fn has_inline_tests(src: &str) -> Result<bool, String> {
+    let clean = strip_bom(src);
+    let parsed = parse_and_index(clean)?;
+    if parsed.file_level_test || !parsed.test_items.is_empty() || !parsed.ambiguous_items.is_empty()
+    {
+        return Ok(true);
+    }
+    if let Some((_, _, why)) = parsed.suspicious_prod_items.first() {
+        return Err(why.clone());
+    }
+    Ok(false)
+}
 
-    let base_items: Vec<(&[String], &str)> = base_scan
-        .items
-        .iter()
-        .map(|i| (i.scope.as_slice(), &base[i.span.clone()]))
-        .collect();
-    let head_items: Vec<(&[String], &str)> = head_scan
-        .items
-        .iter()
-        .map(|i| (i.scope.as_slice(), &head[i.span.clone()]))
-        .collect();
-
-    if base_items == head_items {
+/// Analyze `base` and `head` of a modified non-test `.rs` file and splice
+/// `head`'s inline test items onto `base`'s non-test code when needed.
+pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
+    if base == head {
         return Ok(Analysis {
+            changes_non_test: false,
             adds_tests: false,
-            changes_non_test,
             spliced: None,
             removed_control: None,
             restored_tree: None,
         });
     }
 
-    let mut base_counts: HashMap<(&[String], &str), usize> = HashMap::new();
-    for &entry in &base_items {
-        *base_counts.entry(entry).or_default() += 1;
-    }
-    let mut adds_tests = false;
-    for &entry in &head_items {
-        match base_counts.get_mut(&entry) {
-            Some(left) if *left > 0 => *left -= 1,
-            _ => {
-                adds_tests = true;
-                break;
-            }
-        }
+    let base_bom = base.starts_with('\u{feff}');
+    let base_clean = strip_bom(base);
+    let head_clean = strip_bom(head);
+
+    let base_info = parse_and_index(base_clean)?;
+    let head_info = parse_and_index(head_clean)?;
+
+    if base_info.file_level_test || head_info.file_level_test {
+        return Err(
+            "file-level `#![cfg(test)]` inside a non-test `.rs` path cannot be spliced safely; move tests into a dedicated test file".into(),
+        );
     }
 
-    // Track top-level deleted base inline items AND deleted inner helpers
-    // inside retained/modified `#[cfg(test)] mod <name> { ... }` blocks.
-    let deleted_top: Vec<&InlineItem> = base_scan
-        .items
+    // Refuse if `head` introduces or modifies any `AmbiguousMixed` item
+    // (e.g. `#[cfg_attr(windows, test)] pub fn prod()`) or suspicious prod item
+    // (e.g. a non-test macro referencing `#[test]` or a `#[test]` nested inside
+    // a production function/const/block).
+    let base_ambig: BTreeSet<(&[String], &str)> = base_info
+        .ambiguous_items
         .iter()
-        .filter(|b| match &b.identity {
-            Some(id) => !head_scan
-                .items
-                .iter()
-                .any(|h| h.scope == b.scope && h.identity.as_ref() == Some(id)),
-            None => !head_scan
-                .items
-                .iter()
-                .any(|h| h.scope == b.scope && head[h.span.clone()] == base[b.span.clone()]),
-        })
+        .map(|(s, t, _)| (s.as_slice(), t.as_str()))
         .collect();
-
-    // For each base `mod` test item that is retained & modified in `head`,
-    // check whether any named inner item was removed from its body.
-    let mut deleted_inner_spans: Vec<Range<usize>> = Vec::new();
-    let mut restore_inner_by_head_idx: HashMap<usize, Vec<&str>> = HashMap::new();
-    for b in &base_scan.items {
-        let (Some(id), Some(b_body)) = (&b.identity, &b.body_range) else {
-            continue;
-        };
-        let matching_heads: Vec<(usize, &InlineItem)> = head_scan
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, h)| h.scope == b.scope && h.identity.as_ref() == Some(id))
-            .collect();
-        if matching_heads.len() != 1 {
-            continue;
+    for (scope, text, why) in &head_info.ambiguous_items {
+        if !base_ambig.contains(&(scope.as_slice(), text.as_str())) {
+            return Err(why.clone());
         }
-        let (h_idx, h) = matching_heads[0];
-        let Some(h_body) = &h.body_range else {
-            continue;
-        };
-        if base[b.span.clone()] == head[h.span.clone()] {
-            continue;
-        }
-        let base_inner = scan_inner_items(base, b_body.start, b_body.end);
-        let head_inner = scan_inner_items(head, h_body.start, h_body.end);
-        for bi in &base_inner {
-            let still_present = match &bi.identity {
-                Some(iid) => head_inner
-                    .iter()
-                    .any(|hi| hi.identity.as_ref() == Some(iid)),
-                None => head_inner
-                    .iter()
-                    .any(|hi| head[hi.span.clone()] == base[bi.span.clone()]),
-            };
-            if !still_present {
-                deleted_inner_spans.push(bi.span.clone());
-                restore_inner_by_head_idx
-                    .entry(h_idx)
-                    .or_default()
-                    .push(&base[bi.span.clone()]);
-            }
+    }
+    let base_suspicious: BTreeSet<(&[String], &str)> = base_info
+        .suspicious_prod_items
+        .iter()
+        .map(|(s, t, _)| (s.as_slice(), t.as_str()))
+        .collect();
+    for (scope, text, why) in &head_info.suspicious_prod_items {
+        if !base_suspicious.contains(&(scope.as_slice(), text.as_str())) {
+            return Err(why.clone());
         }
     }
 
-    let spliced = splice(base, &base_scan, head, &head_scan, &[], &HashMap::new())?;
+    let changes_non_test = base_info.non_test_sig != head_info.non_test_sig;
+
+    // Fast path: neither revision has any inline tests.
+    if base_info.test_items.is_empty() && head_info.test_items.is_empty() {
+        return Ok(Analysis {
+            changes_non_test,
+            adds_tests: false,
+            spliced: None,
+            removed_control: None,
+            restored_tree: None,
+        });
+    }
+
+    // Determine whether inline tests changed at all, and whether any test was
+    // added/modified (as opposed to pure deletion).
+    let (tests_changed, adds_tests) = diff_test_items(&base_info.test_items, &head_info.test_items);
+    if !tests_changed {
+        return Ok(Analysis {
+            changes_non_test,
+            adds_tests: false,
+            spliced: None,
+            removed_control: None,
+            restored_tree: None,
+        });
+    }
+
+    // Validate all touched scopes and item identities before splicing.
+    validate_splice_safety(&base_info, &head_info)?;
+
+    let spliced_body = splice_scopes(base_clean, &base_info, &head_info)?;
     let (removed_control, restored_tree) =
-        if deleted_top.is_empty() && deleted_inner_spans.is_empty() {
-            (None, None)
-        } else {
-            let mut removed_spans: Vec<Range<usize>> =
-                deleted_top.iter().map(|i| i.span.clone()).collect();
-            removed_spans.extend(deleted_inner_spans);
-            let removed_ctrl = strip_ranges(base, &removed_spans);
-            let restored = splice(
-                base,
-                &base_scan,
-                head,
-                &head_scan,
-                &deleted_top,
-                &restore_inner_by_head_idx,
-            )?;
-            (Some(removed_ctrl), Some(restored))
-        };
+        build_deletion_controls(base_clean, &spliced_body, &base_info, &head_info)?;
+
+    let wrap_bom = |s: String| {
+        if base_bom { format!("\u{feff}{s}") } else { s }
+    };
 
     Ok(Analysis {
-        adds_tests,
         changes_non_test,
-        spliced: Some(spliced),
-        removed_control,
-        restored_tree,
+        adds_tests,
+        spliced: Some(wrap_bom(spliced_body)),
+        removed_control: removed_control.map(wrap_bom),
+        restored_tree: restored_tree.map(wrap_bom),
     })
 }
 
-/// Build `base`'s non-test code spliced with `head`'s inline test items while
-/// preserving original byte positions of unchanged and in-place-edited items
-/// (so `macro_rules!` visibility and item ordering never break).
-///
-/// Fails closed if any inline test targets a nested module scope that is absent
-/// in `base` OR duplicated/ambiguous in either `base` or `head`.
-fn splice(
-    base: &str,
-    base_scan: &Scan,
-    head: &str,
-    head_scan: &Scan,
-    extra_from_base: &[&InlineItem],
-    restore_inner_by_head_idx: &HashMap<usize, Vec<&str>>,
-) -> Result<String, String> {
-    let mut base_scope_counts: HashMap<&[String], usize> = HashMap::new();
-    let mut base_scope_close: HashMap<&[String], usize> = HashMap::new();
-    for m in &base_scan.mods {
-        *base_scope_counts.entry(m.scope.as_slice()).or_default() += 1;
-        base_scope_close.insert(m.scope.as_slice(), m.close_brace);
-    }
-    let mut head_scope_counts: HashMap<&[String], usize> = HashMap::new();
-    for m in &head_scan.mods {
-        *head_scope_counts.entry(m.scope.as_slice()).or_default() += 1;
-    }
+fn strip_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
 
-    let resolve_pos = |scope: &[String]| -> Result<usize, String> {
-        if scope.is_empty() {
-            return Ok(base.len());
-        }
-        let bc = base_scope_counts.get(scope).copied().unwrap_or(0);
-        let hc = head_scope_counts.get(scope).copied().unwrap_or(0);
-        if bc == 0 {
-            return Err(format!(
-                "inline test in new nested module `{}` cannot be safely spliced onto base",
-                scope.join("::")
-            ));
-        }
-        if bc > 1 || hc > 1 {
-            return Err(format!(
-                "inline test in ambiguous duplicate nested module `{}` cannot be safely spliced onto base",
-                scope.join("::")
-            ));
-        }
-        Ok(base_scope_close[scope])
+pub(super) fn parse_and_index(clean: &str) -> Result<ParsedFile, String> {
+    let file = syn::parse_file(clean)
+        .map_err(|e| format!("failed to parse Rust file for inline test analysis: {e}"))?;
+
+    let mut aliases = BTreeSet::new();
+    collect_suspicious_aliases(&file.items, &mut aliases);
+
+    let file_level_test = match classify_attrs(&file.attrs, &aliases)? {
+        ItemClass::Production => false,
+        ItemClass::TestOnly { .. } | ItemClass::AmbiguousMixed(_) => true,
     };
 
-    // Validate all head inline item scopes up front (even for items that might
-    // otherwise match by identity, so duplicate head scopes always fail closed).
-    for item in &head_scan.items {
-        let _ = resolve_pos(&item.scope)?;
-    }
-
-    // Build materialized snippet for each head item (injecting any restored
-    // inner helpers right before its closing `}` when building `restored_tree`).
-    let head_text = |h_idx: usize, h: &InlineItem| -> String {
-        let raw = &head[h.span.clone()];
-        let Some(restored) = restore_inner_by_head_idx.get(&h_idx) else {
-            return raw.to_owned();
-        };
-        let Some(body) = &h.body_range else {
-            return raw.to_owned();
-        };
-        let rel_close = body.end - h.span.start;
-        let mut out = String::with_capacity(raw.len() + 64);
-        out.push_str(&raw[..rel_close]);
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        for snippet in restored {
-            out.push_str(snippet);
-            if !snippet.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-        out.push_str(&raw[rel_close..]);
-        out
+    let mut parsed = ParsedFile {
+        file_level_test,
+        test_items: Vec::new(),
+        non_test_scopes: BTreeMap::new(),
+        mod_counts: BTreeMap::new(),
+        non_test_sig: Vec::new(),
+        ambiguous_items: Vec::new(),
+        suspicious_prod_items: Vec::new(),
     };
 
-    // Pair base inline items with head inline items in place:
-    // 1. Exact text match in same scope -> keep base item untouched in place.
-    // 2. Same `(scope, identity)` (unique in base & head) -> replace in place.
-    // 3. Unmatched base item -> delete in place (unless listed in `extra_from_base`,
-    //    in which case keep it verbatim in place!).
-    // 4. Unmatched head item -> append at end of its scope.
-    let mut head_used = vec![false; head_scan.items.len()];
-    // Span replacements on `base`: `(span, replacement_string)`.
-    let mut replacements: Vec<(Range<usize>, String)> = Vec::new();
-
-    for b in &base_scan.items {
-        let b_txt = &base[b.span.clone()];
-        // If this base item is being explicitly restored in `extra_from_base`,
-        // keep it right where it originally lived in `base`.
-        if extra_from_base.iter().any(|e| e.span == b.span) {
-            continue;
-        }
-        // Pass 1: exact text match in same scope -> keep in place.
-        if let Some((h_idx, _)) = head_scan.items.iter().enumerate().find(|(idx, h)| {
-            !head_used[*idx] && h.scope == b.scope && &head[h.span.clone()] == b_txt
-        }) {
-            head_used[h_idx] = true;
-            continue;
-        }
-        // Pass 2: same `(scope, identity)` -> replace in place.
-        if let Some(id) = &b.identity
-            && let Some((h_idx, h)) = head_scan.items.iter().enumerate().find(|(idx, h)| {
-                !head_used[*idx] && h.scope == b.scope && h.identity.as_ref() == Some(id)
-            })
-        {
-            head_used[h_idx] = true;
-            replacements.push((b.span.clone(), head_text(h_idx, h)));
-            continue;
-        }
-        // Otherwise: removed from base in place.
-        replacements.push((b.span.clone(), String::new()));
+    for attr in &file.attrs {
+        parsed
+            .non_test_sig
+            .push(clean[attr.span().byte_range()].trim().to_owned());
     }
 
-    let mut appends: HashMap<usize, Vec<String>> = HashMap::new();
-    for (h_idx, h) in head_scan.items.iter().enumerate() {
-        if head_used[h_idx] {
-            continue;
-        }
-        let pos = resolve_pos(&h.scope)?;
-        appends.entry(pos).or_default().push(head_text(h_idx, h));
-    }
-
-    replacements.sort_by_key(|(r, _)| r.start);
-    let mut append_points: Vec<usize> = appends.keys().copied().collect();
-    append_points.sort_unstable();
-
-    let mut out = String::with_capacity(base.len() + head.len() / 2);
-    let mut cursor = 0usize;
-    let mut rep_idx = 0usize;
-    let mut app_idx = 0usize;
-
-    while cursor <= base.len() {
-        if app_idx < append_points.len() && append_points[app_idx] == cursor {
-            if !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
-            }
-            for snippet in &appends[&cursor] {
-                out.push_str(snippet);
-                if !snippet.ends_with('\n') {
-                    out.push('\n');
-                }
-            }
-            app_idx += 1;
-            continue;
-        }
-        if cursor == base.len() {
-            break;
-        }
-        if rep_idx < replacements.len() && replacements[rep_idx].0.start == cursor {
-            out.push_str(&replacements[rep_idx].1);
-            cursor = replacements[rep_idx].0.end;
-            rep_idx += 1;
-            continue;
-        }
-        let mut next = base.len();
-        if rep_idx < replacements.len() && replacements[rep_idx].0.start < next {
-            next = replacements[rep_idx].0.start;
-        }
-        if app_idx < append_points.len() && append_points[app_idx] < next {
-            next = append_points[app_idx];
-        }
-        out.push_str(&base[cursor..next]);
-        cursor = next;
-    }
-
-    Ok(out)
-}
-
-/// Strip inline test spans AND any blank lines immediately preceding each
-/// stripped span so adding `\n\n#[cfg(test)]\nmod tests { ... }` to an
-/// otherwise untouched file is recognized as a tests-only change.
-fn strip_test_spans_normalized(src: &str, items: &[InlineItem]) -> String {
-    if items.is_empty() {
-        return src.trim_end_matches(['\r', '\n']).to_owned();
-    }
-    let bytes = src.as_bytes();
-    let mut ranges: Vec<Range<usize>> = Vec::with_capacity(items.len());
-    for item in items {
-        let mut start = item.span.start;
-        while start > 0 {
-            // Walk back over horizontal whitespace on the current line.
-            let mut line_start = start;
-            while line_start > 0 && matches!(bytes[line_start - 1], b' ' | b'\t') {
-                line_start -= 1;
-            }
-            if line_start > 0 && bytes[line_start - 1] == b'\n' {
-                let nl = line_start - 1;
-                let prev = if nl > 0 && bytes[nl - 1] == b'\r' {
-                    nl - 1
-                } else {
-                    nl
-                };
-                start = prev;
-            } else {
-                break;
-            }
-        }
-        ranges.push(start..item.span.end);
-    }
-    ranges.sort_by_key(|r| r.start);
-    // Merge any overlapping normalized ranges.
-    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
-    for r in ranges {
-        if let Some(last) = merged.last_mut()
-            && r.start <= last.end
-        {
-            last.end = last.end.max(r.end);
-        } else {
-            merged.push(r);
-        }
-    }
-    strip_ranges(src, &merged)
-        .trim_end_matches(['\r', '\n'])
-        .to_owned()
-}
-
-fn strip_ranges(src: &str, ranges: &[Range<usize>]) -> String {
-    if ranges.is_empty() {
-        return src.to_owned();
-    }
-    let mut spans = ranges.to_vec();
-    spans.sort_by_key(|r| r.start);
-    let mut out = String::with_capacity(src.len());
-    let mut cursor = 0;
-    for r in spans {
-        if r.start < cursor {
-            continue;
-        }
-        out.push_str(&src[cursor..r.start]);
-        cursor = r.end;
-    }
-    out.push_str(&src[cursor..]);
-    out
-}
-
-struct Scan {
-    items: Vec<InlineItem>,
-    mods: Vec<ModBlock>,
-}
-
-fn scan_file(src: &str) -> Scan {
-    let mut scan = Scan {
-        items: Vec::new(),
-        mods: Vec::new(),
-    };
     let mut scope = Vec::new();
-    scan_module_body(src, 0, src.len(), &mut scope, &mut scan);
-    scan
+    walk_items(clean, &file.items, &aliases, &mut scope, &mut parsed)?;
+    Ok(parsed)
 }
 
-/// Scan top-level items directly inside a `#[cfg(test)] mod { ... }` body to
-/// detect partial helper deletions within retained test modules.
-fn scan_inner_items(src: &str, start: usize, end: usize) -> Vec<InnerItem> {
-    let bytes = src.as_bytes();
-    let mut i = start;
-    let mut out = Vec::new();
-    while i < end {
-        i = skip_ws_and_plain_comments(src, i, end);
-        if i >= end {
-            break;
-        }
-        if let Some((true, bracket)) = match_attribute_start(src, i, end) {
-            i = skip_delimited(src, bracket, end, b'[', b']');
-            continue;
-        }
-        let item_start = i;
-        loop {
-            let j = skip_ws_and_plain_comments(src, i, end);
-            if j >= end {
-                i = j;
-                break;
-            }
-            if let Some((false, bracket)) = match_attribute_start(src, j, end) {
-                i = skip_delimited(src, bracket, end, b'[', b']');
-                continue;
-            }
-            if is_outer_doc_line(bytes, j, end) {
-                i = skip_line(bytes, j, end);
-                continue;
-            }
-            if is_outer_doc_block(bytes, j, end) {
-                i = skip_block_comment(bytes, j, end);
-                continue;
-            }
-            i = j;
-            break;
-        }
-        if i >= end {
-            break;
-        }
-        let (header, item_end, _, _) = scan_item(src, i, end);
-        let span_end = include_trailing_newline(bytes, item_end, end);
-        out.push(InnerItem {
-            identity: parse_item_identity(header),
-            span: item_start..span_end,
-        });
-        i = span_end;
-    }
-    out
-}
+fn walk_items(
+    clean: &str,
+    items: &[Item],
+    aliases: &BTreeSet<String>,
+    scope: &mut Vec<String>,
+    out: &mut ParsedFile,
+) -> Result<(), String> {
+    for item in items {
+        let item_attrs = outer_attrs(item);
+        let span = item_byte_range(item, item_attrs);
+        let text = clean[span.clone()].trim().to_owned();
 
-/// Scan items inside `src[start..end]` (either the file root or inside an
-/// inline `mod foo { ... }` body).
-fn scan_module_body(src: &str, start: usize, end: usize, scope: &mut Vec<String>, scan: &mut Scan) {
-    let bytes = src.as_bytes();
-    let mut i = start;
-
-    while i < end {
-        i = skip_ws_and_plain_comments(src, i, end);
-        if i >= end {
-            break;
-        }
-
-        if let Some((true, bracket)) = match_attribute_start(src, i, end) {
-            i = skip_delimited(src, bracket, end, b'[', b']');
-            continue;
-        }
-
-        let item_start = i;
-        let mut is_test = false;
-        loop {
-            let j = skip_ws_and_plain_comments(src, i, end);
-            if j >= end {
-                i = j;
-                break;
-            }
-            if let Some((false, bracket)) = match_attribute_start(src, j, end) {
-                let close = skip_delimited(src, bracket, end, b'[', b']');
-                if close > bracket + 1 && is_test_attr(&src[bracket + 1..close - 1]) {
-                    is_test = true;
-                }
-                i = close;
-                continue;
-            }
-            if is_outer_doc_line(bytes, j, end) {
-                i = skip_line(bytes, j, end);
-                continue;
-            }
-            if is_outer_doc_block(bytes, j, end) {
-                i = skip_block_comment(bytes, j, end);
-                continue;
-            }
-            i = j;
-            break;
-        }
-        if i >= end {
-            break;
-        }
-
-        let (header, item_end, open_brace, ended_with_semi) = scan_item(src, i, end);
-        let mod_name = parse_mod_header(header);
-        let is_external_mod_decl = ended_with_semi && open_brace.is_none() && mod_name.is_some();
-
-        if is_test && !is_external_mod_decl {
-            let span_end = include_trailing_newline(bytes, item_end, end);
-            let body_range = open_brace
-                .filter(|&b| mod_name.is_some() && !ended_with_semi && item_end > b + 1)
-                .map(|b| (b + 1)..(item_end - 1));
-            scan.items.push(InlineItem {
-                scope: scope.clone(),
-                identity: parse_item_identity(header),
-                span: item_start..span_end,
-                body_range,
-            });
-            i = span_end;
-        } else if let (Some(name), Some(brace)) = (mod_name, open_brace)
-            && !ended_with_semi
-            && item_end > brace + 1
+        // External `mod foo;` declarations (no `{ ... }` inline body) are
+        // module pointers whose tests live in separate files handled by `ci.rs`.
+        if let Item::Mod(m) = item
+            && m.content.is_none()
         {
-            let close_brace = item_end - 1;
-            scope.push(name);
-            scan.mods.push(ModBlock {
-                scope: scope.clone(),
-                close_brace,
-            });
-            scan_module_body(src, brace + 1, close_brace, scope, scan);
-            scope.pop();
-            i = item_end;
-        } else {
-            i = item_end;
+            out.non_test_sig.push(text);
+            continue;
         }
-    }
-}
 
-fn include_trailing_newline(bytes: &[u8], item_end: usize, end: usize) -> usize {
-    if item_end < end && bytes[item_end] == b'\n' {
-        item_end + 1
-    } else if item_end + 1 < end && bytes[item_end] == b'\r' && bytes[item_end + 1] == b'\n' {
-        item_end + 2
-    } else {
-        item_end
-    }
-}
-
-/// Scan a single item starting at `header_start` up to its terminating `;` or
-/// `}`, returning `(header_slice, item_end, open_brace_offset, ended_with_semi)`.
-fn scan_item(src: &str, header_start: usize, end: usize) -> (&str, usize, Option<usize>, bool) {
-    let bytes = src.as_bytes();
-    let mut i = header_start;
-    let mut item_end = end;
-    let mut open_brace: Option<usize> = None;
-    let mut ended_with_semi = false;
-
-    while i < end {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-        } else if b == b'/' && i + 1 < end && bytes[i + 1] == b'/' {
-            i = skip_line(bytes, i, end);
-        } else if b == b'/' && i + 1 < end && bytes[i + 1] == b'*' {
-            i = skip_block_comment(bytes, i, end);
-        } else if b == b'"' {
-            i = skip_string(bytes, i, end);
-        } else if b == b'\'' {
-            i = skip_char_or_lifetime(src, i, end);
-        } else if is_ident_start_at(src, i, end) {
-            i = skip_ident_or_prefixed_literal(src, i, end);
-        } else if b == b'(' {
-            i = skip_delimited(src, i, end, b'(', b')');
-        } else if b == b'[' {
-            i = skip_delimited(src, i, end, b'[', b']');
-        } else if b == b'{' {
-            open_brace = Some(i);
-            let close = skip_delimited(src, i, end, b'{', b'}');
-            item_end = close;
-            i = close;
-            break;
-        } else if b == b';' {
-            ended_with_semi = true;
-            item_end = i + 1;
-            break;
-        } else {
-            i += next_char_len(src, i, end);
+        // Count every inline module (both test-only and non-test) by its
+        // canonical unrawed name to catch `mod imp` + `mod r#imp` and duplicate
+        // `#[cfg(unix)]`/`#[cfg(windows)]` module pairs.
+        if let Item::Mod(m) = item {
+            let name = unraw(&m.ident);
+            *out.mod_counts.entry((scope.clone(), name)).or_insert(0) += 1;
         }
-    }
 
-    let header_end = open_brace.unwrap_or_else(|| {
-        if ended_with_semi {
-            item_end.saturating_sub(1)
-        } else {
-            item_end
-        }
-    });
-    let header = &src[header_start..header_end];
-    if open_brace.is_some() && continues_past_brace(header) {
-        while i < end {
-            let b = bytes[i];
-            if b == b';' {
-                ended_with_semi = true;
-                item_end = i + 1;
-                break;
-            } else if b == b'/' && i + 1 < end && bytes[i + 1] == b'/' {
-                i = skip_line(bytes, i, end);
-            } else if b == b'/' && i + 1 < end && bytes[i + 1] == b'*' {
-                i = skip_block_comment(bytes, i, end);
-            } else if b == b'"' {
-                i = skip_string(bytes, i, end);
-            } else if b == b'\'' {
-                i = skip_char_or_lifetime(src, i, end);
-            } else if is_ident_start_at(src, i, end) {
-                i = skip_ident_or_prefixed_literal(src, i, end);
-            } else if b == b'(' {
-                i = skip_delimited(src, i, end, b'(', b')');
-            } else if b == b'[' {
-                i = skip_delimited(src, i, end, b'[', b']');
-            } else if b == b'{' {
-                i = skip_delimited(src, i, end, b'{', b'}');
-            } else {
-                i += next_char_len(src, i, end);
+        match classify_attrs(item_attrs, aliases)? {
+            ItemClass::TestOnly { .. } => {
+                let key = item_key(item);
+                let is_macro_rules = is_macro_rules_item(item);
+                let test_mod = match item {
+                    Item::Mod(m) => {
+                        if let Some((brace, inner)) = &m.content {
+                            let mut inner_items = Vec::new();
+                            let mut mod_close_offsets = BTreeMap::new();
+                            mod_close_offsets
+                                .insert(Vec::new(), brace.span.close().byte_range().start);
+                            let mut sub_path = Vec::new();
+                            let mut inner_mod_counts = BTreeMap::new();
+                            collect_test_mod_inner(
+                                clean,
+                                inner,
+                                &mut sub_path,
+                                &mut inner_items,
+                                &mut mod_close_offsets,
+                                &mut inner_mod_counts,
+                            )?;
+                            for ((parent, name), count) in inner_mod_counts {
+                                if count > 1 {
+                                    let mut full = scope.clone();
+                                    full.push(unraw(&m.ident));
+                                    full.extend(parent);
+                                    full.push(name);
+                                    return Err(format!(
+                                        "ambiguous duplicate nested module `{}` inside inline test module; move tests into a dedicated test file",
+                                        full.join("::")
+                                    ));
+                                }
+                            }
+                            Some(TestModInfo {
+                                header_sig: mod_header_sig(clean, m),
+                                inner_items,
+                                mod_close_offsets,
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                out.test_items.push(TestItem {
+                    scope: scope.clone(),
+                    span,
+                    text,
+                    key,
+                    is_macro_rules,
+                    test_mod,
+                });
+            }
+            ItemClass::AmbiguousMixed(why) => {
+                out.non_test_sig.push(text.clone());
+                out.ambiguous_items.push((scope.clone(), text, why));
+                // If an ambiguous item is an inline module, still walk inside
+                // so any nested items are inspected.
+                if let Item::Mod(m) = item
+                    && let Some((_, inner)) = &m.content
+                {
+                    scope.push(unraw(&m.ident));
+                    walk_items(clean, inner, aliases, scope, out)?;
+                    scope.pop();
+                }
+            }
+            ItemClass::Production => {
+                if let Item::Macro(mac) = item
+                    && macro_tokens_contain_test_attr(&mac.mac.tokens, aliases)
+                {
+                    out.suspicious_prod_items.push((
+                        scope.clone(),
+                        text.clone(),
+                        "non-test macro references `#[test]`/`#[cfg(test)]`; move tests into a dedicated test file".into(),
+                    ));
+                }
+                if let Item::Mod(m) = item
+                    && let Some((brace, inner)) = &m.content
+                {
+                    let name = unraw(&m.ident);
+                    out.non_test_sig
+                        .push(format!("mod_start:{}", mod_header_sig(clean, m)));
+                    scope.push(name);
+                    out.non_test_scopes
+                        .entry(scope.clone())
+                        .or_insert(NonTestScope {
+                            open_brace: brace.span.open().byte_range().end,
+                            close_brace: brace.span.close().byte_range().start,
+                            cfg_sig: enclosing_cfg_signature(&m.attrs),
+                        });
+                    walk_items(clean, inner, aliases, scope, out)?;
+                    scope.pop();
+                    out.non_test_sig.push("mod_end".into());
+                } else {
+                    if let Some(why) = nested_test_item_error(item, aliases)? {
+                        out.suspicious_prod_items
+                            .push((scope.clone(), text.clone(), why));
+                    }
+                    out.non_test_sig.push(text);
+                }
             }
         }
     }
+    Ok(())
+}
 
-    (header, item_end, open_brace, ended_with_semi)
+/// Recursively collect all inner items inside a `#[cfg(test)] mod { ... }`
+/// block (at arbitrary nesting depth) for deletion-control tracking and
+/// accurate pure-deletion detection.
+fn collect_test_mod_inner(
+    clean: &str,
+    items: &[Item],
+    sub_path: &mut Vec<String>,
+    out: &mut Vec<InnerTestItem>,
+    close_offsets: &mut BTreeMap<Vec<String>, usize>,
+    mod_counts: &mut BTreeMap<(Vec<String>, String), usize>,
+) -> Result<(), String> {
+    for item in items {
+        let item_attrs = outer_attrs(item);
+        let span = item_byte_range(item, item_attrs);
+        let text = clean[span.clone()].trim().to_owned();
+        let key = item_key(item);
+
+        if let Item::Mod(m) = item
+            && let Some((brace, inner)) = &m.content
+        {
+            let name = unraw(&m.ident);
+            *mod_counts
+                .entry((sub_path.clone(), name.clone()))
+                .or_insert(0) += 1;
+            out.push(InnerTestItem {
+                sub_path: sub_path.clone(),
+                key,
+                span,
+                text,
+                is_mod_container: true,
+                header_sig: Some(mod_header_sig(clean, m)),
+            });
+            sub_path.push(name);
+            close_offsets
+                .entry(sub_path.clone())
+                .or_insert(brace.span.close().byte_range().start);
+            collect_test_mod_inner(clean, inner, sub_path, out, close_offsets, mod_counts)?;
+            sub_path.pop();
+        } else {
+            out.push(InnerTestItem {
+                sub_path: sub_path.clone(),
+                key,
+                span,
+                text,
+                is_mod_container: false,
+                header_sig: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn outer_attrs(item: &Item) -> &[Attribute] {
+    match item {
+        Item::Const(i) => &i.attrs,
+        Item::Enum(i) => &i.attrs,
+        Item::ExternCrate(i) => &i.attrs,
+        Item::Fn(i) => &i.attrs,
+        Item::ForeignMod(i) => &i.attrs,
+        Item::Impl(i) => &i.attrs,
+        Item::Macro(i) => &i.attrs,
+        Item::Mod(i) => &i.attrs,
+        Item::Static(i) => &i.attrs,
+        Item::Struct(i) => &i.attrs,
+        Item::Trait(i) => &i.attrs,
+        Item::TraitAlias(i) => &i.attrs,
+        Item::Type(i) => &i.attrs,
+        Item::Union(i) => &i.attrs,
+        Item::Use(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+fn item_byte_range(item: &Item, attrs: &[Attribute]) -> Range<usize> {
+    let mut range = item.span().byte_range();
+    for attr in attrs {
+        let ar = attr.span().byte_range();
+        range.start = range.start.min(ar.start);
+        range.end = range.end.max(ar.end);
+    }
+    range
+}
+
+fn item_key(item: &Item) -> Option<(String, String)> {
+    match item {
+        Item::Fn(i) => Some(("fn".into(), unraw(&i.sig.ident))),
+        Item::Mod(i) => Some(("mod".into(), unraw(&i.ident))),
+        Item::Struct(i) => Some(("struct".into(), unraw(&i.ident))),
+        Item::Enum(i) => Some(("enum".into(), unraw(&i.ident))),
+        Item::Union(i) => Some(("union".into(), unraw(&i.ident))),
+        Item::Trait(i) => Some(("trait".into(), unraw(&i.ident))),
+        Item::TraitAlias(i) => Some(("trait".into(), unraw(&i.ident))),
+        Item::Type(i) => Some(("type".into(), unraw(&i.ident))),
+        Item::Const(i) => Some(("const".into(), unraw(&i.ident))),
+        Item::Static(i) => Some(("static".into(), unraw(&i.ident))),
+        Item::ExternCrate(i) => Some(("extern_crate".into(), unraw(&i.ident))),
+        Item::Macro(i) => {
+            if is_macro_rules_item(item) {
+                i.ident
+                    .as_ref()
+                    .map(|id| ("macro_rules!".into(), unraw(id)))
+            } else {
+                None
+            }
+        }
+        Item::Use(_) | Item::Impl(_) | Item::ForeignMod(_) | _ => None,
+    }
+}
+
+fn is_macro_rules_item(item: &Item) -> bool {
+    matches!(
+        item,
+        Item::Macro(m)
+            if m.ident.is_some()
+                && m.mac.path.is_ident("macro_rules")
+    )
+}
+
+fn mod_header_sig(clean: &str, m: &syn::ItemMod) -> String {
+    let mut parts = Vec::new();
+    for attr in &m.attrs {
+        parts.push(clean[attr.span().byte_range()].trim().to_owned());
+    }
+    if !matches!(m.vis, syn::Visibility::Inherited) {
+        let vis = clean[m.vis.span().byte_range()].trim();
+        if !vis.is_empty() {
+            parts.push(vis.to_owned());
+        }
+    }
+    if m.unsafety.is_some() {
+        parts.push("unsafe".into());
+    }
+    parts.push(format!("mod {}", unraw(&m.ident)));
+    parts.join(" ")
+}
+
+/// Inspect inside a non-test item (such as a production `fn`, `const`,
+/// `static`, or `impl`) for nested `#[test]` / `#[cfg(test)]` items (e.g.
+/// `fn prod() { #[test] fn sneaky() {} }`) or nested macro invocations carrying
+/// test attributes. Ordinary `#[cfg(test)] expr;` statements inside functions
+/// remain allowed.
+fn nested_test_item_error(
+    root: &Item,
+    aliases: &BTreeSet<String>,
+) -> Result<Option<String>, String> {
+    struct NestedFinder<'a> {
+        root_ptr: *const Item,
+        aliases: &'a BTreeSet<String>,
+        err: Option<String>,
+        found: Option<String>,
+    }
+    impl<'ast> Visit<'ast> for NestedFinder<'_> {
+        fn visit_item(&mut self, item: &'ast Item) {
+            if self.err.is_some() || self.found.is_some() {
+                return;
+            }
+            if !std::ptr::eq(item, self.root_ptr) {
+                match classify_attrs(outer_attrs(item), self.aliases) {
+                    Ok(ItemClass::TestOnly { .. }) => {
+                        self.found = Some(
+                            "inline test item nested inside a production function/const/impl cannot be transplanted onto base; move tests to module scope or a dedicated test file".into(),
+                        );
+                        return;
+                    }
+                    Ok(ItemClass::AmbiguousMixed(why)) => {
+                        self.found = Some(why);
+                        return;
+                    }
+                    Err(e) => {
+                        self.err = Some(e);
+                        return;
+                    }
+                    Ok(ItemClass::Production) => {}
+                }
+                if let Item::Macro(mac) = item
+                    && macro_tokens_contain_test_attr(&mac.mac.tokens, self.aliases)
+                {
+                    self.found = Some(
+                        "nested macro inside a production item references `#[test]`/`#[cfg(test)]`; move tests into a dedicated test file".into(),
+                    );
+                    return;
+                }
+            }
+            visit::visit_item(self, item);
+        }
+
+        fn visit_impl_item_fn(&mut self, method: &'ast syn::ImplItemFn) {
+            if self.err.is_some() || self.found.is_some() {
+                return;
+            }
+            if let Ok(
+                ItemClass::TestOnly {
+                    is_test_entry: true,
+                }
+                | ItemClass::AmbiguousMixed(_),
+            ) = classify_attrs(&method.attrs, self.aliases)
+            {
+                self.found = Some(
+                    "test attribute on an impl method cannot be safely spliced; move tests into a dedicated test file".into(),
+                );
+                return;
+            }
+            visit::visit_impl_item_fn(self, method);
+        }
+    }
+
+    let mut finder = NestedFinder {
+        root_ptr: root as *const Item,
+        aliases,
+        err: None,
+        found: None,
+    };
+    finder.visit_item(root);
+    if let Some(e) = finder.err {
+        return Err(e);
+    }
+    Ok(finder.found)
 }
 
 #[cfg(test)]

@@ -4,17 +4,24 @@
 //! and negative-run evidence, and authorized non-author human approvals plus
 //! candidate-bound judgments for `R2` changes—without requiring a local ledger.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use conary_core::op::{Outcome, Repo};
-use conary_core::policy::{Class, Classified, Policy, REVIEW_LABEL, raises};
+use conary_core::policy::{Class, Classified, Policy, REVIEW_LABEL};
 use conary_core::{CommitId, RevisionId};
 use serde::{Deserialize, Serialize};
 
 use crate::account::Accounts;
-use crate::api::{ApiError, CheckRun, Event, PullRequest, Review, Source, Status};
+use crate::api::{ApiError, Source};
 use crate::attest::{self, Subject, Trust, Verify, service};
 use crate::ingest;
+
+mod checks;
+
+use checks::{
+    inspect_latest, is_service_negative, monotonic_raises, select_latest_runs,
+    strictly_after_retarget, valid_authorized_approvals,
+};
 
 #[derive(Debug)]
 pub enum GateError {
@@ -123,6 +130,12 @@ pub struct Options {
     /// approvals may satisfy `R2` or `review` requirements. When empty, no
     /// human review qualifies (fail closed for `R2` / `review`).
     pub authorized_approvers: Accounts,
+    /// Trusted `conary service v1` check names explicitly authorized (and
+    /// required, when non-empty) as positive candidate-tree CI evidence bound
+    /// to `(merge_commit, candidate_tree)`. When empty, mandatory positive CI
+    /// must come from a GitHub Actions `Subject::Revision` attestation—other
+    /// service checks (such as reviews or linters) never satisfy CI.
+    pub positive_checks: Vec<String>,
     /// Trusted `conary service v1` check names whose passing attestation bound
     /// to `(merge_commit, candidate_tree)` is required for `R2` changes. When
     /// empty, `R2` changes fail closed (every `R2` landing requires a passing
@@ -167,113 +180,6 @@ pub struct Decision {
     pub pending_checks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasons: Vec<String>,
-}
-
-impl Decision {
-    /// Render a concise Markdown summary suitable for a GitHub PR comment or
-    /// Actions step summary, with externally supplied fields escaped.
-    pub fn markdown(&self) -> String {
-        let badge = match self.verdict {
-            Verdict::AllowAuto => "ALLOW (auto-land)",
-            Verdict::AllowApproved => "ALLOW (human approved)",
-            Verdict::NeedsHuman => "NEEDS HUMAN APPROVAL",
-            Verdict::Blocked => "BLOCKED",
-        };
-        let mut class_note = self.classified.class.to_string();
-        if self.classified.docs {
-            class_note.push_str(" (docs)");
-        }
-        if let Some(because) = &self.classified.because {
-            class_note.push_str(&format!(" — {}", md_code(because)));
-        }
-        let tree = self
-            .candidate_tree
-            .as_deref()
-            .map(|t| md_code(&t[..t.len().min(12)]))
-            .unwrap_or_else(|| "none".into());
-        let pos = format_evidence_list(&self.positive);
-        let neg = format_evidence_list(&self.negative);
-        let approvals = if self.approvals.is_empty() {
-            "none".into()
-        } else {
-            self.approvals
-                .iter()
-                .map(|a| md_code(&format!("{} ({})", a.login, a.id)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-
-        let mut out = String::new();
-        out.push_str(&format!("### Conary Gate: **{badge}**\n\n"));
-        out.push_str("| Field | Value |\n|---|---|\n");
-        out.push_str(&format!("| Class | {class_note} |\n"));
-        out.push_str(&format!(
-            "| Head | {} |\n",
-            md_code(&self.head[..self.head.len().min(12)])
-        ));
-        out.push_str(&format!(
-            "| Trunk | {} |\n",
-            md_code(&self.trunk[..self.trunk.len().min(12)])
-        ));
-        out.push_str(&format!("| Candidate Tree | {tree} |\n"));
-        out.push_str(&format!("| Attested CI | {pos} |\n"));
-        out.push_str(&format!("| Negative Proof | {neg} |\n"));
-        if !self.judgments.is_empty() {
-            out.push_str(&format!(
-                "| Judgments | {} |\n",
-                format_evidence_list(&self.judgments)
-            ));
-        }
-        out.push_str(&format!("| Authorized Approvals | {approvals} |\n"));
-        if !self.reasons.is_empty() {
-            out.push_str("\n**Reasons:**\n");
-            for r in &self.reasons {
-                out.push_str(&format!("- {}\n", md_text(r)));
-            }
-        }
-        out
-    }
-}
-
-fn format_evidence_list(list: &[VerifiedEvidence]) -> String {
-    if list.is_empty() {
-        "missing".into()
-    } else {
-        list.iter()
-            .map(|e| format!("{} ({})", md_code(&e.check), md_text(&e.result)))
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-}
-
-/// Escape inline text for Markdown table cells and bullets so externally
-/// supplied check names, paths, and reasons render strictly as literal text.
-fn md_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\r' | '\n' => out.push(' '),
-            '\\' | '|' | '`' | '[' | ']' | '(' | ')' | '<' | '>' | '!' | '*' | '_' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            '@' => {
-                out.push('@');
-                out.push('\u{200b}');
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn md_code(s: &str) -> String {
-    let clean = s
-        .replace(['\r', '\n'], " ")
-        .replace('|', "\\|")
-        .replace('`', "'")
-        .replace('@', "@\u{200b}");
-    format!("`{clean}`")
 }
 
 /// Evaluate `repo#pr` statelessly against `policy`, `trust`, and `options`.
@@ -385,6 +291,7 @@ pub fn evaluate(
         blocking_reasons.push(format!("pending checks: {}", pending_checks.join(", ")));
     }
 
+    let positive_set: BTreeSet<&str> = options.positive_checks.iter().map(String::as_str).collect();
     let judgment_set: BTreeSet<&str> = options.judgment_checks.iter().map(String::as_str).collect();
 
     let mut positive = Vec::new();
@@ -407,7 +314,12 @@ pub fn evaluate(
                     base: base.as_str(),
                     head: head.as_str(),
                 };
-                if let Ok(a) = attest::attested(forge, source, repo, subject, run, trust)?
+                // For R2, service negatives only carry `(base, head)` (not
+                // `merge_commit`), so they count only when `base == trunk`
+                // (binding directly to the live trunk tip).
+                let r2_trunk_bound = classified.class != Class::R2 || base == trunk_id;
+                if r2_trunk_bound
+                    && let Ok(a) = attest::attested(forge, source, repo, subject, run, trust)?
                     && matches!(a.result, Outcome::Fail | Outcome::None)
                 {
                     negative.push(VerifiedEvidence {
@@ -437,7 +349,7 @@ pub fn evaluate(
                     };
                     if judgment_set.contains(run.name.as_str()) {
                         judgments.push(ev);
-                    } else {
+                    } else if positive_set.contains(run.name.as_str()) {
                         positive.push(ev);
                     }
                 }
@@ -487,12 +399,19 @@ pub fn evaluate(
             if let Ok(a) = attest::attested(forge, source, repo, subject, run, trust)?
                 && matches!(a.result, Outcome::Fail | Outcome::None)
             {
-                negative.push(VerifiedEvidence {
-                    check: run.name.clone(),
-                    run_id: run.id,
-                    result: a.result.as_str().to_owned(),
-                    url: run.html_url.clone(),
-                });
+                // For R2, negative Actions evidence must ALSO bind to the exact
+                // live candidate merge commit (`token_sha == merge_commit_sha`),
+                // preventing reuse across trunk moves.
+                let trunk_bound = classified.class != Class::R2
+                    || attest::token_sha(&a.attest).as_deref() == pr.merge_commit_sha.as_deref();
+                if trunk_bound {
+                    negative.push(VerifiedEvidence {
+                        check: run.name.clone(),
+                        run_id: run.id,
+                        result: a.result.as_str().to_owned(),
+                        url: run.html_url.clone(),
+                    });
+                }
             }
         }
     }
@@ -507,6 +426,20 @@ pub fn evaluate(
         } else {
             blocking_reasons
                 .push("missing attested CI gate evidence for the exact candidate tree".into());
+        }
+    }
+    if !options.positive_checks.is_empty() {
+        let passed_positive: BTreeSet<&str> = positive.iter().map(|p| p.check.as_str()).collect();
+        for required in &options.positive_checks {
+            if judgment_set.contains(required.as_str()) {
+                blocking_reasons.push(format!(
+                    "check `{required}` cannot be configured as both a judgment check and a positive CI check"
+                ));
+            } else if !passed_positive.contains(required.as_str()) {
+                blocking_reasons.push(format!(
+                    "missing required attested positive check `{required}` for exact candidate tree"
+                ));
+            }
         }
     }
     if negative.is_empty() {
@@ -535,11 +468,10 @@ pub fn evaluate(
         }
     }
 
-    // Bind human approvals for R2/review explicitly to exact `head` AND live
-    // `trunk` (or candidate `merge_commit` SHA) in the review body—never
-    // relying on commit timestamp heuristics that can be defeated by older
-    // commits landing later on trunk.
-    let approvals = valid_authorized_approvals(
+    // Bind human approvals for R2/review explicitly to exact `head` AND a
+    // single unambiguous structured directive (`conary-approve: trunk=<sha>` or
+    // `conary-approve: candidate=<sha>`) in the review body.
+    let mut approvals = valid_authorized_approvals(
         &pr,
         &reviews,
         since.as_deref(),
@@ -547,21 +479,29 @@ pub fn evaluate(
         pr.merge_commit_sha.as_deref(),
         &options.authorized_approvers,
     );
-    if needs_human_approval && approvals.is_empty() {
-        let why = if options.authorized_approvers.is_empty() {
+    let approval_prompt = || {
+        if options.authorized_approvers.is_empty() {
             "no authorized human approvers configured (`--approver LOGIN:ID`); refusing R2/review landing".into()
         } else if classified.class == Class::R2 {
             match &classified.because {
                 Some(b) => format!(
-                    "class R2 ({b}) requires authorized non-author human approval bound to head and live trunk"
+                    "class R2 ({b}) requires authorized non-author human approval bound to head with `conary-approve: trunk={}`",
+                    trunk_id.as_str()
                 ),
-                None => {
-                    "class R2 requires authorized non-author human approval bound to head and live trunk".into()
-                }
+                None => format!(
+                    "class R2 requires authorized non-author human approval bound to head with `conary-approve: trunk={}`",
+                    trunk_id.as_str()
+                ),
             }
         } else {
-            "label `review` requires authorized non-author human approval bound to head and live trunk".into()
-        };
+            format!(
+                "label `review` requires authorized non-author human approval bound to head with `conary-approve: trunk={}`",
+                trunk_id.as_str()
+            )
+        }
+    };
+    if needs_human_approval && approvals.is_empty() {
+        let why = approval_prompt();
         if options.authorized_approvers.is_empty() {
             blocking_reasons.push(why);
         } else {
@@ -630,6 +570,90 @@ pub fn evaluate(
         });
     }
 
+    // Before issuing an allow verdict, re-read all decision-relevant check
+    // runs, commit statuses, and reviews so concurrent dismissals, superseding
+    // reruns, or new pending/failing checks cannot slip past the gate.
+    let mut failing_checks = failing_checks;
+    let mut pending_checks = pending_checks;
+    if blocking_reasons.is_empty() && human_reasons.is_empty() {
+        let check_runs_after = source.check_runs(&full, head.as_str())?;
+        let statuses_after = source.statuses(&full, head.as_str())?;
+        let latest_after =
+            select_latest_runs(&check_runs_after, since_after.as_deref(), &ignored_checks);
+        let (failing_after, pending_after) = inspect_latest(
+            &latest_after,
+            &statuses_after,
+            since_after.as_deref(),
+            &ignored_statuses,
+        );
+        if !failing_after.is_empty() {
+            blocking_reasons.push(format!("failing checks: {}", failing_after.join(", ")));
+            failing_checks = failing_after;
+        }
+        if !pending_after.is_empty() {
+            blocking_reasons.push(format!("pending checks: {}", pending_after.join(", ")));
+            pending_checks = pending_after;
+        }
+
+        // Verify every counted evidence run is still an authoritative latest
+        // completed run with conclusion `success` (not superseded by a rerun).
+        let still_authoritative = |ev: &VerifiedEvidence| {
+            latest_after.values().any(|r| {
+                r.id == ev.run_id
+                    && r.status == "completed"
+                    && r.conclusion.as_deref() == Some("success")
+                    && strictly_after_retarget(r.started_at.as_deref(), since_after.as_deref())
+            })
+        };
+        positive.retain(still_authoritative);
+        negative.retain(still_authoritative);
+        judgments.retain(still_authoritative);
+        if positive.is_empty() {
+            blocking_reasons
+                .push("attested positive CI evidence was superseded during evaluation".into());
+        }
+        if !options.positive_checks.is_empty() {
+            let passed_after: BTreeSet<&str> = positive.iter().map(|p| p.check.as_str()).collect();
+            for required in &options.positive_checks {
+                if !passed_after.contains(required.as_str()) {
+                    blocking_reasons.push(format!(
+                        "required attested positive check `{required}` was superseded during evaluation"
+                    ));
+                }
+            }
+        }
+        if negative.is_empty() {
+            blocking_reasons
+                .push("attested negative-run proof was superseded during evaluation".into());
+        }
+        if classified.class == Class::R2 {
+            let passed_judgments: BTreeSet<&str> =
+                judgments.iter().map(|j| j.check.as_str()).collect();
+            for required in &options.judgment_checks {
+                if !passed_judgments.contains(required.as_str()) {
+                    blocking_reasons.push(format!(
+                        "required attested judgment `{required}` was superseded during evaluation"
+                    ));
+                }
+            }
+        }
+
+        if needs_human_approval {
+            let reviews_after = source.reviews(&full, pr_number)?;
+            approvals = valid_authorized_approvals(
+                &pr_after,
+                &reviews_after,
+                since_after.as_deref(),
+                trunk_id.as_str(),
+                pr_after.merge_commit_sha.as_deref(),
+                &options.authorized_approvers,
+            );
+            if approvals.is_empty() {
+                human_reasons.push(approval_prompt());
+            }
+        }
+    }
+
     let verdict = if !blocking_reasons.is_empty() {
         Verdict::Blocked
     } else if !human_reasons.is_empty() {
@@ -669,240 +693,6 @@ pub fn evaluate(
 fn parse_commit(sha: &str) -> Result<CommitId, GateError> {
     sha.parse()
         .map_err(|e: conary_core::ParseIdError| GateError::InvalidCommit(e.to_string()))
-}
-
-/// Strictly greater than `since` so ambiguous same-second timestamps on
-/// GitHub's 1-second-granularity API never count as positive evidence or
-/// approvals after a retarget.
-fn strictly_after_retarget(at: Option<&str>, since: Option<&str>) -> bool {
-    since.is_none_or(|s| at.is_some_and(|t| t > s))
-}
-
-/// Strictly before `since`: only events strictly before a retarget are
-/// discarded as obsolete; same-second ambiguous failures still block while
-/// same-second passes cannot count as evidence.
-fn strictly_before_retarget(at: Option<&str>, since: Option<&str>) -> bool {
-    since.is_some_and(|s| at.is_some_and(|t| t < s))
-}
-
-/// Collect current raise labels plus any raise label ever added in the PR's
-/// immutable timeline so removing `r2` or `review` can never downgrade it.
-fn monotonic_raises(pr: &PullRequest, timeline: &[Event]) -> Vec<String> {
-    let timeline_labels = timeline.iter().filter_map(|e| {
-        (e.event.as_deref() == Some("labeled"))
-            .then_some(e.label.as_ref())
-            .flatten()
-            .map(|l| l.name.as_str())
-    });
-    raises(
-        pr.labels
-            .iter()
-            .map(|l| l.name.as_str())
-            .chain(timeline_labels),
-    )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum SuiteKey {
-    /// Runs belonging to a known GitHub check suite: reruns in the same suite
-    /// supersede earlier runs of the same job.
-    Suite(u64),
-    /// Runs lacking check-suite metadata never collapse onto one another.
-    Run(u64),
-}
-
-type RunKey<'a> = (String, SuiteKey, &'a str);
-
-/// Select the authoritative latest check run per `(producer_app_slug,
-/// suite_key, name)`.
-///
-/// Keying by producer app and check suite (falling back to individual run ID
-/// when suite metadata is absent) prevents one app, independent workflow suite,
-/// or suite-less check from masking a failure from another with the same name.
-fn select_latest_runs<'a>(
-    check_runs: &'a [CheckRun],
-    since: Option<&str>,
-    ignored_checks: &BTreeSet<&str>,
-) -> BTreeMap<RunKey<'a>, &'a CheckRun> {
-    let mut latest: BTreeMap<RunKey<'a>, &'a CheckRun> = BTreeMap::new();
-    for run in check_runs {
-        if run.by_actions() && ignored_checks.contains(run.name.as_str()) {
-            continue;
-        }
-        if strictly_before_retarget(run.started_at.as_deref(), since) {
-            continue;
-        }
-        let producer = run
-            .app
-            .as_ref()
-            .map(|a| a.slug.to_lowercase())
-            .unwrap_or_default();
-        let suite = match run.check_suite.as_ref() {
-            Some(s) => SuiteKey::Suite(s.id),
-            None => SuiteKey::Run(run.id),
-        };
-        latest
-            .entry((producer, suite, run.name.as_str()))
-            .and_modify(|prev| {
-                if run.id > prev.id {
-                    *prev = run;
-                }
-            })
-            .or_insert(run);
-    }
-    latest
-}
-
-/// Inspect authoritative latest check runs and latest commit statuses (newest
-/// first on equal timestamps, matching GitHub's `/statuses` ordering).
-fn inspect_latest(
-    latest_runs: &BTreeMap<RunKey<'_>, &CheckRun>,
-    statuses: &[Status],
-    since: Option<&str>,
-    ignored_statuses: &BTreeSet<&str>,
-) -> (Vec<String>, Vec<String>) {
-    let mut latest_statuses: BTreeMap<&str, &Status> = BTreeMap::new();
-    for st in statuses {
-        if ignored_statuses.contains(st.context.as_str()) {
-            continue;
-        }
-        if strictly_before_retarget(st.created_at.as_deref(), since) {
-            continue;
-        }
-        latest_statuses
-            .entry(st.context.as_str())
-            .and_modify(|prev| {
-                if st.created_at > prev.created_at {
-                    *prev = st;
-                }
-            })
-            .or_insert(st);
-    }
-
-    let mut failing = Vec::new();
-    let mut pending = Vec::new();
-
-    for ((producer, _suite, name), run) in latest_runs {
-        let label = if producer.is_empty() {
-            (*name).to_owned()
-        } else {
-            format!("{producer}/{name}")
-        };
-        if run.status != "completed" {
-            pending.push(label);
-            continue;
-        }
-        match run.conclusion.as_deref() {
-            Some("success" | "neutral" | "skipped") => {}
-            Some(other) => failing.push(format!("{label} ({other})")),
-            None => pending.push(label),
-        }
-    }
-
-    for (context, st) in latest_statuses {
-        match st.state.as_str() {
-            "success" => {}
-            "pending" => pending.push(context.to_owned()),
-            other => failing.push(format!("{context} ({other})")),
-        }
-    }
-
-    (failing, pending)
-}
-
-/// Authorized non-author human approvals bound explicitly to exact candidate
-/// `head` AND live `trunk` (or candidate `merge_commit` SHA).
-///
-/// Only human accounts (`type == "User"`) explicitly listed in `authorized`
-/// (matched by numeric ID) and distinct from the PR author count. For each
-/// reviewer, only their latest decisive review (`APPROVED`,
-/// `CHANGES_REQUESTED`, or `DISMISSED`) strictly after the last retarget
-/// counts, and its body must explicitly name the live `trunk` SHA or the exact
-/// candidate `merge_commit` SHA so approvals never transfer across trunk moves.
-fn valid_authorized_approvals(
-    pr: &PullRequest,
-    reviews: &[Review],
-    since: Option<&str>,
-    trunk: &str,
-    merge_commit: Option<&str>,
-    authorized: &Accounts,
-) -> Vec<Approval> {
-    if authorized.is_empty() {
-        return Vec::new();
-    }
-    let mut latest_by_user: BTreeMap<u64, &Review> = BTreeMap::new();
-    for review in reviews {
-        let Some(user) = review.user.as_ref() else {
-            continue;
-        };
-        if user.kind != "User" || user.id == pr.user.id || !authorized.has(Some(user)) {
-            continue;
-        }
-        let Some(state) = review.state.as_deref() else {
-            continue;
-        };
-        if !matches!(state, "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED") {
-            continue;
-        }
-        if !strictly_after_retarget(review.submitted_at.as_deref(), since) {
-            continue;
-        }
-        latest_by_user
-            .entry(user.id)
-            .and_modify(|prev| {
-                let newer = match (review.submitted_at.as_deref(), prev.submitted_at.as_deref()) {
-                    (Some(a), Some(b)) => a > b || (a == b && review.id > prev.id),
-                    (Some(_), None) => true,
-                    (None, Some(_)) => false,
-                    (None, None) => review.id > prev.id,
-                };
-                if newer {
-                    *prev = review;
-                }
-            })
-            .or_insert(review);
-    }
-
-    latest_by_user
-        .into_values()
-        .filter_map(|r| {
-            if r.state.as_deref() != Some("APPROVED") {
-                return None;
-            }
-            let commit_id = r.commit_id.as_deref()?;
-            if commit_id != pr.head.sha {
-                return None;
-            }
-            let trunk_bound = r
-                .body
-                .as_deref()
-                .is_some_and(|b| b.contains(trunk) || merge_commit.is_some_and(|m| b.contains(m)));
-            if !trunk_bound {
-                return None;
-            }
-            let user = r.user.as_ref()?;
-            Some(Approval {
-                login: user.login.clone(),
-                id: user.id,
-                commit_id: commit_id.to_owned(),
-                submitted_at: r.submitted_at.clone(),
-            })
-        })
-        .collect()
-}
-
-fn is_service_negative(text: &str) -> bool {
-    if text.starts_with("conary negative v1\n") {
-        return true;
-    }
-    let mut lines = text.lines();
-    let (Some(service::HEADER), Some(predicate)) = (lines.next(), lines.next()) else {
-        return false;
-    };
-    serde_json::from_str::<serde_json::Value>(predicate)
-        .ok()
-        .and_then(|v| v.get("revision")?.get("base")?.as_str().map(|_| true))
-        .unwrap_or(false)
 }
 
 #[cfg(test)]

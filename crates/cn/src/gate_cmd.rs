@@ -48,6 +48,16 @@ pub(crate) struct GateArgs {
     /// fails closed.
     #[arg(long = "approver", env = "CONARY_APPROVERS")]
     approvers: Vec<Accounts>,
+    /// Trusted `conary service v1` check names explicitly authorized (and
+    /// required) as positive candidate-tree CI evidence bound to
+    /// `(merge_commit, candidate_tree)`. When omitted, mandatory positive CI
+    /// must come from a GitHub Actions `Subject::Revision` attestation.
+    #[arg(
+        long = "positive-check",
+        env = "CONARY_POSITIVE_CHECKS",
+        value_delimiter = ','
+    )]
+    positive_checks: Vec<String>,
     /// Trusted `conary service v1` check names required as passing judgment on
     /// `(merge_commit, candidate_tree)` for `R2` changes. Without any, `R2`
     /// changes fail closed.
@@ -117,6 +127,13 @@ pub(crate) fn run(cli: &Cli, args: &GateArgs) -> Result<()> {
     let options = gate::Options {
         expected_head: args.head.clone(),
         authorized_approvers,
+        positive_checks: args
+            .positive_checks
+            .iter()
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned)
+            .collect(),
         judgment_checks: args
             .judgment_checks
             .iter()

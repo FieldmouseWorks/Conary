@@ -162,9 +162,9 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         }
         if a.added && a.path.ends_with(".rs") {
             let head_bytes = git_bytes(repo, &["cat-file", "blob", &a.id])?;
-            if let Ok(head_src) = std::str::from_utf8(&head_bytes)
-                && inline::has_inline_tests(head_src)
-            {
+            let head_src = std::str::from_utf8(&head_bytes)
+                .map_err(|e| format!("{}: non-UTF-8 Rust source: {e}", a.path))?;
+            if inline::has_inline_tests(head_src).map_err(|e| format!("{}: {e}", a.path))? {
                 return Err(format!(
                     "added file {} contains inline Rust tests that cannot be transplanted onto base; move tests into a dedicated test file or an existing module",
                     a.path

@@ -510,7 +510,15 @@ struct PredicateLog {
 struct NegativePredicate {
     result: String,
     revision: Revision,
+    #[serde(default)]
+    tree: Option<String>,
+    #[serde(default)]
+    tests: Vec<String>,
+    #[serde(default)]
+    checks: Vec<String>,
     skipped: Vec<String>,
+    #[serde(default)]
+    unrun: Vec<String>,
     #[serde(default)]
     error: Option<String>,
 }
@@ -841,6 +849,11 @@ fn negative(
     }
     if predicate.result == "error" {
         let outcome = negative_result(&predicate.result, run)?;
+        if let Some(tree) = predicate.tree.as_deref()
+            && !is_commit(tree)
+        {
+            return Err(format!("its negative tree {tree:?} isn't a tree id"));
+        }
         let why = predicate
             .error
             .filter(|w| !w.trim().is_empty() && !w.contains(['\n', '\r']))
@@ -848,7 +861,41 @@ fn negative(
         return Ok((outcome, Some(why)));
     }
     skipped_none(&predicate.skipped)?;
-    Ok((negative_result(&predicate.result, run)?, None))
+    let outcome = negative_result(&predicate.result, run)?;
+    match outcome {
+        Outcome::None => {
+            if predicate.tree.is_some()
+                || !predicate.tests.is_empty()
+                || !predicate.checks.is_empty()
+                || !predicate.unrun.is_empty()
+            {
+                return Err(
+                    "a negative result of `none` must have no tree, tests, checks, or unrun tests"
+                        .into(),
+                );
+            }
+            Ok((outcome, None))
+        }
+        Outcome::Fail | Outcome::Pass => {
+            if !predicate.unrun.is_empty() {
+                return Err(format!(
+                    "its negative run left unrun tests: {}",
+                    predicate.unrun.join(", ")
+                ));
+            }
+            if !predicate.tree.as_deref().is_some_and(is_commit) {
+                return Err("a negative run must name the tree it ran on".into());
+            }
+            if predicate.tests.is_empty() {
+                return Err("a negative run must name the tests it judged".into());
+            }
+            if predicate.checks.is_empty() {
+                return Err("a negative run must name the checks it ran".into());
+            }
+            Ok((outcome, None))
+        }
+        Outcome::Error => unreachable!("handled above"),
+    }
 }
 
 /// A negative's result, its check run's conclusion the one it says:
