@@ -344,3 +344,94 @@ fn a_moved_test_module_is_judged_by_trees_with_it_put_back() {
     assert!(caught.status.success());
     assert_eq!(String::from_utf8_lossy(&caught.stdout), "fail\n");
 }
+
+#[test]
+fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("candidate");
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("code"), "old\n").unwrap();
+    let base = commit(&repo);
+    std::fs::write(repo.join("code"), "new\n").unwrap();
+    std::fs::write(repo.join("tests/check.sh"), "true\n").unwrap();
+    let head = commit(&repo);
+
+    let plan = cn(&[
+        "prepare-negative",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--base",
+        &base,
+        "--head",
+        &head,
+    ]);
+    let plan_file = dir.path().join("plan.json");
+    std::fs::write(&plan_file, made(plan).to_string()).unwrap();
+
+    let bash = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join("bash"))
+        .find(|b| b.is_file())
+        .unwrap();
+    let exit_101 = crate::write_executable(
+        dir.path(),
+        "run-101",
+        &format!("#!{}\nexit 101\n", bash.display()),
+    );
+    let exit_2 = crate::write_executable(
+        dir.path(),
+        "run-2",
+        &format!("#!{}\nexit 2\n", bash.display()),
+    );
+
+    // Default rejects exit 101 (like cargo test) as a broken runner.
+    let default_101 = cn(&[
+        "judge-negative",
+        "--plan",
+        plan_file.to_str().unwrap(),
+        "--run",
+        exit_101.to_str().unwrap(),
+    ]);
+    assert!(!default_101.status.success());
+
+    // Opting into `--fail-exit-code 101` counts 101 as a test failure while
+    // still failing closed on unlisted exit codes such as 2.
+    let configured_101 = cn(&[
+        "judge-negative",
+        "--plan",
+        plan_file.to_str().unwrap(),
+        "--run",
+        exit_101.to_str().unwrap(),
+        "--fail-exit-code",
+        "101",
+    ]);
+    assert!(
+        configured_101.status.success(),
+        "{}",
+        String::from_utf8_lossy(&configured_101.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&configured_101.stdout), "fail\n");
+
+    let configured_2 = cn(&[
+        "judge-negative",
+        "--plan",
+        plan_file.to_str().unwrap(),
+        "--run",
+        exit_2.to_str().unwrap(),
+        "--fail-exit-code",
+        "101",
+    ]);
+    assert!(!configured_2.status.success());
+
+    // Exit code 0 always means pass and cannot be configured as a failure code.
+    let zero_rejected = cn(&[
+        "judge-negative",
+        "--plan",
+        plan_file.to_str().unwrap(),
+        "--run",
+        exit_101.to_str().unwrap(),
+        "--fail-exit-code",
+        "0",
+    ]);
+    assert!(!zero_rejected.status.success());
+}

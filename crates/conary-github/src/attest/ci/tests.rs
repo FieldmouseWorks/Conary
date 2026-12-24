@@ -264,3 +264,94 @@ fn candidate_cannot_forge_jobs_change_checkout_or_replace_the_negative_command()
     assert!(check(&commit(repo), identity).is_err());
     assert!(trusted_caller(repo, &base, "owner/repo", identity, "main~1").is_err());
 }
+
+#[test]
+fn inline_cfg_test_changes_plan_a_spliced_negative_tree_without_running_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    run(repo, &["init", "-q"]);
+    std::fs::create_dir(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("src/group.rs"),
+        "pub fn kill() -> &'static str { \"old\" }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn old() { assert_eq!(super::kill(), \"old\"); }\n}\n",
+    )
+    .unwrap();
+    let base = commit(repo);
+    std::fs::write(
+        repo.join("src/group.rs"),
+        "pub fn kill() -> &'static str { \"fixed\" }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn kills_group() { assert_eq!(super::kill(), \"fixed\"); }\n}\n",
+    )
+    .unwrap();
+    let head = commit(repo);
+
+    // Ensure git filters never run during inline blob splicing either.
+    run(
+        repo,
+        &["config", "filter.tripwire.clean", "touch executed; cat"],
+    );
+    std::fs::write(repo.join(".gitattributes"), "* filter=tripwire\n").unwrap();
+    assert!(!repo.join("executed").exists());
+
+    let negative = plan(repo, &base, &head).unwrap();
+    let tree = negative
+        .tree
+        .expect("inline #[cfg(test)] + code change must plan a negative tree");
+    assert_eq!(negative.tests, vec!["src/group.rs"]);
+    let spliced = run(repo, &["show", &format!("{tree}:src/group.rs")]);
+    assert!(spliced.contains("\"old\""), "must keep base non-test code");
+    assert!(!spliced.contains("pub fn kill() -> &'static str { \"fixed\" }"));
+    assert!(
+        spliced.contains("fn kills_group()"),
+        "must splice head inline test"
+    );
+    assert!(!spliced.contains("fn old()"));
+    assert!(!repo.join("executed").exists());
+
+    // Remove the untracked tripwire `.gitattributes` before the pure inline
+    // test commit so only `src/group.rs`'s inline test block changes.
+    std::fs::remove_file(repo.join(".gitattributes")).unwrap();
+
+    // Pure inline test edit (no non-test code change) needs no negative run.
+    let base2 = head;
+    std::fs::write(
+        repo.join("src/group.rs"),
+        "pub fn kill() -> &'static str { \"fixed\" }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn kills_group_extra() { assert_eq!(super::kill(), \"fixed\"); }\n}\n",
+    )
+    .unwrap();
+    let head2 = commit(repo);
+    assert!(plan(repo, &base2, &head2).unwrap().tree.is_none());
+}
+
+#[test]
+fn expanded_js_ts_and_ruby_test_globs_plan_negatives_while_non_code_specs_do_not() {
+    for test_path in [
+        "web/app.spec.ts",
+        "web/btn.test.tsx",
+        "web/util.test.js",
+        "spec/user_spec.rb",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        run(repo, &["init", "-q"]);
+        std::fs::create_dir_all(repo.join(Path::new(test_path).parent().unwrap())).unwrap();
+        std::fs::write(repo.join("src.txt"), "old\n").unwrap();
+        let base = commit(repo);
+        std::fs::write(repo.join("src.txt"), "new\n").unwrap();
+        std::fs::write(repo.join(test_path), "regression\n").unwrap();
+        let head = commit(repo);
+        let got = plan(repo, &base, &head).unwrap();
+        assert!(got.tree.is_some(), "{test_path} must trigger a negative");
+        assert_eq!(got.tests, vec![test_path]);
+    }
+
+    // Non-code `.spec.yaml` (e.g. OpenAPI spec) must not be misclassified as a test.
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    run(repo, &["init", "-q"]);
+    std::fs::write(repo.join("src.txt"), "old\n").unwrap();
+    let base = commit(repo);
+    std::fs::write(repo.join("src.txt"), "new\n").unwrap();
+    std::fs::write(repo.join("openapi.spec.yaml"), "openapi: 3.1.0\n").unwrap();
+    let head = commit(repo);
+    assert!(plan(repo, &base, &head).unwrap().tree.is_none());
+}

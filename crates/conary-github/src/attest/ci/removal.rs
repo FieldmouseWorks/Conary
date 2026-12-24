@@ -184,7 +184,12 @@ enum Away {
     Directories,
 }
 
-pub(super) fn judging(repo: &Path, base: &str, changes: &[Change]) -> Result<Option<Judging>> {
+pub(super) fn judging(
+    repo: &Path,
+    base: &str,
+    changes: &[Change],
+    inline: &[Change],
+) -> Result<Option<Judging>> {
     let deleted: Vec<_> = changes.iter().filter(|c| c.deletes).collect();
     if deleted.is_empty() {
         return Ok(None);
@@ -225,6 +230,7 @@ pub(super) fn judging(repo: &Path, base: &str, changes: &[Change]) -> Result<Opt
         let applied: Vec<&Change> = changes
             .iter()
             .filter(|c| !c.deletes || left.iter().any(|l| l.path == c.path))
+            .chain(inline.iter())
             .collect();
         let trial = Trial {
             control: control(&left)?,
