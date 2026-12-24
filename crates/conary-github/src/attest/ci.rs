@@ -240,34 +240,24 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     }
 
     // Cross-file checks:
-    // 1. Transitive cross-file test/cfg alias closure and reachable
-    //    test-generating macro call graph across `.rs` files in `head`.
-    // 2. Transitive external `mod name;` activation check (including newly
-    //    added files, nested child modules, `#[cfg_attr(..., path = "...")]`,
-    //    `..` paths, and comment-only edited targets) when the PR would
-    //    otherwise claim `none`.
+    // 1. Transitive external `mod name;` activation check FIRST (including
+    //    newly added files, nested child modules, inline `#[path = "..."]`
+    //    parents, non-`.rs` targets like `cases.inc`, `#[cfg_attr(..., path)]`,
+    //    and comment-only edited targets) — merging each activated target's
+    //    `item_macros` and `unknown_attrs` into the repo-wide scan below!
+    // 2. Transitive cross-file test/cfg/include alias closure and reachable
+    //    test-generating macro call graph across `.rs` and custom-path files.
+    // 3. Cargo manifest (`Cargo.toml`) and `.cargo/config*` test/feature
+    //    activation guard when the PR would otherwise claim `none`.
     let check_external =
         !changed_external_mods.is_empty() && !(adds_tests(&changes) || inline_adds_tests);
-    if !needed_macros.is_empty() || !needed_attrs.is_empty() || check_external {
-        let ls = git(repo, &["ls-tree", "-r", "-z", "--name-only", head])?;
-        let rs_files: std::collections::BTreeSet<&str> =
-            ls.split('\0').filter(|p| p.ends_with(".rs")).collect();
+    let mut extra_repo_files: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
 
-        if !needed_macros.is_empty() || !needed_attrs.is_empty() {
-            let mut repo_scan = inline::RepoScan::default();
-            for &rel in &rs_files {
-                let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{head}:{rel}")])
-                else {
-                    continue;
-                };
-                if let Ok(src) = std::str::from_utf8(&bytes) {
-                    repo_scan.ingest_file(rel, src);
-                }
-            }
-            if let Some(why) = repo_scan.check(&needed_macros, &needed_attrs) {
-                return Err(format!("{why}; move tests into a dedicated test file").into());
-            }
-        }
+    if check_external || !needed_macros.is_empty() || !needed_attrs.is_empty() {
+        let ls = git(repo, &["ls-tree", "-r", "-z", "--name-only", head])?;
+        let all_files: std::collections::BTreeSet<&str> =
+            ls.split('\0').filter(|p| !p.is_empty()).collect();
 
         if check_external {
             // Pure-moved test files (same mode + blob ID deleted elsewhere in
@@ -298,12 +288,12 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                     )
                     .into());
                 }
-                let candidates = external_mod_candidate_paths(&decl_file, &ext)?;
+                let candidates = inline::external_mod_candidate_paths(&decl_file, &ext)?;
                 for target in candidates {
                     if ext.is_pure_repath && pure_moved_targets.contains(target.as_str()) {
                         continue;
                     }
-                    if !rs_files.contains(target.as_str()) || !visited.insert(target.clone()) {
+                    if !all_files.contains(target.as_str()) || !visited.insert(target.clone()) {
                         continue;
                     }
                     let is_rust_test_path = target == "tests.rs"
@@ -330,26 +320,56 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                         )
                         .into());
                     };
-                    let has_tests = match inline::scan_added(src) {
-                        Ok(s) => s.has_inline_tests,
-                        Err(_) => true,
-                    };
-                    if has_tests {
+                    let scan = inline::scan_added(src).map_err(|e| {
+                        format!(
+                            "{decl_file}: changed `mod {};` activates `{target}` which cannot be verified as test-free: {e}",
+                            ext.name
+                        )
+                    })?;
+                    if scan.has_inline_tests {
                         return Err(format!(
                             "{decl_file}: changed `mod {};` declaration activates file `{target}` containing tests without negative verification",
                             ext.name
                         )
                         .into());
                     }
+                    for mac in scan.item_macros {
+                        needed_macros.insert((mac, target.clone()));
+                    }
+                    needed_attrs.extend(scan.unknown_attrs);
+                    if !target.ends_with(".rs") {
+                        extra_repo_files.insert(target.clone());
+                    }
                     // Walk transitive child `mod ...;` declarations inside `target`.
-                    if let Ok(children) = inline::extract_external_mods(src) {
-                        for child in children {
-                            queue.push_back((target.clone(), child));
-                        }
+                    for child in scan.external_mods {
+                        queue.push_back((target.clone(), child));
                     }
                 }
             }
         }
+
+        if !needed_macros.is_empty() || !needed_attrs.is_empty() {
+            let mut repo_scan = inline::RepoScan::default();
+            for &rel in &all_files {
+                if !rel.ends_with(".rs") && !extra_repo_files.contains(rel) {
+                    continue;
+                }
+                let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{head}:{rel}")])
+                else {
+                    continue;
+                };
+                if let Ok(src) = std::str::from_utf8(&bytes) {
+                    repo_scan.ingest_file(rel, src);
+                }
+            }
+            if let Some(why) = repo_scan.check(&needed_macros, &needed_attrs) {
+                return Err(format!("{why}; move tests into a dedicated test file").into());
+            }
+        }
+    }
+
+    if has_non_test_change && !(adds_tests(&changes) || inline_adds_tests) {
+        check_cargo_and_config_manifests(repo, &all)?;
     }
 
     if !(adds_tests(&changes) || inline_adds_tests) || !has_non_test_change {
@@ -417,98 +437,143 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     })
 }
 
-/// Normalize `.` and `..` segments in a repository-relative POSIX path so
-/// `#[path = "../cases.rs"]` resolves cleanly to its git tree path.
-fn normalize_rel_path(path: &str) -> Option<String> {
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            other => parts.push(other),
+/// Fail closed when a PR with production edits (and otherwise no negative run)
+/// adds or modifies Cargo manifests (`Cargo.toml`) or `.cargo/config*` in a way
+/// that can declare custom `[[test]]` targets, toggle `[features]` / default
+/// features, enable workspace members, or pass `rustflags` `--cfg`.
+fn check_cargo_and_config_manifests(repo: &std::path::Path, all: &[removal::Change]) -> Result<()> {
+    for a in all {
+        if a.deletes {
+            continue;
+        }
+        let is_cargo_config = a.path == ".cargo/config.toml"
+            || a.path == ".cargo/config"
+            || a.path.ends_with("/.cargo/config.toml")
+            || a.path.ends_with("/.cargo/config");
+        if is_cargo_config {
+            return Err(format!(
+                "{}: Cargo config changes can activate `#[cfg]` tests without negative verification",
+                a.path
+            )
+            .into());
+        }
+        let is_manifest = a.path == "Cargo.toml" || a.path.ends_with("/Cargo.toml");
+        if !is_manifest {
+            continue;
+        }
+        if a.added {
+            return Err(format!(
+                "{}: added Cargo manifest can declare `[[test]]` targets or features without negative verification",
+                a.path
+            )
+            .into());
+        }
+        let base_bytes = git_bytes(repo, &["cat-file", "blob", &a.was_id])?;
+        let head_bytes = git_bytes(repo, &["cat-file", "blob", &a.id])?;
+        let (Ok(base_src), Ok(head_src)) = (
+            std::str::from_utf8(&base_bytes),
+            std::str::from_utf8(&head_bytes),
+        ) else {
+            return Err(format!("{}: non-UTF-8 Cargo manifest", a.path).into());
+        };
+        if cargo_manifest_may_activate_tests(base_src, head_src) {
+            return Err(format!(
+                "{}: Cargo manifest changes outside pure dependency/metadata entries can activate tests (`[[test]]`, `[features]`, `path`, `test`, workspace members) without negative verification",
+                a.path
+            )
+            .into());
         }
     }
-    Some(parts.join("/"))
+    Ok(())
 }
 
-/// Compute candidate `.rs` paths that an external `mod name;` declaration
-/// inside `decl_file` can resolve to under Rust's module path rules (including
-/// `#[path = "..."]`, `#[cfg_attr(..., path = "...")]`, and `..` segments).
-fn external_mod_candidate_paths(
-    decl_file: &str,
-    ext: &inline::ExternalModChange,
-) -> Result<Vec<String>> {
-    let base_dir = match decl_file.rsplit_once('/') {
-        Some((dir, _)) => dir.to_owned(),
-        None => String::new(),
-    };
-    let file_name = decl_file.rsplit('/').next().unwrap_or(decl_file);
-    let stem = file_name.strip_suffix(".rs").unwrap_or(file_name);
-    let is_mod_root = matches!(stem, "lib" | "main" | "mod");
-
-    let join = |prefix: &str, sub: &str| -> Option<String> {
-        let raw = if prefix.is_empty() {
-            sub.to_owned()
-        } else {
-            format!("{prefix}/{sub}")
-        };
-        normalize_rel_path(&raw)
-    };
-
-    let mut dirs = Vec::new();
-    if is_mod_root {
-        let mut cur = base_dir.clone();
-        for seg in &ext.scope {
-            cur = join(&cur, seg).unwrap_or_default();
-        }
-        dirs.push(cur);
-    } else {
-        let mut cur = join(&base_dir, stem).unwrap_or_default();
-        for seg in &ext.scope {
-            cur = join(&cur, seg).unwrap_or_default();
-        }
-        dirs.push(cur);
-        if ext.scope.is_empty() {
-            dirs.push(base_dir.clone());
-        }
-    }
-
-    let mut out = Vec::new();
-    if !ext.path_attrs.is_empty() {
-        for custom in &ext.path_attrs {
-            let mut resolved_any = false;
-            for d in &dirs {
-                if let Some(p) = join(d, custom) {
-                    out.push(p);
-                    resolved_any = true;
+/// Conservative allowlist diff for `Cargo.toml`: returns `true` (potentially
+/// test-activating) unless EVERY non-comment entry outside the strict
+/// non-activating allowlist is identical between `base` and `head`.
+fn cargo_manifest_may_activate_tests(base: &str, head: &str) -> bool {
+    let extract_sensitive = |src: &str| -> Vec<(String, String)> {
+        let mut section = String::new();
+        let mut sensitive = Vec::new();
+        let mut in_multiline = false;
+        for raw in src.lines() {
+            let trimmed = raw.trim();
+            if in_multiline {
+                sensitive.push((section.clone(), trimmed.to_owned()));
+                if trimmed.contains("\"\"\"") || trimmed.contains("'''") {
+                    in_multiline = false;
                 }
+                continue;
             }
-            if let Some(p) = join(&base_dir, custom) {
-                out.push(p);
-                resolved_any = true;
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
             }
-            if !resolved_any {
-                return Err(format!(
-                    "{decl_file}: changed `mod {};` has `#[path = \"{custom}\"]` outside repository root",
-                    ext.name
-                )
-                .into());
+            if trimmed.contains("\"\"\"") || trimmed.contains("'''") {
+                in_multiline = true;
+                sensitive.push((section.clone(), trimmed.to_owned()));
+                continue;
+            }
+            if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+                if let Some(end) = trimmed.find(']') {
+                    section = trimmed[1..end].trim().to_owned();
+                } else {
+                    sensitive.push((section.clone(), trimmed.to_owned()));
+                }
+                continue;
+            }
+            if trimmed.starts_with("[[") {
+                if let Some(end) = trimmed.find("]]") {
+                    section = format!("[[{}]]", trimmed[2..end].trim());
+                }
+                sensitive.push((section.clone(), trimmed.to_owned()));
+                continue;
+            }
+            let safe_dep_section = matches!(
+                section.as_str(),
+                "dependencies"
+                    | "dev-dependencies"
+                    | "build-dependencies"
+                    | "workspace.dependencies"
+            );
+            let safe_lint_or_profile = matches!(section.as_str(), "lints" | "workspace.lints")
+                || section.starts_with("lints.")
+                || section.starts_with("workspace.lints.")
+                || section.starts_with("profile.");
+            let safe_pkg_meta = matches!(section.as_str(), "package" | "workspace.package")
+                && trimmed.split_once('=').is_some_and(|(k, _)| {
+                    matches!(
+                        k.trim(),
+                        "version"
+                            | "description"
+                            | "authors"
+                            | "license"
+                            | "license-file"
+                            | "edition"
+                            | "rust-version"
+                            | "repository"
+                            | "homepage"
+                            | "documentation"
+                            | "readme"
+                            | "keywords"
+                            | "categories"
+                            | "publish"
+                    )
+                });
+            // Even inside dependency tables, lines mentioning `features`,
+            // `default-features`, or `path` can enable features on a workspace
+            // member and activate conditional tests.
+            let is_safe = safe_lint_or_profile
+                || safe_pkg_meta
+                || (safe_dep_section
+                    && !trimmed.contains("features")
+                    && !trimmed.contains("path")
+                    && !trimmed.contains("optional"));
+            if !is_safe {
+                sensitive.push((section.clone(), trimmed.to_owned()));
             }
         }
-    }
-    // Always include default module-name candidates too when `#[cfg_attr(..., path = ...)]`
-    // is conditional so both branches are checked.
-    for d in &dirs {
-        if let Some(p) = join(d, &format!("{}.rs", ext.name)) {
-            out.push(p);
-        }
-        if let Some(p) = join(d, &format!("{}/mod.rs", ext.name)) {
-            out.push(p);
-        }
-    }
-    Ok(out)
+        sensitive
+    };
+    extract_sensitive(base) != extract_sensitive(head)
 }
 
 /// Read the exact tested tree, rejecting a revision unrelated to its head.

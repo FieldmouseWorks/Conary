@@ -6,7 +6,7 @@
 //!   imports (`use crate::make as build;`), and parent-to-child lexical macro
 //!   inheritance (`src/lib.rs` -> `src/child.rs`, `src/foo/mod.rs` -> `src/foo/bar.rs`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use proc_macro2::TokenStream;
 use syn::UseTree;
@@ -16,16 +16,19 @@ use super::attrs::{
     collect_macro_callees, has_macro_export_attr, has_macro_use_attr, macro_def_may_emit_test_attr,
     unraw,
 };
-use super::split_leading_prefix;
+use super::util::external_mod_candidate_paths;
+use super::{extract_external_mods, split_leading_prefix};
 
-/// Repo-wide index of cross-file `use ... as ...` renames and `macro_rules!`
-/// definitions collected from `.rs` files in `head`.
+/// Repo-wide index of cross-file `use ... as ...` renames, `macro_rules!`
+/// definitions, and explicit `mod` / `#[path = ...]` parent->child edges
+/// collected from source files in `head`.
 #[derive(Default)]
 pub(crate) struct RepoScan {
     renames: Vec<(String, String)>,
     macros: Vec<RepoMacroDef>,
     has_macro_use: bool,
     imported_idents: BTreeSet<String>,
+    mod_children: BTreeMap<String, BTreeSet<String>>,
 }
 
 struct RepoMacroDef {
@@ -100,6 +103,19 @@ impl RepoScan {
             scan: self,
         };
         collector.visit_file(&file);
+
+        // Record explicit `mod` / `#[path = ...]` parent->child edges so
+        // parent-to-child lexical macro inheritance follows custom paths.
+        if let Ok(exts) = extract_external_mods(src) {
+            for ext in exts {
+                if let Ok(cands) = external_mod_candidate_paths(rel_path, &ext) {
+                    self.mod_children
+                        .entry(rel_path.to_owned())
+                        .or_default()
+                        .extend(cands);
+                }
+            }
+        }
     }
 
     /// Check `needed_attrs` against the transitive repo-wide alias closure and
@@ -192,6 +208,11 @@ impl RepoScan {
             }
 
             for (needed_name, caller_file) in needed_macros {
+                if derived_aliases.contains(needed_name) {
+                    return Some(format!(
+                        "{caller_file}: macro `{needed_name}!` resolves to a cross-file test/cfg/include alias"
+                    ));
+                }
                 if renamed_test_macros.contains(needed_name) {
                     return Some(format!(
                         "{caller_file}: renamed macro `{needed_name}!` resolves to a test-generating macro"
@@ -204,7 +225,7 @@ impl RepoScan {
                     let reachable = m.exported
                         || self.has_macro_use
                         || self.imported_idents.contains(&m.name)
-                        || is_ancestor_module_file(&m.file, caller_file);
+                        || self.is_ancestor_in_repo(&m.file, caller_file);
                     if reachable {
                         return Some(format!(
                             "{}: macro `{}!` can generate `#[test]` items",
@@ -216,6 +237,29 @@ impl RepoScan {
         }
 
         None
+    }
+
+    fn is_ancestor_in_repo(&self, parent_file: &str, child_file: &str) -> bool {
+        if is_ancestor_module_file(parent_file, child_file) {
+            return true;
+        }
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(parent_file);
+        visited.insert(parent_file);
+        while let Some(cur) = queue.pop_front() {
+            if let Some(children) = self.mod_children.get(cur) {
+                for next in children {
+                    if next == child_file {
+                        return true;
+                    }
+                    if visited.insert(next.as_str()) {
+                        queue.push_back(next.as_str());
+                    }
+                }
+            }
+        }
+        false
     }
 }
 

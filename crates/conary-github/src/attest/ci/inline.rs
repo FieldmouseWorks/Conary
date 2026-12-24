@@ -27,6 +27,7 @@ mod splice;
 mod util;
 
 pub(crate) use repo::RepoScan;
+pub(crate) use util::external_mod_candidate_paths;
 pub(super) use util::split_leading_prefix;
 
 use attrs::{
@@ -41,7 +42,7 @@ use splice::{
 };
 use util::{
     collect_use_bindings, is_macro_rules_item, item_byte_range, item_key, item_namespaces,
-    mod_header_sig, nested_test_item_error, outer_attrs,
+    mod_header_sig, nested_test_item_error, outer_attrs, test_use_bindings,
 };
 
 /// Rust item namespaces (value, type, macro) used for accurate production/test
@@ -59,12 +60,13 @@ pub(super) enum Namespace {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExternalModChange {
     pub scope: Vec<String>,
+    pub ancestor_path_dirs: Vec<Vec<String>>,
     pub name: String,
     pub path_attrs: Vec<String>,
     pub has_unresolved_path: bool,
-    /// True only when the module already existed in `base` at the same
-    /// `(scope, name)` with the exact same effective `#[cfg]` and only its
-    /// `#[path]` changed (e.g. a pure test-file move).
+    /// True only when the module already existed in `base` as a single entry at
+    /// the same `(scope, name)` with the exact same effective `#[cfg]` and
+    /// enclosing `#[path]` directories, and only its own `#[path]` changed.
     pub is_pure_repath: bool,
 }
 
@@ -105,6 +107,9 @@ pub(super) struct TestItem {
     pub(super) text: String,
     pub(super) key: Option<(String, String)>,
     pub(super) namespaces: Vec<(Namespace, String)>,
+    pub(super) use_namespaces: Vec<(Namespace, String)>,
+    pub(super) has_glob_use: bool,
+    pub(super) is_external_mod: bool,
     pub(super) cfg_sig: Vec<(String, String)>,
     pub(super) test_mod: Option<TestModInfo>,
 }
@@ -135,8 +140,26 @@ pub(super) struct NonTestScope {
 }
 
 type CfgSig = Vec<(String, String)>;
-type ExternalModValue = (CfgSig, Vec<String>, bool);
 type IncludeInv = (Vec<String>, CfgSig, String);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ExternalModDecl {
+    scope: Vec<String>,
+    ancestor_path_dirs: Vec<Vec<String>>,
+    name: String,
+    effective_cfg: CfgSig,
+    path_attrs: Vec<String>,
+    has_unresolved_path: bool,
+}
+
+struct LocalMacroDef {
+    name: String,
+    direct: bool,
+    callees: BTreeSet<String>,
+    /// Unconditional local `macro_rules!` names already visible at this macro's
+    /// definition point (any other callee could resolve to an imported macro).
+    visible_at_def: BTreeSet<String>,
+}
 
 pub(super) struct ParsedFile {
     pub(super) file_level_test: bool,
@@ -144,7 +167,7 @@ pub(super) struct ParsedFile {
     pub(super) test_items: Vec<TestItem>,
     pub(super) non_test_scopes: BTreeMap<Vec<String>, NonTestScope>,
     pub(super) mod_counts: BTreeMap<(Vec<String>, String), usize>,
-    pub(super) external_mods: BTreeMap<(Vec<String>, String), ExternalModValue>,
+    pub(super) external_mods: BTreeSet<ExternalModDecl>,
     pub(super) has_any_macro_rules: bool,
     pub(super) has_macro_use: bool,
     pub(super) prod_namespaces: BTreeSet<(Vec<String>, Namespace, String)>,
@@ -153,8 +176,8 @@ pub(super) struct ParsedFile {
     pub(super) non_test_sig: Vec<String>,
     pub(super) ambiguous_items: Vec<(Vec<String>, String, String)>,
     pub(super) suspicious_prod_items: Vec<(Vec<String>, String, String)>,
-    /// Local `macro_rules!` definitions `(scope, name, direct_test, callees)`.
-    local_macros: Vec<(Vec<String>, String, bool, BTreeSet<String>)>,
+    /// Local `macro_rules!` definitions with lexical visibility snapshots.
+    local_macros: Vec<LocalMacroDef>,
     /// Unqualified macro names resolved outside this file (recorded lexically
     /// at each invocation point + unresolved callees of invoked local macros).
     pub(super) item_macros: BTreeSet<String>,
@@ -176,8 +199,10 @@ pub(crate) fn scan_added(src: &str) -> Result<AddedScan, String> {
             "added file uses item-level `include!(...)` which can pull in tests; move tests into a dedicated test file".into(),
         );
     }
-    if parsed.file_level_test || !parsed.test_items.is_empty() || !parsed.ambiguous_items.is_empty()
-    {
+    let has_inline_tests = parsed.file_level_test
+        || parsed.test_items.iter().any(|t| !t.is_external_mod)
+        || !parsed.ambiguous_items.is_empty();
+    if has_inline_tests {
         return Ok(AddedScan {
             has_inline_tests: true,
             item_macros: parsed.item_macros,
@@ -204,19 +229,16 @@ pub(crate) fn extract_external_mods(src: &str) -> Result<Vec<ExternalModChange>,
     Ok(external_mods_list(&parsed.external_mods))
 }
 
-fn external_mods_list(
-    map: &BTreeMap<(Vec<String>, String), ExternalModValue>,
-) -> Vec<ExternalModChange> {
-    map.iter()
-        .map(
-            |((scope, name), (_, path_attrs, unresolved))| ExternalModChange {
-                scope: scope.clone(),
-                name: name.clone(),
-                path_attrs: path_attrs.clone(),
-                has_unresolved_path: *unresolved,
-                is_pure_repath: false,
-            },
-        )
+fn external_mods_list(set: &BTreeSet<ExternalModDecl>) -> Vec<ExternalModChange> {
+    set.iter()
+        .map(|d| ExternalModChange {
+            scope: d.scope.clone(),
+            ancestor_path_dirs: d.ancestor_path_dirs.clone(),
+            name: d.name.clone(),
+            path_attrs: d.path_attrs.clone(),
+            has_unresolved_path: d.has_unresolved_path,
+            is_pure_repath: false,
+        })
         .collect()
 }
 
@@ -282,17 +304,30 @@ pub(crate) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
 
     // Collect external `mod name;` declarations that were added or changed
     // their effective `#[cfg]` (including ancestor inline modules' `#[cfg]`!)
-    // or `#[path]` attributes.
+    // or `#[path]` attributes (without collapsing duplicate declarations).
     let mut changed_external_mods = Vec::new();
-    for ((scope, name), val) in &head_info.external_mods {
-        let base_val = base_info.external_mods.get(&(scope.clone(), name.clone()));
-        if base_val != Some(val) {
-            let is_pure_repath = matches!(base_val, Some((base_cfg, _, _)) if base_cfg == &val.0);
+    for decl in &head_info.external_mods {
+        if !base_info.external_mods.contains(decl) {
+            let base_same: Vec<&ExternalModDecl> = base_info
+                .external_mods
+                .iter()
+                .filter(|b| b.scope == decl.scope && b.name == decl.name)
+                .collect();
+            let head_same_count = head_info
+                .external_mods
+                .iter()
+                .filter(|h| h.scope == decl.scope && h.name == decl.name)
+                .count();
+            let is_pure_repath = head_same_count == 1
+                && base_same.len() == 1
+                && base_same[0].effective_cfg == decl.effective_cfg
+                && base_same[0].ancestor_path_dirs == decl.ancestor_path_dirs;
             changed_external_mods.push(ExternalModChange {
-                scope: scope.clone(),
-                name: name.clone(),
-                path_attrs: val.1.clone(),
-                has_unresolved_path: val.2,
+                scope: decl.scope.clone(),
+                ancestor_path_dirs: decl.ancestor_path_dirs.clone(),
+                name: decl.name.clone(),
+                path_attrs: decl.path_attrs.clone(),
+                has_unresolved_path: decl.has_unresolved_path,
                 is_pure_repath,
             });
         }
@@ -394,7 +429,7 @@ pub(super) fn parse_and_index(clean: &str, shebang: Option<&str>) -> Result<Pars
         test_items: Vec::new(),
         non_test_scopes: BTreeMap::new(),
         mod_counts: BTreeMap::new(),
-        external_mods: BTreeMap::new(),
+        external_mods: BTreeSet::new(),
         has_any_macro_rules: false,
         has_macro_use: false,
         prod_namespaces: BTreeSet::new(),
@@ -420,6 +455,7 @@ pub(super) fn parse_and_index(clean: &str, shebang: Option<&str>) -> Result<Pars
     }
 
     let mut scope = Vec::new();
+    let mut ancestor_path_dirs = Vec::new();
     let mut ancestor_cfgs = file_cfg_sig;
     let mut visible_local_macros = BTreeSet::new();
     walk_items(
@@ -429,32 +465,36 @@ pub(super) fn parse_and_index(clean: &str, shebang: Option<&str>) -> Result<Pars
         &local_namespaces,
         has_glob_use,
         &mut scope,
+        &mut ancestor_path_dirs,
+        false,
         &mut ancestor_cfgs,
         &mut visible_local_macros,
         &mut parsed,
     )?;
 
-    // Resolve local transitive macro forwarding AND propagate any unresolved
-    // callees of invoked local wrapper macros (e.g. `macro_rules! wrap { () =>
-    // { imported_make!(added); } }`) into `parsed.item_macros` for `RepoScan`.
+    // Resolve local transitive macro forwarding AND propagate any callee that
+    // was NOT already unconditionally defined before the wrapper's definition
+    // (e.g. `macro_rules! wrap { () => { make!(added); } }` before a later
+    // `macro_rules! make`, or a `#[cfg(any())] macro_rules! make`) into
+    // `parsed.item_macros` for `RepoScan`.
     let mut local_test_macros = BTreeSet::new();
-    let mut local_defs_by_name: BTreeMap<String, Vec<&BTreeSet<String>>> = BTreeMap::new();
-    for (_, name, direct, callees) in &parsed.local_macros {
+    let mut local_defs_by_name: BTreeMap<String, Vec<&LocalMacroDef>> = BTreeMap::new();
+    for def in &parsed.local_macros {
         local_defs_by_name
-            .entry(name.clone())
+            .entry(def.name.clone())
             .or_default()
-            .push(callees);
-        if *direct {
-            local_test_macros.insert(name.clone());
+            .push(def);
+        if def.direct {
+            local_test_macros.insert(def.name.clone());
         }
     }
     loop {
         let mut changed = false;
-        for (_, name, _, callees) in &parsed.local_macros {
-            if !local_test_macros.contains(name)
-                && callees.iter().any(|c| local_test_macros.contains(c))
+        for def in &parsed.local_macros {
+            if !local_test_macros.contains(&def.name)
+                && def.callees.iter().any(|c| local_test_macros.contains(c))
             {
-                local_test_macros.insert(name.clone());
+                local_test_macros.insert(def.name.clone());
                 changed = true;
             }
         }
@@ -463,9 +503,6 @@ pub(super) fn parse_and_index(clean: &str, shebang: Option<&str>) -> Result<Pars
         }
     }
 
-    // BFS over invoked local macros to collect any callees that are NOT defined
-    // locally (so `wrap!() => imported_make!(added)` forwards `imported_make` to
-    // `RepoScan`).
     let mut visited_local = BTreeSet::new();
     let mut queue: Vec<String> = parsed
         .invoked_local_macros
@@ -480,16 +517,17 @@ pub(super) fn parse_and_index(clean: &str, shebang: Option<&str>) -> Result<Pars
             parsed.suspicious_prod_items.push((
                 Vec::new(),
                 name.clone(),
-                format!("local macro `{name}!` transitively generates `#[test]`/`#[cfg(test)]` items; move tests into a dedicated test file"),
+                format!("local macro `{name}!` transitively generates `#[test]`/`#[cfg(test)]` or `include!` items; move tests into a dedicated test file"),
             ));
             continue;
         }
-        if let Some(callee_sets) = local_defs_by_name.get(&name) {
-            for set in callee_sets {
-                for callee in *set {
+        if let Some(defs) = local_defs_by_name.get(&name) {
+            for def in defs {
+                for callee in &def.callees {
                     if local_defs_by_name.contains_key(callee) {
                         queue.push(callee.clone());
-                    } else {
+                    }
+                    if !def.visible_at_def.contains(callee) {
                         parsed.item_macros.insert(callee.clone());
                     }
                 }
@@ -508,6 +546,8 @@ fn walk_items(
     local_namespaces: &BTreeSet<String>,
     has_glob_use: bool,
     scope: &mut Vec<String>,
+    ancestor_path_dirs: &mut Vec<Vec<String>>,
+    ancestor_unresolved_path: bool,
     ancestor_cfgs: &mut Vec<(String, String)>,
     visible_local_macros: &mut BTreeSet<String>,
     out: &mut ParsedFile,
@@ -524,8 +564,10 @@ fn walk_items(
             out.has_macro_use = true;
         }
 
-        // External `mod foo;` declarations (no `{ ... }` inline body) record
-        // effective inherited + own `#[cfg]` and all `#[path]` attributes.
+        // External `mod foo;` declarations (no `{ ... }` inline body): always
+        // record in `out.external_mods`, AND if `#[cfg(test)]` (`TestOnly`),
+        // ALSO record as a `TestItem` so newly added `#[cfg(test)] mod tests;`
+        // gets spliced onto `base` alongside its new test file!
         if let Item::Mod(m) = item
             && m.content.is_none()
         {
@@ -533,16 +575,42 @@ fn walk_items(
             let mut effective_cfg = ancestor_cfgs.clone();
             effective_cfg.extend(enclosing_cfg_signature(&m.attrs));
             let (paths, unresolved) = mod_path_attrs(&m.attrs);
-            out.external_mods.insert(
-                (scope.clone(), name.clone()),
-                (effective_cfg, paths, unresolved),
-            );
-            if !name.is_ascii() {
-                out.non_ascii_prod_scopes.insert(scope.clone());
+            out.external_mods.insert(ExternalModDecl {
+                scope: scope.clone(),
+                ancestor_path_dirs: ancestor_path_dirs.clone(),
+                name: name.clone(),
+                effective_cfg,
+                path_attrs: paths,
+                has_unresolved_path: ancestor_unresolved_path || unresolved,
+            });
+            match classify_attrs(&m.attrs, aliases, local_namespaces)? {
+                ItemClass::TestOnly { .. } => {
+                    out.test_items.push(TestItem {
+                        scope: scope.clone(),
+                        span,
+                        text,
+                        key: item_key(item),
+                        namespaces: item_namespaces(item),
+                        use_namespaces: Vec::new(),
+                        has_glob_use: false,
+                        is_external_mod: true,
+                        cfg_sig: enclosing_cfg_signature(&m.attrs),
+                        test_mod: None,
+                    });
+                }
+                ItemClass::AmbiguousMixed(why) => {
+                    out.non_test_sig.push(text.clone());
+                    out.ambiguous_items.push((scope.clone(), text, why));
+                }
+                ItemClass::Production => {
+                    if !name.is_ascii() {
+                        out.non_ascii_prod_scopes.insert(scope.clone());
+                    }
+                    out.prod_namespaces
+                        .insert((scope.clone(), Namespace::Type, name));
+                    out.non_test_sig.push(text);
+                }
             }
-            out.prod_namespaces
-                .insert((scope.clone(), Namespace::Type, name));
-            out.non_test_sig.push(text);
             continue;
         }
 
@@ -555,6 +623,10 @@ fn walk_items(
             ItemClass::TestOnly { .. } => {
                 let key = item_key(item);
                 let cfg_sig = enclosing_cfg_signature(item_attrs);
+                let (use_namespaces, has_glob_use) = match item {
+                    Item::Use(u) => test_use_bindings(&u.tree),
+                    _ => (Vec::new(), false),
+                };
                 let test_mod = match item {
                     Item::Mod(m) => {
                         if let Some((brace, inner)) = &m.content {
@@ -602,6 +674,9 @@ fn walk_items(
                     text,
                     key,
                     namespaces: item_namespaces(item),
+                    use_namespaces,
+                    has_glob_use,
+                    is_external_mod: false,
                     cfg_sig,
                     test_mod,
                 });
@@ -612,10 +687,19 @@ fn walk_items(
                 if let Item::Mod(m) = item
                     && let Some((_, inner)) = &m.content
                 {
+                    let name = unraw(&m.ident);
+                    let (mod_paths, mod_unres) = mod_path_attrs(&m.attrs);
+                    let mut seg_opts = vec![name.clone()];
+                    for p in mod_paths {
+                        if !seg_opts.contains(&p) {
+                            seg_opts.push(p);
+                        }
+                    }
                     let prev_len = ancestor_cfgs.len();
                     ancestor_cfgs.extend(enclosing_cfg_signature(&m.attrs));
                     let mut child_macros = visible_local_macros.clone();
-                    scope.push(unraw(&m.ident));
+                    scope.push(name);
+                    ancestor_path_dirs.push(seg_opts);
                     walk_items(
                         clean,
                         inner,
@@ -623,10 +707,13 @@ fn walk_items(
                         local_namespaces,
                         has_glob_use,
                         scope,
+                        ancestor_path_dirs,
+                        ancestor_unresolved_path || mod_unres,
                         ancestor_cfgs,
                         &mut child_macros,
                         out,
                     )?;
+                    ancestor_path_dirs.pop();
                     scope.pop();
                     ancestor_cfgs.truncate(prev_len);
                 }
@@ -640,9 +727,19 @@ fn walk_items(
                 );
                 if let Item::Use(u) = item {
                     let mut has_glob = false;
-                    collect_use_bindings(&u.tree, scope, &mut out.prod_namespaces, &mut has_glob);
+                    let mut has_non_ascii = false;
+                    collect_use_bindings(
+                        &u.tree,
+                        scope,
+                        &mut out.prod_namespaces,
+                        &mut has_glob,
+                        &mut has_non_ascii,
+                    );
                     if has_glob {
                         out.glob_use_scopes.insert(scope.clone());
+                    }
+                    if has_non_ascii {
+                        out.non_ascii_prod_scopes.insert(scope.clone());
                     }
                 }
                 for (ns, name) in item_namespaces(item) {
@@ -658,15 +755,24 @@ fn walk_items(
                             let name = unraw(id);
                             let mut callees = BTreeSet::new();
                             collect_macro_callees(&mac.mac.tokens, &mut callees);
-                            visible_local_macros.insert(name.clone());
-                            out.local_macros
-                                .push((scope.clone(), name, direct, callees));
+                            let unconditional = ancestor_cfgs.is_empty()
+                                && enclosing_cfg_signature(item_attrs).is_empty();
+                            let visible_at_def = visible_local_macros.clone();
+                            if unconditional {
+                                visible_local_macros.insert(name.clone());
+                            }
+                            out.local_macros.push(LocalMacroDef {
+                                name,
+                                direct,
+                                callees,
+                                visible_at_def,
+                            });
                         }
                         if direct {
                             out.suspicious_prod_items.push((
                                 scope.clone(),
                                 text.clone(),
-                                "non-test `macro_rules!` can generate `#[test]`/`#[cfg(test)]` attributes; move tests into a dedicated test file".into(),
+                                "non-test `macro_rules!` can generate `#[test]`/`#[cfg(test)]` or `include!` items; move tests into a dedicated test file".into(),
                             ));
                         }
                     } else {
@@ -696,6 +802,13 @@ fn walk_items(
                     && let Some((brace, inner)) = &m.content
                 {
                     let name = unraw(&m.ident);
+                    let (mod_paths, mod_unres) = mod_path_attrs(&m.attrs);
+                    let mut seg_opts = vec![name.clone()];
+                    for p in mod_paths {
+                        if !seg_opts.contains(&p) {
+                            seg_opts.push(p);
+                        }
+                    }
                     out.non_test_sig
                         .push(format!("mod_start:{}", mod_header_sig(clean, m)));
                     let mod_cfg = enclosing_cfg_signature(&m.attrs);
@@ -703,6 +816,7 @@ fn walk_items(
                     ancestor_cfgs.extend(mod_cfg.clone());
                     let mut child_macros = visible_local_macros.clone();
                     scope.push(name);
+                    ancestor_path_dirs.push(seg_opts);
                     out.non_test_scopes
                         .entry(scope.clone())
                         .or_insert(NonTestScope {
@@ -716,10 +830,13 @@ fn walk_items(
                         local_namespaces,
                         has_glob_use,
                         scope,
+                        ancestor_path_dirs,
+                        ancestor_unresolved_path || mod_unres,
                         ancestor_cfgs,
                         &mut child_macros,
                         out,
                     )?;
+                    ancestor_path_dirs.pop();
                     scope.pop();
                     ancestor_cfgs.truncate(prev_len);
                     out.non_test_sig.push("mod_end".into());

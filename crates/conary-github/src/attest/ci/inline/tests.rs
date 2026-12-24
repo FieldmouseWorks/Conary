@@ -236,8 +236,14 @@ fn external_mod_tests_and_grouped_use_and_default_generic_struct_work_cleanly() 
     let head = "pub fn f() {}\n#[cfg(test)]\n#[path = \"other.rs\"]\nmod tests;\n";
     let got = analyze(base, head).unwrap();
     assert!(!got.adds_tests);
-    assert!(got.changes_non_test);
-    assert!(got.spliced.is_none());
+    assert!(!got.changes_non_test);
+    assert!(
+        got.spliced
+            .as_deref()
+            .unwrap()
+            .contains("#[path = \"other.rs\"]")
+    );
+    assert!(!got.changed_external_mods.is_empty());
 
     let base_u = "mod café {\n    pub fn f() -> u32 { 1 }\n}\n";
     let head_u = "mod café {\n    pub fn f() -> u32 { 2 }\n    #[cfg(test)]\n    use std::collections::{HashMap, HashSet};\n    #[cfg(test)]\n    mod t { #[test] fn k() { assert_eq!(super::f(), 2); } }\n}\n";
@@ -479,4 +485,46 @@ fn round8_regressions_lexical_macros_include_cfg_macro_use_imports_unicode_and_a
     assert!(
         got_anon_mod.changes_non_test && got_anon_mod.adds_tests && got_anon_mod.spliced.is_some()
     );
+}
+
+#[test]
+fn round9_regressions_cfg_macro_shadow_wrapper_include_test_use_and_nfc_import() {
+    let base = "pub fn prod() -> i32 { 1 }\n";
+
+    // P1-3a: local wrapper calling `make!` BEFORE a later local `macro_rules! make`
+    // must still forward `"make"` to `item_macros`.
+    let head_wrap_before = "macro_rules! wrap { () => { make!(added); }; }\nwrap!();\nmacro_rules! make { () => {}; }\npub fn prod() -> i32 { 2 }\n";
+    let got_wb = analyze(base, head_wrap_before).unwrap();
+    assert!(got_wb.item_macros.contains("make"));
+
+    // P1-3b: `#[cfg(any())] macro_rules! make` must NOT shadow an imported `make!`.
+    let head_cfg_mac = "#[cfg(any())]\nmacro_rules! make { () => {}; }\nmake!(added);\npub fn prod() -> i32 { 2 }\n";
+    let got_cm = analyze(base, head_cfg_mac).unwrap();
+    assert!(got_cm.item_macros.contains("make"));
+
+    // P1-4b: local wrapper expanding to `include!("cases.rs")` fails closed.
+    let head_wrap_inc = "macro_rules! wrap { () => { include!(\"cases.rs\"); }; }\nwrap!();\npub fn prod() -> i32 { 2 }\n";
+    assert!(analyze(base, head_wrap_inc).is_err());
+
+    // P1-7a: `#[cfg(test)] use other::helper;` colliding with base `fn helper()` fails closed.
+    let base_helper = "fn helper() {}\npub fn prod() -> i32 { 1 }\n";
+    let head_use_col =
+        "#[cfg(test)]\nuse other::helper;\n#[test]\nfn added() {}\npub fn prod() -> i32 { 2 }\n";
+    assert!(analyze(base_helper, head_use_col).is_err());
+
+    // P1-7b: imported NFC `use other::café;` colliding with NFD `#[test] fn cafe\u{301}()` fails closed.
+    let base_nfc_use = "use other::caf\u{00e9};\npub fn prod() -> i32 { 1 }\n";
+    let head_nfd_test =
+        "use other::caf\u{00e9};\n#[test]\nfn cafe\u{0301}() {}\npub fn prod() -> i32 { 2 }\n";
+    assert!(analyze(base_nfc_use, head_nfd_test).is_err());
+
+    // P2: newly added `#[cfg(test)] mod tests;` is spliced onto `base`.
+    let head_ext_mod = "pub fn prod() -> i32 { 2 }\n#[cfg(test)]\nmod tests;\n";
+    let got_ext = analyze(base, head_ext_mod).unwrap();
+    assert!(got_ext.changes_non_test);
+    let spliced = got_ext
+        .spliced
+        .expect("adding #[cfg(test)] mod tests; must produce a spliced negative file");
+    assert!(spliced.contains("pub fn prod() -> i32 { 1 }"));
+    assert!(spliced.contains("mod tests;"));
 }

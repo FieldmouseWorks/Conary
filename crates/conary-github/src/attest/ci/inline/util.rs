@@ -184,24 +184,28 @@ pub(super) fn item_namespaces(item: &Item) -> Vec<(Namespace, String)> {
 
 /// Collect explicitly imported names from a `use` tree into all three Rust
 /// namespaces (since static parsing cannot tell whether `use other::added;`
-/// imports a value, type, or macro) and report whether any glob import (`*`)
-/// appears in the tree.
+/// imports a value, type, or macro), and report whether any glob import (`*`)
+/// or non-ASCII identifier appears in the tree.
 pub(super) fn collect_use_bindings(
     tree: &UseTree,
     scope: &[String],
     out: &mut BTreeSet<(Vec<String>, Namespace, String)>,
     has_glob: &mut bool,
+    has_non_ascii: &mut bool,
 ) {
     match tree {
-        UseTree::Path(p) => collect_use_bindings(&p.tree, scope, out, has_glob),
+        UseTree::Path(p) => collect_use_bindings(&p.tree, scope, out, has_glob, has_non_ascii),
         UseTree::Group(g) => {
             for sub in &g.items {
-                collect_use_bindings(sub, scope, out, has_glob);
+                collect_use_bindings(sub, scope, out, has_glob, has_non_ascii);
             }
         }
         UseTree::Name(n) => {
             let name = unraw(&n.ident);
             if name != "self" && name != "_" {
+                if !name.is_ascii() {
+                    *has_non_ascii = true;
+                }
                 for ns in [Namespace::Value, Namespace::Type, Namespace::Macro] {
                     out.insert((scope.to_vec(), ns, name.clone()));
                 }
@@ -210,6 +214,9 @@ pub(super) fn collect_use_bindings(
         UseTree::Rename(r) => {
             let name = unraw(&r.rename);
             if name != "_" {
+                if !name.is_ascii() {
+                    *has_non_ascii = true;
+                }
                 for ns in [Namespace::Value, Namespace::Type, Namespace::Macro] {
                     out.insert((scope.to_vec(), ns, name.clone()));
                 }
@@ -217,6 +224,135 @@ pub(super) fn collect_use_bindings(
         }
         UseTree::Glob(_) => *has_glob = true,
     }
+}
+
+/// Collect imported `(Namespace, name)` bindings from a test-only `Item::Use`
+/// without polluting duplicate-declaration checks across namespaces.
+pub(super) fn test_use_bindings(tree: &UseTree) -> (Vec<(Namespace, String)>, bool) {
+    let mut set = BTreeSet::new();
+    let mut has_glob = false;
+    let mut has_non_ascii = false;
+    collect_use_bindings(tree, &[], &mut set, &mut has_glob, &mut has_non_ascii);
+    let bindings = set.into_iter().map(|(_, ns, name)| (ns, name)).collect();
+    (bindings, has_glob)
+}
+
+/// Normalize `.` and `..` segments in a repository-relative POSIX path so
+/// `#[path = "../cases.rs"]` resolves cleanly to its git tree path.
+pub(crate) fn normalize_rel_path(path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// Compute candidate paths that an external `mod name;` declaration inside
+/// `decl_file` can resolve to under Rust's module path rules (including
+/// `#[path = "..."]` on enclosing inline modules, `#[path = "..."]` and
+/// `#[cfg_attr(..., path = "...")]` on the declaration itself, and `..`).
+pub(crate) fn external_mod_candidate_paths(
+    decl_file: &str,
+    ext: &super::ExternalModChange,
+) -> Result<Vec<String>, String> {
+    let base_dir = match decl_file.rsplit_once('/') {
+        Some((dir, _)) => dir.to_owned(),
+        None => String::new(),
+    };
+    let file_name = decl_file.rsplit('/').next().unwrap_or(decl_file);
+    let stem = file_name.strip_suffix(".rs").unwrap_or(file_name);
+    let is_mod_root = matches!(stem, "lib" | "main" | "mod");
+
+    let join = |prefix: &str, sub: &str| -> Option<String> {
+        let raw = if prefix.is_empty() {
+            sub.to_owned()
+        } else {
+            format!("{prefix}/{sub}")
+        };
+        normalize_rel_path(&raw)
+    };
+
+    // Start from the file's base directory (and `<stem>/` for non-root module
+    // files), then expand each enclosing inline module using both its default
+    // directory segment and any `#[path = "..."]` overrides.
+    let mut start_dirs = Vec::new();
+    if is_mod_root {
+        start_dirs.push(base_dir.clone());
+    } else {
+        if let Some(d) = join(&base_dir, stem) {
+            start_dirs.push(d);
+        }
+        start_dirs.push(base_dir.clone());
+    }
+
+    let mut dirs = start_dirs;
+    for seg_options in &ext.ancestor_path_dirs {
+        let mut next = Vec::new();
+        for cur in &dirs {
+            for seg in seg_options {
+                if let Some(p) = join(cur, seg)
+                    && !next.contains(&p)
+                {
+                    next.push(p);
+                }
+            }
+        }
+        // Also allow relative `#[path = "..."]` directly from `base_dir` for
+        // inline modules whose `#[path]` replaces the parent directory.
+        for seg in seg_options {
+            if let Some(p) = join(&base_dir, seg)
+                && !next.contains(&p)
+            {
+                next.push(p);
+            }
+        }
+        if !next.is_empty() {
+            dirs = next;
+        }
+    }
+
+    let mut out = Vec::new();
+    if !ext.path_attrs.is_empty() {
+        for custom in &ext.path_attrs {
+            let mut resolved_any = false;
+            for d in &dirs {
+                if let Some(p) = join(d, custom) {
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                    resolved_any = true;
+                }
+            }
+            if let Some(p) = join(&base_dir, custom) {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+                resolved_any = true;
+            }
+            if !resolved_any {
+                return Err(format!(
+                    "{decl_file}: changed `mod {};` has `#[path = \"{custom}\"]` outside repository root",
+                    ext.name
+                ));
+            }
+        }
+    }
+    for d in &dirs {
+        for cand in [format!("{}.rs", ext.name), format!("{}/mod.rs", ext.name)] {
+            if let Some(p) = join(d, &cand)
+                && !out.contains(&p)
+            {
+                out.push(p);
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn is_macro_rules_item(item: &Item) -> bool {

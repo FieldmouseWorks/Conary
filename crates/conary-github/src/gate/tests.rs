@@ -1872,6 +1872,56 @@ fn final_pr_reread_catches_concurrent_close_retarget_and_r2_label() {
         }
     }
 
+    // Astra Round-9 P1 #1: dated `CHANGES_REQUESTED` (ID 7), undated
+    // `CHANGES_REQUESTED` (ID 8), then later dated `APPROVED` (ID 9) must
+    // STILL return `NeedsHuman` (the undated revocation cannot be dropped by
+    // the earlier revocation or overwritten by the later approval).
+    {
+        let hub_seq = make_approved_r2();
+        hub_seq.put_reviews(
+            REPO,
+            9,
+            json!([
+                {
+                    "id": 7,
+                    "state": "CHANGES_REQUESTED",
+                    "user": {"login": "alice", "id": 300, "type": "User"},
+                    "body": "earlier block",
+                    "commit_id": HEAD,
+                    "submitted_at": "2026-10-27T11:18:00Z",
+                },
+                {
+                    "id": 8,
+                    "state": "CHANGES_REQUESTED",
+                    "user": {"login": "alice", "id": 300, "type": "User"},
+                    "body": "undated block",
+                    "commit_id": HEAD,
+                    "submitted_at": null,
+                },
+                {
+                    "id": 9,
+                    "state": "APPROVED",
+                    "user": {"login": "alice", "id": 300, "type": "User"},
+                    "body": format!("conary-approve: trunk={BASE}"),
+                    "commit_id": HEAD,
+                    "submitted_at": "2026-10-27T11:20:00Z",
+                },
+            ]),
+        );
+        let got = evaluate(
+            &hub_seq,
+            &hub_seq,
+            &default_policy(),
+            &t_r2,
+            &repo(),
+            9,
+            &r2_opts,
+        )
+        .unwrap();
+        assert_eq!(got.verdict, Verdict::NeedsHuman);
+        assert!(got.approvals.is_empty());
+    }
+
     // Astra Round-7 P1 #2: undated (`null` or `""`) failing commit status ahead
     // of an older dated `"success"` in newest-first order must stay `Blocked`.
     for bad_ts in [json!(null), json!(""), json!(" ")] {

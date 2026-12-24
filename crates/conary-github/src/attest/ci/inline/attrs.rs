@@ -545,6 +545,8 @@ fn collect_unknown_meta_names(
         return;
     };
     let builtin_single = segs.len() == 1
+        && !has_glob_use
+        && !local_namespaces.contains(first)
         && matches!(
             first,
             "allow"
@@ -570,11 +572,6 @@ fn collect_unknown_meta_names(
                 | "macro_export"
                 | "macro_use"
                 | "path"
-                | "serde"
-                | "clap"
-                | "arg"
-                | "command"
-                | "value"
         );
     // Only exempt genuine built-in rustc inert tool namespaces, and only when
     // the file neither shadows that namespace nor imports via a glob `use *`.
@@ -629,15 +626,21 @@ pub(super) fn macro_def_may_emit_test_attr(
                 return true;
             }
         }
-        // Catch indirect macro forwarding passing `test` as a meta argument,
-        // e.g. `() => { make!(test); }`.
+        // Catch indirect macro forwarding passing `test` as a meta argument
+        // (e.g. `() => { make!(test); }`) OR invoking `include!(...)` (or an
+        // alias of `include!`).
         if let (TokenTree::Ident(id), Some(TokenTree::Punct(bang)), Some(TokenTree::Group(args))) =
             (&tts[i], tts.get(i + 1), tts.get(i + 2))
             && bang.as_char() == '!'
-            && unraw(id) != "macro_rules"
-            && macro_invocation_mentions_test(&args.stream(), aliases)
         {
-            return true;
+            let callee = unraw(id);
+            if callee != "macro_rules"
+                && (callee == "include"
+                    || aliases.contains(&callee)
+                    || macro_invocation_mentions_test(&args.stream(), aliases))
+            {
+                return true;
+            }
         }
         if let TokenTree::Group(g) = &tts[i]
             && macro_def_may_emit_test_attr(&g.stream(), aliases)

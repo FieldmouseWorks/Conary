@@ -305,6 +305,7 @@ pub(super) fn valid_authorized_approvals(
         return Vec::new();
     }
     let mut latest_by_user: BTreeMap<u64, &Review> = BTreeMap::new();
+    let mut undated_revokers: BTreeSet<u64> = BTreeSet::new();
     for review in reviews {
         let Some(user) = review.user.as_ref() else {
             continue;
@@ -322,16 +323,22 @@ pub(super) fn valid_authorized_approvals(
         // and strictly before or equal to `since` for `APPROVED`, or strictly
         // before `since` for revocations (`CHANGES_REQUESTED`/`DISMISSED`).
         // Undated `APPROVED` reviews never qualify below, while undated
-        // revocations are retained so missing timestamps cannot hide a
-        // higher-ID revocation.
+        // revocations are tracked independently in `undated_revokers` so no
+        // prior or subsequent dated review can ever erase them.
         if state == "APPROVED" {
             if non_blank(review.submitted_at.as_deref()).is_none()
                 || !strictly_after_retarget(review.submitted_at.as_deref(), since)
             {
                 continue;
             }
-        } else if strictly_before_retarget(review.submitted_at.as_deref(), since) {
-            continue;
+        } else {
+            if non_blank(review.submitted_at.as_deref()).is_none() {
+                undated_revokers.insert(user.id);
+                continue;
+            }
+            if strictly_before_retarget(review.submitted_at.as_deref(), since) {
+                continue;
+            }
         }
         latest_by_user
             .entry(user.id)
@@ -350,9 +357,6 @@ pub(super) fn valid_authorized_approvals(
                         (Some(a), Some(b)) if a != b => a > b,
                         _ => !cur_is_approval && prev_is_approval,
                     },
-                    // Missing/blank timestamp on either review: chronology is
-                    // unverifiable, so fail closed—a conflicting revocation
-                    // ALWAYS overrides an approval regardless of review ID.
                     _ => !cur_is_approval && prev_is_approval,
                 };
                 if newer {
@@ -363,9 +367,9 @@ pub(super) fn valid_authorized_approvals(
     }
 
     latest_by_user
-        .into_values()
-        .filter_map(|r| {
-            if r.state.as_deref() != Some("APPROVED") {
+        .into_iter()
+        .filter_map(|(user_id, r)| {
+            if undated_revokers.contains(&user_id) || r.state.as_deref() != Some("APPROVED") {
                 return None;
             }
             let commit_id = r.commit_id.as_deref()?;

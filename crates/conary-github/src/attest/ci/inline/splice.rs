@@ -67,7 +67,9 @@ pub(super) fn diff_test_items(base: &[TestItem], head: &[TestItem]) -> (bool, bo
             continue;
         }
 
-        adds_tests = true;
+        if !h.is_external_mod {
+            adds_tests = true;
+        }
         break;
     }
 
@@ -221,12 +223,12 @@ pub(super) fn validate_splice_safety(base: &ParsedFile, head: &ParsedFile) -> Re
     // production identifiers (preventing Unicode NFC collisions like `café` vs
     // `cafe\u{301}`).
     for h in &head.test_items {
-        if base.glob_use_scopes.contains(&h.scope) {
+        if base.glob_use_scopes.contains(&h.scope) || h.has_glob_use {
             return Err(
                 "cannot safely splice inline tests into a scope containing a glob import (`use ...::*;`); move tests into a dedicated test file".into(),
             );
         }
-        for (ns, name) in &h.namespaces {
+        for (ns, name) in h.namespaces.iter().chain(&h.use_namespaces) {
             if !name.is_ascii() && base.non_ascii_prod_scopes.contains(&h.scope) {
                 return Err(format!(
                     "non-ASCII inline test identifier `{name}` in a scope with non-ASCII production identifiers cannot be safely spliced without NFC collision risk; move tests into a dedicated test file"

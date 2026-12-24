@@ -888,3 +888,274 @@ fn round8_cross_file_regressions_shadowed_attrs_macros_external_mods_include_and
         );
     }
 }
+
+#[test]
+fn round9_cross_file_and_cargo_regressions() {
+    // P1-2: `pub use core::prelude::v1::test as arg;` + `use attrs::arg; #[arg] fn added() {}` fails closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/attrs.rs"),
+            "pub use core::prelude::v1::test as arg;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod attrs;\nuse attrs::arg;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod attrs;\nuse attrs::arg;\npub fn prod() -> i32 { 2 }\n#[arg]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "#[arg] test alias must fail closed"
+        );
+    }
+
+    // P1-3c: parent macro reaching child through `#[path = "child.rs"]` outside inferred hierarchy.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/parent")).unwrap();
+        std::fs::write(
+            r.join("src/parent/mod.rs"),
+            "macro_rules! make { ($n:ident) => { #[test] fn $n() {} }; }\n#[path = \"../child.rs\"]\nmod child;\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/child.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/child.rs"),
+            "pub fn prod() -> i32 { 2 }\nmake!(added);\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "parent macro reaching child via #[path] must fail closed"
+        );
+    }
+
+    // P1-4a: cross-file `pub use core::include as pull;` + `loaders::pull!("cases.rs")` fails closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/loaders.rs"), "pub use core::include as pull;\n").unwrap();
+        std::fs::write(r.join("src/cases.rs"), "#[test]\nfn added() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod loaders;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod loaders;\npub fn prod() -> i32 { 2 }\nloaders::pull!(\"cases.rs\");\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "cross-file include alias must fail closed"
+        );
+    }
+
+    // P1-5: activated unchanged module containing imported test generator OR
+    // cross-file test attribute alias fails closed.
+    for target_src in ["make!(added);\n", "#[crate::attrs::check]\nfn added() {}\n"] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/attrs.rs"),
+            "pub use core::prelude::v1::test as check;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/macros.rs"),
+            "macro_rules! make { ($n:ident) => { #[test] fn $n() {} }; }\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/cases.rs"), target_src).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub mod attrs;\n#[macro_use]\nmod macros;\n#[cfg(windows)]\nmod cases;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub mod attrs;\n#[macro_use]\nmod macros;\n#[cfg(unix)]\nmod cases;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "activated external mod cross-file ref must fail closed: {target_src}"
+        );
+    }
+
+    // P1-6a: duplicate mutually exclusive module declarations must not overwrite each other.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/ok.rs"), "pub fn x() {}\n").unwrap();
+        std::fs::write(r.join("src/cases.rs"), "#[test]\nfn added() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[cfg(windows)]\n#[path = \"cases.rs\"]\nmod m;\n#[cfg(unix)]\n#[path = \"ok.rs\"]\nmod m;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[cfg(unix)]\n#[path = \"cases.rs\"]\nmod m;\n#[cfg(windows)]\n#[path = \"ok.rs\"]\nmod m;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "duplicate mutually exclusive mod declarations must fail closed"
+        );
+    }
+
+    // P1-6b & 6c: `#[path = "other"] mod inner { mod cases; }` and `#[path = "cases.inc"] mod cases;`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/other")).unwrap();
+        std::fs::write(r.join("src/other/cases.rs"), "#[test]\nfn added() {}\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[path = \"other\"]\nmod inner { mod cases; }\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "inline #[path] parent redirecting child mod must fail closed"
+        );
+    }
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/cases.inc"), "#[test]\nfn added() {}\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "#[path = \"cases.inc\"]\nmod cases;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "non-.rs #[path = \"cases.inc\"] mod must fail closed"
+        );
+    }
+
+    // P1-8: Cargo.toml `[[test]]` with `path = "src/cases.inc"` and `[features] default = [...]`
+    // fail closed, while pure version/dependency bumps still return `tree: None`.
+    for (label, head_toml, should_err) in [
+        (
+            "[[test]] custom path",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[[test]]\nname = \"c\"\npath = \"src/cases.inc\"\n",
+            true,
+        ),
+        (
+            "default feature enable",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[features]\ndefault = [\"extra\"]\nextra = []\n",
+            true,
+        ),
+        (
+            "pure metadata bump",
+            "[package]\nname = \"demo\"\nversion = \"0.2.0\"\n\n[features]\ndefault = []\nextra = []\n",
+            false,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[features]\ndefault = []\nextra = []\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/cases.inc"), "#[test]\nfn added() {}\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("Cargo.toml"), head_toml).unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        let h = commit(r);
+        let res = plan(r, &b, &h);
+        if should_err {
+            assert!(res.is_err(), "{label}: expected Err");
+        } else {
+            assert!(
+                res.unwrap().tree.is_none(),
+                "{label}: pure metadata bump should not fail"
+            );
+        }
+    }
+
+    // P2: adding `#[cfg(test)] mod tests;` + new `src/tests.rs` + production
+    // change produces a negative tree containing BOTH `src/tests.rs` AND the
+    // spliced `#[cfg(test)] mod tests;` in `src/lib.rs`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[cfg(test)]\nmod tests;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/tests.rs"),
+            "#[test]\nfn added() { assert_eq!(super::prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let got = plan(r, &b, &h).unwrap();
+        let neg_tree = got.tree.expect("must emit negative tree");
+        let neg_lib = String::from_utf8(
+            std::process::Command::new("git")
+                .args([
+                    "-C",
+                    r.to_str().unwrap(),
+                    "cat-file",
+                    "blob",
+                    &format!("{neg_tree}:src/lib.rs"),
+                ])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(neg_lib.contains("pub fn prod() -> i32 { 1 }"), "{neg_lib}");
+        assert!(neg_lib.contains("mod tests;"), "{neg_lib}");
+    }
+}
