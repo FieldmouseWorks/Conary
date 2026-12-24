@@ -71,6 +71,18 @@ const TESTS: &[&str] = &[
     ":(glob)**/test_*.py",
     ":(glob)**/*_test.*",
     ":(glob)**/*.test.ts",
+    ":(glob)**/*.test.tsx",
+    ":(glob)**/*.test.js",
+    ":(glob)**/*.test.jsx",
+    ":(glob)**/*.test.mjs",
+    ":(glob)**/*.test.cjs",
+    ":(glob)**/*.spec.ts",
+    ":(glob)**/*.spec.tsx",
+    ":(glob)**/*.spec.js",
+    ":(glob)**/*.spec.jsx",
+    ":(glob)**/*.spec.mjs",
+    ":(glob)**/*.spec.cjs",
+    ":(glob)**/*_spec.rb",
     ":(glob)src/test/**",
 ];
 

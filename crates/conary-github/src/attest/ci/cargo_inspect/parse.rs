@@ -2,13 +2,17 @@
 //! `build.rs` `rerun-if-changed` directives, libtest `--list` output, and
 //! stable `rustc --emit=mir` blocks.
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use super::super::Result;
 use super::{TargetKey, TreeSnapshot};
 
 pub(super) fn strip_doctest_line_number(rest: &str) -> String {
+    let rest = rest
+        .strip_suffix(" - compile")
+        .or_else(|| rest.strip_suffix(" - compile fail"))
+        .unwrap_or(rest);
     if let Some((prefix, tail)) = rest.rsplit_once(" (line ")
         && tail.ends_with(')')
         && tail[..tail.len() - 1].bytes().all(|b| b.is_ascii_digit())
@@ -22,6 +26,39 @@ pub(super) fn strip_doctest_line_number(rest: &str) -> String {
         return String::new();
     }
     rest.trim().to_owned()
+}
+
+/// Normalize a doctest identity into the shared display key used to match
+/// `cargo test --doc -- --list` against live `cargo test --doc` execution lines.
+pub fn doctest_display_key(rel_file: &str, item: &str) -> String {
+    let file = normalize_slash_path(rel_file);
+    let item = item.trim();
+    if item.is_empty() {
+        format!("doc:{file}")
+    } else {
+        format!("doc:{file} - {item}")
+    }
+}
+
+/// Lexically normalize a forward-slash relative path (collapsing `.` and `..`
+/// without consulting the filesystem or following symlinks).
+pub fn normalize_slash_path(raw: &str) -> String {
+    let normalized = raw.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && parts.last() != Some(&"..") {
+                    parts.pop();
+                } else {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
 }
 
 pub(super) fn collect_build_script_inputs(
@@ -64,6 +101,15 @@ pub(super) fn collect_build_script_inputs(
         } else {
             pkg_dir.join(candidate)
         };
+        // Record both the lexical path (preserving tracked symlinks) and the
+        // canonical resolved path (including repository root `""` for `.`).
+        if let Some(lex_rel) = lexical_to_rel(&full, canonical_root) {
+            if full.is_dir() {
+                snap.prod_input_dirs.insert(lex_rel);
+            } else {
+                snap.prod_inputs.insert(lex_rel);
+            }
+        }
         if let Ok(canon) = std::fs::canonicalize(&full)
             && let Ok(rel) = canon.strip_prefix(canonical_root)
         {
@@ -155,6 +201,9 @@ fn sibling_with_ext(artifact: &Path, ext: &str) -> Option<PathBuf> {
     None
 }
 
+/// Parse a rustc `.d` dep-info file, retaining BOTH lexically normalized paths
+/// (so tracked symlinks like `tests/data -> ../a` stay recorded at their
+/// symlink path) AND canonicalized target paths.
 pub(super) fn parse_dep_info(
     dep_file: &Path,
     ws_root: &Path,
@@ -163,18 +212,31 @@ pub(super) fn parse_dep_info(
     let Ok(content) = std::fs::read_to_string(dep_file) else {
         return vec![];
     };
-    let mut deps = Vec::new();
+    let mut deps = BTreeSet::new();
     for line in content.lines() {
         let Some((_, rhs)) = line.split_once(": ") else {
             continue;
         };
         for raw in split_dep_tokens(rhs) {
-            if let Some(rel) = canonicalize_to_rel(&raw, ws_root, canonical_root) {
-                deps.push(rel);
+            let candidate = Path::new(&raw);
+            let full = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                ws_root.join(candidate)
+            };
+            if let Some(lex) = lexical_to_rel(&full, canonical_root)
+                && !lex.is_empty()
+            {
+                deps.insert(lex);
+            }
+            if let Some(rel) = canonicalize_to_rel(&raw, ws_root, canonical_root)
+                && !rel.is_empty()
+            {
+                deps.insert(rel);
             }
         }
     }
-    deps
+    deps.into_iter().collect()
 }
 
 fn split_dep_tokens(rhs: &str) -> Vec<String> {
@@ -197,6 +259,23 @@ fn split_dep_tokens(rhs: &str) -> Vec<String> {
         tokens.push(cur);
     }
     tokens
+}
+
+pub(super) fn lexical_to_rel(full: &Path, canonical_root: &Path) -> Option<String> {
+    let mut normalized = PathBuf::new();
+    for comp in full.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let rel = normalized.strip_prefix(canonical_root).ok()?;
+    Some(path_to_slash(rel))
 }
 
 pub(super) fn canonicalize_to_rel(
@@ -256,9 +335,19 @@ pub(super) fn extra_filename_suffix(exe: &Path) -> Option<String> {
     Some(stem[idx..].to_owned())
 }
 
-pub(super) fn list_libtest_executable(exe: &Path, pkg_dir: &Path) -> Result<Vec<String>> {
-    let out = Command::new(exe)
-        .arg("--list")
+/// Run `<exe> --list` (and optionally `--ignored`) to collect exact test names
+/// and validate libtest's summary footer.
+pub(super) fn list_libtest_executable(
+    exe: &Path,
+    pkg_dir: &Path,
+    ignored_only: bool,
+) -> Result<Vec<String>> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--list");
+    if ignored_only {
+        cmd.arg("--ignored");
+    }
+    let out = cmd
         .current_dir(pkg_dir)
         .env_remove("GITHUB_OUTPUT")
         .env_remove("GITHUB_ENV")
@@ -314,10 +403,13 @@ fn parse_libtest_list_summary(line: &str) -> Option<(usize, usize)> {
     Some((t_count, b_count))
 }
 
+/// Filter strictly to compiler-generated test-harness entry plumbing (`fn main()`
+/// returning `()` or `ExitCode` and its `main::promoted[...]` test-array
+/// constant), never excluding user modules such as `mod main { #[test] fn check() }`.
 pub(super) fn is_harness_plumbing(sym: &str) -> bool {
-    sym == "fn main() -> ()"
+    sym.starts_with("fn main()")
         || sym.starts_with("const main::promoted[")
-        || sym.starts_with("fn main::")
+        || sym.starts_with("static main::promoted[")
 }
 
 /// Parse top-level symbolic MIR item blocks (`fn`, `const`, `static`) and

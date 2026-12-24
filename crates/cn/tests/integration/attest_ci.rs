@@ -689,7 +689,7 @@ fn judge_negative_cargo_end_to_end_catches_inline_tests_and_proves_dedicated_reg
         dir.path(),
         "cargo-run",
         &format!(
-            "#!{}\nset -euo pipefail\nw=\"{}/work-$1\"\ncd \"$w\" && CARGO_TARGET_DIR=\"{}/tgt-$1\" cargo test --workspace\n",
+            "#!{}\nset -euo pipefail\nw=\"{}/work-$1\"\ncd \"$w\" && CARGO_TARGET_DIR=\"{}/tgt-$1\" cargo test --workspace --no-fail-fast\n",
             bash.display(),
             dir.path().display(),
             dir.path().display(),
@@ -823,4 +823,129 @@ fn judge_negative_cargo_end_to_end_catches_inline_tests_and_proves_dedicated_reg
         String::from_utf8_lossy(&out_fail.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&out_fail.stdout), "fail\n");
+
+    // 4. P1-8: Fail-fast stopping before a second added integration test binary
+    //    (`tests/zz.rs`) must be refused, and a filtered runner executing only 1
+    //    of 2 tests on head must also be refused.
+    std::fs::write(
+        repo.join("tests/zz.rs"),
+        "#[test]\nfn second_bin() { assert_eq!(app::prod(), 2); }\n",
+    )
+    .unwrap();
+    let head_two = commit(&repo);
+    let plan_two = dir.path().join("plan-two.json");
+    std::fs::write(
+        &plan_two,
+        made(cn(&[
+            "prepare-negative",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            &base,
+            "--head",
+            &head_two,
+        ]))
+        .to_string(),
+    )
+    .unwrap();
+    let run_failfast = crate::write_executable(
+        dir.path(),
+        "cargo-run-failfast",
+        &format!(
+            "#!{}\nset -euo pipefail\nw=\"{}/work-$1\"\ncd \"$w\" && CARGO_TARGET_DIR=\"{}/tgt-$1\" cargo test --workspace\n",
+            bash.display(),
+            dir.path().display(),
+            dir.path().display(),
+        ),
+    );
+    let out_unrun = cn(&[
+        "judge-negative",
+        "--plan",
+        plan_two.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
+        "--cargo",
+        "--build",
+        build_sh.to_str().unwrap(),
+        "--run",
+        run_failfast.to_str().unwrap(),
+        "--fail-exit-code",
+        "101",
+    ]);
+    assert!(
+        !out_unrun.status.success(),
+        "fail-fast leaving a newly added test binary unrun must be refused"
+    );
+
+    let run_filtered = crate::write_executable(
+        dir.path(),
+        "cargo-run-filtered",
+        &format!(
+            "#!{}\nset -euo pipefail\nw=\"{}/work-$1\"\ncd \"$w\" && CARGO_TARGET_DIR=\"{}/tgt-$1\" cargo test --workspace -- catches\n",
+            bash.display(),
+            dir.path().display(),
+            dir.path().display(),
+        ),
+    );
+    let out_filtered = cn(&[
+        "judge-negative",
+        "--plan",
+        plan_two.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
+        "--cargo",
+        "--build",
+        build_sh.to_str().unwrap(),
+        "--run",
+        run_filtered.to_str().unwrap(),
+        "--fail-exit-code",
+        "101",
+    ]);
+    assert!(
+        !out_filtered.status.success(),
+        "filtered runner skipping active tests on head must be refused"
+    );
+
+    // 5. P2-3: Dedicated-test-only plan with a failing test must run head control and fail.
+    git(&repo, &["reset", "--hard", &base]);
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    std::fs::write(
+        repo.join("tests/broken.rs"),
+        "#[test]\nfn fails_on_head() { assert_eq!(app::prod(), 999); }\n",
+    )
+    .unwrap();
+    let head_testonly = commit(&repo);
+    let plan_testonly = dir.path().join("plan-testonly.json");
+    std::fs::write(
+        &plan_testonly,
+        made(cn(&[
+            "prepare-negative",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            &base,
+            "--head",
+            &head_testonly,
+        ]))
+        .to_string(),
+    )
+    .unwrap();
+    let out_testonly = cn(&[
+        "judge-negative",
+        "--plan",
+        plan_testonly.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
+        "--cargo",
+        "--build",
+        build_sh.to_str().unwrap(),
+        "--run",
+        run_sh.to_str().unwrap(),
+        "--fail-exit-code",
+        "101",
+    ]);
+    assert!(
+        !out_testonly.status.success(),
+        "dedicated-test-only plan failing on head must be refused rather than printing none"
+    );
 }

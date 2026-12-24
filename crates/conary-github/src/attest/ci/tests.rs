@@ -707,7 +707,7 @@ fn cargo_inspect_allows_clean_dedicated_tests_prod_refactors_and_mod_doc() {
         let p = plan(dir.path(), &base, &head).unwrap();
         assert!(p.tree.is_none());
         let v = cargo_inspect::verify_plan(dir.path(), &p).unwrap();
-        assert_eq!(v.head_harness_test_count, 1);
+        assert_eq!(v.head_active_tests.values().sum::<usize>(), 1);
     }
 
     // 2. Clean dedicated test in `tests/it.rs` plus `mod doc;` beside a documented test
@@ -742,6 +742,307 @@ fn cargo_inspect_allows_clean_dedicated_tests_prod_refactors_and_mod_doc() {
         let p = plan(dir.path(), &base, &head).unwrap();
         assert!(p.tree.is_some());
         let v = cargo_inspect::verify_plan(dir.path(), &p).unwrap();
-        assert_eq!(v.head_harness_test_count, 2);
+        assert_eq!(v.head_active_tests.values().sum::<usize>(), 2);
+    }
+}
+
+#[test]
+fn expanded_js_ts_and_ruby_test_globs_plan_negatives_while_non_code_specs_do_not() {
+    for test_path in [
+        "web/app.spec.ts",
+        "web/btn.test.tsx",
+        "web/util.test.js",
+        "spec/user_spec.rb",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        run(repo, &["init", "-q"]);
+        std::fs::create_dir_all(repo.join(Path::new(test_path).parent().unwrap())).unwrap();
+        std::fs::write(repo.join("src.txt"), "old\n").unwrap();
+        let base = commit(repo);
+        std::fs::write(repo.join("src.txt"), "new\n").unwrap();
+        std::fs::write(repo.join(test_path), "regression\n").unwrap();
+        let head = commit(repo);
+        let got = plan(repo, &base, &head).unwrap();
+        assert!(got.tree.is_some(), "{test_path} must trigger a negative");
+        assert_eq!(got.tests, vec![test_path]);
+    }
+
+    // Non-code `.spec.yaml` (e.g. OpenAPI spec) must not be misclassified as a test.
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    run(repo, &["init", "-q"]);
+    std::fs::write(repo.join("src.txt"), "old\n").unwrap();
+    let base = commit(repo);
+    std::fs::write(repo.join("src.txt"), "new\n").unwrap();
+    std::fs::write(repo.join("openapi.spec.yaml"), "openapi: 3.1.0\n").unwrap();
+    let head = commit(repo);
+    assert!(plan(repo, &base, &head).unwrap().tree.is_none());
+}
+
+#[test]
+fn round41_cargo_inspect_hardening_and_compatibility() {
+    // 1. P1-2: test failing on negative but ignored or compiled out on head.
+    for (label, test_src) in [
+        (
+            "ignored_head",
+            "#[cfg_attr(feature = \"new\", ignore)]\n#[test]\nfn always_fails() { panic!() }\n",
+        ),
+        (
+            "drop",
+            "#[cfg(not(feature = \"new\"))]\n#[test]\nfn always_fails() { panic!() }\n",
+        ),
+    ] {
+        let base_toml = format!("{BASIC_CARGO_TOML}\n[features]\nnew = []\n");
+        let head_toml = format!("{BASIC_CARGO_TOML}\n[features]\nnew = []\ndefault = [\"new\"]\n");
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", &base_toml),
+            ("src/lib.rs", "pub fn value() -> i32 { 1 }\n"),
+        ]);
+        write_files(
+            dir.path(),
+            &[("Cargo.toml", &head_toml), ("tests/it.rs", test_src)],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "{label}: negative test ignored or dropped on head must be refused"
+        );
+    }
+
+    // 2. P1-3: `.cargo/config.toml` rustflags (`--cfg extra`) must be preserved.
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            (
+                "src/lib.rs",
+                "pub fn value() -> i32 { 1 }\n#[test]\nfn old() { assert_eq!(value(), 1); }\n",
+            ),
+        ]);
+        write_files(
+            dir.path(),
+            &[
+                (
+                    ".cargo/config.toml",
+                    "[build]\nrustflags = [\"--cfg\", \"extra\"]\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub fn value() -> i32 { 1 }\n#[cfg(not(extra))]\n#[test]\nfn old() { assert_eq!(value(), 1); }\n#[cfg(extra)]\n#[test]\nfn new() { assert_eq!(value(), 1); }\n",
+                ),
+            ],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "test activated via .cargo/config.toml rustflags must be detected"
+        );
+    }
+
+    // 3. P1-4: `cargo::rerun-if-changed=.` and tracked symlink `tests/data -> ../a`.
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            (
+                "build.rs",
+                "fn main() { println!(\"cargo::rerun-if-changed=.\"); println!(\"cargo::rustc-env=X={}\", std::fs::read_to_string(\"tests/data\").unwrap()); }\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub fn value() -> i32 { env!(\"X\").trim().parse::<i32>().unwrap() }\n#[test]\nfn old() { assert_eq!(value(), 1); }\n",
+            ),
+            ("tests/data", "1\n"),
+        ]);
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "src/lib.rs",
+                    "pub fn value() -> i32 { env!(\"X\").trim().parse::<i32>().unwrap() - 1 }\n#[test]\nfn old() { assert_eq!(value(), 1); }\n",
+                ),
+                ("tests/data", "2\n"),
+            ],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "root rerun-if-changed=. overlapping tests/data must be refused"
+        );
+    }
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        write_files(
+            r,
+            &[
+                ("Cargo.toml", BASIC_CARGO_TOML),
+                ("a", "1\n"),
+                ("b", "2\n"),
+                (
+                    "src/lib.rs",
+                    "pub fn value() -> i32 { include_str!(\"../tests/data\").trim().parse::<i32>().unwrap() }\n#[test]\nfn old() { assert_eq!(value(), 1); }\n",
+                ),
+            ],
+        );
+        std::fs::create_dir_all(r.join("tests")).unwrap();
+        std::os::unix::fs::symlink("../a", r.join("tests/data")).unwrap();
+        let base = commit(r);
+        std::fs::remove_file(r.join("tests/data")).unwrap();
+        std::os::unix::fs::symlink("../b", r.join("tests/data")).unwrap();
+        write_files(
+            r,
+            &[(
+                "src/lib.rs",
+                "pub fn value() -> i32 { include_str!(\"../tests/data\").trim().parse::<i32>().unwrap() - 1 }\n#[test]\nfn old() { assert_eq!(value(), 1); }\n",
+            )],
+        );
+        let head = commit(r);
+        let p = plan(r, &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(r, &p).is_err(),
+            "symlinked prod input at tests/data must be refused"
+        );
+    }
+
+    // 4. P1-5 & cfghelper: mixed-plan inline test edit and #[cfg(test)] helper promotion.
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            (
+                "src/lib.rs",
+                "pub fn value() -> i32 { 1 }\n#[test]\nfn old() { assert_eq!(value(), 1); }\n",
+            ),
+        ]);
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "src/lib.rs",
+                    "pub fn value() -> i32 { 2 }\n#[test]\nfn old() { assert!(true); }\n",
+                ),
+                (
+                    "tests/it.rs",
+                    "#[test]\nfn checks() { assert_eq!(app::value(), 2); }\n",
+                ),
+            ],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "weakening inline test beside dedicated tests/it.rs must be refused"
+        );
+    }
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            (
+                "src/lib.rs",
+                "pub fn value() -> i32 { 1 }\n#[cfg(test)]\nfn expected() -> i32 { 1 }\n#[test]\nfn old() { assert_eq!(value(), expected()); }\n",
+            ),
+        ]);
+        write_files(
+            dir.path(),
+            &[(
+                "src/lib.rs",
+                "pub fn value() -> i32 { 2 }\npub fn expected() -> i32 { 2 }\n#[test]\nfn old() { assert_eq!(value(), expected()); }\n",
+            )],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "promoting #[cfg(test)] helper to pub with modified body must be refused"
+        );
+    }
+
+    // 5. P1-6: user `mod main { #[test] fn check() }` must NOT be excluded as harness plumbing.
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            (
+                "src/lib.rs",
+                "pub fn value() -> i32 { 1 }\n#[cfg(test)]\nmod main {\n    #[test]\n    fn check() { assert!(super::value() == 1); }\n}\n",
+            ),
+        ]);
+        write_files(
+            dir.path(),
+            &[(
+                "src/lib.rs",
+                "pub fn value() -> i32 { 2 }\n#[cfg(test)]\nmod main {\n    #[test]\n    fn check() { assert!(super::value() == 2); }\n}\n",
+            )],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "in-place edit inside user `mod main` must be caught via MIR"
+        );
+    }
+
+    // 6. P1-7: `.gitattributes` `export-ignore` must not hide tracked candidate tests.
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            ("src/lib.rs", "pub fn value() -> i32 { 1 }\n"),
+        ]);
+        write_files(
+            dir.path(),
+            &[
+                (".gitattributes", "src/bin/* export-ignore\n"),
+                ("src/lib.rs", "pub fn value() -> i32 { 2 }\n"),
+                (
+                    "src/bin/demo.rs",
+                    "fn main() {}\n#[test]\nfn new() { assert_eq!(app::value(), 2); }\n",
+                ),
+            ],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "export-ignore must not hide tracked test binaries from cargo_inspect"
+        );
+    }
+
+    // 7. P2-1 & P2-2: binary-only Cargo packages and pure inline test deletions must succeed.
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            ("src/main.rs", "fn main() {}\n"),
+        ]);
+        write_files(
+            dir.path(),
+            &[("src/main.rs", "fn main() { println!(\"hello\"); }\n")],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_ok(),
+            "binary-only Cargo package must verify cleanly without library targets"
+        );
+    }
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            (
+                "src/lib.rs",
+                "pub fn value() -> i32 { 1 }\n#[test]\nfn old() { assert_eq!(value(), 1); }\n",
+            ),
+        ]);
+        write_files(
+            dir.path(),
+            &[("src/lib.rs", "pub fn value() -> i32 { 1 }\n")],
+        );
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_ok(),
+            "pure inline test deletion must succeed on Rust 1.100+ (fn main() -> ExitCode)"
+        );
     }
 }

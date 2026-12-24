@@ -1,8 +1,11 @@
 //! Trusted CI orchestration. Git supplies object identities; `prepare-negative`
 //! and `attest ci` never execute candidate code. `judge-negative` runs in the
-//! unprivileged test job with mandatory old-code (`base_tree`) and positive
-//! (`head_tree`) controls plus compiler-backed Cargo/Rust inspection.
-use std::path::PathBuf;
+//! unprivileged test job with strict old-code-first ordering (`base_tree` and
+//! deletion controls before any candidate compilation or execution), mandatory
+//! positive (`head_tree`) controls, and compiler-backed Cargo/Rust inspection.
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use clap::Args;
 
@@ -102,10 +105,21 @@ pub struct JudgeArgs {
     fail_exit_codes: Vec<i32>,
 }
 
-/// Run the negative command with mandatory old-code (`base_tree`) and positive
-/// (`head_tree`) controls plus compiler-backed Cargo/Rust inspection when
-/// applicable. Prints `none`, `pass`, or `fail`; any violation or ambiguous
-/// failure exits nonzero and prints nothing to stdout.
+/// Parsed per-test execution results from a libtest/rustdoc `--run` invocation.
+#[derive(Clone, Debug, Default)]
+struct LibtestRun {
+    passed: BTreeMap<String, usize>,
+    failed: BTreeMap<String, usize>,
+    summary_passed: usize,
+    summary_failed: usize,
+    summary_saw_any: bool,
+}
+
+/// Run the negative command with strict old-code-first ordering (`base_tree`
+/// and deletion controls before any candidate compilation or execution),
+/// mandatory positive (`head_tree`) controls, and compiler-backed Cargo/Rust
+/// inspection when applicable. Prints `none`, `pass`, or `fail`; any violation
+/// or ambiguous failure exits nonzero and prints nothing to stdout.
 pub fn judge(args: &JudgeArgs) -> Result<()> {
     let fail_codes: &[i32] = if args.fail_exit_codes.is_empty() {
         &[1]
@@ -145,7 +159,7 @@ pub fn judge(args: &JudgeArgs) -> Result<()> {
     }
 
     let capture_output = fail_codes.contains(&101) || use_cargo;
-    let run_tree = |tree: &str| -> Result<(bool, Option<usize>)> {
+    let run_tree = |tree: &str| -> Result<(bool, Option<LibtestRun>)> {
         if let Some(build) = &args.build {
             eprintln!("building tree {tree}");
             let bstatus = sanitized_command(build)
@@ -160,7 +174,7 @@ pub fn judge(args: &JudgeArgs) -> Result<()> {
         }
         eprintln!("running the negative command on tree {tree}");
         // Its output is never this command's, which is the verdict word.
-        let (status, executed_count) = if capture_output {
+        let (status, parsed) = if capture_output {
             let output = sanitized_command(&args.run).arg(tree).output()?;
             use std::io::Write as _;
             let _ = std::io::stderr().write_all(&output.stdout);
@@ -183,9 +197,8 @@ pub fn judge(args: &JudgeArgs) -> Result<()> {
                     .into());
                 }
             }
-            let count =
-                sum_libtest_summary_counts(&stdout).or_else(|| sum_libtest_summary_counts(&stderr));
-            (output.status, count)
+            let parsed = parse_libtest_run_output(&stdout, &stderr);
+            (output.status, Some(parsed))
         } else {
             let status = sanitized_command(&args.run)
                 .arg(tree)
@@ -194,27 +207,43 @@ pub fn judge(args: &JudgeArgs) -> Result<()> {
             (status, None)
         };
         match status.code() {
-            Some(0) => Ok((true, executed_count)),
-            Some(code) if fail_codes.contains(&code) => Ok((false, executed_count)),
+            Some(0) => Ok((true, parsed)),
+            Some(code) if fail_codes.contains(&code) => Ok((false, parsed)),
             _ => Err(format!("the negative command's run broke on tree {tree}: {status}").into()),
         }
     };
 
-    let verification = if use_cargo {
-        let repo = args
-            .repo
-            .as_deref()
-            .ok_or("--repo is required for Cargo verification")?;
-        Some(cargo_inspect::verify_plan(repo, &plan)?)
+    let cargo_repo = if use_cargo {
+        Some(
+            args.repo
+                .as_deref()
+                .ok_or("--repo is required for Cargo verification")?,
+        )
     } else {
         None
     };
 
+    // Always inspect unmodified `base_tree` FIRST (when using Cargo), before
+    // any candidate tree (`negative` or `head_tree`) is compiled or executed.
+    let base_snap = match cargo_repo {
+        Some(repo) if !plan.non_test_paths.is_empty() || !plan.test_paths.is_empty() => {
+            Some(cargo_inspect::inspect_tree(repo, &plan.base_tree)?)
+        }
+        _ => None,
+    };
+
     let Some(negative_tree) = &plan.tree else {
-        if let Some(v) = &verification
-            && !plan.non_test_paths.is_empty()
-        {
-            let (head_passed, head_executed) = run_tree(&plan.head_tree)?;
+        let verification = match (cargo_repo, &base_snap) {
+            (Some(repo), Some(base)) => {
+                let head_snap = cargo_inspect::inspect_tree(repo, &plan.head_tree)?;
+                Some(cargo_inspect::verify_snapshots(
+                    &plan, base, None, &head_snap,
+                )?)
+            }
+            _ => None,
+        };
+        if !plan.non_test_paths.is_empty() || !plan.test_paths.is_empty() {
+            let (head_passed, head_run) = run_tree(&plan.head_tree)?;
             if !head_passed {
                 return Err(format!(
                     "the negative command failed on the candidate head tree {}; cannot attest `none` when head does not pass",
@@ -222,22 +251,57 @@ pub fn judge(args: &JudgeArgs) -> Result<()> {
                 )
                 .into());
             }
-            verify_head_executed_count(v, head_executed)?;
+            if let Some(v) = &verification {
+                verify_head_run(v, head_run.as_ref())?;
+            }
         }
         println!("none");
         return Ok(());
     };
 
+    // Execute old-code controls (`base_tree`, `removed`, `restored[*].control`)
+    // and then `negative_tree` BEFORE compiling or executing `head_tree`, so a
+    // candidate `build.rs` on `head_tree` can never warm caches for `base_tree`.
+    let tree_runs: RefCell<BTreeMap<String, (bool, Option<LibtestRun>)>> =
+        RefCell::new(BTreeMap::new());
     let outcome = removal::judge(
         &plan.base_tree,
         negative_tree,
         plan.judging.as_ref(),
-        |tree| Ok(run_tree(tree)?.0),
+        |tree| {
+            let (passed, parsed) = run_tree(tree)?;
+            tree_runs
+                .borrow_mut()
+                .insert(tree.to_owned(), (passed, parsed));
+            Ok(passed)
+        },
     )?;
+
+    if let removal::Outcome::Unsure(why) = outcome {
+        return Err(format!("can't tell: {why}").into());
+    }
+
+    // Now that all old-code runtime controls have finished cleanly, inspect
+    // `negative_tree` and `head_tree` and validate all compiler-backed
+    // invariants before accepting either `pass` or `fail`.
+    let verification = match (cargo_repo, &base_snap) {
+        (Some(repo), Some(base)) => {
+            let neg_snap = cargo_inspect::inspect_tree(repo, negative_tree)?;
+            let head_snap = cargo_inspect::inspect_tree(repo, &plan.head_tree)?;
+            Some(cargo_inspect::verify_snapshots(
+                &plan,
+                base,
+                Some(&neg_snap),
+                &head_snap,
+            )?)
+        }
+        _ => None,
+    };
+
     match outcome {
         removal::Outcome::Pass => println!("pass"),
         removal::Outcome::Fail => {
-            let (head_passed, head_executed) = run_tree(&plan.head_tree)?;
+            let (head_passed, head_run) = run_tree(&plan.head_tree)?;
             if !head_passed {
                 return Err(format!(
                     "the negative command failed on the candidate head tree {}; a runner that does not pass on head cannot prove a negative failure",
@@ -246,44 +310,137 @@ pub fn judge(args: &JudgeArgs) -> Result<()> {
                 .into());
             }
             if let Some(v) = &verification {
-                verify_head_executed_count(v, head_executed)?;
+                let head_run = verify_head_run(v, head_run.as_ref())?;
+                let runs = tree_runs.borrow();
+                let failing_neg = select_failing_negative_run(&plan, negative_tree, &runs);
+                verify_negative_run(v, failing_neg, head_run)?;
             }
             println!("fail");
         }
-        removal::Outcome::Unsure(why) => return Err(format!("can't tell: {why}").into()),
+        removal::Outcome::Unsure(_) => unreachable!("handled above"),
     }
     Ok(())
 }
 
-fn sanitized_command(program: &std::path::Path) -> std::process::Command {
+fn select_failing_negative_run<'a>(
+    plan: &ci::Plan,
+    negative_tree: &str,
+    runs: &'a BTreeMap<String, (bool, Option<LibtestRun>)>,
+) -> Option<&'a LibtestRun> {
+    if let Some(j) = &plan.judging {
+        for trial in &j.restored {
+            if let Some((false, Some(parsed))) = runs.get(&trial.tree) {
+                return Some(parsed);
+            }
+        }
+    }
+    runs.get(negative_tree).and_then(|(_, p)| p.as_ref())
+}
+
+fn verify_head_run<'a>(
+    v: &cargo_inspect::CargoVerification,
+    head_run: Option<&'a LibtestRun>,
+) -> Result<&'a LibtestRun> {
+    let run = head_run.ok_or("missing libtest output from head execution")?;
+    let expected_total: usize = v.head_active_tests.values().sum();
+    if expected_total == 0 && !run.summary_saw_any {
+        return Ok(run);
+    }
+    if !run.summary_saw_any {
+        return Err(format!(
+            "head produced no libtest summary lines even though `--list` found {expected_total} active test(s)"
+        )
+        .into());
+    }
+    if run.summary_passed != expected_total {
+        return Err(format!(
+            "head executed and passed {} libtest test(s), but `--list` reported {expected_total} active (non-ignored) test(s); refusing incomplete or filtered test execution",
+            run.summary_passed
+        )
+        .into());
+    }
+    if run.passed != v.head_active_tests {
+        let missing: Vec<&str> = v
+            .head_active_tests
+            .iter()
+            .filter(|(k, c)| run.passed.get(*k).copied().unwrap_or(0) < **c)
+            .take(5)
+            .map(|(k, _)| k.as_str())
+            .collect();
+        let extra: Vec<&str> = run
+            .passed
+            .iter()
+            .filter(|(k, c)| v.head_active_tests.get(*k).copied().unwrap_or(0) < **c)
+            .take(5)
+            .map(|(k, _)| k.as_str())
+            .collect();
+        return Err(format!(
+            "head executed test identities do not match compiler-listed active tests (missing: [{}], unexpected: [{}])",
+            missing.join(", "),
+            extra.join(", ")
+        )
+        .into());
+    }
+    Ok(run)
+}
+
+fn verify_negative_run(
+    v: &cargo_inspect::CargoVerification,
+    neg_run: Option<&LibtestRun>,
+    head_run: &LibtestRun,
+) -> Result<()> {
+    let run = neg_run.ok_or("missing libtest output from negative execution")?;
+    if !v.head_has_harness_false {
+        if run.failed.is_empty() || run.summary_failed == 0 {
+            return Err(
+                "negative execution reported no individual libtest failure (`test <name> ... FAILED`); cannot verify which test caught base".into(),
+            );
+        }
+        let caught_also_passed_on_head = run
+            .failed
+            .keys()
+            .any(|name| head_run.passed.get(name).copied().unwrap_or(0) > 0);
+        if !caught_also_passed_on_head {
+            let names: Vec<&str> = run.failed.keys().take(5).map(String::as_str).collect();
+            return Err(format!(
+                "no failing negative test ([{}]) executed and passed on head; a regression test must pass on head and fail on base",
+                names.join(", ")
+            )
+            .into());
+        }
+    }
+
+    let mut neg_executed: BTreeMap<&str, usize> = BTreeMap::new();
+    for (k, &c) in &run.passed {
+        *neg_executed.entry(k.as_str()).or_insert(0) += c;
+    }
+    for (k, &c) in &run.failed {
+        *neg_executed.entry(k.as_str()).or_insert(0) += c;
+    }
+    let unrun: Vec<String> = v
+        .added_active_tests
+        .iter()
+        .filter(|(k, needed)| neg_executed.get(k.as_str()).copied().unwrap_or(0) < **needed)
+        .take(5)
+        .map(|(k, _)| k.clone())
+        .collect();
+    if !unrun.is_empty() {
+        return Err(format!(
+            "newly added test(s) did not execute during the negative run ([{}]); run `cargo test` with `--no-fail-fast` so every new test target executes",
+            unrun.join(", ")
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn sanitized_command(program: &Path) -> std::process::Command {
     let mut cmd = std::process::Command::new(program);
     cmd.env_remove("GITHUB_OUTPUT")
         .env_remove("GITHUB_ENV")
         .env_remove("GITHUB_PATH")
         .env_remove("GITHUB_STEP_SUMMARY");
     cmd
-}
-
-fn verify_head_executed_count(
-    v: &cargo_inspect::CargoVerification,
-    head_executed: Option<usize>,
-) -> Result<()> {
-    let listed = v.head_harness_test_count + v.head_doctest_count;
-    if let Some(executed) = head_executed {
-        if executed > listed {
-            return Err(format!(
-                "head executed {executed} libtest test(s), exceeding the {listed} test(s) reported by `--list`; refusing to trust test listing"
-            )
-            .into());
-        }
-        if listed > 0 && !v.head_has_harness_false && executed == 0 {
-            return Err(format!(
-                "head reported 0 executed tests even though `--list` found {listed} test(s); refusing to trust a skipped runner"
-            )
-            .into());
-        }
-    }
-    Ok(())
 }
 
 fn strip_ansi(raw: &[u8]) -> String {
@@ -337,28 +494,76 @@ fn output_has_test_failure(clean: &str) -> bool {
     })
 }
 
-/// Sum `(passed + failed + ignored)` across all libtest/rustdoc `test result: ok.`
-/// summary lines, returning `None` if no libtest summary lines were emitted.
-fn sum_libtest_summary_counts(clean: &str) -> Option<usize> {
-    let mut saw_any = false;
-    let mut total = 0usize;
-    for line in clean.lines() {
-        let Some(rest) = line.trim().strip_prefix("test result: ok.") else {
-            continue;
-        };
-        saw_any = true;
-        for part in rest.split(';') {
-            let mut words = part.split_whitespace();
-            if let (Some(n), Some(kind)) = (
-                words.next().and_then(|s| s.parse::<usize>().ok()),
-                words.next(),
-            ) && matches!(kind, "passed" | "failed" | "ignored")
+fn parse_libtest_run_output(stdout: &str, stderr: &str) -> LibtestRun {
+    let mut out = LibtestRun::default();
+    let parse_stream = |stream: &str, out: &mut LibtestRun| {
+        for line in stream.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed
+                .strip_prefix("test result: ok.")
+                .or_else(|| trimmed.strip_prefix("test result: FAILED."))
             {
-                total = total.saturating_add(n);
+                out.summary_saw_any = true;
+                for part in rest.split(';') {
+                    let mut words = part.split_whitespace();
+                    if let (Some(n), Some(kind)) = (
+                        words.next().and_then(|s| s.parse::<usize>().ok()),
+                        words.next(),
+                    ) {
+                        match kind {
+                            "passed" => out.summary_passed = out.summary_passed.saturating_add(n),
+                            "failed" => out.summary_failed = out.summary_failed.saturating_add(n),
+                            _ => {}
+                        }
+                    }
+                }
+                continue;
+            }
+            let Some(rest) = trimmed.strip_prefix("test ") else {
+                continue;
+            };
+            let Some((raw_name, status)) = rest.rsplit_once(" ... ") else {
+                continue;
+            };
+            let status = status.trim();
+            // Strip optional ` - should panic` suffix printed by libtest on
+            // `#[should_panic]` tests (`test foo - should panic ... ok`).
+            let raw_name = raw_name
+                .strip_suffix(" - should panic")
+                .unwrap_or(raw_name)
+                .trim();
+            let norm_name = normalize_libtest_name(raw_name);
+            if status == "ok" {
+                *out.passed.entry(norm_name).or_insert(0) += 1;
+            } else if status == "FAILED" {
+                *out.failed.entry(norm_name).or_insert(0) += 1;
             }
         }
+    };
+    parse_stream(stdout, &mut out);
+    if !out.summary_saw_any && out.passed.is_empty() && out.failed.is_empty() {
+        parse_stream(stderr, &mut out);
     }
-    saw_any.then_some(total)
+    out
+}
+
+fn normalize_libtest_name(raw: &str) -> String {
+    let trimmed = raw
+        .strip_suffix(" - compile")
+        .or_else(|| raw.strip_suffix(" - compile fail"))
+        .unwrap_or(raw);
+    if let Some((file_part, tail)) = trimmed.split_once(" - ")
+        && tail.ends_with(')')
+        && let Some((item_part, line_part)) = tail
+            .rsplit_once(" (line ")
+            .or_else(|| tail.strip_prefix("(line ").map(|line_tail| ("", line_tail)))
+        && line_part[..line_part.len() - 1]
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+    {
+        return cargo_inspect::doctest_display_key(file_part.trim(), item_part.trim());
+    }
+    raw.to_owned()
 }
 
 pub fn attest(cli: &Cli, args: &CiArgs) -> Result<()> {
