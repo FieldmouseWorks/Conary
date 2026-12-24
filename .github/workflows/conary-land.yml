@@ -357,10 +357,10 @@ jobs:
             live_statuses_digest="$(jq -c \
               --arg ctx "$STATUS_CONTEXT" \
               --arg ignore "$IGNORE_STATUSES" \
-              '(($ignore | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) + [$ctx] | map(ascii_downcase)) as $skip
+              '(($ignore | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) + [$ctx]) as $skip
                | [.[]
-                 | select((.context | type != "string") or ((.context | ascii_downcase) as $c | ($skip | index($c) | not)))
-                 | {id, context: (.context // ""), state: (.state // ""), description: (.description // ""), target_url: (.target_url // "")}
+                 | select((.context | type != "string") or (.context as $c | ($skip | index($c) | not)))
+                 | {id, context: (.context // ""), state: (.state // ""), description: (.description // ""), target_url: (.target_url // ""), created_at: (.created_at // ""), updated_at: (.updated_at // "")}
                ] | sort_by(.id // 0)' <<< "$statuses_json" | sha256sum | awk '{print $1}')"
             if [ "$live_statuses_digest" != "$expected_statuses_digest" ]; then
               echo "- PR #${pr} (${class}/${verdict}): skipped (non-gate commit statuses changed since gate evaluation; re-evaluation required)" >> "$GITHUB_STEP_SUMMARY"
@@ -368,8 +368,10 @@ jobs:
               continue
             fi
 
-            # 5. Re-verify live non-ignored check runs match the pre-gate digest.
-            if ! checks_json="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${expected_head}/check-runs?per_page=100" | jq -cs '[.[] | .check_runs[]?]')" ; then
+            # 5. Re-verify live non-ignored check runs (filter=all, matching
+            # cn gate's github-actions-only ignore rule and full fields) match
+            # the pre-gate digest.
+            if ! checks_json="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${expected_head}/check-runs?filter=all&per_page=100" | jq -cs '[.[] | .check_runs[]?]')" ; then
               echo "failed to read live check runs for PR #${pr} (${expected_head})" >&2
               land_errors=$((land_errors + 1))
               continue
@@ -378,8 +380,20 @@ jobs:
               --arg ignore "$IGNORE_CHECKS" \
               '($ignore | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $skip
                | [.[]
-                 | select((.name | type != "string") or (.name as $n | ($skip | index($n) | not)))
-                 | {id, name: (.name // ""), status: (.status // ""), conclusion: (.conclusion // ""), completed_at: (.completed_at // "")}
+                 | select((((.app.slug // "") == "github-actions") and (.name | type == "string") and (.name as $n | ($skip | index($n) != null))) | not)
+                 | {
+                     id,
+                     name: (.name // ""),
+                     status: (.status // ""),
+                     conclusion: (.conclusion // ""),
+                     started_at: (.started_at // ""),
+                     completed_at: (.completed_at // ""),
+                     app_slug: (.app.slug // ""),
+                     suite_id: (.check_suite.id // null),
+                     output_title: (.output.title // ""),
+                     output_summary: (.output.summary // ""),
+                     output_text: (.output.text // "")
+                   }
                ] | sort_by(.id // 0)' <<< "$checks_json" | sha256sum | awk '{print $1}')"
             if [ "$live_checks_digest" != "$expected_checks_digest" ]; then
               echo "- PR #${pr} (${class}/${verdict}): skipped (check runs changed since gate evaluation; re-evaluation required)" >> "$GITHUB_STEP_SUMMARY"

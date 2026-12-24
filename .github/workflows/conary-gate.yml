@@ -372,21 +372,33 @@ jobs:
                 pre_statuses_digest="$(jq -c \
                   --arg ctx "$STATUS_CONTEXT" \
                   --arg ignore "$IGNORE_STATUSES" \
-                  '(($ignore | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) + (if $ctx != "" then [$ctx] else [] end) | map(ascii_downcase)) as $skip
+                  '(($ignore | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) + (if $ctx != "" then [$ctx] else [] end)) as $skip
                    | [.[]
-                     | select((.context | type != "string") or ((.context | ascii_downcase) as $c | ($skip | index($c) | not)))
-                     | {id, context: (.context // ""), state: (.state // ""), description: (.description // ""), target_url: (.target_url // "")}
+                     | select((.context | type != "string") or (.context as $c | ($skip | index($c) | not)))
+                     | {id, context: (.context // ""), state: (.state // ""), description: (.description // ""), target_url: (.target_url // ""), created_at: (.created_at // ""), updated_at: (.updated_at // "")}
                    ] | sort_by(.id // 0)' <<< "$pre_statuses" | sha256sum | awk '{print $1}')"
               else
                 echo "failed to snapshot pre-gate statuses for PR #${pr} (${pre_head})" >&2
               fi
-              if pre_checks="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${pre_head}/check-runs?per_page=100" | jq -cs '[.[] | .check_runs[]?]')" ; then
+              if pre_checks="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${pre_head}/check-runs?filter=all&per_page=100" | jq -cs '[.[] | .check_runs[]?]')" ; then
                 pre_checks_digest="$(jq -c \
                   --arg ignore "$IGNORE_CHECKS" \
                   '($ignore | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $skip
                    | [.[]
-                     | select((.name | type != "string") or (.name as $n | ($skip | index($n) | not)))
-                     | {id, name: (.name // ""), status: (.status // ""), conclusion: (.conclusion // ""), completed_at: (.completed_at // "")}
+                     | select((((.app.slug // "") == "github-actions") and (.name | type == "string") and (.name as $n | ($skip | index($n) != null))) | not)
+                     | {
+                         id,
+                         name: (.name // ""),
+                         status: (.status // ""),
+                         conclusion: (.conclusion // ""),
+                         started_at: (.started_at // ""),
+                         completed_at: (.completed_at // ""),
+                         app_slug: (.app.slug // ""),
+                         suite_id: (.check_suite.id // null),
+                         output_title: (.output.title // ""),
+                         output_summary: (.output.summary // ""),
+                         output_text: (.output.text // "")
+                       }
                    ] | sort_by(.id // 0)' <<< "$pre_checks" | sha256sum | awk '{print $1}')"
               else
                 echo "failed to snapshot pre-gate check runs for PR #${pr} (${pre_head})" >&2
