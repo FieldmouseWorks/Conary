@@ -17,7 +17,7 @@ use syn::visit::{self, Visit};
 use super::super::tree::TreeIndex;
 use super::attrs::{
     collect_macro_callees, enclosing_cfg_signature, has_macro_export_attr, has_macro_use_attr,
-    macro_def_may_emit_test_attr, unraw,
+    macro_def_may_emit_test_attr, matches_alias, unraw,
 };
 use super::scan::{external_mod_candidate_paths, extract_include_paths};
 use super::{extract_external_mods, split_leading_prefix};
@@ -136,6 +136,7 @@ impl RepoScan {
     pub(crate) fn ingest_file(
         &mut self,
         rel_path: &str,
+        logical_paths: &[String],
         src: &str,
         extra_include_names: &BTreeSet<String>,
         tree_idx: &TreeIndex,
@@ -217,18 +218,23 @@ impl RepoScan {
         };
         collector.visit_file(&file);
 
+        let mut base_paths = vec![rel_path];
+        base_paths.extend(logical_paths.iter().map(String::as_str));
+
         // Record explicit `mod` / `#[path = ...]` parent->child edges (through
-        // tracked symlinks) so parent-to-child lexical macro inheritance follows
-        // custom paths and symlinks.
+        // tracked symlinks and logical alias paths) so parent-to-child lexical
+        // macro inheritance follows custom paths and symlinks.
         if let Ok(exts) = extract_external_mods(src) {
             for ext in exts {
-                if let Ok(cands) = external_mod_candidate_paths(rel_path, &ext) {
-                    for cand in cands {
-                        if let Ok(Some(resolved)) = tree_idx.resolve(&cand) {
-                            self.mod_children
-                                .entry(rel_path.to_owned())
-                                .or_default()
-                                .insert(resolved);
+                for bp in &base_paths {
+                    if let Ok(cands) = external_mod_candidate_paths(bp, &ext) {
+                        for cand in cands {
+                            if let Ok(Some(resolved)) = tree_idx.resolve(&cand) {
+                                self.mod_children
+                                    .entry(rel_path.to_owned())
+                                    .or_default()
+                                    .insert(resolved);
+                            }
                         }
                     }
                 }
@@ -239,25 +245,27 @@ impl RepoScan {
         if unresolved_inc || !parse_ok {
             self.has_unresolved_include = true;
         }
-        let base_dir = match rel_path.rsplit_once('/') {
-            Some((d, _)) => d,
-            None => "",
-        };
-        for inc in inc_paths {
-            let raw = if base_dir.is_empty() {
-                inc
-            } else {
-                format!("{base_dir}/{inc}")
+        for bp in &base_paths {
+            let base_dir = match bp.rsplit_once('/') {
+                Some((d, _)) => d,
+                None => "",
             };
-            if let Ok(Some(resolved)) = tree_idx.resolve(&raw) {
-                self.mod_children
-                    .entry(resolved.clone())
-                    .or_default()
-                    .insert(rel_path.to_owned());
-                self.mod_children
-                    .entry(rel_path.to_owned())
-                    .or_default()
-                    .insert(resolved);
+            for inc in &inc_paths {
+                let raw = if base_dir.is_empty() {
+                    inc.clone()
+                } else {
+                    format!("{base_dir}/{inc}")
+                };
+                if let Ok(Some(resolved)) = tree_idx.resolve(&raw) {
+                    self.mod_children
+                        .entry(resolved.clone())
+                        .or_default()
+                        .insert(rel_path.to_owned());
+                    self.mod_children
+                        .entry(rel_path.to_owned())
+                        .or_default()
+                        .insert(resolved);
+                }
             }
         }
     }
@@ -289,7 +297,7 @@ impl RepoScan {
         loop {
             let mut changed = false;
             for (idx, b) in self.renames.iter().enumerate() {
-                if tainted.contains(&b.orig) {
+                if matches_alias(&b.orig, &tainted) {
                     if !rename_tainted[idx] {
                         rename_tainted[idx] = true;
                         changed = true;
@@ -317,7 +325,7 @@ impl RepoScan {
         loop {
             let mut changed = false;
             for (idx, b) in self.renames.iter().enumerate() {
-                if test_names.contains(&b.orig) {
+                if matches_alias(&b.orig, &test_names) {
                     if !rename_tainted[idx] {
                         rename_tainted[idx] = true;
                         changed = true;
@@ -328,7 +336,7 @@ impl RepoScan {
                 }
             }
             for (idx, m) in self.macros.iter().enumerate() {
-                if !test_gen[idx] && m.callees.iter().any(|c| test_names.contains(c)) {
+                if !test_gen[idx] && m.callees.iter().any(|c| matches_alias(c, &test_names)) {
                     test_gen[idx] = true;
                     test_names.insert(m.name.clone());
                     changed = true;
@@ -371,7 +379,8 @@ impl RepoScan {
         loop {
             let mut changed = false;
             for b in self.renames.iter().chain(&self.direct_uses) {
-                if dangerous_modules.contains(&b.orig) && dangerous_modules.insert(b.alias.clone())
+                if matches_alias(&b.orig, &dangerous_modules)
+                    && dangerous_modules.insert(b.alias.clone())
                 {
                     changed = true;
                 }
@@ -382,14 +391,14 @@ impl RepoScan {
         }
 
         let is_dangerous_ident = |ident: &str| {
-            tainted.contains(ident)
-                || test_names.contains(ident)
-                || dangerous_modules.contains(ident)
+            matches_alias(ident, &tainted)
+                || matches_alias(ident, &test_names)
+                || matches_alias(ident, &dangerous_modules)
         };
 
         let mut out: BTreeMap<DangerousBindingKey, usize> = BTreeMap::new();
         for (idx, b) in self.renames.iter().enumerate() {
-            if rename_tainted[idx] || is_dangerous_ident(&b.orig) {
+            if rename_tainted[idx] || is_dangerous_ident(&b.orig) || is_dangerous_ident(&b.alias) {
                 *out.entry((
                     b.file.clone(),
                     b.scope.clone(),
@@ -401,7 +410,7 @@ impl RepoScan {
             }
         }
         for b in &self.direct_uses {
-            if is_dangerous_ident(&b.orig) {
+            if is_dangerous_ident(&b.orig) || is_dangerous_ident(&b.alias) {
                 *out.entry((
                     b.file.clone(),
                     b.scope.clone(),
@@ -414,7 +423,7 @@ impl RepoScan {
         }
         for (file, scope, cfg_sig, full_src) in &self.glob_uses {
             let last_seg = full_src.rsplit("::").next().unwrap_or(full_src.as_str());
-            if dangerous_modules.contains(last_seg) {
+            if matches_alias(last_seg, &dangerous_modules) {
                 for name in test_names.iter().chain(&derived_aliases) {
                     *out.entry((
                         file.clone(),
@@ -437,26 +446,39 @@ impl RepoScan {
                     m.name.clone(),
                 ))
                 .or_insert(0) += 1;
+            } else if is_dangerous_ident(&m.name) {
+                // Record shadowing noop `macro_rules!` so deleting it to expose
+                // a glob/exported test generator is detected as a binding diff.
+                *out.entry((
+                    m.file.clone(),
+                    m.scope.clone(),
+                    m.cfg_sig.clone(),
+                    format!("shadow_macro:{}", m.name),
+                    m.name.clone(),
+                ))
+                .or_insert(0) += 1;
             }
         }
         out
     }
 
     /// Transitively propagate a set of newly dangerous binding names through
-    /// unchanged downstream re-exports (`pub use mid::make as build;`) and
-    /// wrapper macros (`macro_rules! wrap { () => { mid::make!(); }; }`) so an
-    /// unchanged caller of `build!()` or `wrap!()` is caught too.
+    /// unchanged downstream re-exports (matching ANY path segment, including
+    /// module prefixes like `pub use crate::alias::chosen::make as build;`)
+    /// and wrapper macros (`macro_rules! wrap { () => { mid::make!(); }; }`).
     pub(crate) fn expand_newly_dangerous(&self, names: &mut BTreeSet<String>) {
         loop {
             let mut changed = false;
             for b in self.renames.iter().chain(&self.direct_uses) {
-                if names.contains(&b.orig) && names.insert(b.alias.clone()) {
+                if b.full_src.split("::").any(|seg| matches_alias(seg, names))
+                    && names.insert(b.alias.clone())
+                {
                     changed = true;
                 }
             }
             for m in &self.macros {
                 if !names.contains(&m.name)
-                    && m.callees.iter().any(|c| names.contains(c))
+                    && m.callees.iter().any(|c| matches_alias(c, names))
                     && names.insert(m.name.clone())
                 {
                     changed = true;
@@ -476,13 +498,13 @@ impl RepoScan {
         loop {
             let mut changed = false;
             for b in &self.renames {
-                if names.contains(&b.orig) && names.insert(b.alias.clone()) {
+                if matches_alias(&b.orig, &names) && names.insert(b.alias.clone()) {
                     changed = true;
                 }
             }
             for m in &self.macros {
                 if !names.contains(&m.name)
-                    && m.callees.iter().any(|c| names.contains(c))
+                    && m.callees.iter().any(|c| matches_alias(c, &names))
                     && names.insert(m.name.clone())
                 {
                     changed = true;
@@ -523,7 +545,7 @@ impl RepoScan {
         loop {
             let mut changed = false;
             for b in &self.renames {
-                if tainted.contains(&b.orig) {
+                if matches_alias(&b.orig, &tainted) {
                     if derived_aliases.insert(b.alias.clone()) {
                         changed = true;
                     }
@@ -538,7 +560,7 @@ impl RepoScan {
         }
 
         for attr in needed_attrs {
-            if derived_aliases.contains(attr) {
+            if matches_alias(attr, &derived_aliases) {
                 return Some(format!(
                     "attribute `#[{attr}]` resolves to a cross-file test/cfg alias"
                 ));
@@ -558,7 +580,7 @@ impl RepoScan {
             loop {
                 let mut changed = false;
                 for b in &self.renames {
-                    if test_names.contains(&b.orig) {
+                    if matches_alias(&b.orig, &test_names) {
                         if renamed_test_macros.insert(b.alias.clone()) {
                             changed = true;
                         }
@@ -568,7 +590,7 @@ impl RepoScan {
                     }
                 }
                 for (idx, m) in self.macros.iter().enumerate() {
-                    if !test_gen[idx] && m.callees.iter().any(|c| test_names.contains(c)) {
+                    if !test_gen[idx] && m.callees.iter().any(|c| matches_alias(c, &test_names)) {
                         test_gen[idx] = true;
                         test_names.insert(m.name.clone());
                         changed = true;
@@ -580,24 +602,29 @@ impl RepoScan {
             }
 
             for (needed_name, caller_file) in needed_macros {
-                if derived_aliases.contains(needed_name) {
+                if matches_alias(needed_name, &derived_aliases) {
                     return Some(format!(
                         "{caller_file}: macro `{needed_name}!` resolves to a cross-file test/cfg/include alias"
                     ));
                 }
-                if renamed_test_macros.contains(needed_name) {
+                if matches_alias(needed_name, &renamed_test_macros) {
                     return Some(format!(
                         "{caller_file}: renamed macro `{needed_name}!` resolves to a test-generating macro"
                     ));
                 }
                 for (idx, m) in self.macros.iter().enumerate() {
-                    if !test_gen[idx] || m.name != *needed_name {
+                    if !test_gen[idx] {
+                        continue;
+                    }
+                    let name_matches =
+                        m.name == *needed_name || (!m.name.is_ascii() && !needed_name.is_ascii());
+                    if !name_matches {
                         continue;
                     }
                     let reachable = m.exported
                         || self.has_macro_use
                         || self.has_unresolved_include
-                        || self.imported_idents.contains(&m.name)
+                        || matches_alias(&m.name, &self.imported_idents)
                         || self.is_ancestor_in_repo(&m.file, caller_file);
                     if reachable {
                         return Some(format!(

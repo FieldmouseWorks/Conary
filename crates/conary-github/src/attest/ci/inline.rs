@@ -38,8 +38,8 @@ use attrs::{
     ItemClass, classify_attrs, collect_file_bindings, collect_macro_callees,
     collect_token_attr_names, collect_unknown_attr_names, enclosing_cfg_signature,
     has_macro_use_attr, macro_def_may_emit_test_attr, macro_invocation_mentions_test,
-    mod_path_attrs, path_last_segment, tokens_declare_external_mod, tokens_mention_mod_keyword,
-    unraw,
+    matches_alias, mod_path_attrs, path_last_segment, tokens_declare_external_mod,
+    tokens_mention_mod_keyword, unraw,
 };
 use splice::{
     build_deletion_controls, diff_test_items, splice_scopes, validate_enclosing_and_file_cfg,
@@ -813,7 +813,7 @@ fn walk_items(
                         let name = path_last_segment(&mac.mac.path);
                         let is_qualified =
                             mac.mac.path.leading_colon.is_some() || mac.mac.path.segments.len() > 1;
-                        if name == "include" || aliases.contains(&name) {
+                        if name == "include" || matches_alias(&name, aliases) {
                             let mut eff_cfg = ancestor_cfgs.clone();
                             eff_cfg.extend(enclosing_cfg_signature(item_attrs));
                             out.include_invocations
@@ -831,7 +831,7 @@ fn walk_items(
                         let mut nested_callees = BTreeSet::new();
                         collect_macro_callees(&mac.mac.tokens, &mut nested_callees);
                         for callee in nested_callees {
-                            if callee == "include" || aliases.contains(&callee) {
+                            if callee == "include" || matches_alias(&callee, aliases) {
                                 let mut eff_cfg = ancestor_cfgs.clone();
                                 eff_cfg.extend(enclosing_cfg_signature(item_attrs));
                                 out.include_invocations.push((

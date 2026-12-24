@@ -148,6 +148,13 @@ pub(super) fn unraw(ident: &Ident) -> String {
     s.strip_prefix("r#").unwrap_or(&s).to_owned()
 }
 
+/// NFC-safe set membership: exact match for ASCII identifiers, and fail-closed
+/// match whenever BOTH `name` and at least one entry in `aliases` are non-ASCII
+/// (since rustc normalizes Unicode identifiers to NFC, e.g. `café` == `cafe\u{301}`).
+pub(super) fn matches_alias(name: &str, aliases: &BTreeSet<String>) -> bool {
+    aliases.contains(name) || (!name.is_ascii() && aliases.iter().any(|a| !a.is_ascii()))
+}
+
 fn is_test_attr_name(name: &str) -> bool {
     matches!(
         name,
@@ -232,7 +239,7 @@ pub(super) fn collect_file_bindings(
     loop {
         let mut changed = false;
         for (orig, alias) in &collector.renames {
-            if tainted.contains(orig) {
+            if matches_alias(orig, &tainted) {
                 if aliases.insert(alias.clone()) {
                     changed = true;
                 }
@@ -338,7 +345,7 @@ fn classify_meta(
 ) -> Result<AttrEffect, String> {
     let path = meta.path();
     let last = path_last_segment(path);
-    if aliases.contains(&last) {
+    if matches_alias(&last, aliases) {
         return Err(format!(
             "aliased test/cfg attribute `#[{last}]` is not supported for inline negative planning; use standard `#[test]`/`#[cfg(test)]` or a dedicated test file"
         ));
@@ -657,7 +664,7 @@ pub(super) fn macro_def_may_emit_test_attr(
             let callee = unraw(id);
             if callee != "macro_rules"
                 && (callee == "include"
-                    || aliases.contains(&callee)
+                    || matches_alias(&callee, aliases)
                     || macro_invocation_mentions_test(&args.stream(), aliases))
             {
                 return true;
@@ -762,57 +769,22 @@ fn collect_meta_paths(meta: &Meta, out: &mut Vec<String>, unresolved: &mut bool)
     }
 }
 
-/// Return true if an arbitrary token stream contains an external module
-/// declaration (`mod <ident>;`, `mod $m;`, `mod $($t)*;`, or `mod $...`
-/// without an inline `{ ... }` body) that can load an external file when
-/// expanded by a macro.
+/// Return true if an arbitrary token stream contains a `mod` keyword that is
+/// NOT unambiguously an inline module (`mod <ident> { ... }`). Catches direct
+/// external modules (`mod cases;`, `mod $m;`, `mod $($t)*;`, `mod $($t)*`) AND
+/// nested macro forwarding (`inner!(mod cases)`).
 pub(super) fn tokens_declare_external_mod(tokens: &TokenStream) -> bool {
     let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
     for i in 0..tts.len() {
         if let TokenTree::Ident(id) = &tts[i]
             && unraw(id) == "mod"
         {
-            // Scan forward across module name tokens (ident, `$ident`, or
-            // repetition `$(...)*`). Only an inline `mod <ident> { ... }`
-            // (with a concrete identifier followed by `{`) is unambiguously
-            // NOT an external module declaration; `mod ...;` and `mod $...`
-            // (which can receive `;` from the invocation) return `true`.
-            let mut j = i + 1;
-            let mut saw_name = false;
-            let mut saw_meta = false;
-            while let Some(tt) = tts.get(j) {
-                match tt {
-                    TokenTree::Punct(p) if p.as_char() == ';' => {
-                        if saw_name {
-                            return true;
-                        }
-                        break;
-                    }
-                    TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => {
-                        saw_meta = false;
-                        break;
-                    }
-                    TokenTree::Ident(_) => {
-                        saw_name = true;
-                        j += 1;
-                    }
-                    TokenTree::Punct(p) if p.as_char() == '$' => {
-                        saw_name = true;
-                        saw_meta = true;
-                        j += 1;
-                    }
-                    TokenTree::Punct(p) if matches!(p.as_char(), '*' | '+' | '?' | ':') => {
-                        saw_name = true;
-                        j += 1;
-                    }
-                    TokenTree::Group(g) if g.delimiter() == Delimiter::Parenthesis => {
-                        saw_name = true;
-                        j += 1;
-                    }
-                    _ => break,
-                }
-            }
-            if saw_meta {
+            let is_plain_inline = matches!(
+                (tts.get(i + 1), tts.get(i + 2)),
+                (Some(TokenTree::Ident(_)), Some(TokenTree::Group(g)))
+                    if g.delimiter() == Delimiter::Brace
+            );
+            if !is_plain_inline {
                 return true;
             }
         }
@@ -868,7 +840,7 @@ pub(super) fn macro_invocation_mentions_test(
         match tt {
             TokenTree::Ident(id) => {
                 let name = unraw(&id);
-                if is_test_attr_name(&name) || name == "include" || aliases.contains(&name) {
+                if is_test_attr_name(&name) || name == "include" || matches_alias(&name, aliases) {
                     return true;
                 }
             }
@@ -886,7 +858,7 @@ fn bracket_tokens_may_be_test(tokens: &TokenStream, aliases: &BTreeSet<String>) 
         match tt {
             TokenTree::Ident(id) => {
                 let name = unraw(&id);
-                if is_test_attr_name(&name) || aliases.contains(&name) {
+                if is_test_attr_name(&name) || matches_alias(&name, aliases) {
                     return true;
                 }
             }

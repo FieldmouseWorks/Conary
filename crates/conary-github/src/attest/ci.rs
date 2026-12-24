@@ -6,6 +6,7 @@ mod cargo;
 mod discover;
 mod inline;
 pub mod removal;
+mod toml;
 mod tree;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -260,25 +261,31 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     }
 
     // Cross-file checks:
-    // 1. Transitive external `mod name;` activation check FIRST (including
-    //    newly added files, nested child modules, inline `#[path = "..."]`
-    //    parents, non-`.rs` targets like `cases.inc`, `#[cfg_attr(..., path)]`,
-    //    and comment-only edited targets) — merging each activated target's
-    //    `item_macros` and `unknown_attrs` into the repo-wide scan below!
+    // 1. Transitive external `mod name;` activation check:
+    //    - When the PR would otherwise claim `none`, check ALL changed
+    //      external modules.
+    //    - Even when another test triggers a negative tree, ALWAYS check
+    //      changed NON-test-only (`!ext.is_test_only`) external modules,
+    //      because production `mod cases;` declarations are NOT spliced onto
+    //      `base`, so any test inside `cases.rs` would go UNRUN in the negative
+    //      tree!
     // 2. Transitive cross-file test/cfg/include alias closure and reachable
     //    test-generating macro call graph across ALL discovered Rust sources.
-    // 3. Cargo manifest (`Cargo.toml`), `.cargo/config*`, and `build.rs`
-    //    test/feature/cfg activation guard when the PR would otherwise claim `none`.
-    let check_external =
-        !changed_external_mods.is_empty() && !(adds_tests(&changes) || inline_adds_tests);
+    // 3. Cargo manifest (`Cargo.toml`), `.cargo/config*` (and its `include`),
+    //    and `build.rs` test/feature/cfg activation guard when claiming `none`.
+    let has_any_negative_test = adds_tests(&changes) || inline_adds_tests;
+    let external_to_check: Vec<(String, inline::ExternalModChange)> = changed_external_mods
+        .iter()
+        .filter(|(_, ext)| !has_any_negative_test || !ext.is_test_only)
+        .cloned()
+        .collect();
+    let check_external = !external_to_check.is_empty();
     let mut extra_repo_files: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
 
     if check_external || !needed_macros.is_empty() || !needed_attrs.is_empty() {
         if check_external {
-            // Pure-moved test files (same mode + blob ID deleted elsewhere in
-            // `changes`) are allowed ONLY when an existing external `mod`
-            // merely updated its `#[path = ...]` without changing `#[cfg]`.
+            let has_deleted_test = changes.iter().any(|c| c.deletes);
             let deleted_test_blobs: std::collections::BTreeSet<(&str, &str)> = changes
                 .iter()
                 .filter(|c| c.deletes)
@@ -294,74 +301,164 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
 
             let mut visited: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
             let mut queue: std::collections::VecDeque<(String, inline::ExternalModChange)> =
-                changed_external_mods.iter().cloned().collect();
+                external_to_check.into_iter().collect();
+            let mut ext_inc_queue: std::collections::VecDeque<(String, String)> =
+                std::collections::VecDeque::new();
+            let mut ext_logical = logical_aliases.clone();
 
-            while let Some((decl_file, ext)) = queue.pop_front() {
-                if ext.has_unresolved_path {
-                    return Err(format!(
-                        "{decl_file}: changed `mod {};` uses a non-literal `#[path = ...]` attribute that cannot be resolved statically",
-                        ext.name
-                    )
-                    .into());
+            while !queue.is_empty() || !ext_inc_queue.is_empty() {
+                while let Some((decl_file, ext)) = queue.pop_front() {
+                    if ext.has_unresolved_path {
+                        return Err(format!(
+                            "{decl_file}: changed `mod {};` uses a non-literal `#[path = ...]` attribute that cannot be resolved statically",
+                            ext.name
+                        )
+                        .into());
+                    }
+                    let mut base_paths = vec![decl_file.clone()];
+                    if let Some(aliases) = ext_logical.get(&decl_file) {
+                        base_paths.extend(aliases.iter().cloned());
+                    }
+                    for bp in base_paths {
+                        let candidates = inline::external_mod_candidate_paths(&bp, &ext)?;
+                        for raw_target in candidates {
+                            let Some(res) = head_tree.resolve_with_links(&raw_target)? else {
+                                continue;
+                            };
+                            let target = res.target;
+                            if res.logical != target {
+                                let entry = ext_logical.entry(target.clone()).or_default();
+                                if !entry.contains(&res.logical) {
+                                    entry.push(res.logical);
+                                }
+                            }
+                            let moved_test_repath = ext.is_pure_repath
+                                && (pure_moved_targets.contains(target.as_str())
+                                    || (has_any_negative_test
+                                        && has_deleted_test
+                                        && changes.iter().any(|c| !c.deletes && c.path == target)));
+                            if moved_test_repath {
+                                continue;
+                            }
+                            if !visited.insert(target.clone()) {
+                                continue;
+                            }
+                            let is_rust_test_path = target == "tests.rs"
+                                || target.ends_with("/tests.rs")
+                                || target.starts_with("tests/")
+                                || target.contains("/tests/")
+                                || target.ends_with("_test.rs");
+                            if is_rust_test_path {
+                                return Err(format!(
+                                    "{decl_file}: changed `mod {};` declaration activates test file `{target}` without negative verification",
+                                    ext.name
+                                )
+                                .into());
+                            }
+                            let Ok(bytes) =
+                                git_bytes(repo, &["cat-file", "blob", &format!("{head}:{target}")])
+                            else {
+                                continue;
+                            };
+                            let Ok(src) = std::str::from_utf8(&bytes) else {
+                                return Err(format!(
+                                    "{decl_file}: changed `mod {};` declaration activates non-UTF-8 file `{target}`",
+                                    ext.name
+                                )
+                                .into());
+                            };
+                            let scan = inline::scan_added(src).map_err(|e| {
+                                format!(
+                                    "{decl_file}: changed `mod {};` activates `{target}` which cannot be verified as test-free: {e}",
+                                    ext.name
+                                )
+                            })?;
+                            if scan.has_inline_tests {
+                                return Err(format!(
+                                    "{decl_file}: changed `mod {};` declaration activates file `{target}` containing tests that would go unrun on base",
+                                    ext.name
+                                )
+                                .into());
+                            }
+                            for mac in scan.item_macros {
+                                needed_macros.insert((mac, target.clone()));
+                            }
+                            needed_attrs.extend(scan.unknown_attrs);
+                            if !target.ends_with(".rs") {
+                                extra_repo_files.insert(target.clone());
+                            }
+                            for child in scan.external_mods {
+                                queue.push_back((target.clone(), child));
+                            }
+                            let (incs, unresolved, _) =
+                                inline::extract_include_paths(src, &extra_include_names);
+                            if unresolved {
+                                return Err(format!(
+                                    "{decl_file}: changed `mod {};` activates `{target}` with an unresolvable `include!(...)`",
+                                    ext.name
+                                )
+                                .into());
+                            }
+                            for inc in incs {
+                                ext_inc_queue.push_back((target.clone(), inc));
+                            }
+                        }
+                    }
                 }
-                let candidates = inline::external_mod_candidate_paths(&decl_file, &ext)?;
-                for raw_target in candidates {
-                    let Some(target) = head_tree.resolve(&raw_target)? else {
-                        continue;
-                    };
-                    if ext.is_pure_repath && pure_moved_targets.contains(target.as_str()) {
-                        continue;
+                while let Some((decl_file, inc)) = ext_inc_queue.pop_front() {
+                    let mut base_paths = vec![decl_file.clone()];
+                    if let Some(aliases) = ext_logical.get(&decl_file) {
+                        base_paths.extend(aliases.iter().cloned());
                     }
-                    if !visited.insert(target.clone()) {
-                        continue;
-                    }
-                    let is_rust_test_path = target == "tests.rs"
-                        || target.ends_with("/tests.rs")
-                        || target.starts_with("tests/")
-                        || target.contains("/tests/")
-                        || target.ends_with("_test.rs");
-                    if is_rust_test_path {
-                        return Err(format!(
-                            "{decl_file}: changed `mod {};` declaration activates test file `{target}` without negative verification",
-                            ext.name
-                        )
-                        .into());
-                    }
-                    let Ok(bytes) =
-                        git_bytes(repo, &["cat-file", "blob", &format!("{head}:{target}")])
-                    else {
-                        continue;
-                    };
-                    let Ok(src) = std::str::from_utf8(&bytes) else {
-                        return Err(format!(
-                            "{decl_file}: changed `mod {};` declaration activates non-UTF-8 file `{target}`",
-                            ext.name
-                        )
-                        .into());
-                    };
-                    let scan = inline::scan_added(src).map_err(|e| {
-                        format!(
-                            "{decl_file}: changed `mod {};` activates `{target}` which cannot be verified as test-free: {e}",
-                            ext.name
-                        )
-                    })?;
-                    if scan.has_inline_tests {
-                        return Err(format!(
-                            "{decl_file}: changed `mod {};` declaration activates file `{target}` containing tests without negative verification",
-                            ext.name
-                        )
-                        .into());
-                    }
-                    for mac in scan.item_macros {
-                        needed_macros.insert((mac, target.clone()));
-                    }
-                    needed_attrs.extend(scan.unknown_attrs);
-                    if !target.ends_with(".rs") {
-                        extra_repo_files.insert(target.clone());
-                    }
-                    // Walk transitive child `mod ...;` declarations inside `target`.
-                    for child in scan.external_mods {
-                        queue.push_back((target.clone(), child));
+                    for bp in base_paths {
+                        let dir = bp.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                        let raw = if dir.is_empty() {
+                            inc.clone()
+                        } else {
+                            format!("{dir}/{inc}")
+                        };
+                        let Some(res) = head_tree.resolve_with_links(&raw)? else {
+                            continue;
+                        };
+                        let target = res.target;
+                        if res.logical != target {
+                            let entry = ext_logical.entry(target.clone()).or_default();
+                            if !entry.contains(&res.logical) {
+                                entry.push(res.logical);
+                            }
+                        }
+                        if !visited.insert(target.clone()) {
+                            continue;
+                        }
+                        let Ok(bytes) =
+                            git_bytes(repo, &["cat-file", "blob", &format!("{head}:{target}")])
+                        else {
+                            continue;
+                        };
+                        let Ok(src) = std::str::from_utf8(&bytes) else {
+                            continue;
+                        };
+                        let scan = inline::scan_added(src).map_err(|e| {
+                            format!(
+                                "{decl_file}: included file `{target}` inside activated module cannot be verified as test-free: {e}"
+                            )
+                        })?;
+                        if scan.has_inline_tests {
+                            return Err(format!(
+                                "{decl_file}: included file `{target}` inside activated module contains tests that would go unrun on base"
+                            )
+                            .into());
+                        }
+                        for mac in scan.item_macros {
+                            needed_macros.insert((mac, target.clone()));
+                        }
+                        needed_attrs.extend(scan.unknown_attrs);
+                        if !target.ends_with(".rs") {
+                            extra_repo_files.insert(target.clone());
+                        }
+                        for child in scan.external_mods {
+                            queue.push_back((target.clone(), child));
+                        }
                     }
                 }
             }
@@ -375,7 +472,8 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                     continue;
                 };
                 if let Ok(src) = std::str::from_utf8(&bytes) {
-                    repo_scan.ingest_file(rel, src, &extra_include_names, &head_tree);
+                    let logical = logical_aliases.get(rel).map(Vec::as_slice).unwrap_or(&[]);
+                    repo_scan.ingest_file(rel, logical, src, &extra_include_names, &head_tree);
                 }
             }
             if let Some(why) = repo_scan.check(&needed_macros, &needed_attrs) {
@@ -384,7 +482,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         }
     }
 
-    if has_non_test_change && !(adds_tests(&changes) || inline_adds_tests) {
+    if has_non_test_change && !has_any_negative_test {
         // Adding, deleting, or retargeting any tracked git symlink (mode 120000)
         // can redirect an unchanged `#[path]` / `include!` / Cargo entry point
         // onto a test-bearing directory or file without changing the declaration.
@@ -403,22 +501,19 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                 "repository contains an unresolvable `include!(...)`, macro-wrapped include, or unparseable source alongside non-`.rs` edits that cannot be verified as test-free; use a literal include path or move tests into a dedicated test file".into(),
             );
         }
-        // Detect changed macro/attribute re-exports (e.g. `pub use crate::noop
-        // as make` -> `pub use crate::gen_test as make` or `std::include`,
-        // same-name swaps, or complementary `#[cfg]` swaps) that activate
-        // UNCHANGED callers elsewhere in the repository.
         discover::check_newly_dangerous_reexports(
             repo,
             &base,
             head,
             &head_tree,
             &rust_sources,
+            &logical_aliases,
             &extra_include_names,
         )?;
         cargo::check_cargo_and_config_manifests(repo, &base, head, &extra_include_names, &all)?;
     }
 
-    if !(adds_tests(&changes) || inline_adds_tests) || !has_non_test_change {
+    if !has_any_negative_test || !has_non_test_change {
         return Ok(Plan {
             base,
             tree: None,
@@ -550,8 +645,10 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             Ok(())
         };
 
-        let check_links_on_base = |decl_file: &str, links: &[(String, String)]| -> Result<()> {
-            for (link_path, link_target) in links {
+        let check_links_and_dirs_on_base = |decl_file: &str,
+                                            res: &tree::ResolvedPath|
+         -> Result<()> {
+            for (link_path, link_target) in &res.links {
                 let copied_same = changes
                     .iter()
                     .any(|c| !c.deletes && c.path == *link_path && c.mode == "120000");
@@ -561,9 +658,22 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                     .is_some_and(|t| t == link_target);
                 if !base_same && !copied_same {
                     return Err(format!(
-                        "{decl_file}: negative tree traverses symlink `{link_path} -> {link_target}` which is absent or differs on base and would fail compilation (E0583); place test helpers under a dedicated test path"
-                    )
-                    .into());
+                            "{decl_file}: negative tree traverses symlink `{link_path} -> {link_target}` which is absent or differs on base and would fail compilation (E0583); place test helpers under a dedicated test path"
+                        )
+                        .into());
+                }
+            }
+            for dir in &res.dirs {
+                if !head_tree.has_dir(dir) {
+                    continue;
+                }
+                let prefix = format!("{dir}/");
+                let copied_creates_dir = copied_test_paths.iter().any(|p| p.starts_with(&prefix));
+                if !base_tree.has_dir(dir) && !copied_creates_dir {
+                    return Err(format!(
+                            "{decl_file}: negative tree traverses directory `{dir}` via `..` which is absent on base and would fail compilation (E0583); place test helpers under a dedicated test path"
+                        )
+                        .into());
                 }
             }
             Ok(())
@@ -579,10 +689,11 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                     .into());
                 }
                 for raw_target in inline::external_mod_candidate_paths(&decl_file, &ext)? {
-                    let Some((target, links)) = head_tree.resolve_with_links(&raw_target)? else {
+                    let Some(res) = head_tree.resolve_with_links(&raw_target)? else {
                         continue;
                     };
-                    check_links_on_base(&decl_file, &links)?;
+                    check_links_and_dirs_on_base(&decl_file, &res)?;
+                    let target = res.target;
                     if !base_tree.files.contains(target.as_str())
                         && !copied_test_paths.contains(target.as_str())
                     {
@@ -607,10 +718,11 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                 } else {
                     format!("{dir}/{inc}")
                 };
-                let Some((target, links)) = head_tree.resolve_with_links(&raw)? else {
+                let Some(res) = head_tree.resolve_with_links(&raw)? else {
                     continue;
                 };
-                check_links_on_base(&decl_file, &links)?;
+                check_links_and_dirs_on_base(&decl_file, &res)?;
+                let target = res.target;
                 if !base_tree.files.contains(target.as_str())
                     && !copied_test_paths.contains(target.as_str())
                 {

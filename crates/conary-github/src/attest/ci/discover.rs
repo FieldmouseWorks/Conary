@@ -14,18 +14,31 @@ pub(super) struct DiscoveredSources {
     pub(super) has_unresolved_include: bool,
 }
 
+fn record_alias(aliases: &mut BTreeMap<String, Vec<String>>, target: &str, logical: &str) -> bool {
+    if logical == target {
+        return false;
+    }
+    let entry = aliases.entry(target.to_owned()).or_default();
+    if entry.iter().any(|existing| existing == logical) {
+        return false;
+    }
+    entry.push(logical.to_owned());
+    true
+}
+
 /// Compare dangerous macro/attribute/include dispatch bindings between `base`
-/// and `head`. If this PR introduces a newly dangerous alias, same-name
-/// re-export swap, module re-export swap, or complementary `#[cfg]` guard swap,
-/// expand through unchanged downstream aliases/wrappers and scan ALL Rust
-/// sources in `head` (including unchanged files) so an unchanged caller cannot
-/// silently activate tests without negative verification.
+/// and `head`. Detects newly added/changed bindings (`head > base`) AND
+/// removed shadowing bindings (`base > head`, e.g. deleting an explicit no-op
+/// import that unshadows a glob-imported test generator), expands through
+/// unchanged downstream aliases/wrappers (including module prefixes), and scans
+/// ALL Rust sources in `head`.
 pub(super) fn check_newly_dangerous_reexports(
     repo: &Path,
     base: &str,
     head: &str,
     head_tree: &tree::TreeIndex,
     head_rust_sources: &BTreeSet<String>,
+    head_logical_aliases: &BTreeMap<String, Vec<String>>,
     extra_include_names: &BTreeSet<String>,
 ) -> Result<()> {
     let mut head_scan = inline::RepoScan::default();
@@ -34,7 +47,11 @@ pub(super) fn check_newly_dangerous_reexports(
             continue;
         };
         if let Ok(src) = std::str::from_utf8(&bytes) {
-            head_scan.ingest_file(rel, src, extra_include_names, head_tree);
+            let logical = head_logical_aliases
+                .get(rel)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            head_scan.ingest_file(rel, logical, src, extra_include_names, head_tree);
         }
     }
     let head_bindings = head_scan.dangerous_scoped_bindings();
@@ -50,7 +67,18 @@ pub(super) fn check_newly_dangerous_reexports(
             continue;
         };
         if let Ok(src) = std::str::from_utf8(&bytes) {
-            base_scan.ingest_file(rel, src, &base_disc.extra_include_names, &base_tree);
+            let logical = base_disc
+                .logical_aliases
+                .get(rel)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            base_scan.ingest_file(
+                rel,
+                logical,
+                src,
+                &base_disc.extra_include_names,
+                &base_tree,
+            );
         }
     }
     let base_bindings = base_scan.dangerous_scoped_bindings();
@@ -62,6 +90,14 @@ pub(super) fn check_newly_dangerous_reexports(
         })
         .map(|((_, _, _, _, name), _)| name.clone())
         .collect();
+    // Also detect removed shadowing bindings (`base > head`) that can expose an
+    // existing glob-imported or exported test generator on `head`.
+    for (k, base_count) in &base_bindings {
+        let head_count = head_bindings.get(k).copied().unwrap_or(0);
+        if *base_count > head_count {
+            newly_dangerous.insert(k.4.clone());
+        }
+    }
     if newly_dangerous.is_empty() {
         return Ok(());
     }
@@ -79,7 +115,7 @@ pub(super) fn check_newly_dangerous_reexports(
         };
         if inline::file_mentions_macro_or_attr(src, &newly_dangerous) {
             return Err(format!(
-                "{rel}: caller references a macro or attribute re-exported to a test/include generator by this change; move tests into a dedicated test file"
+                "{rel}: caller references a macro or attribute re-exported or unshadowed to a test/include generator by this change; move tests into a dedicated test file"
             )
             .into());
         }
@@ -87,11 +123,10 @@ pub(super) fn check_newly_dangerous_reexports(
     Ok(())
 }
 
-/// Transitively discover every Rust source file in `rev`, including non-`.rs`
-/// files referenced by symlinked `.rs` entry points (`src/lib.rs -> lib.inc`),
-/// `Cargo.toml` target `path = "..."`, `#[path = "..."]` module declarations,
-/// `include!("...")`, cross-file `include` aliases, or `macro_rules!` wrappers
-/// around `include!`.
+/// Transitively discover every Rust source file in `rev` and all canonical
+/// symlink logical paths through which they can be opened (`.rs` symlinks,
+/// `Cargo.toml` target `path = "..."`, `#[path = "..."]`, `include!("...")`,
+/// cross-file `include` aliases, and `macro_rules!` wrappers around `include!`).
 pub(super) fn collect_rust_source_paths(
     repo: &Path,
     rev: &str,
@@ -103,14 +138,9 @@ pub(super) fn collect_rust_source_paths(
 
     for rel in tree_idx.all_paths() {
         if rel.ends_with(".rs") {
-            if let Some(resolved) = tree_idx.resolve(rel)? {
-                if resolved != *rel {
-                    logical_aliases
-                        .entry(resolved.clone())
-                        .or_default()
-                        .push(rel.clone());
-                }
-                discovered.insert(resolved);
+            if let Some(res) = tree_idx.resolve_with_links(rel)? {
+                record_alias(&mut logical_aliases, &res.target, &res.logical);
+                discovered.insert(res.target);
             }
         } else if rel == "Cargo.toml" || rel.ends_with("/Cargo.toml") {
             let Some(resolved_manifest) = tree_idx.resolve(rel)? else {
@@ -140,8 +170,9 @@ pub(super) fn collect_rust_source_paths(
                 } else {
                     format!("{manifest_dir}/{target_path}")
                 };
-                if let Some(resolved) = tree_idx.resolve(&raw)? {
-                    discovered.insert(resolved);
+                if let Some(res) = tree_idx.resolve_with_links(&raw)? {
+                    record_alias(&mut logical_aliases, &res.target, &res.logical);
+                    discovered.insert(res.target);
                 }
             }
         }
@@ -156,7 +187,8 @@ pub(super) fn collect_rust_source_paths(
                 continue;
             };
             if let Ok(src) = std::str::from_utf8(&bytes) {
-                scan.ingest_file(rel, src, &empty_names, tree_idx);
+                let logical = logical_aliases.get(rel).map(Vec::as_slice).unwrap_or(&[]);
+                scan.ingest_file(rel, logical, src, &empty_names, tree_idx);
             }
         }
         let next_names = scan.include_dispatch_names();
@@ -172,19 +204,23 @@ pub(super) fn collect_rust_source_paths(
             let Ok(src) = std::str::from_utf8(&bytes) else {
                 continue;
             };
-            let mut base_paths = vec![rel.as_str()];
+            let mut base_paths = vec![rel.clone()];
             if let Some(aliases) = logical_aliases.get(&rel) {
-                base_paths.extend(aliases.iter().map(String::as_str));
+                base_paths.extend(aliases.iter().cloned());
             }
             if let Ok(exts) = inline::extract_external_mods(src) {
                 for ext in exts {
                     for bp in &base_paths {
                         if let Ok(cands) = inline::external_mod_candidate_paths(bp, &ext) {
                             for cand in cands {
-                                if let Some(resolved) = tree_idx.resolve(&cand)?
-                                    && discovered.insert(resolved)
-                                {
-                                    added_any = true;
+                                if let Some(res) = tree_idx.resolve_with_links(&cand)? {
+                                    if record_alias(&mut logical_aliases, &res.target, &res.logical)
+                                    {
+                                        added_any = true;
+                                    }
+                                    if discovered.insert(res.target) {
+                                        added_any = true;
+                                    }
                                 }
                             }
                         }
@@ -207,10 +243,13 @@ pub(super) fn collect_rust_source_paths(
                     } else {
                         format!("{base_dir}/{inc}")
                     };
-                    if let Some(resolved) = tree_idx.resolve(&raw)?
-                        && discovered.insert(resolved)
-                    {
-                        added_any = true;
+                    if let Some(res) = tree_idx.resolve_with_links(&raw)? {
+                        if record_alias(&mut logical_aliases, &res.target, &res.logical) {
+                            added_any = true;
+                        }
+                        if discovered.insert(res.target) {
+                            added_any = true;
+                        }
                     }
                 }
             }

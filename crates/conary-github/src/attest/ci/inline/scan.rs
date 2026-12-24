@@ -10,7 +10,7 @@ use syn::Attribute;
 use syn::visit::{self, Visit};
 
 use super::attrs::{
-    collect_macro_callees, collect_token_attr_names, macro_def_may_emit_test_attr,
+    collect_macro_callees, collect_token_attr_names, macro_def_may_emit_test_attr, matches_alias,
     path_last_segment, unraw,
 };
 use super::util::split_leading_prefix;
@@ -38,7 +38,7 @@ pub(crate) fn file_mentions_macro_or_attr(src: &str, targets: &BTreeSet<String>)
                     .path
                     .segments
                     .iter()
-                    .any(|seg| self.targets.contains(&unraw(&seg.ident)))
+                    .any(|seg| matches_alias(&unraw(&seg.ident), self.targets))
                 {
                     self.found = true;
                     return;
@@ -46,7 +46,7 @@ pub(crate) fn file_mentions_macro_or_attr(src: &str, targets: &BTreeSet<String>)
                 let mut nested = BTreeSet::new();
                 collect_macro_callees(&mac.tokens, &mut nested);
                 collect_token_attr_names(&mac.tokens, &mut nested);
-                if nested.iter().any(|c| self.targets.contains(c)) {
+                if nested.iter().any(|c| matches_alias(c, self.targets)) {
                     self.found = true;
                     return;
                 }
@@ -77,7 +77,7 @@ fn meta_mentions_target(meta: &syn::Meta, targets: &BTreeSet<String>) -> bool {
         .path()
         .segments
         .iter()
-        .any(|seg| targets.contains(&unraw(&seg.ident)))
+        .any(|seg| matches_alias(&unraw(&seg.ident), targets))
     {
         return true;
     }
@@ -86,7 +86,7 @@ fn meta_mentions_target(meta: &syn::Meta, targets: &BTreeSet<String>) -> bool {
     {
         let mut names = BTreeSet::new();
         collect_token_attr_names(&list.tokens, &mut names);
-        if names.iter().any(|n| targets.contains(n)) {
+        if names.iter().any(|n| matches_alias(n, targets)) {
             return true;
         }
     }
@@ -258,7 +258,10 @@ pub(crate) fn extract_include_paths(
                 return;
             }
             let name = path_last_segment(&mac.path);
-            if name == "include" || self.aliases.contains(&name) || self.extra.contains(&name) {
+            if name == "include"
+                || matches_alias(&name, self.aliases)
+                || matches_alias(&name, self.extra)
+            {
                 if let Ok(lit) = syn::parse2::<syn::LitStr>(mac.tokens.clone()) {
                     self.paths.push(lit.value());
                 } else {
@@ -296,7 +299,7 @@ fn collect_token_include_aliases(
     loop {
         let mut changed = false;
         for (orig, alias) in &pairs {
-            if (orig == "include" || extra.contains(orig) || out.contains(orig))
+            if (orig == "include" || matches_alias(orig, extra) || matches_alias(orig, out))
                 && out.insert(alias.clone())
             {
                 changed = true;
@@ -342,7 +345,7 @@ fn scan_macro_tokens_for_includes(
             && bang.as_char() == '!'
         {
             let name = unraw(id);
-            if name == "include" || aliases.contains(&name) || extra.contains(&name) {
+            if name == "include" || matches_alias(&name, aliases) || matches_alias(&name, extra) {
                 if let Ok(lit) = syn::parse2::<syn::LitStr>(args.stream()) {
                     paths.push(lit.value());
                 } else {

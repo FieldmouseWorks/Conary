@@ -2658,3 +2658,276 @@ fn round16_reexports_nested_attrs_macros_symlinks_and_build_directives() {
         );
     }
 }
+
+#[test]
+fn round17_unrun_mod_symlink_logical_reexport_shadow_macro_nfc_config_include_and_dirs() {
+    // P1-1: adding production `mod cases;` alongside an inline regression test
+    // and a test inside existing unreferenced `src/cases.rs` must fail closed
+    // so `src/cases.rs` cannot go unrun on base.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/cases.rs"), "pub fn h() {}\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/cases.rs"),
+            "pub fn h() {}\n#[test]\nfn unrun_on_base() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod cases;\npub fn prod() -> i32 { 2 }\n#[test]\nfn reg() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1: adding production `mod cases;` pointing to test-bearing cases.rs alongside another test must fail closed"
+        );
+    }
+
+    // P1-2: symlink `src/lib.rs -> ../real/root.inc` adding `mod cases;`
+    // activates `src/cases.rs` via logical directory `src/`.
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::create_dir_all(r.join("real")).unwrap();
+        std::fs::write(r.join("real/root.inc"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(r.join("src/cases.rs"), "#[test]\nfn added() {}\n").unwrap();
+        std::os::unix::fs::symlink("../real/root.inc", r.join("src/lib.rs")).unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("real/root.inc"),
+            "mod cases;\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2: mod cases; inside symlinked src/lib.rs -> ../real/root.inc must resolve src/cases.rs"
+        );
+    }
+
+    // P1-3a: swapping module prefix `defs::a as chosen` -> `defs::b as chosen`
+    // propagates through unchanged `pub use crate::alias::chosen::make as build;`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "pub mod a { #[macro_export] macro_rules! noop_m { () => {}; } pub use noop_m as make; }\n\
+             pub mod b { #[macro_export] macro_rules! gen_m { () => { #[test] fn added() {} }; } pub use gen_m as make; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/alias.rs"),
+            "pub use crate::defs::a as chosen;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/top.rs"),
+            "pub use crate::alias::chosen::make as build;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\nmod alias;\nmod top;\ntop::build!();\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/alias.rs"),
+            "pub use crate::defs::b as chosen;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\nmod alias;\nmod top;\ntop::build!();\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-3a: module prefix swap through `chosen::make as build` must fail closed"
+        );
+    }
+
+    // P1-3b: removing an explicit shadowing no-op import exposes a glob-imported
+    // test generator.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "pub mod a { #[macro_export] macro_rules! noop_m { () => {}; } pub use noop_m as make; }\n\
+             pub mod b { #[macro_export] macro_rules! gen_m { () => { #[test] fn added() {} }; } pub use gen_m as make; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/alias.rs"),
+            "pub use crate::defs::b::*;\npub use crate::defs::a::make;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\nmod alias;\nalias::make!();\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/alias.rs"), "pub use crate::defs::b::*;\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\nmod alias;\nalias::make!();\npub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-3b: deleting explicit shadowing import over glob-imported test generator must fail closed"
+        );
+    }
+
+    // P1-4: nested macro forwarding `macro_rules! outer { () => { inner!(mod cases); }; }`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/cases.rs"), "#[test]\nfn added() {}\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! inner { ($kw:ident $n:ident) => { $kw $n; }; }\n\
+             macro_rules! outer { () => { inner!(mod cases); }; }\n\
+             pub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! inner { ($kw:ident $n:ident) => { $kw $n; }; }\n\
+             macro_rules! outer { () => { inner!(mod cases); }; }\n\
+             outer!();\n\
+             pub fn prod() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-4: nested macro forwarding `inner!(mod cases)` must fail closed"
+        );
+    }
+
+    // P1-5: Unicode NFC-equivalent attribute alias (`café` vs `cafe\u{301}`).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/attrs.rs"),
+            "pub use core::prelude::v1::test as caf\u{00e9};\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod attrs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod attrs;\npub fn prod() -> i32 { 2 }\n#[attrs::cafe\u{0301}]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-5: NFC-equivalent non-ASCII attribute alias must fail closed"
+        );
+    }
+
+    // P1-6: `.cargo/config.toml` `include = ["flags.toml"]` guards `.cargo/flags.toml`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join(".cargo")).unwrap();
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::write(r.join(".cargo/config.toml"), "include = [\"flags.toml\"]\n").unwrap();
+        std::fs::write(r.join(".cargo/flags.toml"), "[build]\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 1 }\n#[cfg(extra)]\n#[test]\nfn dormant() {}\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join(".cargo/flags.toml"),
+            "[build]\nrustflags = [\"--cfg\", \"extra\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[cfg(extra)]\n#[test]\nfn dormant() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-6: editing file included via `.cargo/config.toml` `include = [...]` must fail closed"
+        );
+    }
+
+    // P2-1: negative tree traversing newly added intermediate directory
+    // `newdir/../helper.rs` absent on base fails closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::write(r.join("src/helper.rs"), "pub fn h() {}\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::create_dir_all(r.join("src/newdir")).unwrap();
+        std::fs::write(r.join("src/newdir/keep.txt"), "x\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "pub fn prod() -> i32 { 2 }\n#[cfg(test)]\nmod checks {\n    #[path = \"newdir/../helper.rs\"]\n    mod helper;\n    #[test]\n    fn ok() { helper::h(); }\n}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P2-1: negative tree traversing newdir/.. absent on base must fail closed"
+        );
+    }
+
+    // P2-2: unchanged `#[cfg(any())] include!("./build.rs");` terminates promptly.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("build.rs"),
+            "#[cfg(any())]\ninclude!(\"./build.rs\");\nfn main() {}\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(r.join("src/lib.rs"), "pub fn prod() -> i32 { 2 }\n").unwrap();
+        let h = commit(r);
+        let p = plan(r, &b, &h).expect("self-include `./build.rs` must terminate promptly");
+        assert!(p.tree.is_none());
+    }
+}
