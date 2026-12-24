@@ -130,6 +130,7 @@ impl RepoScan {
         logical_paths: &[String],
         src: &str,
         extra_include_names: &BTreeSet<String>,
+        extra_include_wrappers: &BTreeSet<String>,
         tree_idx: &TreeIndex,
     ) {
         let (_, _, clean) = split_leading_prefix(src);
@@ -314,7 +315,8 @@ impl RepoScan {
                 }
             }
         }
-        let (inc_paths, unresolved_inc, parse_ok) = extract_include_paths(src, extra_include_names);
+        let (inc_paths, unresolved_inc, parse_ok) =
+            extract_include_paths(src, extra_include_names, extra_include_wrappers);
         if unresolved_inc || !parse_ok {
             self.has_unresolved_include = true;
         }
@@ -393,12 +395,7 @@ impl RepoScan {
         })
     }
 
-    /// Return the transitive closure of all dangerous symbol names in this
-    /// revision: derived aliases of `test`/`cfg`/`cfg_attr`/`include` plus all
-    /// test/include/external-mod-generating `macro_rules!`, their renamed
-    /// aliases (including macro-synthesized `pub use crate::$m as alias;`), and
-    /// transitive wrapper macros. Empty for normal Rust repos.
-    pub(crate) fn dangerous_symbols(&self) -> BTreeSet<String> {
+    fn compute_derived_aliases(&self) -> BTreeSet<String> {
         let mut tainted: BTreeSet<String> = [
             "test",
             "cfg",
@@ -431,6 +428,10 @@ impl RepoScan {
                 break;
             }
         }
+        derived_aliases
+    }
+
+    fn compute_local_and_attr_metavar_macros(&self) -> (BTreeSet<String>, BTreeSet<String>) {
         let mut local_macro_names: BTreeSet<String> =
             self.macros.iter().map(|m| m.name.clone()).collect();
         let mut attr_metavar_macros: BTreeSet<String> = self
@@ -467,10 +468,27 @@ impl RepoScan {
                 break;
             }
         }
+        (local_macro_names, attr_metavar_macros)
+    }
+
+    /// Return the transitive closure of all dangerous symbol names in this
+    /// revision: derived aliases of `test`/`cfg`/`cfg_attr`/`include` plus all
+    /// test/include/external-mod-generating `macro_rules!`, their renamed
+    /// aliases (including macro-synthesized `pub use crate::$m as alias;`), and
+    /// transitive wrapper macros. Empty for normal Rust repos.
+    pub(crate) fn dangerous_symbols(&self) -> BTreeSet<String> {
+        let derived_aliases = self.compute_derived_aliases();
+        let (local_macro_names, attr_metavar_macros) = self.compute_local_and_attr_metavar_macros();
         let mut test_gen = vec![false; self.macros.len()];
         let mut test_names = BTreeSet::new();
         for (idx, m) in self.macros.iter().enumerate() {
-            if macro_def_may_emit_test_attr(&m.tokens, &derived_aliases) {
+            if macro_def_may_emit_test_attr(&m.tokens, &derived_aliases)
+                || (m
+                    .callees
+                    .iter()
+                    .any(|c| matches_alias(c, &attr_metavar_macros))
+                    && tokens_mention_bare_test_attr(&m.tokens, &derived_aliases))
+            {
                 test_gen[idx] = true;
                 test_names.insert(m.name.clone());
             }
@@ -533,11 +551,13 @@ impl RepoScan {
         test_names.union(&derived_aliases).cloned().collect()
     }
 
-    /// Collect all cross-file `include` alias names (`use std::include as load;`)
-    /// and transitive `macro_rules!` wrapper names whose bodies invoke `include!`.
-    pub(crate) fn include_dispatch_names(&self) -> BTreeSet<String> {
-        let (aliases, wrappers) = self.dispatch_names_from(&["include"]);
-        aliases.union(&wrappers).cloned().collect()
+    /// Collect `(direct_aliases, wrapper_macros)` for `include!`. Direct aliases
+    /// (`use std::include as load;`) preserve their literal path argument
+    /// relative to the invocation site; wrapper macros (`macro_rules! wrap {
+    /// ("cases") => { include!("cases.inc"); }; }`) can transform or substitute
+    /// paths and must fail closed when invoked.
+    pub(crate) fn include_dispatch_names(&self) -> (BTreeSet<String>, BTreeSet<String>) {
+        self.dispatch_names_from(&["include"])
     }
 
     /// Collect `(direct_aliases, wrapper_macros)` for `include_str!` /
@@ -595,38 +615,7 @@ impl RepoScan {
         needed_macros: &BTreeSet<(String, String)>,
         needed_attrs: &BTreeSet<String>,
     ) -> Option<String> {
-        let mut tainted: BTreeSet<String> = [
-            "test",
-            "cfg",
-            "cfg_attr",
-            "include",
-            "wasm_bindgen_test",
-            "rstest",
-            "test_case",
-            "quickcheck",
-            "proptest",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-        let mut derived_aliases: BTreeSet<String> = self.wildcard_aliases.clone();
-        tainted.extend(self.wildcard_aliases.iter().cloned());
-        loop {
-            let mut changed = false;
-            for b in &self.renames {
-                if matches_alias(&b.orig, &tainted) {
-                    if derived_aliases.insert(b.alias.clone()) {
-                        changed = true;
-                    }
-                    if tainted.insert(b.alias.clone()) {
-                        changed = true;
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
+        let derived_aliases = self.compute_derived_aliases();
 
         if self.has_dynamic_macro_alias() && (!needed_attrs.is_empty() || !needed_macros.is_empty())
         {
@@ -644,10 +633,17 @@ impl RepoScan {
         }
 
         if !needed_macros.is_empty() {
+            let (_, attr_metavar_macros) = self.compute_local_and_attr_metavar_macros();
             let mut test_gen = vec![false; self.macros.len()];
             let mut test_names = BTreeSet::new();
             for (idx, m) in self.macros.iter().enumerate() {
-                if macro_def_may_emit_test_attr(&m.tokens, &derived_aliases) {
+                if macro_def_may_emit_test_attr(&m.tokens, &derived_aliases)
+                    || (m
+                        .callees
+                        .iter()
+                        .any(|c| matches_alias(c, &attr_metavar_macros))
+                        && tokens_mention_bare_test_attr(&m.tokens, &derived_aliases))
+                {
                     test_gen[idx] = true;
                     test_names.insert(m.name.clone());
                 }

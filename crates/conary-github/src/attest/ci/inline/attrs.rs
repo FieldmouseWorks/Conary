@@ -675,7 +675,9 @@ fn macro_def_may_emit_test_attr_inner(
             && bang.as_char() == '!'
         {
             let callee = unraw(id);
-            if callee != "macro_rules" {
+            let is_nested_macro_def =
+                id == "macro_rules" && matches!(tts.get(i + 2), Some(TokenTree::Ident(_)));
+            if !is_nested_macro_def {
                 if callee == "include" || matches_alias(&callee, aliases) {
                     return true;
                 }
@@ -748,24 +750,27 @@ fn collect_macro_callees_inner(tokens: &TokenStream, can_invoke: bool, out: &mut
             && (matches!(rhs, TokenTree::Group(_))
                 || matches!(rhs, TokenTree::Punct(d) if d.as_char() == '$'))
         {
-            let name = unraw(id);
-            if name != "macro_rules" {
-                out.insert(name);
-            }
+            out.insert(unraw(id));
         } else if can_invoke
             && let TokenTree::Ident(id) = &tts[i]
             && !(i > 0 && matches!(&tts[i - 1], TokenTree::Punct(d) if d.as_char() == '$'))
         {
-            // Check raw token text before unrawing so raw macro identifiers
-            // like `r#type` are preserved rather than filtered as keywords.
+            let is_nested_macro_def = id == "macro_rules"
+                && matches!(
+                    (tts.get(i + 1), tts.get(i + 2)),
+                    (Some(TokenTree::Punct(b)), Some(TokenTree::Ident(_))) if b.as_char() == '!'
+                );
+            if is_nested_macro_def {
+                continue;
+            }
+            // Check raw token text before unrawing so raw identifiers (`r#type`)
+            // and weak/contextual keywords (`union`, `macro_rules`, `raw`, etc.)
+            // that are valid unescaped macro names are preserved.
             let raw = id.to_string();
             if !matches!(
                 raw.as_str(),
-                "macro_rules"
-                    | "fn"
-                    | "struct"
+                "fn" | "struct"
                     | "enum"
-                    | "union"
                     | "impl"
                     | "trait"
                     | "mod"
@@ -792,8 +797,6 @@ fn collect_macro_callees_inner(tokens: &TokenStream, can_invoke: bool, out: &mut
                     | "as"
                     | "in"
                     | "unsafe"
-                    | "async"
-                    | "await"
                     | "extern"
                     | "true"
                     | "false"

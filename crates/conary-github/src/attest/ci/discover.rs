@@ -11,6 +11,7 @@ pub(super) struct DiscoveredSources {
     pub(super) rust_sources: BTreeSet<String>,
     pub(super) logical_aliases: BTreeMap<String, Vec<String>>,
     pub(super) extra_include_names: BTreeSet<String>,
+    pub(super) extra_include_wrappers: BTreeSet<String>,
     pub(super) extra_data_include_names: BTreeSet<String>,
     pub(super) extra_data_wrapper_names: BTreeSet<String>,
     pub(super) has_unresolved_include: bool,
@@ -36,6 +37,7 @@ fn record_alias(aliases: &mut BTreeMap<String, Vec<String>>, target: &str, logic
 /// edits keep identical structural signatures and pass; ANY structural binding
 /// or lexical-ordering change in a repo with active dangerous symbols fails
 /// closed.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check_newly_dangerous_reexports(
     repo: &Path,
     base: &str,
@@ -44,6 +46,7 @@ pub(super) fn check_newly_dangerous_reexports(
     head_rust_sources: &BTreeSet<String>,
     head_logical_aliases: &BTreeMap<String, Vec<String>>,
     extra_include_names: &BTreeSet<String>,
+    extra_include_wrappers: &BTreeSet<String>,
 ) -> Result<()> {
     let mut head_scan = inline::RepoScan::default();
     for rel in head_rust_sources {
@@ -55,7 +58,14 @@ pub(super) fn check_newly_dangerous_reexports(
                 .get(rel)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            head_scan.ingest_file(rel, logical, src, extra_include_names, head_tree);
+            head_scan.ingest_file(
+                rel,
+                logical,
+                src,
+                extra_include_names,
+                extra_include_wrappers,
+                head_tree,
+            );
         }
     }
     let head_symbols = head_scan.dangerous_symbols();
@@ -81,6 +91,7 @@ pub(super) fn check_newly_dangerous_reexports(
                 logical,
                 src,
                 &base_disc.extra_include_names,
+                &base_disc.extra_include_wrappers,
                 &base_tree,
             );
         }
@@ -172,6 +183,7 @@ pub(super) fn collect_rust_source_paths(
     }
 
     let mut extra_include_names: BTreeSet<String> = BTreeSet::new();
+    let mut extra_include_wrappers: BTreeSet<String> = BTreeSet::new();
     let mut extra_data_include_names: BTreeSet<String> = BTreeSet::new();
     let mut extra_data_wrapper_names: BTreeSet<String> = BTreeSet::new();
     let mut has_dynamic_macro_alias = false;
@@ -184,19 +196,21 @@ pub(super) fn collect_rust_source_paths(
             };
             if let Ok(src) = std::str::from_utf8(&bytes) {
                 let logical = logical_aliases.get(rel).map(Vec::as_slice).unwrap_or(&[]);
-                scan.ingest_file(rel, logical, src, &empty_names, tree_idx);
+                scan.ingest_file(rel, logical, src, &empty_names, &empty_names, tree_idx);
             }
         }
         if scan.has_dynamic_macro_alias() {
             has_dynamic_macro_alias = true;
             has_unresolved_include = true;
         }
-        let next_names = scan.include_dispatch_names();
+        let (next_names, next_wrappers) = scan.include_dispatch_names();
         let (next_data_names, next_data_wrappers) = scan.data_include_dispatch_names();
         let names_grew = next_names != extra_include_names
+            || next_wrappers != extra_include_wrappers
             || next_data_names != extra_data_include_names
             || next_data_wrappers != extra_data_wrapper_names;
         extra_include_names = next_names;
+        extra_include_wrappers = next_wrappers;
         extra_data_include_names = next_data_names;
         extra_data_wrapper_names = next_data_wrappers;
 
@@ -233,7 +247,7 @@ pub(super) fn collect_rust_source_paths(
                 }
             }
             let (inc_paths, unresolved, _) =
-                inline::extract_include_paths(src, &extra_include_names);
+                inline::extract_include_paths(src, &extra_include_names, &extra_include_wrappers);
             if unresolved {
                 has_unresolved_include = true;
             }
@@ -268,6 +282,7 @@ pub(super) fn collect_rust_source_paths(
         rust_sources: discovered,
         logical_aliases,
         extra_include_names,
+        extra_include_wrappers,
         extra_data_include_names,
         extra_data_wrapper_names,
         has_unresolved_include,
@@ -290,6 +305,7 @@ pub(super) fn validate_negative_tree_deps(
     rust_sources: &BTreeSet<String>,
     logical_aliases: &BTreeMap<String, Vec<String>>,
     extra_include_names: &BTreeSet<String>,
+    extra_include_wrappers: &BTreeSet<String>,
     extra_data_include_names: &BTreeSet<String>,
     extra_data_wrapper_names: &BTreeSet<String>,
     has_dynamic_macro_alias: bool,
@@ -356,7 +372,8 @@ pub(super) fn validate_negative_tree_deps(
         }
     }
     for (&spliced_path, &spliced_src) in spliced_by_path {
-        let (incs, unresolved, _) = inline::extract_include_paths(spliced_src, extra_include_names);
+        let (incs, unresolved, _) =
+            inline::extract_include_paths(spliced_src, extra_include_names, extra_include_wrappers);
         if unresolved {
             return Err(format!(
                 "{spliced_path}: spliced file contains an unresolvable `include!(...)` that cannot be verified on base (E0583); use a literal path or move tests into a dedicated test file"
@@ -438,7 +455,8 @@ pub(super) fn validate_negative_tree_deps(
                     }
                 }
             }
-            let (incs, unresolved, _) = inline::extract_include_paths(src, extra_include_names);
+            let (incs, unresolved, _) =
+                inline::extract_include_paths(src, extra_include_names, extra_include_wrappers);
             if unresolved {
                 return Err(format!(
                     "{test_path}: test file contains an unresolvable `include!(...)` that cannot be verified on base (E0583); use a literal path"
@@ -509,7 +527,8 @@ pub(super) fn validate_negative_tree_deps(
                     }
                 }
             }
-            let (incs, unresolved, _) = inline::extract_include_paths(&src, extra_include_names);
+            let (incs, unresolved, _) =
+                inline::extract_include_paths(&src, extra_include_names, extra_include_wrappers);
             if unresolved {
                 return Err(format!(
                     "{target}: transitively reached file in negative tree contains an unresolvable `include!(...)` (E0583)"

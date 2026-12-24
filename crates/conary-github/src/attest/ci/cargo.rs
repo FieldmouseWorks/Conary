@@ -87,11 +87,13 @@ fn extract_config_includes(src: &str) -> (Vec<String>, bool) {
 /// config file), `build.rs`, any manifest-declared `[package] build = "..."`
 /// script, or any transitive `mod`/`include!`/`include_str!` helper of a build
 /// script, or changes `Cargo.toml` outside pure non-activating metadata/deps.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check_cargo_and_config_manifests(
     repo: &Path,
     base: &str,
     head: &str,
     extra_include_names: &BTreeSet<String>,
+    extra_include_wrappers: &BTreeSet<String>,
     extra_data_include_names: &BTreeSet<String>,
     extra_data_wrapper_names: &BTreeSet<String>,
     all: &[removal::Change],
@@ -106,6 +108,7 @@ pub(super) fn check_cargo_and_config_manifests(
         base,
         head,
         extra_include_names,
+        extra_include_wrappers,
         extra_data_include_names,
         extra_data_wrapper_names,
     );
@@ -186,6 +189,7 @@ fn collect_cargo_entry_sources(
     base: &str,
     head: &str,
     extra_include_names: &BTreeSet<String>,
+    extra_include_wrappers: &BTreeSet<String>,
     extra_data_include_names: &BTreeSet<String>,
     extra_data_wrapper_names: &BTreeSet<String>,
 ) -> CargoEntrySources {
@@ -379,7 +383,7 @@ fn collect_cargo_entry_sources(
                 Err(_) => has_unresolved = true,
             }
             let (inc_paths, unresolved_inc, parse_ok) =
-                inline::extract_include_paths(src, extra_include_names);
+                inline::extract_include_paths(src, extra_include_names, extra_include_wrappers);
             if unresolved_inc || !parse_ok {
                 has_unresolved = true;
             }

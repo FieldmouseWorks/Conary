@@ -177,6 +177,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         rust_sources,
         logical_aliases,
         extra_include_names,
+        extra_include_wrappers,
         extra_data_include_names,
         extra_data_wrapper_names,
         has_unresolved_include,
@@ -448,8 +449,11 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                             for child in scan.external_mods {
                                 queue.push_back((target.clone(), child));
                             }
-                            let (incs, unresolved, _) =
-                                inline::extract_include_paths(src, &extra_include_names);
+                            let (incs, unresolved, _) = inline::extract_include_paths(
+                                src,
+                                &extra_include_names,
+                                &extra_include_wrappers,
+                            );
                             if unresolved {
                                 return Err(format!(
                                     "{decl_file}: changed `mod {};` activates `{target}` with an unresolvable `include!(...)`",
@@ -550,7 +554,14 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                 };
                 if let Ok(src) = std::str::from_utf8(&bytes) {
                     let logical = logical_aliases.get(rel).map(Vec::as_slice).unwrap_or(&[]);
-                    repo_scan.ingest_file(rel, logical, src, &extra_include_names, &head_tree);
+                    repo_scan.ingest_file(
+                        rel,
+                        logical,
+                        src,
+                        &extra_include_names,
+                        &extra_include_wrappers,
+                        &head_tree,
+                    );
                 }
             }
             if let Some(why) = repo_scan.check(&needed_macros, &needed_attrs) {
@@ -589,12 +600,14 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             &rust_sources,
             &logical_aliases,
             &extra_include_names,
+            &extra_include_wrappers,
         )?;
         cargo::check_cargo_and_config_manifests(
             repo,
             &base,
             head,
             &extra_include_names,
+            &extra_include_wrappers,
             &extra_data_include_names,
             &extra_data_wrapper_names,
             &all,
@@ -628,6 +641,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             &rust_sources,
             &logical_aliases,
             &extra_include_names,
+            &extra_include_wrappers,
             &extra_data_include_names,
             &extra_data_wrapper_names,
             has_dynamic_macro_alias,

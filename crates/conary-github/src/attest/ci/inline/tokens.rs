@@ -448,10 +448,16 @@ pub(super) fn scan_use_tokens(
                                     wildcard_aliases.insert(a);
                                 } else if i >= 1
                                     && let Some(TokenTree::Ident(orig)) = tts.get(i - 1)
+                                    && orig != "use"
                                 {
                                     renames.push((unraw(orig), a));
                                 } else if is_macro_def {
                                     wildcard_aliases.insert(a);
+                                } else {
+                                    // Grouped or malformed source before `as`
+                                    // inside `use ...;` in a macro invocation
+                                    // (e.g. `bind!(use (test) as case;)`).
+                                    *has_dynamic_alias = true;
                                 }
                             }
                         }

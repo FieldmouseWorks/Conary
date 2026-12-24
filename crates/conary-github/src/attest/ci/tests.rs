@@ -5264,3 +5264,118 @@ fn round30_chained_include_raw_callees_helper_attr_grouped_alias_and_format_incl
         assert!(p.tests.is_empty());
     }
 }
+
+#[test]
+fn round31_include_wrapper_dir_grouped_pre_as_weak_kw_callees_and_rep_attr_forward() {
+    // P1-1: `macro_rules! wrap { ("cases") => { include!("cases.inc"); }; }`
+    // invoked in `src/sub/mod.rs` resolves `src/sub/cases.inc` relative to the
+    // invocation site; wrapper names must NOT be trusted as direct aliases.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/sub")).unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! wrap { (\"cases\") => { include!(\"cases.inc\"); }; }\nmod sub;\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/sub/mod.rs"), "wrap!(\"cases\");\n").unwrap();
+        std::fs::write(r.join("src/sub/cases.inc"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/sub/cases.inc"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn added() { assert_eq!(prod(), 2); }\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1: include wrapper `wrap!(\"cases\")` in subdir must fail closed on `.inc` edit"
+        );
+    }
+
+    // P1-2: grouped import source before `as` (`bind!(use (test) as case;);`)
+    // must fail closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "macro_rules! bind { ($u:ident ($t:ident) $a:ident $c:ident;) => { pub $u std::prelude::v1::$t $a $c; }; }\nbind!(use (test) as case;);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 2 }\n#[crate::defs::case]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2: grouped import source `bind!(use (test) as case;)` must fail closed"
+        );
+    }
+
+    // P1-3: weak/contextual Rust keywords (`union` and `macro_rules`) as macro
+    // names must stay in the conservative macro call graph.
+    for macro_name in ["union", "macro_rules"] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/defs.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            format!(
+                "macro_rules! {macro_name} {{ ($n:ident) => {{ #[test] fn $n() {{ assert_eq!(prod(), 2); }} }}; }}\nmacro_rules! outer {{ ($($n:ident)*) => {{ {macro_name} $(! ($n);)* }}; }}\nmod defs;\n"
+            ),
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "pub fn prod() -> i32 { 2 }\nouter!(added);\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-3 ({macro_name}): weak keyword macro callee must fail closed"
+        );
+    }
+
+    // P1-4: repetition-separated attribute forwarding (`emit $(! (test, $n);)*`)
+    // where `emit` constructs `#[$a]` must fail closed when `outer!(added)` is added.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/defs.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! emit { ($a:ident, $n:ident) => { #[$a] fn $n() { assert_eq!(prod(), 2); } }; }\nmacro_rules! outer { ($($n:ident)*) => { emit $(! (test, $n);)* }; }\nmod defs;\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "pub fn prod() -> i32 { 2 }\nouter!(added);\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-4: repetition-separated `emit $(! (test, $n);)*` must fail closed"
+        );
+    }
+}

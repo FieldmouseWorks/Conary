@@ -33,27 +33,23 @@ pub(crate) fn file_mentions_macro_or_attr(src: &str, targets: &BTreeSet<String>)
         found: bool,
     }
     impl<'ast> Visit<'ast> for MentionFinder<'_> {
+        fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+            if self.found {
+                return;
+            }
+            // Skip `macro_rules! name { ... }` definitions (ident is Some),
+            // but inspect invocations named `macro_rules!(...)` (ident is None).
+            if item.mac.path.is_ident("macro_rules") && item.ident.is_some() {
+                return;
+            }
+            self.check_macro(&item.mac);
+        }
         fn visit_macro(&mut self, mac: &'ast syn::Macro) {
             if self.found {
                 return;
             }
             if !mac.path.is_ident("macro_rules") {
-                if mac
-                    .path
-                    .segments
-                    .iter()
-                    .any(|seg| matches_alias(&unraw(&seg.ident), self.targets))
-                {
-                    self.found = true;
-                    return;
-                }
-                let mut nested = BTreeSet::new();
-                collect_macro_callees(&mac.tokens, &mut nested);
-                collect_token_attr_names(&mac.tokens, &mut nested);
-                if nested.iter().any(|c| matches_alias(c, self.targets)) {
-                    self.found = true;
-                    return;
-                }
+                self.check_macro(mac);
             }
             visit::visit_macro(self, mac);
         }
@@ -66,6 +62,25 @@ pub(crate) fn file_mentions_macro_or_attr(src: &str, targets: &BTreeSet<String>)
                 return;
             }
             visit::visit_attribute(self, attr);
+        }
+    }
+    impl MentionFinder<'_> {
+        fn check_macro(&mut self, mac: &syn::Macro) {
+            if mac
+                .path
+                .segments
+                .iter()
+                .any(|seg| matches_alias(&unraw(&seg.ident), self.targets))
+            {
+                self.found = true;
+                return;
+            }
+            let mut nested = BTreeSet::new();
+            collect_macro_callees(&mac.tokens, &mut nested);
+            collect_token_attr_names(&mac.tokens, &mut nested);
+            if nested.iter().any(|c| matches_alias(c, self.targets)) {
+                self.found = true;
+            }
         }
     }
     let mut finder = MentionFinder {
@@ -339,6 +354,7 @@ fn scan_data_include_tokens(
 pub(crate) fn extract_include_paths(
     src: &str,
     extra_include_names: &BTreeSet<String>,
+    extra_include_wrappers: &BTreeSet<String>,
 ) -> (Vec<String>, bool, bool) {
     let (_, _, clean) = split_leading_prefix(src);
     let Ok(file) = syn::parse_file(clean) else {
@@ -352,6 +368,7 @@ pub(crate) fn extract_include_paths(
                 true,
                 &local_aliases,
                 extra_include_names,
+                extra_include_wrappers,
                 &mut paths,
                 &mut unresolved,
             );
@@ -364,23 +381,32 @@ pub(crate) fn extract_include_paths(
     struct IncludeFinder<'a> {
         aliases: &'a BTreeSet<String>,
         extra: &'a BTreeSet<String>,
+        wrappers: &'a BTreeSet<String>,
         paths: Vec<String>,
         unresolved: bool,
     }
     impl<'ast> Visit<'ast> for IncludeFinder<'_> {
         fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
             let mac = &item.mac;
-            if mac.path.is_ident("macro_rules") {
+            if mac.path.is_ident("macro_rules") && item.ident.is_some() {
                 scan_macro_def_for_includes(
                     &mac.tokens,
                     self.aliases,
                     self.extra,
+                    self.wrappers,
                     &mut self.paths,
                     &mut self.unresolved,
                 );
                 return;
             }
             let name = path_last_segment(&mac.path);
+            if matches_alias(&name, self.wrappers) {
+                // Wrapper macros (e.g. `macro_rules! wrap { ("cases") => { include!("cases.inc"); }; }`)
+                // can transform or replace their path argument relative to the
+                // invocation site; fail closed instead of trusting the argument.
+                self.unresolved = true;
+                return;
+            }
             if name == "include"
                 || matches_alias(&name, self.aliases)
                 || matches_alias(&name, self.extra)
@@ -397,6 +423,11 @@ pub(crate) fn extract_include_paths(
                         self.aliases,
                         self.extra,
                     )
+                    || tokens_contain_unresolved_include_ident(
+                        &mac.tokens,
+                        self.aliases,
+                        self.wrappers,
+                    )
                 {
                     self.unresolved = true;
                 }
@@ -405,6 +436,7 @@ pub(crate) fn extract_include_paths(
                     true,
                     self.aliases,
                     self.extra,
+                    self.wrappers,
                     &mut self.paths,
                     &mut self.unresolved,
                 );
@@ -417,13 +449,16 @@ pub(crate) fn extract_include_paths(
                     &mac.tokens,
                     self.aliases,
                     self.extra,
+                    self.wrappers,
                     &mut self.paths,
                     &mut self.unresolved,
                 );
                 return;
             }
             let name = path_last_segment(&mac.path);
-            if name == "include"
+            if matches_alias(&name, self.wrappers) {
+                self.unresolved = true;
+            } else if name == "include"
                 || matches_alias(&name, self.aliases)
                 || matches_alias(&name, self.extra)
             {
@@ -442,6 +477,7 @@ pub(crate) fn extract_include_paths(
                     false,
                     self.aliases,
                     self.extra,
+                    self.wrappers,
                     &mut self.paths,
                     &mut self.unresolved,
                 );
@@ -452,6 +488,7 @@ pub(crate) fn extract_include_paths(
     let mut finder = IncludeFinder {
         aliases: &aliases,
         extra: extra_include_names,
+        wrappers: extra_include_wrappers,
         paths: Vec::new(),
         unresolved: false,
     };
@@ -504,6 +541,7 @@ fn scan_macro_def_for_includes(
     tokens: &proc_macro2::TokenStream,
     aliases: &BTreeSet<String>,
     extra: &BTreeSet<String>,
+    wrappers: &BTreeSet<String>,
     paths: &mut Vec<String>,
     unresolved: &mut bool,
 ) {
@@ -526,6 +564,7 @@ fn scan_macro_def_for_includes(
                 true,
                 aliases,
                 extra,
+                wrappers,
                 paths,
                 unresolved,
             );
@@ -535,7 +574,7 @@ fn scan_macro_def_for_includes(
         i += 1;
     }
     if !found_arrow {
-        scan_macro_tokens_for_includes(tokens, true, aliases, extra, paths, unresolved);
+        scan_macro_tokens_for_includes(tokens, true, aliases, extra, wrappers, paths, unresolved);
     }
 }
 
@@ -544,12 +583,15 @@ fn scan_macro_tokens_for_includes(
     check_unresolved_ident: bool,
     aliases: &BTreeSet<String>,
     extra: &BTreeSet<String>,
+    wrappers: &BTreeSet<String>,
     paths: &mut Vec<String>,
     unresolved: &mut bool,
 ) {
     use proc_macro2::TokenTree;
     if tokens_declare_external_mod(tokens)
-        || (check_unresolved_ident && tokens_have_unresolved_include_ref(tokens, aliases, extra))
+        || (check_unresolved_ident
+            && (tokens_have_unresolved_include_ref(tokens, aliases, extra)
+                || tokens_have_unresolved_include_ref(tokens, aliases, wrappers)))
     {
         *unresolved = true;
     }
@@ -559,7 +601,12 @@ fn scan_macro_tokens_for_includes(
             && bang.as_char() == '!'
         {
             let name = unraw(id);
-            if name == "include" || matches_alias(&name, aliases) || matches_alias(&name, extra) {
+            if matches_alias(&name, wrappers) {
+                *unresolved = true;
+            } else if name == "include"
+                || matches_alias(&name, aliases)
+                || matches_alias(&name, extra)
+            {
                 if let Some(TokenTree::Group(args)) = tts.get(i + 2)
                     && let Ok(lit) = syn::parse2::<syn::LitStr>(args.stream())
                 {
@@ -582,6 +629,7 @@ fn scan_macro_tokens_for_includes(
                 check_unresolved_ident,
                 aliases,
                 extra,
+                wrappers,
                 paths,
                 unresolved,
             );
