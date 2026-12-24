@@ -113,16 +113,51 @@ const TESTS: &[&str] = &[
     ":(glob)src/test/**",
 ];
 
+/// Whether `path` is a Cargo auto-discovered integration-test binary root
+/// (`tests/<name>.rs` or `tests/<name>/main.rs`, at repo root or under a
+/// workspace crate directory). Moving a non-root file (such as
+/// `tests/fixtures/dormant.rs`) into an auto-discovered root activates a new
+/// Cargo test binary even when the file is byte-identical.
+fn is_cargo_integration_test_root(path: &str) -> bool {
+    let (prefix, after_tests) = if let Some(rest) = path.strip_prefix("tests/") {
+        ("", rest)
+    } else if let Some((pref, rest)) = path.rsplit_once("/tests/") {
+        (pref, rest)
+    } else {
+        return false;
+    };
+    // Cargo never auto-discovers integration tests beneath a `src/` tree
+    // (e.g. `src/a/checks/tests/unit.rs`).
+    if prefix == "src"
+        || prefix.starts_with("src/")
+        || prefix.contains("/src/")
+        || prefix.ends_with("/src")
+    {
+        return false;
+    }
+    if !after_tests.ends_with(".rs") {
+        return false;
+    }
+    let parts: Vec<&str> = after_tests.split('/').collect();
+    parts.len() == 1 || (parts.len() == 2 && parts[1] == "main.rs")
+}
+
 /// Whether the test changes add or change a test beyond pure moves. An
 /// added test path is a move only when the same revision deletes a test
-/// path with the identical mode and blob ID, each deletion accounting for
-/// one addition at most. No similarity score: a file edited as it moved,
-/// or moved in from a path that is no test path, still counts.
+/// path with the identical mode, blob ID, and Cargo integration-test root
+/// class, each deletion accounting for one addition at most. No similarity
+/// score: a file edited as it moved, moved in from a non-test path, or
+/// promoted from a nested fixture into an auto-discovered `tests/*.rs` root
+/// still counts.
 fn adds_tests(tests: &[removal::Change]) -> bool {
-    let mut deleted = std::collections::HashMap::<(&str, &str), usize>::new();
+    let mut deleted = std::collections::HashMap::<(&str, &str, bool), usize>::new();
     for change in tests.iter().filter(|c| c.deletes) {
         *deleted
-            .entry((&change.was_mode, &change.was_id))
+            .entry((
+                &change.was_mode,
+                &change.was_id,
+                is_cargo_integration_test_root(&change.path),
+            ))
             .or_default() += 1;
     }
     tests.iter().any(|change| {
@@ -132,7 +167,11 @@ fn adds_tests(tests: &[removal::Change]) -> bool {
         if !change.added {
             return true;
         }
-        match deleted.get_mut(&(change.mode.as_str(), change.id.as_str())) {
+        match deleted.get_mut(&(
+            change.mode.as_str(),
+            change.id.as_str(),
+            is_cargo_integration_test_root(&change.path),
+        )) {
             Some(left) if *left > 0 => {
                 *left -= 1;
                 false
@@ -181,7 +220,6 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         extra_data_include_names,
         extra_data_wrapper_names,
         shadowed_tool_namespaces,
-        proc_macro_dirs,
         proc_macro_files,
         has_local_proc_macro,
         has_unresolved_include,
@@ -322,15 +360,26 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                 .filter(|c| c.deletes)
                 .map(|c| c.path.as_str())
                 .collect();
-            let deleted_test_blobs: std::collections::BTreeSet<(&str, &str)> = changes
+            let deleted_test_blobs: std::collections::BTreeSet<(&str, &str, bool)> = changes
                 .iter()
                 .filter(|c| c.deletes)
-                .map(|c| (c.was_mode.as_str(), c.was_id.as_str()))
+                .map(|c| {
+                    (
+                        c.was_mode.as_str(),
+                        c.was_id.as_str(),
+                        is_cargo_integration_test_root(&c.path),
+                    )
+                })
                 .collect();
             let pure_moved_targets: std::collections::BTreeSet<&str> = changes
                 .iter()
                 .filter(|c| {
-                    c.added && deleted_test_blobs.contains(&(c.mode.as_str(), c.id.as_str()))
+                    c.added
+                        && deleted_test_blobs.contains(&(
+                            c.mode.as_str(),
+                            c.id.as_str(),
+                            is_cargo_integration_test_root(&c.path),
+                        ))
                 })
                 .map(|c| c.path.as_str())
                 .collect();
@@ -609,21 +658,6 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                 "repository contains an unresolvable `include!(...)`, macro-wrapped include, or unparseable source alongside non-`.rs` edits that cannot be verified as test-free; use a literal include path or move tests into a dedicated test file".into(),
             );
         }
-        if has_local_proc_macro
-            && let Some(pm_edit) = all.iter().find(|a| {
-                !changes.iter().any(|c| c.path == a.path)
-                    && (proc_macro_files.contains(&a.path)
-                        || proc_macro_dirs.iter().any(|d| {
-                            d.is_empty() || a.path == *d || a.path.starts_with(&format!("{d}/"))
-                        }))
-            })
-        {
-            return Err(format!(
-                "{}: changes inside a local proc-macro crate or its local path dependencies can generate or activate tests in unchanged callers without negative verification",
-                pm_edit.path
-            )
-            .into());
-        }
         discover::check_newly_dangerous_reexports(
             repo,
             &base,
@@ -643,6 +677,8 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             &extra_include_wrappers,
             &extra_data_include_names,
             &extra_data_wrapper_names,
+            &proc_macro_files,
+            &changes,
             &all,
         )?;
     }

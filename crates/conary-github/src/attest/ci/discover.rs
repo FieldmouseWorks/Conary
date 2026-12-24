@@ -15,7 +15,6 @@ pub(super) struct DiscoveredSources {
     pub(super) extra_data_include_names: BTreeSet<String>,
     pub(super) extra_data_wrapper_names: BTreeSet<String>,
     pub(super) shadowed_tool_namespaces: BTreeSet<String>,
-    pub(super) proc_macro_dirs: BTreeSet<String>,
     pub(super) proc_macro_files: BTreeSet<String>,
     pub(super) has_local_proc_macro: bool,
     pub(super) has_unresolved_include: bool,
@@ -149,9 +148,7 @@ pub(super) fn collect_rust_source_paths(
     let mut discovered: BTreeSet<String> = BTreeSet::new();
     let mut logical_aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut shadowed_tool_namespaces: BTreeSet<String> = BTreeSet::new();
-    let mut proc_macro_dirs: BTreeSet<String> = BTreeSet::new();
     let mut proc_macro_files: BTreeSet<String> = BTreeSet::new();
-    let mut cargo_path_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut has_local_proc_macro = false;
     let mut has_unresolved_include = false;
     let repo_has_non_ascii_path = tree_idx.all_paths().any(|p| !p.is_ascii());
@@ -185,21 +182,8 @@ pub(super) fn collect_rust_source_paths(
                 has_unresolved_include = true;
             }
             shadowed_tool_namespaces.extend(cargo::extract_cargo_tool_deps(toml_src));
-            let (is_pm, path_deps) = cargo::extract_cargo_proc_macro_info(toml_src);
-            if is_pm {
+            if cargo::is_cargo_proc_macro(toml_src) {
                 has_local_proc_macro = true;
-                proc_macro_dirs.insert(manifest_dir.to_owned());
-            }
-            if !path_deps.is_empty() {
-                let mut resolved_deps = Vec::new();
-                for dep in path_deps {
-                    if let Some(norm) = normalize_rel_dir(manifest_dir, &dep) {
-                        resolved_deps.push(norm);
-                    }
-                }
-                if !resolved_deps.is_empty() {
-                    cargo_path_deps.insert(manifest_dir.to_owned(), resolved_deps);
-                }
             }
             for target_path in target_paths {
                 let raw = if manifest_dir.is_empty() {
@@ -212,18 +196,6 @@ pub(super) fn collect_rust_source_paths(
                     discovered.insert(res.target);
                 } else if !raw.is_ascii() && repo_has_non_ascii_path {
                     has_unresolved_include = true;
-                }
-            }
-        }
-    }
-
-    // Transitively include local `path = "..."` dependencies of proc-macro crates.
-    let mut pm_queue: VecDeque<String> = proc_macro_dirs.iter().cloned().collect();
-    while let Some(dir) = pm_queue.pop_front() {
-        if let Some(deps) = cargo_path_deps.get(&dir) {
-            for dep in deps {
-                if proc_macro_dirs.insert(dep.clone()) {
-                    pm_queue.push_back(dep.clone());
                 }
             }
         }
@@ -354,11 +326,9 @@ pub(super) fn collect_rust_source_paths(
     }
 
     if has_unresolved_include || has_dynamic_macro_alias {
-        // An unresolved `include!` or dynamic macro can emit `extern crate self
-        // as clippy;` (etc.), so never exempt tool namespaces as inert.
-        for tool in ["clippy", "rustfmt", "rust_analyzer", "diagnostic"] {
-            shadowed_tool_namespaces.insert(tool.to_owned());
-        }
+        // An unresolved `include!` or dynamic macro can shadow any tool
+        // namespace, built-in attribute, derive, or test root.
+        inline::insert_all_exemptible_names(&mut shadowed_tool_namespaces);
     }
 
     Ok(DiscoveredSources {
@@ -369,29 +339,11 @@ pub(super) fn collect_rust_source_paths(
         extra_data_include_names,
         extra_data_wrapper_names,
         shadowed_tool_namespaces,
-        proc_macro_dirs,
         proc_macro_files,
         has_local_proc_macro,
         has_unresolved_include,
         has_dynamic_macro_alias,
     })
-}
-
-fn normalize_rel_dir(base_dir: &str, rel: &str) -> Option<String> {
-    let mut parts: Vec<&str> = Vec::new();
-    if !base_dir.is_empty() {
-        parts.extend(base_dir.split('/').filter(|s| !s.is_empty()));
-    }
-    for seg in rel.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            s => parts.push(s),
-        }
-    }
-    Some(parts.join("/"))
 }
 
 /// Transitively verify that no spliced `#[cfg(test)] mod`, copied test file

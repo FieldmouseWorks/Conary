@@ -9,10 +9,125 @@ use syn::visit::{self, Visit};
 use syn::{Attribute, Item, UseTree};
 
 use super::attrs::{
-    ItemClass, classify_attrs, enclosing_cfg_signature, macro_def_may_emit_test_attr,
-    macro_invocation_mentions_test, mod_path_attrs, unraw,
+    ItemClass, classify_attrs, collect_unknown_meta_names, enclosing_cfg_signature,
+    macro_def_may_emit_test_attr, macro_invocation_mentions_test, mod_path_attrs, unraw,
 };
 use super::{ExternalModDecl, InnerTestItem, Namespace};
+
+/// Single-segment rustc built-in attributes that are inert when unshadowed
+/// (excluding `derive`, which is only built-in as a `#[derive(...)]` list).
+pub(super) const BUILTIN_SINGLE_ATTRS: &[&str] = &[
+    "allow",
+    "warn",
+    "deny",
+    "forbid",
+    "expect",
+    "cfg",
+    "cfg_attr",
+    "doc",
+    "inline",
+    "must_use",
+    "cold",
+    "deprecated",
+    "repr",
+    "no_mangle",
+    "export_name",
+    "link_section",
+    "track_caller",
+    "automatically_derived",
+    "non_exhaustive",
+    "macro_export",
+    "macro_use",
+    "path",
+];
+
+/// Built-in `core`/`std` derive traits that cannot generate `#[test]` items
+/// when unshadowed.
+pub(super) const BUILTIN_DERIVES: &[&str] = &[
+    "Clone",
+    "Copy",
+    "Debug",
+    "Default",
+    "PartialEq",
+    "Eq",
+    "PartialOrd",
+    "Ord",
+    "Hash",
+];
+
+/// Crate/attribute roots whose shadowing invalidates rustc's built-in `#[test]`
+/// or `#[core|std::prelude::*::test]` classification.
+pub(super) const BUILTIN_TEST_ROOTS: &[&str] = &["test", "core", "std"];
+
+pub(super) fn is_exemptible_shadow_name(name: &str) -> bool {
+    super::tokens::TOOL_NAMESPACES.contains(&name)
+        || BUILTIN_SINGLE_ATTRS.contains(&name)
+        || name == "derive"
+        || BUILTIN_DERIVES.contains(&name)
+        || BUILTIN_TEST_ROOTS.contains(&name)
+}
+
+/// Insert every built-in tool, attribute, derive, and test-root name into `out`
+/// when a repository has unresolved includes, dynamic macro aliases, or a glob
+/// import beside `include!`.
+pub(in crate::attest::ci) fn insert_all_exemptible_names(out: &mut BTreeSet<String>) {
+    for &n in super::tokens::TOOL_NAMESPACES
+        .iter()
+        .chain(BUILTIN_SINGLE_ATTRS)
+        .chain(BUILTIN_DERIVES)
+        .chain(BUILTIN_TEST_ROOTS)
+        .chain(&["derive"])
+    {
+        out.insert(n.to_owned());
+    }
+}
+
+/// Extract non-builtin attribute and `#[derive(...)]` trait names from `# [...]`
+/// attribute brackets inside a local `macro_rules!` definition's token stream
+/// so invoking the local macro propagates proc-macro derives/attributes into
+/// `unknown_attrs` (e.g. `macro_rules! gen { () => { #[derive(markers::Case)] struct S; }; }`).
+pub(super) fn collect_macro_body_attr_names(
+    tokens: &proc_macro2::TokenStream,
+    local_namespaces: &BTreeSet<String>,
+    has_glob_use: bool,
+    out: &mut BTreeSet<String>,
+) {
+    use proc_macro2::{Delimiter, TokenTree};
+    let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    for i in 0..tts.len() {
+        if let TokenTree::Punct(p) = &tts[i]
+            && p.as_char() == '#'
+        {
+            let bracket_idx = match tts.get(i + 1) {
+                Some(TokenTree::Punct(bang)) if bang.as_char() == '!' => i + 2,
+                _ => i + 1,
+            };
+            if let Some(TokenTree::Group(g)) = tts.get(bracket_idx)
+                && g.delimiter() == Delimiter::Bracket
+            {
+                if let Ok(meta) = syn::parse2::<syn::Meta>(g.stream()) {
+                    collect_unknown_meta_names(&meta, local_namespaces, has_glob_use, out);
+                } else {
+                    super::attrs::collect_token_attr_names(&g.stream(), out);
+                }
+            }
+        } else if let TokenTree::Punct(p) = &tts[i]
+            && p.as_char() == '$'
+            && matches!(tts.get(i + 1), Some(TokenTree::Ident(_)))
+            && let Some(TokenTree::Group(g)) = tts.get(i + 2)
+            && g.delimiter() == Delimiter::Bracket
+        {
+            if let Ok(meta) = syn::parse2::<syn::Meta>(g.stream()) {
+                collect_unknown_meta_names(&meta, local_namespaces, has_glob_use, out);
+            } else {
+                super::attrs::collect_token_attr_names(&g.stream(), out);
+            }
+        }
+        if let TokenTree::Group(g) = &tts[i] {
+            collect_macro_body_attr_names(&g.stream(), local_namespaces, has_glob_use, out);
+        }
+    }
+}
 
 /// Split any leading UTF-8 BOM and valid Rust shebang (`#!` NOT followed by
 /// `[` after skipping Rust `Pattern_White_Space` and comments, matching

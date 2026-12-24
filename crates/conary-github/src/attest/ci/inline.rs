@@ -33,7 +33,7 @@ pub(crate) use scan::{
     external_mod_candidate_paths, extract_data_include_paths, extract_external_mods,
     extract_include_paths, file_mentions_macro_or_attr, scan_build_script_file,
 };
-pub(super) use util::split_leading_prefix;
+pub(super) use util::{insert_all_exemptible_names, split_leading_prefix};
 
 use attrs::{
     ItemClass, classify_attrs, collect_file_bindings, collect_token_attr_names,
@@ -47,8 +47,9 @@ use splice::{
 };
 use tokens::collect_macro_callees;
 use util::{
-    collect_test_mod_inner, collect_use_bindings, is_macro_rules_item, item_byte_range, item_key,
-    item_namespaces, mod_header_sig, nested_test_item_error, outer_attrs, test_use_bindings,
+    collect_macro_body_attr_names, collect_test_mod_inner, collect_use_bindings,
+    is_macro_rules_item, item_byte_range, item_key, item_namespaces, mod_header_sig,
+    nested_test_item_error, outer_attrs, test_use_bindings,
 };
 
 /// Rust item namespaces (value, type, macro) used for accurate production/test
@@ -173,6 +174,7 @@ struct LocalMacroDef {
     name: String,
     direct: bool,
     callees: BTreeSet<String>,
+    body_attrs: BTreeSet<String>,
     /// Unconditional local `macro_rules!` names already visible at this macro's
     /// definition point (any other callee could resolve to an imported macro).
     visible_at_def: BTreeSet<String>,
@@ -460,12 +462,9 @@ pub(super) fn parse_and_index(
     let has_glob_use = collect_file_bindings(&file, &mut aliases, &mut local_namespaces);
     local_namespaces.extend(extra_namespaces.iter().cloned());
     if has_glob_use {
-        // A glob import (`use tools::*;`) can bring a module named `clippy`,
-        // `rustfmt`, `rust_analyzer`, or `diagnostic` into scope, so never
-        // exempt tool-namespace attributes in files with glob imports.
-        for tool in ["clippy", "rustfmt", "rust_analyzer", "diagnostic"] {
-            local_namespaces.insert(tool.to_owned());
-        }
+        // A glob import (`use tools::*;`) can shadow any tool namespace,
+        // built-in attribute, derive, or test root.
+        insert_all_exemptible_names(&mut local_namespaces);
     }
 
     let file_level_test = match classify_attrs(&file.attrs, &aliases, &local_namespaces)? {
@@ -580,6 +579,7 @@ pub(super) fn parse_and_index(
         }
         if let Some(defs) = local_defs_by_name.get(&name) {
             for def in defs {
+                parsed.unknown_attrs.extend(def.body_attrs.iter().cloned());
                 for callee in &def.callees {
                     if local_defs_by_name.contains_key(callee) {
                         queue.push(callee.clone());
@@ -845,6 +845,13 @@ fn walk_items(
                             let name = unraw(id);
                             let mut callees = BTreeSet::new();
                             collect_macro_callees(&mac.mac.tokens, &mut callees);
+                            let mut body_attrs = BTreeSet::new();
+                            collect_macro_body_attr_names(
+                                &mac.mac.tokens,
+                                local_namespaces,
+                                has_glob_use,
+                                &mut body_attrs,
+                            );
                             let unconditional = ancestor_cfgs.is_empty()
                                 && enclosing_cfg_signature(item_attrs).is_empty();
                             let visible_at_def = visible_local_macros.clone();
@@ -855,6 +862,7 @@ fn walk_items(
                                 name,
                                 direct,
                                 callees,
+                                body_attrs,
                                 visible_at_def,
                             });
                         }

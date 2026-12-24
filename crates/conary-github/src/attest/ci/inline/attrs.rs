@@ -514,36 +514,22 @@ fn classify_test_path(path: &Path, local_namespaces: &BTreeSet<String>) -> AttrE
     {
         return AttrEffect::None;
     }
-    let known = matches!(
-        refs.as_slice(),
-        ["test"]
-            | ["rstest"]
-            | ["rstest", "rstest"]
-            | ["wasm_bindgen_test"]
-            | ["wasm_bindgen_test", "wasm_bindgen_test"]
-            | ["test_case"]
-            | ["test_case", "test_case"]
-            | ["quickcheck"]
-            | ["quickcheck", "quickcheck"]
-            | ["proptest"]
-            | ["proptest", "proptest"]
-            | [
-                "core" | "std",
-                "prelude",
-                "v1" | "rust_2015" | "rust_2018" | "rust_2021" | "rust_2024",
-                "test",
-            ]
-            | [
-                "tokio" | "async_std" | "actix_rt" | "sqlx" | "test_log",
-                "test",
-            ]
-    );
-    if known {
+    let builtin_test = match refs.as_slice() {
+        ["test"] => path.leading_colon.is_none() && !local_namespaces.contains("test"),
+        [
+            "core" | "std",
+            "prelude",
+            "v1" | "rust_2015" | "rust_2018" | "rust_2021" | "rust_2024",
+            "test",
+        ] => !local_namespaces.contains(refs[0]),
+        _ => false,
+    };
+    if builtin_test {
         return AttrEffect::UnconditionalTestEntry;
     }
-    if refs.len() >= 2 && refs.last().is_some_and(|last| is_test_attr_name(last)) {
+    if refs.last().is_some_and(|last| is_test_attr_name(last)) {
         return AttrEffect::AmbiguousMixed(format!(
-            "ambiguous qualified test attribute `#[{}]` cannot be safely classified; use standard `#[test]` or a dedicated test file",
+            "test-like or shadowed attribute `#[{}]` cannot be safely classified as test-only; use built-in `#[test]` or a dedicated test file",
             segs.join("::")
         ));
     }
@@ -607,7 +593,7 @@ pub(super) fn collect_unknown_attr_names(
     }
 }
 
-fn collect_unknown_meta_names(
+pub(super) fn collect_unknown_meta_names(
     meta: &Meta,
     local_namespaces: &BTreeSet<String>,
     has_glob_use: bool,
@@ -649,18 +635,7 @@ fn collect_unknown_meta_names(
                 && t_segs.len() == 1
                 && !has_glob_use
                 && !local_namespaces.contains(t_last)
-                && matches!(
-                    t_last,
-                    "Clone"
-                        | "Copy"
-                        | "Debug"
-                        | "Default"
-                        | "PartialEq"
-                        | "Eq"
-                        | "PartialOrd"
-                        | "Ord"
-                        | "Hash"
-                );
+                && super::util::BUILTIN_DERIVES.contains(&t_last);
             if !builtin_derive {
                 out.insert(t_last.to_owned());
             }
@@ -675,42 +650,18 @@ fn collect_unknown_meta_names(
     let Some(last) = segs.last().map(String::as_str) else {
         return;
     };
-    let builtin_single = segs.len() == 1
+    let builtin_single = path.leading_colon.is_none()
+        && segs.len() == 1
         && !has_glob_use
         && !local_namespaces.contains(first)
-        && matches!(
-            first,
-            "allow"
-                | "warn"
-                | "deny"
-                | "forbid"
-                | "expect"
-                | "cfg"
-                | "cfg_attr"
-                | "doc"
-                | "derive"
-                | "inline"
-                | "must_use"
-                | "cold"
-                | "deprecated"
-                | "repr"
-                | "no_mangle"
-                | "export_name"
-                | "link_section"
-                | "track_caller"
-                | "automatically_derived"
-                | "non_exhaustive"
-                | "macro_export"
-                | "macro_use"
-                | "path"
-        );
+        && super::util::BUILTIN_SINGLE_ATTRS.contains(&first);
     // Only exempt genuine built-in rustc inert tool namespaces, and only when
     // the file neither shadows that namespace nor imports via a glob `use *`.
     let unshadowed_tool = path.leading_colon.is_none()
         && segs.len() >= 2
         && !has_glob_use
         && !local_namespaces.contains(first)
-        && matches!(first, "clippy" | "rustfmt" | "rust_analyzer" | "diagnostic");
+        && super::tokens::TOOL_NAMESPACES.contains(&first);
     if builtin_single || unshadowed_tool {
         return;
     }

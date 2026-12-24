@@ -31,7 +31,10 @@ use super::tokens::{
     scan_use_tokens, tokens_contain_keyword, tokens_contain_pound, tokens_contain_star,
     tokens_have_attr_metavar, tokens_may_contain_test_or_activation, tokens_mention_bare_test_attr,
 };
-use super::util::mod_header_sig;
+use super::util::{
+    BUILTIN_DERIVES, BUILTIN_SINGLE_ATTRS, BUILTIN_TEST_ROOTS, insert_all_exemptible_names,
+    is_exemptible_shadow_name, mod_header_sig,
+};
 
 struct UseRename {
     orig: String,
@@ -115,7 +118,7 @@ fn walk_use_tree(
                 } else {
                     orig
                 };
-                if TOOL_NAMESPACES.contains(&alias.as_str()) {
+                if is_exemptible_shadow_name(&alias) {
                     scan.shadowed_tool_namespaces.insert(alias.clone());
                 }
                 scan.renames.push(UseRename {
@@ -133,7 +136,14 @@ fn walk_use_tree(
                 } else {
                     name
                 };
-                if TOOL_NAMESPACES.contains(&bound.as_str()) {
+                let from_std_or_core =
+                    matches!(prefix.first().map(String::as_str), Some("std" | "core"));
+                if TOOL_NAMESPACES.contains(&bound.as_str())
+                    || BUILTIN_SINGLE_ATTRS.contains(&bound.as_str())
+                    || bound == "derive"
+                    || BUILTIN_TEST_ROOTS.contains(&bound.as_str())
+                    || (BUILTIN_DERIVES.contains(&bound.as_str()) && !from_std_or_core)
+                {
                     scan.shadowed_tool_namespaces.insert(bound.clone());
                 }
                 scan.imported_idents.insert(bound);
@@ -204,7 +214,9 @@ impl RepoScan {
                     self.scan.has_macro_use = true;
                 }
                 let mod_name = unraw(&m.ident);
-                if TOOL_NAMESPACES.contains(&mod_name.as_str()) {
+                if TOOL_NAMESPACES.contains(&mod_name.as_str())
+                    || BUILTIN_TEST_ROOTS.contains(&mod_name.as_str())
+                {
                     self.scan.shadowed_tool_namespaces.insert(mod_name.clone());
                 }
                 self.sig.push(format!(
@@ -234,7 +246,7 @@ impl RepoScan {
                     .as_ref()
                     .map(|(_, alias)| unraw(alias))
                     .unwrap_or_else(|| unraw(&ec.ident));
-                if TOOL_NAMESPACES.contains(&bound.as_str()) {
+                if is_exemptible_shadow_name(&bound) {
                     self.scan.shadowed_tool_namespaces.insert(bound);
                 }
                 let text = self.clean[span_with_attrs(ec.span(), &ec.attrs)].trim();
@@ -264,11 +276,20 @@ impl RepoScan {
                         &mut self.scan.shadowed_tool_namespaces,
                     );
                     for (orig, alias) in raw_renames {
-                        if TOOL_NAMESPACES.contains(&alias.as_str()) {
+                        if is_exemptible_shadow_name(&alias) {
                             self.scan.shadowed_tool_namespaces.insert(alias.clone());
                         }
                         self.scan.imported_idents.insert(alias.clone());
                         self.scan.renames.push(UseRename { orig, alias });
+                    }
+                    if tokens_contain_keyword(tokens, "use") {
+                        let mut idents = BTreeSet::new();
+                        super::tokens::collect_verbatim_bound_idents(tokens, &mut idents);
+                        for id in idents {
+                            if is_exemptible_shadow_name(&id) {
+                                self.scan.shadowed_tool_namespaces.insert(id);
+                            }
+                        }
                     }
                     if tokens_contain_keyword(tokens, "use") && tokens_contain_star(tokens) {
                         self.has_glob_use = true;
@@ -433,8 +454,7 @@ impl RepoScan {
             self.has_unresolved_include = true;
         }
         if file_has_glob_use && (!inc_paths.is_empty() || unresolved_inc) {
-            self.shadowed_tool_namespaces
-                .extend(TOOL_NAMESPACES.iter().map(|s| (*s).to_owned()));
+            insert_all_exemptible_names(&mut self.shadowed_tool_namespaces);
         }
         for bp in &base_paths {
             let base_dir = bp.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
