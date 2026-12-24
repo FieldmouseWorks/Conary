@@ -4423,3 +4423,147 @@ fn round24_forwarded_imports_item_emit_casts_and_trailing_space_repo() {
         assert_eq!(sub_plan.tests, root_plan.tests);
     }
 }
+
+#[test]
+fn round25_split_imports_macro_sources_and_ordinary_macro_args() {
+    // P1-1a: split import where `use` is in the invocation (`bind!(use ...)`)
+    // and `as case;` is in the macro definition (`pub $($p)* as case;`).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "macro_rules! bind { ($($p:tt)*) => { pub $($p)* as case; }; }\nbind!(use std::prelude::v1::test);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 2 }\n#[crate::defs::case]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1a: split import `bind!(use ...)` + `pub $($p)* as case;` must fail closed"
+        );
+    }
+
+    // P1-1b: split import where invocation carries `;` (`bind!(use std::prelude::v1::test;);`)
+    // and macro strips `;` and emits `$u $p as case;`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/defs.rs"),
+            "macro_rules! bind { ($u:ident $p:path ;) => { pub $u $p as case; }; }\nbind!(use std::prelude::v1::test;);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "mod defs;\npub fn prod() -> i32 { 2 }\n#[crate::defs::case]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-1b: split import with `;` in invocation + `as` in macro expansion must fail closed"
+        );
+    }
+
+    // P1-2a: macro-generated `#[path = "cases.inc"] mod $name;` must treat
+    // non-`.rs` edits as unresolved source dependencies.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/cases.inc"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! m { ($name:ident) => { #[path = \"cases.inc\"] mod $name; }; }\nm!(cases);\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/cases.inc"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2a: macro-generated `#[path = \"cases.inc\"] mod $name;` must fail closed on `.inc` edit"
+        );
+    }
+
+    // P1-2b: indirect `$name!("cases.inc")` dispatch (`m!(include);`) must treat
+    // non-`.rs` edits as unresolved source dependencies.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(r.join("src/cases.inc"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            r.join("src/lib.rs"),
+            "macro_rules! m { ($name:ident) => { $name!(\"cases.inc\"); }; }\nm!(include);\n",
+        )
+        .unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/cases.inc"),
+            "pub fn prod() -> i32 { 2 }\n#[test]\nfn added() {}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        assert!(
+            plan(r, &b, &h).is_err(),
+            "P1-2b: indirect `$name!(\"cases.inc\")` macro dispatch must fail closed on `.inc` edit"
+        );
+    }
+
+    // P2-1: ordinary identifier macro argument `getter!(path)` must NOT mark
+    // `getter` as test-generating or reject an unrelated module's import +
+    // production edit + inline test.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        run(r, &["init", "-q"]);
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::write(
+            r.join("src/getters.rs"),
+            "macro_rules! getter { ($name:ident) => { pub fn $name() -> i32 { 1 } }; }\ngetter!(path);\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("src/other.rs"), "pub fn prod() -> i32 { 1 }\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "pub mod getters;\npub mod other;\n").unwrap();
+        let b = commit(r);
+        std::fs::write(
+            r.join("src/other.rs"),
+            "use std::fmt;\npub fn prod() -> i32 { let _ = fmt::Error; 2 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks_prod() { assert_eq!(super::prod(), 2); }\n}\n",
+        )
+        .unwrap();
+        let h = commit(r);
+        let p = plan(r, &b, &h).expect(
+            "P2-1: `getter!(path)` must not reject unrelated module changes with inline tests",
+        );
+        assert!(p.tree.is_some());
+        assert_eq!(p.tests, vec!["src/other.rs"]);
+    }
+}

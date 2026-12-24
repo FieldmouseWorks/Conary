@@ -11,7 +11,7 @@ use syn::visit::{self, Visit};
 
 use super::attrs::{
     collect_macro_callees, collect_token_attr_names, macro_def_may_emit_test_attr, matches_alias,
-    path_last_segment, unraw,
+    path_last_segment, tokens_declare_external_mod, unraw,
 };
 use super::util::split_leading_prefix;
 
@@ -454,7 +454,10 @@ fn scan_macro_tokens_for_includes(
     paths: &mut Vec<String>,
     unresolved: &mut bool,
 ) {
-    use proc_macro2::TokenTree;
+    use proc_macro2::{Delimiter, TokenTree};
+    if tokens_declare_external_mod(tokens) {
+        *unresolved = true;
+    }
     let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
     for i in 0..tts.len() {
         if let (TokenTree::Ident(id), Some(TokenTree::Punct(bang)), Some(TokenTree::Group(args))) =
@@ -470,11 +473,35 @@ fn scan_macro_tokens_for_includes(
                 }
             }
         }
-        if let TokenTree::Ident(id) = &tts[i]
-            && unraw(id) == "mod"
-            && let Some(TokenTree::Ident(_)) = tts.get(i + 1)
-            && let Some(TokenTree::Punct(p)) = tts.get(i + 2)
-            && p.as_char() == ';'
+        // Catch metavariable macro dispatch (`$name!("cases.inc")` or
+        // `$($p)::*!("cases.inc")`), which can invoke `include!` indirectly.
+        if let (
+            TokenTree::Punct(dollar),
+            Some(TokenTree::Ident(_)),
+            Some(TokenTree::Punct(bang)),
+            Some(TokenTree::Group(_)),
+        ) = (&tts[i], tts.get(i + 1), tts.get(i + 2), tts.get(i + 3))
+            && dollar.as_char() == '$'
+            && bang.as_char() == '!'
+        {
+            *unresolved = true;
+        }
+        if let (
+            TokenTree::Punct(dollar),
+            Some(TokenTree::Group(rep)),
+            Some(TokenTree::Punct(op)),
+            Some(TokenTree::Punct(bang)),
+            Some(TokenTree::Group(_)),
+        ) = (
+            &tts[i],
+            tts.get(i + 1),
+            tts.get(i + 2),
+            tts.get(i + 3),
+            tts.get(i + 4),
+        ) && dollar.as_char() == '$'
+            && rep.delimiter() == Delimiter::Parenthesis
+            && matches!(op.as_char(), '*' | '+')
+            && bang.as_char() == '!'
         {
             *unresolved = true;
         }
