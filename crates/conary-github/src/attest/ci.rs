@@ -228,16 +228,24 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         restored_tree: Option<String>,
     }
     let base_tree = tree::TreeIndex::load(repo, &base)?;
-    let base_manifest_dirs: std::collections::BTreeSet<String> = base_tree
-        .all_paths()
-        .filter(|rel| *rel == "Cargo.toml" || rel.ends_with("/Cargo.toml"))
-        .map(|rel| {
-            rel.rsplit_once('/')
-                .map(|(d, _)| d)
-                .unwrap_or("")
-                .to_owned()
-        })
-        .collect();
+    let mut base_manifest_dirs = std::collections::BTreeSet::new();
+    for rel in base_tree.all_paths() {
+        if rel == "Cargo.toml" || rel.ends_with("/Cargo.toml") {
+            let Ok(Some(resolved)) = base_tree.resolve(rel) else {
+                continue;
+            };
+            let Ok(bytes) = git_bytes(repo, &["cat-file", "blob", &format!("{base}:{resolved}")])
+            else {
+                continue;
+            };
+            if let Ok(src) = std::str::from_utf8(&bytes)
+                && toml::has_auto_integration_tests(src)
+            {
+                let dir = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                base_manifest_dirs.insert(dir.to_owned());
+            }
+        }
+    }
     let head_tree = tree::TreeIndex::load(repo, head)?;
     // Discover ALL Rust source files in `head` regardless of extension: every
     // `.rs` file (including symlinks) plus any non-`.rs` target referenced via
@@ -246,6 +254,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     let discover::DiscoveredSources {
         rust_sources,
         prod_reachable_sources,
+        doc_include_files,
         manifest_dirs: head_manifest_dirs,
         logical_aliases,
         extra_include_names,
@@ -259,16 +268,16 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         has_dynamic_macro_alias,
     } = discover::collect_rust_source_paths(repo, head, &head_tree)?;
 
-    // Any path matching `is_test_path` (e.g. `src/tests.rs`) that is actually
-    // compiled into production (via `[lib] path = ...`, `[[bin]]`, or an
-    // unconditional non-`#[cfg(test)]` `mod` / `include!`) and modifies
-    // non-test Rust items must be analyzed as a production+test source rather
-    // than copied wholesale from `head` or skipped as tests-only.
+    // Any path matching `is_test_path` (e.g. `src/tests.rs`, `src/bin/tests.rs`,
+    // or `[lib] path = "tests/support/code.inc"`) that is actually compiled
+    // into production and modifies non-test Rust items must be analyzed as a
+    // production+test source rather than copied wholesale from `head` or
+    // skipped as tests-only.
     let mut prod_test_overrides = std::collections::BTreeSet::new();
     for c in &changes {
         if !c.added
             && !c.deletes
-            && c.path.ends_with(".rs")
+            && (c.path.ends_with(".rs") || rust_sources.contains(&c.path))
             && prod_reachable_sources.contains(&c.path)
         {
             let Ok(base_bytes) = git_bytes(repo, &["cat-file", "blob", &c.was_id]) else {
@@ -748,6 +757,13 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     // dependencies, and proc-macro crate helpers even when all edited paths
     // matched `is_test_path` (e.g. `build.rs` importing `tests/support/helper.rs`).
     if !all.is_empty() {
+        if let Some(doc_edit) = all.iter().find(|a| doc_include_files.contains(&a.path)) {
+            return Err(format!(
+                "{}: modified file is included via `#[doc = include_str!(...)]` and may add or edit executable Rust doctests without negative verification",
+                doc_edit.path
+            )
+            .into());
+        }
         cargo::check_cargo_and_config_manifests(
             repo,
             &base,

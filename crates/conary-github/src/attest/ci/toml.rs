@@ -497,3 +497,113 @@ impl<'a> Parser<'a> {
         char::from_u32(code).ok_or_else(|| "invalid unicode scalar in TOML".into())
     }
 }
+
+/// Return true if a `Cargo.toml` defines a Cargo package (`[package]` or
+/// `[project]`, not a virtual `[workspace]`-only root).
+pub(super) fn has_package_section(src: &str) -> bool {
+    let Ok(root) = parse_toml(src) else {
+        return false;
+    };
+    matches!(root.get("package"), Some(TomlValue::Table(_)))
+        || matches!(root.get("project"), Some(TomlValue::Table(_)))
+}
+
+/// Return true if a `Cargo.toml` defines a package whose `tests/*.rs` /
+/// `tests/*/main.rs` integration tests are auto-discovered by Cargo (i.e., has
+/// `[package]`/`[project]` AND does not set `autotests = false`).
+pub(super) fn has_auto_integration_tests(src: &str) -> bool {
+    let Ok(root) = parse_toml(src) else {
+        return false;
+    };
+    for pkg_key in ["package", "project"] {
+        if let Some(TomlValue::Table(pkg)) = root.get(pkg_key) {
+            return !matches!(pkg.get("autotests"), Some(TomlValue::Scalar(s)) if s == "false");
+        }
+    }
+    false
+}
+
+pub(super) fn cargo_manifest_may_activate_tests(
+    base: &str,
+    head: &str,
+    has_build_script: bool,
+) -> bool {
+    let (Ok(mut base_tbl), Ok(mut head_tbl)) = (parse_toml(base), parse_toml(head)) else {
+        return true;
+    };
+    strip_non_activating(&mut base_tbl, has_build_script);
+    strip_non_activating(&mut head_tbl, has_build_script);
+    base_tbl != head_tbl
+}
+
+fn strip_non_activating(root: &mut BTreeMap<String, TomlValue>, has_build_script: bool) {
+    root.remove("lints");
+    if !has_build_script {
+        for pkg_key in ["package", "project"] {
+            if let Some(TomlValue::Table(pkg)) = root.get_mut(pkg_key) {
+                strip_safe_package_meta(pkg);
+            }
+        }
+    }
+    for dep_key in [
+        "dependencies",
+        "dev-dependencies",
+        "dev_dependencies",
+        "build-dependencies",
+        "build_dependencies",
+    ] {
+        if let Some(TomlValue::Table(deps)) = root.get_mut(dep_key) {
+            strip_safe_deps(deps);
+        }
+    }
+    if let Some(TomlValue::Table(ws)) = root.get_mut("workspace") {
+        ws.remove("lints");
+        if !has_build_script && let Some(TomlValue::Table(pkg)) = ws.get_mut("package") {
+            strip_safe_package_meta(pkg);
+        }
+        if let Some(TomlValue::Table(deps)) = ws.get_mut("dependencies") {
+            strip_safe_deps(deps);
+        }
+    }
+}
+
+fn strip_safe_package_meta(pkg: &mut BTreeMap<String, TomlValue>) {
+    // `edition` is intentionally NOT stripped: switching editions (e.g. 2015 ->
+    // 2018) changes Cargo target/test auto-discovery semantics.
+    for key in [
+        "version",
+        "description",
+        "authors",
+        "license",
+        "license-file",
+        "rust-version",
+        "repository",
+        "homepage",
+        "documentation",
+        "readme",
+        "keywords",
+        "categories",
+        "publish",
+    ] {
+        pkg.remove(key);
+    }
+}
+
+fn strip_safe_deps(deps: &mut BTreeMap<String, TomlValue>) {
+    deps.retain(|_, val| match val {
+        TomlValue::Str(_) => false,
+        TomlValue::Table(spec) => spec.keys().any(|k| {
+            matches!(
+                k.as_str(),
+                "features"
+                    | "default-features"
+                    | "default_features"
+                    | "optional"
+                    | "path"
+                    | "workspace"
+                    | "package"
+            )
+        }),
+        _ => true,
+    });
+}

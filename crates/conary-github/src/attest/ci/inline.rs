@@ -33,7 +33,9 @@ pub(crate) use scan::{
     external_mod_candidate_paths, extract_data_include_paths, extract_external_mods,
     extract_include_paths, file_mentions_macro_or_attr, scan_build_script_file,
 };
-pub(super) use util::{insert_all_exemptible_names, split_leading_prefix};
+pub(super) use util::{
+    extract_doc_include_paths, insert_all_exemptible_names, split_leading_prefix,
+};
 
 use attrs::{
     ItemClass, classify_attrs, collect_file_bindings, collect_token_attr_names,
@@ -42,8 +44,8 @@ use attrs::{
     path_last_segment, tokens_declare_external_mod, tokens_mention_mod_keyword, unraw,
 };
 use splice::{
-    build_deletion_controls, diff_test_items, splice_scopes, validate_enclosing_and_file_cfg,
-    validate_splice_safety,
+    build_deletion_controls, diff_test_items, resolve_local_macros, splice_scopes,
+    validate_enclosing_and_file_cfg, validate_splice_safety,
 };
 use tokens::collect_macro_callees;
 use util::{
@@ -171,14 +173,14 @@ pub(super) struct ExternalModDecl {
     pub(super) is_test_only: bool,
 }
 
-struct LocalMacroDef {
-    name: String,
-    direct: bool,
-    callees: BTreeSet<String>,
-    body_attrs: BTreeSet<String>,
+pub(super) struct LocalMacroDef {
+    pub(super) name: String,
+    pub(super) direct: bool,
+    pub(super) callees: BTreeSet<String>,
+    pub(super) body_attrs: BTreeSet<String>,
     /// Unconditional local `macro_rules!` names already visible at this macro's
     /// definition point (any other callee could resolve to an imported macro).
-    visible_at_def: BTreeSet<String>,
+    pub(super) visible_at_def: BTreeSet<String>,
 }
 
 pub(super) struct ParsedFile {
@@ -197,13 +199,13 @@ pub(super) struct ParsedFile {
     pub(super) ambiguous_items: Vec<(Vec<String>, String, String)>,
     pub(super) suspicious_prod_items: Vec<(Vec<String>, String, String)>,
     /// Local `macro_rules!` definitions with lexical visibility snapshots.
-    local_macros: Vec<LocalMacroDef>,
+    pub(super) local_macros: Vec<LocalMacroDef>,
     /// Unqualified macro names resolved outside this file (recorded lexically
     /// at each invocation point + unresolved callees of invoked local macros).
     pub(super) item_macros: BTreeSet<String>,
     /// Invocations that matched a lexically-preceding local `macro_rules!`:
     /// `(scope, name)` so their transitive callees can be checked.
-    invoked_local_macros: Vec<(Vec<String>, String)>,
+    pub(super) invoked_local_macros: Vec<(Vec<String>, String)>,
     /// Added/present item-level `include!(...)` invocations `(scope, effective_cfg, text)`.
     include_invocations: Vec<IncludeInv>,
     pub(super) unknown_attrs: BTreeSet<String>,
@@ -541,69 +543,7 @@ pub(super) fn parse_and_index(
         &mut parsed,
     )?;
 
-    // Resolve local transitive macro forwarding AND propagate any callee that
-    // was NOT already unconditionally defined before the wrapper's definition
-    // (e.g. `macro_rules! wrap { () => { make!(added); } }` before a later
-    // `macro_rules! make`, or a `#[cfg(any())] macro_rules! make`) into
-    // `parsed.item_macros` for `RepoScan`.
-    let mut local_test_macros = BTreeSet::new();
-    let mut local_defs_by_name: BTreeMap<String, Vec<&LocalMacroDef>> = BTreeMap::new();
-    for def in &parsed.local_macros {
-        local_defs_by_name
-            .entry(def.name.clone())
-            .or_default()
-            .push(def);
-        if def.direct {
-            local_test_macros.insert(def.name.clone());
-        }
-    }
-    loop {
-        let mut changed = false;
-        for def in &parsed.local_macros {
-            if !local_test_macros.contains(&def.name)
-                && def.callees.iter().any(|c| local_test_macros.contains(c))
-            {
-                local_test_macros.insert(def.name.clone());
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    let mut visited_local = BTreeSet::new();
-    let mut queue: Vec<String> = parsed
-        .invoked_local_macros
-        .iter()
-        .map(|(_, n)| n.clone())
-        .collect();
-    while let Some(name) = queue.pop() {
-        if !visited_local.insert(name.clone()) {
-            continue;
-        }
-        if local_test_macros.contains(&name) {
-            parsed.suspicious_prod_items.push((
-                Vec::new(),
-                name.clone(),
-                format!("local macro `{name}!` transitively generates `#[test]`/`#[cfg(test)]` or `include!` items; move tests into a dedicated test file"),
-            ));
-            continue;
-        }
-        if let Some(defs) = local_defs_by_name.get(&name) {
-            for def in defs {
-                parsed.unknown_attrs.extend(def.body_attrs.iter().cloned());
-                for callee in &def.callees {
-                    if local_defs_by_name.contains_key(callee) {
-                        queue.push(callee.clone());
-                    }
-                    if !def.visible_at_def.contains(callee) {
-                        parsed.item_macros.insert(callee.clone());
-                    }
-                }
-            }
-        }
-    }
+    resolve_local_macros(&mut parsed);
 
     Ok(parsed)
 }

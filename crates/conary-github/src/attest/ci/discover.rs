@@ -4,12 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
-use super::{Result, cargo, git_bytes, inline, removal, tree};
+use super::{Result, cargo, git_bytes, inline, removal, toml, tree};
 
 /// Result of transitively discovering all Rust source files in a revision.
 pub(super) struct DiscoveredSources {
     pub(super) rust_sources: BTreeSet<String>,
     pub(super) prod_reachable_sources: BTreeSet<String>,
+    pub(super) doc_include_files: BTreeSet<String>,
     pub(super) manifest_dirs: BTreeSet<String>,
     pub(super) logical_aliases: BTreeMap<String, Vec<String>>,
     pub(super) extra_include_names: BTreeSet<String>,
@@ -149,7 +150,9 @@ pub(super) fn collect_rust_source_paths(
 ) -> Result<DiscoveredSources> {
     let mut discovered: BTreeSet<String> = BTreeSet::new();
     let mut prod_reachable_sources: BTreeSet<String> = BTreeSet::new();
+    let mut doc_include_files: BTreeSet<String> = BTreeSet::new();
     let mut manifest_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut package_dirs: BTreeSet<String> = BTreeSet::new();
     let mut logical_aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut shadowed_tool_namespaces: BTreeSet<String> = BTreeSet::new();
     let mut proc_macro_files: BTreeSet<String> = BTreeSet::new();
@@ -168,7 +171,6 @@ pub(super) fn collect_rust_source_paths(
                 Some((d, _)) => d,
                 None => "",
             };
-            manifest_dirs.insert(manifest_dir.to_owned());
             let Some(resolved_manifest) = tree_idx.resolve(rel)? else {
                 continue;
             };
@@ -182,6 +184,12 @@ pub(super) fn collect_rust_source_paths(
                 has_unresolved_include = true;
                 continue;
             };
+            if toml::has_auto_integration_tests(toml_src) {
+                manifest_dirs.insert(manifest_dir.to_owned());
+            }
+            if toml::has_package_section(toml_src) {
+                package_dirs.insert(manifest_dir.to_owned());
+            }
             let (target_paths, _, ok) = cargo::extract_cargo_paths(toml_src);
             if !ok {
                 has_unresolved_include = true;
@@ -216,6 +224,45 @@ pub(super) fn collect_rust_source_paths(
         }
     }
 
+    // Seed `prod_reachable_sources` from implicit Cargo package production
+    // roots (`src/lib.rs`, `src/main.rs`, `src/bin/*.rs`, `src/bin/*/main.rs`)
+    // and non-test-path `.rs` files, NEVER from `tests/...` integration tests
+    // (unless explicitly declared as `[lib]`/`[[bin]]`/`[[example]]` above).
+    for rel in tree_idx.all_paths() {
+        if !rel.ends_with(".rs") {
+            continue;
+        }
+        let is_implicit_pkg_prod = package_dirs.iter().any(|pkg| {
+            let sub = if pkg.is_empty() {
+                Some(rel.as_str())
+            } else {
+                rel.strip_prefix(&format!("{pkg}/"))
+            };
+            let Some(sub) = sub else {
+                return false;
+            };
+            if sub == "src/lib.rs" || sub == "src/main.rs" {
+                return true;
+            }
+            if let Some(after_bin) = sub.strip_prefix("src/bin/") {
+                let parts: Vec<&str> = after_bin.split('/').collect();
+                return parts.len() == 1 || (parts.len() == 2 && parts[1] == "main.rs");
+            }
+            false
+        });
+        let is_non_test_src = !rel.starts_with("tests/")
+            && !rel.contains("/tests/")
+            && !rel.ends_with("/tests.rs")
+            && rel != "tests.rs"
+            && !rel.ends_with("_test.rs")
+            && !rel.ends_with("_tests.rs");
+        if (is_implicit_pkg_prod || is_non_test_src)
+            && let Some(res) = tree_idx.resolve_with_links(rel)?
+        {
+            prod_reachable_sources.insert(res.target);
+        }
+    }
+
     let mut extra_include_names: BTreeSet<String> = BTreeSet::new();
     let mut extra_include_wrappers: BTreeSet<String> = BTreeSet::new();
     let mut extra_data_include_names: BTreeSet<String> = BTreeSet::new();
@@ -242,6 +289,9 @@ pub(super) fn collect_rust_source_paths(
         }
         proc_macro_files.extend(scan.proc_macro_files().iter().cloned());
         shadowed_tool_namespaces.extend(scan.shadowed_tool_namespaces());
+        if shadowed_tool_namespaces.contains("core") || shadowed_tool_namespaces.contains("std") {
+            shadowed_tool_namespaces.extend(scan.std_core_imported_derives().iter().cloned());
+        }
         let (next_names, next_wrappers) = scan.include_dispatch_names();
         let (next_data_names, next_data_wrappers) = scan.data_include_dispatch_names();
         let names_grew = next_names != extra_include_names
@@ -293,8 +343,11 @@ pub(super) fn collect_rust_source_paths(
                                             ) {
                                                 added_any = true;
                                             }
-                                            if !ext.is_test_only {
-                                                prod_reachable_sources.insert(res.target.clone());
+                                            if !ext.is_test_only
+                                                && prod_reachable_sources.contains(&rel)
+                                                && prod_reachable_sources.insert(res.target.clone())
+                                            {
+                                                added_any = true;
                                             }
                                             if discovered.insert(res.target) {
                                                 added_any = true;
@@ -329,12 +382,41 @@ pub(super) fn collect_rust_source_paths(
                         if record_alias(&mut logical_aliases, &res.target, &res.logical) {
                             added_any = true;
                         }
-                        prod_reachable_sources.insert(res.target.clone());
+                        if prod_reachable_sources.contains(&rel)
+                            && prod_reachable_sources.insert(res.target.clone())
+                        {
+                            added_any = true;
+                        }
                         if discovered.insert(res.target) {
                             added_any = true;
                         }
                     } else if !raw.is_ascii() && repo_has_non_ascii_path {
                         has_unresolved_include = true;
+                    }
+                }
+            }
+            let (doc_incs, doc_unres) = inline::extract_doc_include_paths(
+                src,
+                &extra_data_include_names,
+                &extra_data_wrapper_names,
+            );
+            if doc_unres {
+                has_unresolved_include = true;
+            }
+            for bp in &base_paths {
+                let base_dir = match bp.rsplit_once('/') {
+                    Some((d, _)) => d,
+                    None => "",
+                };
+                for doc_inc in &doc_incs {
+                    let raw = if base_dir.is_empty() {
+                        doc_inc.clone()
+                    } else {
+                        format!("{base_dir}/{doc_inc}")
+                    };
+                    if let Some(res) = tree_idx.resolve_with_links(&raw)? {
+                        doc_include_files.insert(res.target);
+                        doc_include_files.insert(res.logical);
                     }
                 }
             }
@@ -353,6 +435,7 @@ pub(super) fn collect_rust_source_paths(
     Ok(DiscoveredSources {
         rust_sources: discovered,
         prod_reachable_sources,
+        doc_include_files,
         manifest_dirs,
         logical_aliases,
         extra_include_names,

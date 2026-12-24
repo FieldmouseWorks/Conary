@@ -562,23 +562,7 @@ pub(super) fn classify_attrs(
     if has_cfg_test || has_unconditional_test {
         let mut extra = BTreeSet::new();
         for attr in attrs {
-            if matches!(
-                classify_meta(&attr.meta, aliases, local_namespaces)?,
-                AttrEffect::CfgTestOnly | AttrEffect::UnconditionalTestEntry
-            ) {
-                continue;
-            }
-            let path = attr.meta.path();
-            let is_builtin_test_helper =
-                path.leading_colon.is_none() && path.segments.len() == 1 && {
-                    let name = unraw(&path.segments[0].ident);
-                    matches!(name.as_str(), "ignore" | "should_panic")
-                        && !local_namespaces.contains(&name)
-                };
-            if is_builtin_test_helper {
-                continue;
-            }
-            collect_unknown_meta_names(&attr.meta, local_namespaces, false, &mut extra);
+            collect_non_test_attrs(&attr.meta, aliases, local_namespaces, &mut extra)?;
         }
         if let Some(first) = extra.into_iter().next() {
             return Ok(ItemClass::AmbiguousMixed(format!(
@@ -600,6 +584,39 @@ pub(super) fn classify_attrs(
     } else {
         Ok(ItemClass::Production)
     }
+}
+
+fn collect_non_test_attrs(
+    meta: &Meta,
+    aliases: &BTreeSet<String>,
+    local_namespaces: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    if is_single_ident(meta.path(), "cfg_attr")
+        && let Meta::List(list) = meta
+        && let Ok(parsed) = list.parse_args::<CfgAttrArgs>()
+    {
+        for applied in &parsed.applied {
+            collect_non_test_attrs(applied, aliases, local_namespaces, out)?;
+        }
+        return Ok(());
+    }
+    if matches!(
+        classify_meta(meta, aliases, local_namespaces)?,
+        AttrEffect::CfgTestOnly | AttrEffect::UnconditionalTestEntry
+    ) {
+        return Ok(());
+    }
+    let path = meta.path();
+    let is_builtin_test_helper = path.leading_colon.is_none() && path.segments.len() == 1 && {
+        let name = unraw(&path.segments[0].ident);
+        matches!(name.as_str(), "ignore" | "should_panic") && !local_namespaces.contains(&name)
+    };
+    if is_builtin_test_helper {
+        return Ok(());
+    }
+    collect_unknown_meta_names(meta, local_namespaces, false, out);
+    Ok(())
 }
 
 /// Record any unrecognized attribute names on an item (including applied

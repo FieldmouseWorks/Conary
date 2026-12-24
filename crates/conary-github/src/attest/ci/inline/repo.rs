@@ -501,6 +501,10 @@ impl RepoScan {
         out
     }
 
+    pub(crate) fn std_core_imported_derives(&self) -> &BTreeSet<String> {
+        &self.std_core_imported_derives
+    }
+
     pub(crate) fn has_local_proc_macro(&self) -> bool {
         self.has_local_proc_macro
     }

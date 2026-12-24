@@ -135,14 +135,23 @@ pub fn judge(args: &JudgeArgs) -> Result<()> {
             use std::io::Write as _;
             let _ = std::io::stderr().write_all(&output.stdout);
             let _ = std::io::stderr().write_all(&output.stderr);
-            if output.status.code() == Some(101)
-                && (output_has_compile_failure(&output.stdout)
-                    || output_has_compile_failure(&output.stderr))
-            {
-                return Err(format!(
-                    "the negative command failed to compile on tree {tree} (e.g. doctest or test compilation error) rather than failing at test runtime"
-                )
-                .into());
+            if output.status.code() == Some(101) {
+                let stdout = strip_ansi(&output.stdout);
+                let stderr = strip_ansi(&output.stderr);
+                if output_has_compile_or_runner_failure(&stdout)
+                    || output_has_compile_or_runner_failure(&stderr)
+                {
+                    return Err(format!(
+                        "the negative command failed to compile or execute tests on tree {tree} rather than failing at test runtime"
+                    )
+                    .into());
+                }
+                if !output_has_test_failure(&stdout) && !output_has_test_failure(&stderr) {
+                    return Err(format!(
+                        "the negative command exited 101 on tree {tree} without reporting any executed test failure (`test result: FAILED.` with nonzero failed count)"
+                    )
+                    .into());
+                }
             }
             output.status
         } else {
@@ -165,10 +174,7 @@ pub fn judge(args: &JudgeArgs) -> Result<()> {
     Ok(())
 }
 
-/// Detect rustc/rustdoc/Cargo compilation errors (including doctest compilation
-/// failures that `cargo test --no-run` does not build) in captured command
-/// output after stripping ANSI color escapes.
-fn output_has_compile_failure(raw: &[u8]) -> bool {
+fn strip_ansi(raw: &[u8]) -> String {
     let text = String::from_utf8_lossy(raw);
     let mut clean = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -184,10 +190,37 @@ fn output_has_compile_failure(raw: &[u8]) -> bool {
             clean.push(c);
         }
     }
+    clean
+}
+
+/// Detect rustc/rustdoc/Cargo compilation or runner-launch errors (including
+/// doctest compilation failures and missing target runners) in ANSI-stripped
+/// command output.
+fn output_has_compile_or_runner_failure(clean: &str) -> bool {
     clean.contains("Couldn't compile the test.")
         || clean.contains("error: could not compile ")
         || clean.contains("error: failed to compile ")
         || clean.contains("error: aborting due to ")
+        || clean.contains("could not execute process")
+        || clean.contains("never executed")
+}
+
+/// Require affirmative evidence that at least one test executed and failed
+/// (matching libtest/rustdoc's `test result: FAILED. X passed; Y failed;`
+/// summary with `Y >= 1`).
+fn output_has_test_failure(clean: &str) -> bool {
+    clean.lines().any(|line| {
+        let Some(rest) = line.trim().strip_prefix("test result: FAILED.") else {
+            return false;
+        };
+        rest.split(';').any(|part| {
+            let mut words = part.split_whitespace();
+            matches!(
+                (words.next().and_then(|n| n.parse::<usize>().ok()), words.next()),
+                (Some(n), Some("failed")) if n > 0
+            )
+        })
+    })
 }
 
 pub fn attest(cli: &Cli, args: &CiArgs) -> Result<()> {

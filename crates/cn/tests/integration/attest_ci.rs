@@ -376,7 +376,18 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
     let exit_101 = crate::write_executable(
         dir.path(),
         "run-101",
-        &format!("#!{}\nexit 101\n", bash.display()),
+        &format!(
+            "#!{}\necho 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'\nexit 101\n",
+            bash.display()
+        ),
+    );
+    let broken_101 = crate::write_executable(
+        dir.path(),
+        "run-broken-101",
+        &format!(
+            "#!{}\necho 'error: could not execute process `missing-runner` (never executed)' >&2\nexit 101\n",
+            bash.display()
+        ),
     );
     let exit_2 = crate::write_executable(
         dir.path(),
@@ -515,5 +526,23 @@ fn judge_negative_accepts_configured_fail_exit_codes_and_refuses_others() {
     assert!(
         !doctest_err_rejected.status.success(),
         "doctest compilation error on exit 101 must be refused"
+    );
+
+    // Exit 101 from a missing target runner (`never executed` / no executed test
+    // failure summary) must also be refused even when `--build` exited 0.
+    let broken_runner_rejected = cn(&[
+        "judge-negative",
+        "--plan",
+        plan_file.to_str().unwrap(),
+        "--build",
+        build_ok.to_str().unwrap(),
+        "--run",
+        broken_101.to_str().unwrap(),
+        "--fail-exit-code",
+        "101",
+    ]);
+    assert!(
+        !broken_runner_rejected.status.success(),
+        "broken runner exiting 101 without executed test failures must be refused"
     );
 }

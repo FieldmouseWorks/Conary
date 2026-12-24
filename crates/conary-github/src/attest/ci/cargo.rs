@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
-use super::toml::{TomlValue, parse_toml};
+use super::toml::{TomlValue, cargo_manifest_may_activate_tests, parse_toml};
 use super::{Result, git_bytes, inline, removal, tree};
 
 /// Extract `(target_paths, build_scripts, parse_ok)` declared in a `Cargo.toml`
@@ -306,34 +306,47 @@ fn normalize_rel_dir(base_dir: &str, rel: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn resolve_raw_crate_dir(
+/// Resolve a crate directory path both logically (where Cargo compiles `src/`
+/// when `helper/Cargo.toml` is a symlink to `../template/Cargo.toml`) AND
+/// through tracked symlinks (when `link_helper -> real_helper` is a directory
+/// symlink).
+fn resolve_raw_crate_dirs(
     raw: &str,
     rev_tree: &tree::TreeIndex,
-) -> std::result::Result<Option<String>, ()> {
+) -> std::result::Result<Vec<String>, ()> {
+    let mut dirs = Vec::new();
+    if let Some(logical) = normalize_rel_dir("", raw) {
+        dirs.push(logical);
+    }
     let manifest_probe = if raw.is_empty() {
         "Cargo.toml".to_owned()
     } else {
         format!("{raw}/Cargo.toml")
     };
-    match rev_tree.resolve(&manifest_probe) {
-        Ok(Some(resolved_manifest)) => {
-            let dir = resolved_manifest
-                .rsplit_once('/')
-                .map(|(d, _)| d.to_owned())
-                .unwrap_or_default();
-            Ok(Some(dir))
+    match rev_tree.resolve_with_links(&manifest_probe) {
+        Ok(Some(res)) => {
+            for candidate in [res.logical, res.target] {
+                let d = candidate
+                    .rsplit_once('/')
+                    .map(|(p, _)| p.to_owned())
+                    .unwrap_or_default();
+                if !dirs.contains(&d) {
+                    dirs.push(d);
+                }
+            }
+            Ok(dirs)
         }
-        Ok(None) => Ok(normalize_rel_dir("", raw)),
+        Ok(None) => Ok(dirs),
         Err(_) => Err(()),
     }
 }
 
-fn resolve_dep_dir(
+fn resolve_dep_dirs(
     manifest_dir: &str,
     dep: &CargoDepRef,
     manifests: &BTreeMap<String, ManifestGraph>,
     rev_tree: &tree::TreeIndex,
-) -> std::result::Result<Option<String>, ()> {
+) -> std::result::Result<Vec<String>, ()> {
     match dep {
         CargoDepRef::Path(p) => {
             let raw = if manifest_dir.is_empty() {
@@ -341,7 +354,7 @@ fn resolve_dep_dir(
             } else {
                 format!("{manifest_dir}/{p}")
             };
-            resolve_raw_crate_dir(&raw, rev_tree)
+            resolve_raw_crate_dirs(&raw, rev_tree)
         }
         CargoDepRef::Workspace(key) => {
             let mut cur = manifest_dir;
@@ -349,10 +362,10 @@ fn resolve_dep_dir(
                 if let Some(m) = manifests.get(cur)
                     && let Some(raw) = m.workspace_path_deps.get(key)
                 {
-                    return resolve_raw_crate_dir(raw, rev_tree);
+                    return resolve_raw_crate_dirs(raw, rev_tree);
                 }
                 if cur.is_empty() {
-                    return Ok(None);
+                    return Ok(Vec::new());
                 }
                 cur = cur.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
             }
@@ -657,15 +670,15 @@ fn collect_cargo_entry_sources(
             if has_build {
                 rev_has_build_or_pm = true;
                 for dep in &m.build_deps {
-                    match resolve_dep_dir(dir, dep, &manifests, &rev_tree) {
-                        Ok(Some(target_dir)) => {
-                            if rev_code_gen_dirs.insert(target_dir.clone()) {
-                                dir_queue.push_back(target_dir);
-                            }
-                        }
-                        Ok(None) => {
-                            if matches!(dep, CargoDepRef::Path(_)) {
+                    match resolve_dep_dirs(dir, dep, &manifests, &rev_tree) {
+                        Ok(target_dirs) => {
+                            if target_dirs.is_empty() && matches!(dep, CargoDepRef::Path(_)) {
                                 has_unresolved = true;
+                            }
+                            for target_dir in target_dirs {
+                                if rev_code_gen_dirs.insert(target_dir.clone()) {
+                                    dir_queue.push_back(target_dir);
+                                }
                             }
                         }
                         Err(()) => has_unresolved = true,
@@ -681,13 +694,15 @@ fn collect_cargo_entry_sources(
                     } else {
                         format!("{dir}/{p}")
                     };
-                    match resolve_raw_crate_dir(&raw, &rev_tree) {
-                        Ok(Some(target_dir)) => {
-                            if rev_code_gen_dirs.insert(target_dir.clone()) {
-                                dir_queue.push_back(target_dir);
+                    match resolve_raw_crate_dirs(&raw, &rev_tree) {
+                        Ok(target_dirs) if !target_dirs.is_empty() => {
+                            for target_dir in target_dirs {
+                                if rev_code_gen_dirs.insert(target_dir.clone()) {
+                                    dir_queue.push_back(target_dir);
+                                }
                             }
                         }
-                        Ok(None) | Err(()) => has_unresolved = true,
+                        Ok(_) | Err(()) => has_unresolved = true,
                     }
                 }
             }
@@ -695,15 +710,15 @@ fn collect_cargo_entry_sources(
         while let Some(dir) = dir_queue.pop_front() {
             if let Some(m) = manifests.get(&dir) {
                 for dep in m.normal_deps.iter().chain(&m.build_deps) {
-                    match resolve_dep_dir(&dir, dep, &manifests, &rev_tree) {
-                        Ok(Some(target_dir)) => {
-                            if rev_code_gen_dirs.insert(target_dir.clone()) {
-                                dir_queue.push_back(target_dir);
-                            }
-                        }
-                        Ok(None) => {
-                            if matches!(dep, CargoDepRef::Path(_)) {
+                    match resolve_dep_dirs(&dir, dep, &manifests, &rev_tree) {
+                        Ok(target_dirs) => {
+                            if target_dirs.is_empty() && matches!(dep, CargoDepRef::Path(_)) {
                                 has_unresolved = true;
+                            }
+                            for target_dir in target_dirs {
+                                if rev_code_gen_dirs.insert(target_dir.clone()) {
+                                    dir_queue.push_back(target_dir);
+                                }
                             }
                         }
                         Err(()) => has_unresolved = true,
@@ -900,85 +915,4 @@ fn collect_cargo_entry_sources(
         cargo_manifest_targets,
         has_unresolved,
     }
-}
-
-fn cargo_manifest_may_activate_tests(base: &str, head: &str, has_build_script: bool) -> bool {
-    let (Ok(mut base_tbl), Ok(mut head_tbl)) = (parse_toml(base), parse_toml(head)) else {
-        return true;
-    };
-    strip_non_activating(&mut base_tbl, has_build_script);
-    strip_non_activating(&mut head_tbl, has_build_script);
-    base_tbl != head_tbl
-}
-
-fn strip_non_activating(root: &mut BTreeMap<String, TomlValue>, has_build_script: bool) {
-    root.remove("lints");
-    if !has_build_script {
-        for pkg_key in ["package", "project"] {
-            if let Some(TomlValue::Table(pkg)) = root.get_mut(pkg_key) {
-                strip_safe_package_meta(pkg);
-            }
-        }
-    }
-    for dep_key in [
-        "dependencies",
-        "dev-dependencies",
-        "dev_dependencies",
-        "build-dependencies",
-        "build_dependencies",
-    ] {
-        if let Some(TomlValue::Table(deps)) = root.get_mut(dep_key) {
-            strip_safe_deps(deps);
-        }
-    }
-    if let Some(TomlValue::Table(ws)) = root.get_mut("workspace") {
-        ws.remove("lints");
-        if !has_build_script && let Some(TomlValue::Table(pkg)) = ws.get_mut("package") {
-            strip_safe_package_meta(pkg);
-        }
-        if let Some(TomlValue::Table(deps)) = ws.get_mut("dependencies") {
-            strip_safe_deps(deps);
-        }
-    }
-}
-
-fn strip_safe_package_meta(pkg: &mut BTreeMap<String, TomlValue>) {
-    // `edition` is intentionally NOT stripped: switching editions (e.g. 2015 ->
-    // 2018) changes Cargo target/test auto-discovery semantics.
-    for key in [
-        "version",
-        "description",
-        "authors",
-        "license",
-        "license-file",
-        "rust-version",
-        "repository",
-        "homepage",
-        "documentation",
-        "readme",
-        "keywords",
-        "categories",
-        "publish",
-    ] {
-        pkg.remove(key);
-    }
-}
-
-fn strip_safe_deps(deps: &mut BTreeMap<String, TomlValue>) {
-    deps.retain(|_, val| match val {
-        TomlValue::Str(_) => false,
-        TomlValue::Table(spec) => spec.keys().any(|k| {
-            matches!(
-                k.as_str(),
-                "features"
-                    | "default-features"
-                    | "default_features"
-                    | "optional"
-                    | "path"
-                    | "workspace"
-                    | "package"
-            )
-        }),
-        _ => true,
-    });
 }

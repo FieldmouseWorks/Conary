@@ -141,6 +141,7 @@ pub(super) fn collect_macro_body_attr_names(
 pub(super) fn collect_doctest_blocks(clean: &str, file: &syn::File) -> Vec<String> {
     struct DocCollector<'a> {
         clean: &'a str,
+        cfg_stack: Vec<(String, String)>,
         blocks: Vec<String>,
     }
     impl DocCollector<'_> {
@@ -155,42 +156,42 @@ pub(super) fn collect_doctest_blocks(clean: &str, file: &syn::File) -> Vec<Strin
                     &mut has_dynamic_doc,
                 );
             }
+            let mut eff_cfg = self.cfg_stack.clone();
+            eff_cfg.extend(enclosing_cfg_signature(attrs));
             if has_dynamic_doc {
                 self.blocks
-                    .push(format!("dynamic:{}", doc_lines.join("\n")));
+                    .push(format!("dynamic:{eff_cfg:?}:{}", doc_lines.join("\n")));
                 return;
             }
             if doc_lines.is_empty() {
                 return;
             }
             let combined = doc_lines.join("\n");
-            let may_have_doctest = combined.lines().any(|line| {
-                // `/// foo` produces `" foo"` (one leading space from rustc);
-                // strip at most one leading space before checking Markdown
-                // 4-space indented code blocks or fenced code blocks.
-                let stripped = line.strip_prefix(' ').unwrap_or(line);
-                let trimmed = stripped.trim_start();
-                trimmed.starts_with("```")
-                    || trimmed.starts_with("~~~")
-                    || stripped.starts_with("    ")
-                    || stripped.starts_with('\t')
-            });
+            let may_have_doctest = combined.lines().any(line_may_start_doctest);
             if may_have_doctest {
-                self.blocks.push(combined);
+                self.blocks.push(format!("{eff_cfg:?}:{combined}"));
             }
         }
     }
     impl<'ast> Visit<'ast> for DocCollector<'_> {
         fn visit_file(&mut self, f: &'ast syn::File) {
             self.inspect_attrs(&f.attrs);
+            let prev = self.cfg_stack.len();
+            self.cfg_stack.extend(enclosing_cfg_signature(&f.attrs));
             visit::visit_file(self, f);
+            self.cfg_stack.truncate(prev);
         }
         fn visit_item(&mut self, i: &'ast Item) {
-            self.inspect_attrs(outer_attrs(i));
+            let attrs = outer_attrs(i);
+            self.inspect_attrs(attrs);
+            let prev = self.cfg_stack.len();
+            self.cfg_stack.extend(enclosing_cfg_signature(attrs));
             if let Item::Mod(m) = i {
                 self.inspect_attrs(&m.attrs);
+                self.cfg_stack.extend(enclosing_cfg_signature(&m.attrs));
             }
             visit::visit_item(self, i);
+            self.cfg_stack.truncate(prev);
         }
         fn visit_impl_item(&mut self, i: &'ast syn::ImplItem) {
             let attrs = match i {
@@ -201,7 +202,10 @@ pub(super) fn collect_doctest_blocks(clean: &str, file: &syn::File) -> Vec<Strin
                 _ => &[],
             };
             self.inspect_attrs(attrs);
+            let prev = self.cfg_stack.len();
+            self.cfg_stack.extend(enclosing_cfg_signature(attrs));
             visit::visit_impl_item(self, i);
+            self.cfg_stack.truncate(prev);
         }
         fn visit_trait_item(&mut self, i: &'ast syn::TraitItem) {
             let attrs = match i {
@@ -212,7 +216,10 @@ pub(super) fn collect_doctest_blocks(clean: &str, file: &syn::File) -> Vec<Strin
                 _ => &[],
             };
             self.inspect_attrs(attrs);
+            let prev = self.cfg_stack.len();
+            self.cfg_stack.extend(enclosing_cfg_signature(attrs));
             visit::visit_trait_item(self, i);
+            self.cfg_stack.truncate(prev);
         }
         fn visit_variant(&mut self, v: &'ast syn::Variant) {
             self.inspect_attrs(&v.attrs);
@@ -225,17 +232,127 @@ pub(super) fn collect_doctest_blocks(clean: &str, file: &syn::File) -> Vec<Strin
         fn visit_macro(&mut self, mac: &'ast syn::Macro) {
             let s = mac.tokens.to_string();
             if s.contains("```") || s.contains("~~~") {
-                self.blocks.push(format!("macro_doc:{s}"));
+                self.blocks
+                    .push(format!("macro_doc:{:?}:{s}", self.cfg_stack));
             }
             visit::visit_macro(self, mac);
         }
     }
     let mut c = DocCollector {
         clean,
+        cfg_stack: Vec::new(),
         blocks: Vec::new(),
     };
     c.visit_file(file);
     c.blocks
+}
+
+fn line_may_start_doctest(line: &str) -> bool {
+    // Check both raw line (for `///    code` with no separating space) and
+    // line after stripping Markdown blockquote markers (`> `).
+    if line.starts_with("    ") || line.starts_with('\t') {
+        return true;
+    }
+    let mut cur = line.trim_start();
+    if cur.starts_with("```") || cur.starts_with("~~~") {
+        return true;
+    }
+    while let Some(after_gt) = cur.strip_prefix('>') {
+        let after_one_space = after_gt.strip_prefix(' ').unwrap_or(after_gt);
+        if after_gt.starts_with("    ")
+            || after_gt.starts_with('\t')
+            || after_one_space.starts_with("    ")
+            || after_one_space.starts_with('\t')
+        {
+            return true;
+        }
+        cur = after_one_space.trim_start();
+        if cur.starts_with("```") || cur.starts_with("~~~") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extract literal file paths referenced via `#[doc = include_str!("...")]`
+/// (including cross-file `include_str` aliases) across a Rust source file.
+/// Returns `(paths, has_unresolved_doc_include)`.
+pub(in crate::attest::ci) fn extract_doc_include_paths(
+    src: &str,
+    extra_data_include_names: &BTreeSet<String>,
+    extra_data_wrapper_names: &BTreeSet<String>,
+) -> (Vec<String>, bool) {
+    let (_, _, clean) = split_leading_prefix(src);
+    let Ok(file) = syn::parse_file(clean) else {
+        return (Vec::new(), false);
+    };
+    struct DocIncFinder<'a> {
+        names: &'a BTreeSet<String>,
+        wrappers: &'a BTreeSet<String>,
+        paths: Vec<String>,
+        unresolved: bool,
+    }
+    impl DocIncFinder<'_> {
+        fn inspect_meta(&mut self, meta: &syn::Meta) {
+            let path = meta.path();
+            if path.leading_colon.is_none()
+                && path.segments.len() == 1
+                && unraw(&path.segments[0].ident) == "doc"
+            {
+                if let syn::Meta::NameValue(nv) = meta
+                    && !matches!(
+                        &nv.value,
+                        syn::Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Str(_),
+                            ..
+                        })
+                    )
+                {
+                    if let syn::Expr::Macro(m) = &nv.value {
+                        let mname = super::attrs::path_last_segment(&m.mac.path);
+                        if super::attrs::matches_alias(&mname, self.wrappers) {
+                            self.unresolved = true;
+                        } else if mname == "include_str"
+                            || super::attrs::matches_alias(&mname, self.names)
+                        {
+                            if let Ok(lit) = syn::parse2::<syn::LitStr>(m.mac.tokens.clone()) {
+                                self.paths.push(lit.value());
+                            } else {
+                                self.unresolved = true;
+                            }
+                        } else {
+                            self.unresolved = true;
+                        }
+                    } else {
+                        self.unresolved = true;
+                    }
+                }
+                return;
+            }
+            if path.leading_colon.is_none()
+                && path.segments.len() == 1
+                && unraw(&path.segments[0].ident) == "cfg_attr"
+                && let syn::Meta::List(list) = meta
+                && list.tokens.to_string().contains("doc")
+            {
+                self.unresolved = true;
+            }
+        }
+    }
+    impl<'ast> Visit<'ast> for DocIncFinder<'_> {
+        fn visit_attribute(&mut self, attr: &'ast Attribute) {
+            self.inspect_meta(&attr.meta);
+            visit::visit_attribute(self, attr);
+        }
+    }
+    let mut finder = DocIncFinder {
+        names: extra_data_include_names,
+        wrappers: extra_data_wrapper_names,
+        paths: Vec::new(),
+        unresolved: false,
+    };
+    finder.visit_file(&file);
+    (finder.paths, finder.unresolved)
 }
 
 fn collect_doc_attr_values(

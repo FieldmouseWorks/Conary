@@ -610,3 +610,69 @@ fn apply_edits(src: &str, mut edits: Vec<(usize, usize, String)>) -> String {
     out.push_str(&src[cursor..]);
     out
 }
+
+/// Resolve local transitive macro forwarding AND propagate any callee that was
+/// NOT already unconditionally defined before the wrapper's definition (plus
+/// non-builtin attributes/derives in reachable local macro bodies) into
+/// `parsed.item_macros` and `parsed.unknown_attrs`.
+pub(super) fn resolve_local_macros(parsed: &mut ParsedFile) {
+    let mut local_test_macros = BTreeSet::new();
+    let mut local_defs_by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, def) in parsed.local_macros.iter().enumerate() {
+        local_defs_by_name
+            .entry(def.name.clone())
+            .or_default()
+            .push(idx);
+        if def.direct {
+            local_test_macros.insert(def.name.clone());
+        }
+    }
+    loop {
+        let mut changed = false;
+        for def in &parsed.local_macros {
+            if !local_test_macros.contains(&def.name)
+                && def.callees.iter().any(|c| local_test_macros.contains(c))
+            {
+                local_test_macros.insert(def.name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut visited_local = BTreeSet::new();
+    let mut queue: Vec<String> = parsed
+        .invoked_local_macros
+        .iter()
+        .map(|(_, n)| n.clone())
+        .collect();
+    while let Some(name) = queue.pop() {
+        if !visited_local.insert(name.clone()) {
+            continue;
+        }
+        if local_test_macros.contains(&name) {
+            parsed.suspicious_prod_items.push((
+                Vec::new(),
+                name.clone(),
+                format!("local macro `{name}!` transitively generates `#[test]`/`#[cfg(test)]` or `include!` items; move tests into a dedicated test file"),
+            ));
+            continue;
+        }
+        if let Some(indices) = local_defs_by_name.get(&name) {
+            for &idx in indices {
+                let def = &parsed.local_macros[idx];
+                parsed.unknown_attrs.extend(def.body_attrs.iter().cloned());
+                for callee in &def.callees {
+                    if local_defs_by_name.contains_key(callee) {
+                        queue.push(callee.clone());
+                    }
+                    if !def.visible_at_def.contains(callee) {
+                        parsed.item_macros.insert(callee.clone());
+                    }
+                }
+            }
+        }
+    }
+}
