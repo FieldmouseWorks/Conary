@@ -13,7 +13,10 @@ use super::attrs::{
     collect_macro_callees, collect_token_attr_names, macro_def_may_emit_test_attr, matches_alias,
     path_last_segment, tokens_declare_external_mod, unraw,
 };
-use super::tokens::{is_dynamic_macro_bang, is_split_metavar_macro_call};
+use super::tokens::{
+    collect_tt_metavars, is_dynamic_macro_bang, is_split_metavar_macro_call,
+    tokens_contain_standalone_bang,
+};
 use super::util::split_leading_prefix;
 
 /// Return true if `src` anywhere (including inside `#[cfg(test)] mod`,
@@ -344,8 +347,11 @@ pub(crate) fn extract_include_paths(
         let mut local_aliases = BTreeSet::new();
         if let Ok(ts) = clean.parse::<proc_macro2::TokenStream>() {
             collect_token_include_aliases(&ts, extra_include_names, &mut local_aliases);
+            let mut tt_vars = BTreeSet::new();
+            collect_tt_metavars(&ts, &mut tt_vars);
             scan_macro_tokens_for_includes(
                 &ts,
+                &tt_vars,
                 &local_aliases,
                 extra_include_names,
                 &mut paths,
@@ -366,8 +372,11 @@ pub(crate) fn extract_include_paths(
     impl<'ast> Visit<'ast> for IncludeFinder<'_> {
         fn visit_macro(&mut self, mac: &'ast syn::Macro) {
             if mac.path.is_ident("macro_rules") {
+                let mut tt_vars = BTreeSet::new();
+                collect_tt_metavars(&mac.tokens, &mut tt_vars);
                 scan_macro_tokens_for_includes(
                     &mac.tokens,
+                    &tt_vars,
                     self.aliases,
                     self.extra,
                     &mut self.paths,
@@ -386,8 +395,13 @@ pub(crate) fn extract_include_paths(
                     self.unresolved = true;
                 }
             } else {
+                if tokens_contain_standalone_bang(&mac.tokens) {
+                    self.unresolved = true;
+                }
+                let empty_tt = BTreeSet::new();
                 scan_macro_tokens_for_includes(
                     &mac.tokens,
+                    &empty_tt,
                     self.aliases,
                     self.extra,
                     &mut self.paths,
@@ -450,6 +464,7 @@ fn collect_as_pairs(tokens: &proc_macro2::TokenStream, pairs: &mut Vec<(String, 
 
 fn scan_macro_tokens_for_includes(
     tokens: &proc_macro2::TokenStream,
+    tt_vars: &BTreeSet<String>,
     aliases: &BTreeSet<String>,
     extra: &BTreeSet<String>,
     paths: &mut Vec<String>,
@@ -478,13 +493,15 @@ fn scan_macro_tokens_for_includes(
             }
         }
         // Catch metavariable macro dispatch (`$name!("cases.inc")`,
-        // `$m!$args`, `$($p)...*!("cases.inc")`, `$m $bang ("cases.inc")`),
-        // which can invoke `include!` indirectly.
-        if is_dynamic_macro_bang(&tts, i) || is_split_metavar_macro_call(&tts, i) {
+        // `$m!$args`, `$($p)...*!("cases.inc")`, `load $bang ("cases.inc")`,
+        // `include $($m)* ("cases.inc")`, `$m $bang ("cases.inc")`).
+        if is_dynamic_macro_bang(&tts, i)
+            || is_split_metavar_macro_call(&tts, i, tt_vars, aliases, extra)
+        {
             *unresolved = true;
         }
         if let TokenTree::Group(g) = &tts[i] {
-            scan_macro_tokens_for_includes(&g.stream(), aliases, extra, paths, unresolved);
+            scan_macro_tokens_for_includes(&g.stream(), tt_vars, aliases, extra, paths, unresolved);
         }
     }
 }

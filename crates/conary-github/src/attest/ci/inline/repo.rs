@@ -257,6 +257,7 @@ impl RepoScan {
                         false,
                         false,
                         false,
+                        false,
                         &mut raw_renames,
                         &mut unused_wildcards,
                         &mut self.scan.has_dynamic_macro_alias,

@@ -19,7 +19,10 @@ use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 
-use super::tokens::{is_dynamic_macro_bang, is_split_metavar_macro_call};
+use super::tokens::{
+    collect_tt_metavars, is_dynamic_macro_bang, is_split_metavar_macro_call,
+    preceding_metavar_or_rep,
+};
 use syn::{Attribute, Ident, LitBool, Meta, MetaList, Path, Token, UseTree};
 
 /// Classification of a Rust item with respect to test vs. production builds.
@@ -624,47 +627,43 @@ pub(super) fn macro_def_may_emit_test_attr(
     tokens: &TokenStream,
     aliases: &BTreeSet<String>,
 ) -> bool {
+    let mut tt_vars = BTreeSet::new();
+    collect_tt_metavars(tokens, &mut tt_vars);
+    macro_def_may_emit_test_attr_inner(tokens, aliases, &tt_vars)
+}
+
+fn macro_def_may_emit_test_attr_inner(
+    tokens: &TokenStream,
+    aliases: &BTreeSet<String>,
+    tt_vars: &BTreeSet<String>,
+) -> bool {
+    let empty = BTreeSet::new();
     let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
-    let mut i = 0;
-    while i < tts.len() {
-        if let TokenTree::Punct(p) = &tts[i]
-            && p.as_char() == '#'
+    for i in 0..tts.len() {
+        // Catch `#[test]`, `#![test]`, `$hash [test]`, `$hash ![test]`, and
+        // repetition-forwarded `$($h)* [test]` / `$($h)+ [test]` / `$($h)? [test]`.
+        if let TokenTree::Group(g) = &tts[i]
+            && g.delimiter() == Delimiter::Bracket
+            && bracket_tokens_may_be_test(&g.stream(), aliases)
         {
-            let mut next = i + 1;
-            if let Some(TokenTree::Punct(bang)) = tts.get(next)
-                && bang.as_char() == '!'
-            {
-                next += 1;
-            }
-            if let Some(TokenTree::Group(g)) = tts.get(next)
-                && g.delimiter() == Delimiter::Bracket
-                && bracket_tokens_may_be_test(&g.stream(), aliases)
-            {
-                return true;
-            }
-        }
-        // Catch attribute punctuation forwarded via a metavariable:
-        // `$hash [test] fn added() {}` or `$hash ![test]`.
-        if let (TokenTree::Punct(dollar), Some(TokenTree::Ident(_))) = (&tts[i], tts.get(i + 1))
-            && dollar.as_char() == '$'
-        {
-            let mut next = i + 2;
-            if let Some(TokenTree::Punct(bang)) = tts.get(next)
-                && bang.as_char() == '!'
-            {
-                next += 1;
-            }
-            if let Some(TokenTree::Group(g)) = tts.get(next)
-                && g.delimiter() == Delimiter::Bracket
-                && bracket_tokens_may_be_test(&g.stream(), aliases)
-            {
+            let pre = if i > 0 && matches!(&tts[i - 1], TokenTree::Punct(p) if p.as_char() == '!') {
+                i - 1
+            } else {
+                i
+            };
+            let has_hash_or_metavar = (pre > 0
+                && matches!(&tts[pre - 1], TokenTree::Punct(p) if p.as_char() == '#'))
+                || preceding_metavar_or_rep(&tts, pre, None).is_some();
+            if has_hash_or_metavar {
                 return true;
             }
         }
         // Catch metavariable macro dispatch (`$m!(...)`, `$m!$args`,
-        // `$($p)...*!(...)`, `$m $bang (...)`), which can forward `include!`
-        // or any test-generating macro.
-        if is_dynamic_macro_bang(&tts, i) || is_split_metavar_macro_call(&tts, i) {
+        // `$($p)...*!(...)`, `$m $bang (...)`, `load $bang (...)`,
+        // `include $($m)* (...)`).
+        if is_dynamic_macro_bang(&tts, i)
+            || is_split_metavar_macro_call(&tts, i, tt_vars, aliases, &empty)
+        {
             return true;
         }
         // Catch external `mod ...;` declarations (including `mod $m;` and
@@ -695,26 +694,62 @@ pub(super) fn macro_def_may_emit_test_attr(
             }
         }
         if let TokenTree::Group(g) = &tts[i]
-            && macro_def_may_emit_test_attr(&g.stream(), aliases)
+            && macro_def_may_emit_test_attr_inner(&g.stream(), aliases, tt_vars)
         {
             return true;
         }
-        i += 1;
     }
     false
 }
 
-/// Collect unqualified names of all `<ident>!(...)` macro invocations inside a
-/// `macro_rules!` token stream (for transitive macro call-graph propagation).
+/// Collect unqualified names of all `<ident>!(...)`, `<ident>!$args`, and
+/// split-bang `<ident> $bang (...)` macro invocations inside a `macro_rules!`
+/// token stream (for transitive macro call-graph propagation).
 pub(super) fn collect_macro_callees(tokens: &TokenStream, out: &mut BTreeSet<String>) {
     let tts: Vec<TokenTree> = tokens.clone().into_iter().collect();
     for i in 0..tts.len() {
-        if let (TokenTree::Ident(id), Some(TokenTree::Punct(bang)), Some(TokenTree::Group(_))) =
+        if let (TokenTree::Ident(id), Some(TokenTree::Punct(bang)), Some(rhs)) =
             (&tts[i], tts.get(i + 1), tts.get(i + 2))
             && bang.as_char() == '!'
+            && (matches!(rhs, TokenTree::Group(_))
+                || matches!(rhs, TokenTree::Punct(d) if d.as_char() == '$'))
         {
             let name = unraw(id);
             if name != "macro_rules" {
+                out.insert(name);
+            }
+        }
+        if matches!(&tts[i], TokenTree::Group(_))
+            && let Some((bang_start, _)) = preceding_metavar_or_rep(&tts, i, None)
+            && bang_start > 0
+            && let TokenTree::Ident(id) = &tts[bang_start - 1]
+        {
+            let name = unraw(id);
+            if !matches!(
+                name.as_str(),
+                "macro_rules"
+                    | "fn"
+                    | "struct"
+                    | "enum"
+                    | "union"
+                    | "impl"
+                    | "trait"
+                    | "mod"
+                    | "if"
+                    | "else"
+                    | "match"
+                    | "while"
+                    | "for"
+                    | "loop"
+                    | "let"
+                    | "return"
+                    | "pub"
+                    | "use"
+                    | "type"
+                    | "const"
+                    | "static"
+                    | "where"
+            ) {
                 out.insert(name);
             }
         }
