@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use conary_github::cache;
 use conary_github::undo::Stopped;
 
-use crate::{Unnamed, attest, gate_cmd, sync};
+use crate::{Unnamed, attest, gate_cmd, sync, undo_cmd};
 
 /// The exit status when GitHub couldn't be asked just now (its rate limit,
 /// its own errors, the network), BSD's EX_TEMPFAIL: running it again later
@@ -40,6 +40,7 @@ pub(crate) fn refused(e: &(dyn Error + 'static)) -> bool {
         || e.is::<Unnamed>()
         || e.is::<attest::Refused>()
         || e.is::<gate_cmd::Refused>()
+        || e.is::<undo_cmd::Refused>()
         || e.downcast_ref::<cache::CacheError>()
             .is_some_and(cache::CacheError::refused)
 }

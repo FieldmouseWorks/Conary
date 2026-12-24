@@ -9,7 +9,7 @@ use conary_github::attest::{Signer, Trust, service::Producers};
 
 use crate::Result;
 
-#[derive(Args, Debug, Default)]
+#[derive(Args, Clone, Debug, Default)]
 pub(crate) struct TrustArgs {
     /// Workflows whose jobs may sign CI attestations, as
     /// `owner/repo/.github/workflows/FILE`. Repeat `--signer-workflow` or pass
