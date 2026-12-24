@@ -290,7 +290,7 @@ jobs:
               exit 1
             fi
             head_sha="${INPUT_HEAD:-$EVENT_HEAD}"
-            if [ -n "$head_sha" ] && [[ ! "$head_sha" =~ ^[0-9a-f]{40,64}$ ]]; then
+            if [ -n "$head_sha" ] && [[ ! "$head_sha" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
               echo "invalid head commit SHA: $head_sha" >&2
               exit 1
             fi
@@ -298,15 +298,18 @@ jobs:
           fi
           jq -se '
             length == 1
-            and (.[0] | type == "array" and length > 0 and all(.[];
-              type == "object"
-              and (.pr | type == "number" and . >= 1 and floor == .)
-              and (
-                (has("head") | not)
-                or .head == null
-                or (.head | type == "string" and (. == "" or test("^[0-9a-f]{40,64}$")))
+            and (.[0] | type == "array" and length > 0
+              and (([.[].pr] | length) == ([.[].pr] | unique | length))
+              and all(.[];
+                type == "object"
+                and (.pr | type == "number" and . >= 1 and floor == .)
+                and (
+                  (has("head") | not)
+                  or .head == null
+                  or (.head | type == "string" and (. == "" or test("\\A([0-9a-f]{40}|[0-9a-f]{64})\\z")))
+                )
               )
-            ))
+            )
           ' <<< "$targets_json" >/dev/null
           targets_tsv="$out_dir/targets.tsv"
           jq -sr '.[0][] | [(.pr | tostring), (.head // "")] | @tsv' <<< "$targets_json" > "$targets_tsv"
@@ -326,13 +329,15 @@ jobs:
               echo "invalid pull request number in targets: '$pr'" >&2
               exit 1
             fi
-            if [ -n "$head_sha" ] && [[ ! "$head_sha" =~ ^[0-9a-f]{40,64}$ ]]; then
+            if [ -n "$head_sha" ] && [[ ! "$head_sha" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
               echo "invalid head commit SHA in targets: '$head_sha'" >&2
               exit 1
             fi
 
             json_out="$out_dir/decision-${pr}.json"
             md_out="$out_dir/summary-${pr}.md"
+            effective_md="$out_dir/effective-${pr}.md"
+            rm -f "$json_out" "$md_out" "$effective_md"
             args=(gate "$GITHUB_REPOSITORY" "$pr" --markdown-out "$md_out")
             if [ -n "$head_sha" ]; then
               args+=(--head "$head_sha")
