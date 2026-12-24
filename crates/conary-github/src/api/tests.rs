@@ -616,6 +616,21 @@ fn a_comparison_listing_as_many_files_as_github_lists_may_be_cut_short() {
 }
 
 #[test]
+fn comparison_omitting_files_and_incomplete_check_runs_fail_closed() {
+    let (base, _) = github(vec![answer(r#"{"merge_base_commit":{"sha":"b"}}"#.into())]);
+    let err = Api::new(&base, Tokens::given("t"))
+        .files("o/r", "b", "h")
+        .unwrap_err();
+    assert!(err.to_string().contains("omitted `files`"), "{err}");
+
+    let (base2, _) = github(vec![answer(r#"{"total_count":1,"check_runs":[]}"#.into())]);
+    let err2 = Api::new(&base2, Tokens::given("t"))
+        .check_runs("o/r", "h")
+        .unwrap_err();
+    assert!(err2.to_string().contains("incomplete check-runs"), "{err2}");
+}
+
+#[test]
 fn delete_branch_only_ignores_422_for_missing_reference() {
     use crate::branches::Branches;
 

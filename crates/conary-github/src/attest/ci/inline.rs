@@ -14,12 +14,20 @@ pub(super) struct Analysis {
     /// Whether `head` adds or modifies at least one inline test item compared
     /// to `base` (pure deletions and identical items do not count).
     pub(super) adds_tests: bool,
+    /// Whether `head` removed all inline test items that existed in `base`,
+    /// which could break old code referencing a test helper.
+    pub(super) removes_all_tests: bool,
     /// Whether any non-test code in the file changed.
     pub(super) changes_non_test: bool,
     /// When inline test items changed (added, edited, or deleted), the file
     /// formed from `base`'s non-test code spliced with `head`'s inline test
     /// items. `None` when inline tests are unchanged.
     pub(super) spliced: Option<String>,
+}
+
+/// Whether `src` contains at least one inline test item.
+pub(super) fn has_inline_tests(src: &str) -> bool {
+    !scan_file(src).items.is_empty()
 }
 
 /// An inline test item and the inline module path enclosing it (`[]` for file root).
@@ -38,7 +46,9 @@ struct ModBlock {
 }
 
 /// Compare `base` and `head` versions of a non-test `.rs` file.
-pub(super) fn analyze(base: &str, head: &str) -> Analysis {
+/// Fails closed if `head` places inline tests inside a nested module scope
+/// that did not exist in `base`.
+pub(super) fn analyze(base: &str, head: &str) -> Result<Analysis, String> {
     let base_scan = scan_file(base);
     let head_scan = scan_file(head);
 
@@ -58,11 +68,12 @@ pub(super) fn analyze(base: &str, head: &str) -> Analysis {
         .collect();
 
     if base_items == head_items {
-        return Analysis {
+        return Ok(Analysis {
             adds_tests: false,
+            removes_all_tests: false,
             changes_non_test,
             spliced: None,
-        };
+        });
     }
 
     // Count multiset of base inline test items so pure deletions or reordering
@@ -82,18 +93,21 @@ pub(super) fn analyze(base: &str, head: &str) -> Analysis {
         }
     }
 
-    let spliced = splice(base, &base_scan, head, &head_scan);
-    Analysis {
+    let removes_all_tests = !base_items.is_empty() && head_items.is_empty();
+    let spliced = splice(base, &base_scan, head, &head_scan)?;
+    Ok(Analysis {
         adds_tests,
+        removes_all_tests,
         changes_non_test,
         spliced: Some(spliced),
-    }
+    })
 }
 
 /// Build `base`'s non-test code with `head`'s inline test items inserted into
-/// their matching module scopes (falling back to file root if a nested module
-/// did not exist in `base`).
-fn splice(base: &str, base_scan: &Scan, head: &str, head_scan: &Scan) -> String {
+/// their matching module scopes. Refuses if `head` places an inline test in a
+/// nested module scope that did not exist in `base` (never relocates it to the
+/// file root where `super::` would resolve to the wrong module).
+fn splice(base: &str, base_scan: &Scan, head: &str, head_scan: &Scan) -> Result<String, String> {
     // Map each scope to the closing-brace offset in `base`.
     let scope_close: HashMap<&[String], usize> = base_scan
         .mods
@@ -104,14 +118,17 @@ fn splice(base: &str, base_scan: &Scan, head: &str, head_scan: &Scan) -> String 
     // Group head inline test snippets by their target insertion offset in `base`.
     let mut insertions: HashMap<usize, Vec<&str>> = HashMap::new();
     for item in &head_scan.items {
-        let pos = if item.scope.is_empty() {
-            base.len()
-        } else {
-            scope_close
-                .get(item.scope.as_slice())
-                .copied()
-                .unwrap_or(base.len())
-        };
+        let pos =
+            if item.scope.is_empty() {
+                base.len()
+            } else {
+                scope_close.get(item.scope.as_slice()).copied().ok_or_else(|| {
+                format!(
+                    "inline test in new nested module `{}` cannot be safely spliced onto base",
+                    item.scope.join("::")
+                )
+            })?
+            };
         insertions
             .entry(pos)
             .or_default()
@@ -168,7 +185,7 @@ fn splice(base: &str, base_scan: &Scan, head: &str, head_scan: &Scan) -> String 
         cursor = next;
     }
 
-    out
+    Ok(out)
 }
 
 fn strip_spans(src: &str, items: &[InlineItem]) -> String {
@@ -301,9 +318,10 @@ fn scan_module_body(src: &str, start: usize, end: usize, scope: &mut Vec<String>
             }
         }
 
-        // Handle items like `const X: S = S { a: 1 };` or `static X: S = S { ... };`
-        // where `{ ... }` is inside an initializer expression rather than the
-        // item body. Exclude `struct S<T = u8> { ... }` and `const fn` items.
+        // Handle items where `{ ... }` appears before the terminating `;`:
+        // grouped imports (`use crate::{A, B};`) and `const`/`static`/`type`
+        // items with `=` before `{`. Excludes `struct S<T = u8> { ... }` and
+        // `const fn` items.
         let header_end = open_brace.unwrap_or_else(|| {
             if ended_with_semi {
                 item_end.saturating_sub(1)
@@ -312,7 +330,7 @@ fn scan_module_body(src: &str, start: usize, end: usize, scope: &mut Vec<String>
             }
         });
         let header = &src[header_start..header_end];
-        if open_brace.is_some() && is_value_item_with_assignment(header) {
+        if open_brace.is_some() && continues_past_brace(header) {
             // Continue scanning to the terminating `;`.
             while i < end {
                 let b = bytes[i];
@@ -397,6 +415,16 @@ fn is_test_attr(attr: &str) -> bool {
         && tokens.last().map(String::as_str) == Some(")")
     {
         return cfg_implies_test(&tokens[2..tokens.len() - 1]);
+    }
+    // `#[cfg_attr(test, ...)]` or `#[cfg_attr(all(..., test, ...), ...)]`
+    if tokens.first().map(String::as_str) == Some("cfg_attr")
+        && tokens.get(1).map(String::as_str) == Some("(")
+        && tokens.last().map(String::as_str) == Some(")")
+    {
+        let inner = &tokens[2..tokens.len() - 1];
+        if let Some(pred) = split_top_level_commas(inner).first() {
+            return cfg_implies_test(pred);
+        }
     }
     false
 }
@@ -529,7 +557,7 @@ fn parse_mod_header(header: &str) -> Option<String> {
     None
 }
 
-fn is_value_item_with_assignment(header: &str) -> bool {
+fn continues_past_brace(header: &str) -> bool {
     let words = header_words(header);
     let mut i = 0;
     if words.get(i).map(String::as_str) == Some("pub") {
@@ -538,12 +566,15 @@ fn is_value_item_with_assignment(header: &str) -> bool {
     if words.get(i).map(String::as_str) == Some("unsafe") {
         i += 1;
     }
-    let is_const_or_static = match words.get(i).map(String::as_str) {
-        Some("const") => words.get(i + 1).map(String::as_str) != Some("fn"),
-        Some("static") => true,
+    match words.get(i).map(String::as_str) {
+        Some("use") => true,
+        Some("const") => {
+            words.get(i + 1).map(String::as_str) != Some("fn")
+                && has_assignment_before_brace(header)
+        }
+        Some("static" | "type") => has_assignment_before_brace(header),
         _ => false,
-    };
-    is_const_or_static && has_assignment_before_brace(header)
+    }
 }
 
 fn has_assignment_before_brace(header: &str) -> bool {
@@ -607,6 +638,7 @@ fn header_words(s: &str) -> Vec<String> {
 }
 
 fn is_ident(s: &str) -> bool {
+    let s = s.strip_prefix("r#").unwrap_or(s);
     let mut bytes = s.bytes();
     bytes.next().is_some_and(is_ident_start) && bytes.all(is_ident_continue)
 }
@@ -829,8 +861,9 @@ mod tests {
     fn splices_head_inline_cfg_test_onto_base_non_test_code() {
         let base = "pub fn f() -> u32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn old() { assert_eq!(super::f(), 1); }\n}\n";
         let head = "pub fn f() -> u32 { 2 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn new() { assert_eq!(super::f(), 2); }\n}\n";
-        let got = analyze(base, head);
+        let got = analyze(base, head).unwrap();
         assert!(got.adds_tests);
+        assert!(!got.removes_all_tests);
         assert!(got.changes_non_test);
         let spliced = got.spliced.unwrap();
         assert!(spliced.contains("pub fn f() -> u32 { 1 }"));
@@ -843,7 +876,7 @@ mod tests {
     fn detects_added_inline_cfg_test_when_base_had_none() {
         let base = "pub fn ok() -> bool { false }\n";
         let head = "pub fn ok() -> bool { true }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn catches() { assert!(super::ok()); }\n}\n";
-        let got = analyze(base, head);
+        let got = analyze(base, head).unwrap();
         assert!(got.adds_tests);
         assert!(got.changes_non_test);
         let spliced = got.spliced.unwrap();
@@ -855,17 +888,18 @@ mod tests {
     fn pure_inline_test_edit_marks_changes_non_test_false() {
         let base = "pub fn f() -> u32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn a() {} }\n";
         let head = "pub fn f() -> u32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn b() {} }\n";
-        let got = analyze(base, head);
+        let got = analyze(base, head).unwrap();
         assert!(got.adds_tests);
         assert!(!got.changes_non_test);
     }
 
     #[test]
-    fn pure_inline_test_deletion_does_not_count_as_adding_tests() {
+    fn pure_inline_test_deletion_marks_removes_all_tests_and_does_not_add_tests() {
         let base = "pub fn f() -> u32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn a() {} }\n";
         let head = "pub fn f() -> u32 { 2 }\n";
-        let got = analyze(base, head);
+        let got = analyze(base, head).unwrap();
         assert!(!got.adds_tests);
+        assert!(got.removes_all_tests);
         assert!(got.changes_non_test);
         assert_eq!(got.spliced.as_deref(), Some("pub fn f() -> u32 { 1 }\n"));
     }
@@ -874,14 +908,14 @@ mod tests {
     fn external_mod_tests_declaration_is_not_treated_as_inline() {
         let base = "pub fn f() {}\n#[cfg(test)]\nmod tests;\n";
         let head = "pub fn f() {}\n#[cfg(test)]\n#[path = \"other.rs\"]\nmod tests;\n";
-        let got = analyze(base, head);
+        let got = analyze(base, head).unwrap();
         assert!(!got.adds_tests);
         assert!(got.changes_non_test);
         assert!(got.spliced.is_none());
     }
 
     #[test]
-    fn handles_raw_strings_lifetimes_comments_cfg_all_and_standalone_test_fn() {
+    fn handles_raw_strings_lifetimes_comments_cfg_all_cfg_attr_and_grouped_use() {
         let base = r##"
 pub fn f<'a>(s: &'a str) -> &'a str {
     let _ = r#"#[cfg(test)] mod fake { }"#;
@@ -898,8 +932,14 @@ pub fn f<'a>(s: &'a str) -> &'a str {
     s.trim()
 }
 
+#[cfg(test)]
+use std::collections::{HashMap, HashSet};
+
 #[cfg(all(unix, test))]
 fn unix_helper() {}
+
+#[cfg_attr(test, test)]
+fn attr_test() { assert!(true); }
 
 #[test]
 fn standalone_cheat() { assert!(true); }
@@ -907,21 +947,23 @@ fn standalone_cheat() { assert!(true); }
 #[cfg(not(test))]
 pub fn prod_only() {}
 "##;
-        let got = analyze(base, head);
+        let got = analyze(base, head).unwrap();
         assert!(got.adds_tests);
         assert!(got.changes_non_test);
         let spliced = got.spliced.unwrap();
         assert!(!spliced.contains("s.trim()"));
         assert!(!spliced.contains("pub fn prod_only()"));
+        assert!(spliced.contains("use std::collections::{HashMap, HashSet};"));
         assert!(spliced.contains("fn unix_helper()"));
+        assert!(spliced.contains("fn attr_test()"));
         assert!(spliced.contains("fn standalone_cheat()"));
     }
 
     #[test]
-    fn splices_nested_inline_cfg_test_inside_non_test_mod() {
-        let base = "mod inner {\n    pub fn f() -> u32 { 1 }\n}\n";
-        let head = "mod inner {\n    pub fn f() -> u32 { 2 }\n    #[cfg(test)]\n    mod t { #[test] fn k() { assert_eq!(super::f(), 2); } }\n}\n";
-        let got = analyze(base, head);
+    fn splices_nested_inline_cfg_test_including_raw_ident_and_refuses_new_nested_scope() {
+        let base = "mod r#match {\n    pub fn f() -> u32 { 1 }\n}\n";
+        let head = "mod r#match {\n    pub fn f() -> u32 { 2 }\n    #[cfg(test)]\n    mod t { #[test] fn k() { assert_eq!(super::f(), 2); } }\n}\n";
+        let got = analyze(base, head).unwrap();
         assert!(got.adds_tests);
         assert!(got.changes_non_test);
         let spliced = got.spliced.unwrap();
@@ -929,14 +971,25 @@ pub fn prod_only() {}
         assert!(!spliced.contains("pub fn f() -> u32 { 2 }"));
         let mod_end = spliced.rfind('}').unwrap();
         let test_pos = spliced.find("fn k()").unwrap();
-        assert!(test_pos < mod_end, "nested test must stay inside mod inner");
+        assert!(
+            test_pos < mod_end,
+            "nested test must stay inside mod r#match"
+        );
+
+        // New nested module absent in base must fail closed rather than dumping
+        // the inline test at file root.
+        let base_no_mod = "pub fn root() {}\n";
+        let head_new_mod =
+            "pub fn root() {}\nmod fresh {\n    #[cfg(test)]\n    mod t { #[test] fn k() {} }\n}\n";
+        let err = analyze(base_no_mod, head_new_mod).unwrap_err();
+        assert!(err.contains("new nested module"), "{err}");
     }
 
     #[test]
     fn default_generic_type_parameter_on_struct_does_not_swallow_following_test_mod() {
         let base = "pub struct Boxed<T = u8> { pub inner: T }\n";
         let head = "pub struct Boxed<T = u16> { pub inner: T }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn check() { let _ = super::Boxed { inner: 1u16 }; }\n}\n";
-        let got = analyze(base, head);
+        let got = analyze(base, head).unwrap();
         assert!(got.adds_tests);
         assert!(got.changes_non_test);
         let spliced = got.spliced.unwrap();

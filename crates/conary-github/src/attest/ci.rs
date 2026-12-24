@@ -148,6 +148,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     struct PendingInline<'a> {
         change: &'a removal::Change,
         adds_tests: bool,
+        removes_all_tests: bool,
         spliced: String,
     }
     let mut pending_inline = Vec::new();
@@ -158,6 +159,20 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         if changes.iter().any(|c| c.path == a.path) {
             continue;
         }
+        if a.added && a.path.ends_with(".rs") {
+            let head_bytes = git_bytes(repo, &["cat-file", "blob", &a.id])?;
+            if let Ok(head_src) = std::str::from_utf8(&head_bytes)
+                && inline::has_inline_tests(head_src)
+            {
+                return Err(format!(
+                    "added file {} contains inline Rust tests that cannot be transplanted onto base; move tests into a dedicated test file or an existing module",
+                    a.path
+                )
+                .into());
+            }
+            has_non_test_change = true;
+            continue;
+        }
         if !a.deletes && !a.added && a.path.ends_with(".rs") {
             let base_bytes = git_bytes(repo, &["cat-file", "blob", &a.was_id])?;
             let head_bytes = git_bytes(repo, &["cat-file", "blob", &a.id])?;
@@ -165,7 +180,8 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                 std::str::from_utf8(&base_bytes),
                 std::str::from_utf8(&head_bytes),
             ) {
-                let analysis = inline::analyze(base_src, head_src);
+                let analysis =
+                    inline::analyze(base_src, head_src).map_err(|e| format!("{}: {e}", a.path))?;
                 if analysis.changes_non_test {
                     has_non_test_change = true;
                 }
@@ -176,6 +192,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
                     pending_inline.push(PendingInline {
                         change: a,
                         adds_tests: analysis.adds_tests,
+                        removes_all_tests: analysis.removes_all_tests,
                         spliced,
                     });
                 }
@@ -195,6 +212,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     }
 
     let mut inline_changes = Vec::with_capacity(pending_inline.len());
+    let mut inline_removals = Vec::new();
     let mut tests: Vec<String> = changes
         .iter()
         .filter(|c| !c.deletes)
@@ -205,7 +223,7 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
         if item.adds_tests {
             tests.push(item.change.path.clone());
         }
-        inline_changes.push(removal::Change {
+        let change = removal::Change {
             was_mode: item.change.was_mode.clone(),
             was_id: item.change.was_id.clone(),
             mode: item.change.mode.clone(),
@@ -213,13 +231,17 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             deletes: false,
             added: false,
             path: item.change.path.clone(),
-        });
+        };
+        if item.removes_all_tests {
+            inline_removals.push(change.clone());
+        }
+        inline_changes.push(change);
     }
     tests.sort();
 
     let combined: Vec<&removal::Change> = changes.iter().chain(&inline_changes).collect();
     let tree = removal::tree_with(repo, &base, &combined)?;
-    let judging = removal::judging(repo, &base, &changes, &inline_changes)?;
+    let judging = removal::judging(repo, &base, &changes, &inline_changes, &inline_removals)?;
     Ok(Plan {
         base,
         tree: Some(tree),

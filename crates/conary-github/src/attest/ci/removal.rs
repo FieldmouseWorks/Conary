@@ -189,9 +189,10 @@ pub(super) fn judging(
     base: &str,
     changes: &[Change],
     inline: &[Change],
+    inline_removals: &[Change],
 ) -> Result<Option<Judging>> {
     let deleted: Vec<_> = changes.iter().filter(|c| c.deletes).collect();
-    if deleted.is_empty() {
+    if deleted.is_empty() && inline_removals.is_empty() {
         return Ok(None);
     }
     let away = |away: Away| -> Vec<&Change> {
@@ -215,25 +216,36 @@ pub(super) fn judging(
                 .map(|a| a.standing_in(gone))
         })
         .collect();
-    let control = |away: &[&Change]| {
-        let changes: Vec<&Change> = away.iter().copied().chain(&standing).collect();
-        tree_with(repo, base, &changes)
+    let control = |away: &[&Change], with_inline_removals: bool| {
+        let mut list: Vec<&Change> = away.iter().copied().chain(&standing).collect();
+        if with_inline_removals {
+            list.extend(inline_removals.iter());
+        }
+        tree_with(repo, base, &list)
     };
-    let removed = control(&away(Away::Deleted))?;
+    let removed = control(&away(Away::Deleted), true)?;
+    let base_tree = git(repo, &["rev-parse", &format!("{base}^{{tree}}")])?
+        .trim()
+        .to_owned();
     let mut restored: Vec<Trial> = vec![];
     for kind in [Away::Replaced, Away::Directories] {
         let left = away(kind);
-        // All of them away is the removal, which is already judged.
-        if left.len() == deleted.len() {
+        // All of them away is the removal, which is already judged (unless
+        // inline removals are being restored too).
+        if left.len() == deleted.len() && inline_removals.is_empty() {
             continue;
         }
         let applied: Vec<&Change> = changes
             .iter()
             .filter(|c| !c.deletes || left.iter().any(|l| l.path == c.path))
-            .chain(inline.iter())
+            .chain(
+                inline
+                    .iter()
+                    .filter(|c| !inline_removals.iter().any(|r| r.path == c.path)),
+            )
             .collect();
         let trial = Trial {
-            control: control(&left)?,
+            control: control(&left, false)?,
             tree: tree_with(repo, base, &applied)?,
         };
         if !restored.contains(&trial) {
@@ -241,9 +253,7 @@ pub(super) fn judging(
         }
     }
     Ok(Some(Judging {
-        base: git(repo, &["rev-parse", &format!("{base}^{{tree}}")])?
-            .trim()
-            .to_owned(),
+        base: base_tree,
         removed,
         restored,
     }))

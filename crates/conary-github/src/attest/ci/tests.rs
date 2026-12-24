@@ -355,3 +355,52 @@ fn expanded_js_ts_and_ruby_test_globs_plan_negatives_while_non_code_specs_do_not
     let head = commit(repo);
     assert!(plan(repo, &base, &head).unwrap().tree.is_none());
 }
+
+#[test]
+fn added_rust_file_with_inline_tests_fails_closed_instead_of_attesting_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    run(repo, &["init", "-q"]);
+    std::fs::create_dir(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+    let base = commit(repo);
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub mod added;\npub fn base() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/added.rs"),
+        "pub fn f() -> bool { true }\n#[cfg(test)]\nmod tests { #[test] fn t() { assert!(super::f()); } }\n",
+    )
+    .unwrap();
+    let head = commit(repo);
+    let err = plan(repo, &base, &head)
+        .err()
+        .expect("added .rs file with inline tests must fail closed");
+    assert!(err.to_string().contains("added file src/added.rs"), "{err}");
+}
+
+#[test]
+fn deleting_inline_test_helpers_beside_new_tests_emits_judging_control_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    run(repo, &["init", "-q"]);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    std::fs::write(
+        repo.join("src/helper.rs"),
+        "pub fn f() -> u32 { 1 }\n#[cfg(test)]\npub fn fixture() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    let base = commit(repo);
+    std::fs::write(repo.join("src/helper.rs"), "pub fn f() -> u32 { 2 }\n").unwrap();
+    std::fs::write(repo.join("tests/new.rs"), "#[test] fn t() {}\n").unwrap();
+    let head = commit(repo);
+    let got = plan(repo, &base, &head).unwrap();
+    assert!(got.tree.is_some());
+    let judging = got
+        .judging
+        .expect("deleting inline tests beside new tests must emit control trees");
+    assert!(!judging.restored.is_empty());
+}
