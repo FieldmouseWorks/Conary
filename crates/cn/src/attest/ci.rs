@@ -78,9 +78,15 @@ pub struct JudgeArgs {
     #[arg(long)]
     plan: PathBuf,
     /// Runs the negative command on the tree it's given, exiting 0 where
-    /// it passed and 1 where it failed; anything else attests nothing.
+    /// it passed and one of `--fail-exit-code` (default `1`) where it failed;
+    /// anything else attests nothing.
     #[arg(long)]
     run: PathBuf,
+    /// Exit codes from `--run` that count as a test failure (repeatable;
+    /// defaults to `1`, e.g. pass `101` for `cargo test`). Exit `0` always
+    /// means pass; unlisted nonzero codes fail closed as a broken runner.
+    #[arg(long = "fail-exit-code", value_parser = clap::value_parser!(i32).range(1..=255))]
+    fail_exit_codes: Vec<i32>,
 }
 
 #[derive(serde::Deserialize)]
@@ -93,6 +99,11 @@ struct Prepared {
 /// can be the tree's own, on the trees that tell. Prints `pass` or `fail`;
 /// a failure the tests can't be told to have made attests nothing.
 pub fn judge(args: &JudgeArgs) -> Result<()> {
+    let fail_codes: &[i32] = if args.fail_exit_codes.is_empty() {
+        &[1]
+    } else {
+        &args.fail_exit_codes
+    };
     let plan: Prepared = serde_json::from_slice(&std::fs::read(&args.plan)?)?;
     let outcome = removal::judge(&plan.tree, plan.judging.as_ref(), |tree| {
         eprintln!("running the negative command on tree {tree}");
@@ -103,7 +114,7 @@ pub fn judge(args: &JudgeArgs) -> Result<()> {
             .status()?;
         match status.code() {
             Some(0) => Ok(true),
-            Some(1) => Ok(false),
+            Some(code) if fail_codes.contains(&code) => Ok(false),
             _ => Err(format!("the negative command's run broke on tree {tree}: {status}").into()),
         }
     })?;

@@ -100,12 +100,15 @@ impl Classified {
     }
 }
 
-/// Never documentation, whatever a policy says: a repo's rules for agents,
-/// and `.github/`, which holds the gate itself.
-const NEVER_DOCS: &[&str] = &[
+/// Always R2 and never documentation, whatever a policy says: a repo's rules
+/// for agents, `.github/` (which holds the CI gate), `.conary/` (which holds
+/// in-repo Conary policy), and `CODEOWNERS`. No policy can relax these.
+const ALWAYS_R2: &[&str] = &[
     r"(^|/)AGENTS(\.override)?\.md$",
     r"(^|/)CLAUDE(\.local)?\.md$",
     r"^\.github/",
+    r"^\.conary/",
+    r"(^|/)CODEOWNERS$",
 ];
 
 /// One level of the policy file: the machine's, or one repo's additions to
@@ -221,7 +224,7 @@ impl std::error::Error for PolicyError {}
 pub struct Policy {
     machine: Compiled,
     repos: Vec<(Repo, Compiled)>,
-    never_docs: Vec<Regex>,
+    always_r2: Vec<Regex>,
     digest: String,
 }
 
@@ -248,7 +251,7 @@ impl Policy {
                 "",
             )?,
             repos,
-            never_docs: NEVER_DOCS
+            always_r2: ALWAYS_R2
                 .iter()
                 .map(|p| Regex::new(p).expect("a fixed pattern"))
                 .collect(),
@@ -286,7 +289,7 @@ impl Policy {
                 .iter()
                 .flat_map(|t| std::iter::once(&t.path).chain(&t.from))
         };
-        let r2 = levels.clone().flat_map(|l| &l.r2);
+        let r2 = levels.clone().flat_map(|l| &l.r2).chain(&self.always_r2);
         let because = every()
             .find(|path| r2.clone().any(|p| p.is_match(path)))
             .cloned()
@@ -299,7 +302,7 @@ impl Policy {
         let not_docs = levels
             .clone()
             .flat_map(|l| &l.not_docs)
-            .chain(&self.never_docs);
+            .chain(&self.always_r2);
         let docs = !paths.cut
             && !paths.files.is_empty()
             && every().all(|path| {

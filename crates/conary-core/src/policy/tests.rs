@@ -101,30 +101,46 @@ fn no_paths_is_never_docs() {
 }
 
 #[test]
-fn rules_for_agents_and_the_gate_are_never_docs() {
-    // The machine's docs name AGENTS.md; it's reviewed all the same.
+fn rules_for_agents_and_the_gate_are_always_r2_and_never_docs() {
+    // Even an empty or catch-all docs policy cannot downgrade protected paths
+    // out of R2 or classify them as documentation.
     let p = Policy::parse(br#"{"docs": [".*"]}"#).unwrap();
     for path in [
         "AGENTS.md",
         "sub/CLAUDE.md",
+        "CLAUDE.local.md",
         "AGENTS.override.md",
         ".github/workflows/x.md",
+        ".conary/policy.json",
+        "CODEOWNERS",
+        "docs/CODEOWNERS",
     ] {
-        assert!(
-            !p.classify(&repo("o/plain"), &paths(&[path])).docs,
-            "{path} counted as docs"
-        );
+        let got = p.classify(&repo("o/plain"), &paths(&[path]));
+        assert_eq!(got.class, Class::R2, "{path} was not forced to R2");
+        assert_eq!(got.because.as_deref(), Some(path));
+        assert!(!got.docs, "{path} counted as docs");
+        assert!(got.review(), "{path} skipped review");
+        // Renaming out of a protected path stays R2 and never docs.
+        let renamed = Paths {
+            files: vec![Touched {
+                path: "docs/moved.md".into(),
+                from: Some(path.into()),
+            }],
+            cut: false,
+        };
+        let moved = p.classify(&repo("o/plain"), &renamed);
+        assert_eq!(moved.class, Class::R2, "rename from {path} was not R2");
+        assert_eq!(moved.because.as_deref(), Some(path));
+        assert!(!moved.docs, "rename from {path} counted as docs");
     }
     assert!(
         policy()
             .classify(&repo("o/plain"), &paths(&["docs/x.md"]))
             .docs
     );
-    assert!(
-        !policy()
-            .classify(&repo("o/plain"), &paths(&["AGENTS.md"]))
-            .docs
-    );
+    let agents = policy().classify(&repo("o/plain"), &paths(&["AGENTS.md"]));
+    assert_eq!(agents.class, Class::R2);
+    assert!(!agents.docs);
 }
 
 #[test]

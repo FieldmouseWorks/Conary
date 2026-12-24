@@ -1,7 +1,8 @@
 //! Git-only planning for the reusable attestation workflow. No candidate
 //! hooks, filters or programs run while deriving the attested identities.
-use std::process::Command;
+use std::process::{Command, Stdio};
 
+mod inline;
 pub mod removal;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -21,6 +22,47 @@ fn git(repo: &std::path::Path, args: &[&str]) -> Result<String> {
         .into());
     }
     Ok(String::from_utf8(output.stdout)?)
+}
+
+fn git_bytes(repo: &std::path::Path, args: &[&str]) -> Result<Vec<u8>> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args[0],
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(output.stdout)
+}
+
+fn write_blob(repo: &std::path::Path, content: &[u8]) -> Result<String> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["hash-object", "-w", "--no-filters", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        stdin.write_all(content)?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "git hash-object failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
 fn oid(id: &str) -> Result<()> {
@@ -52,6 +94,18 @@ const TESTS: &[&str] = &[
     ":(glob)**/test_*.py",
     ":(glob)**/*_test.*",
     ":(glob)**/*.test.ts",
+    ":(glob)**/*.test.tsx",
+    ":(glob)**/*.test.js",
+    ":(glob)**/*.test.jsx",
+    ":(glob)**/*.test.mjs",
+    ":(glob)**/*.test.cjs",
+    ":(glob)**/*.spec.ts",
+    ":(glob)**/*.spec.tsx",
+    ":(glob)**/*.spec.js",
+    ":(glob)**/*.spec.jsx",
+    ":(glob)**/*.spec.mjs",
+    ":(glob)**/*.spec.cjs",
+    ":(glob)**/*_spec.rb",
     ":(glob)src/test/**",
 ];
 
@@ -89,13 +143,49 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
     oid(head)?;
     let base = git(repo, &["merge-base", base, head])?.trim().to_owned();
     let changes = removal::changes(repo, &base, head, true)?;
-    let tests: Vec<String> = changes
-        .iter()
-        .filter(|c| !c.deletes)
-        .map(|c| c.path.clone())
-        .collect();
     let all = removal::changes(repo, &base, head, false)?;
-    if !adds_tests(&changes) || all.iter().all(|a| changes.iter().any(|c| c.path == a.path)) {
+
+    struct PendingInline<'a> {
+        change: &'a removal::Change,
+        adds_tests: bool,
+        spliced: String,
+    }
+    let mut pending_inline = Vec::new();
+    let mut inline_adds_tests = false;
+    let mut has_non_test_change = false;
+
+    for a in &all {
+        if changes.iter().any(|c| c.path == a.path) {
+            continue;
+        }
+        if !a.deletes && !a.added && a.path.ends_with(".rs") {
+            let base_bytes = git_bytes(repo, &["cat-file", "blob", &a.was_id])?;
+            let head_bytes = git_bytes(repo, &["cat-file", "blob", &a.id])?;
+            if let (Ok(base_src), Ok(head_src)) = (
+                std::str::from_utf8(&base_bytes),
+                std::str::from_utf8(&head_bytes),
+            ) {
+                let analysis = inline::analyze(base_src, head_src);
+                if analysis.changes_non_test {
+                    has_non_test_change = true;
+                }
+                if analysis.adds_tests {
+                    inline_adds_tests = true;
+                }
+                if let Some(spliced) = analysis.spliced {
+                    pending_inline.push(PendingInline {
+                        change: a,
+                        adds_tests: analysis.adds_tests,
+                        spliced,
+                    });
+                }
+                continue;
+            }
+        }
+        has_non_test_change = true;
+    }
+
+    if !(adds_tests(&changes) || inline_adds_tests) || !has_non_test_change {
         return Ok(Plan {
             base,
             tree: None,
@@ -103,8 +193,33 @@ pub fn plan(repo: &std::path::Path, base: &str, head: &str) -> Result<Plan> {
             judging: None,
         });
     }
-    let tree = removal::tree_with(repo, &base, &changes.iter().collect::<Vec<_>>())?;
-    let judging = removal::judging(repo, &base, &changes)?;
+
+    let mut inline_changes = Vec::with_capacity(pending_inline.len());
+    let mut tests: Vec<String> = changes
+        .iter()
+        .filter(|c| !c.deletes)
+        .map(|c| c.path.clone())
+        .collect();
+    for item in pending_inline {
+        let spliced_id = write_blob(repo, item.spliced.as_bytes())?;
+        if item.adds_tests {
+            tests.push(item.change.path.clone());
+        }
+        inline_changes.push(removal::Change {
+            was_mode: item.change.was_mode.clone(),
+            was_id: item.change.was_id.clone(),
+            mode: item.change.mode.clone(),
+            id: spliced_id,
+            deletes: false,
+            added: false,
+            path: item.change.path.clone(),
+        });
+    }
+    tests.sort();
+
+    let combined: Vec<&removal::Change> = changes.iter().chain(&inline_changes).collect();
+    let tree = removal::tree_with(repo, &base, &combined)?;
+    let judging = removal::judging(repo, &base, &changes, &inline_changes)?;
     Ok(Plan {
         base,
         tree: Some(tree),

@@ -160,8 +160,9 @@ Policy JSON keys (unknown keys are rejected):
 - `repos` — per-repo (`owner/name`) additions; repo lists add to machine
   lists (never replace them) so no repo can remove a path from `R2`.
 
-`NEVER_DOCS` is hardcoded and cannot be overridden by policy:
-`AGENTS(.override)?.md`, `CLAUDE(.local)?.md`, and `^.github/`.
+`ALWAYS_R2` is hardcoded as both `R2` and non-documentation and cannot be
+overridden by policy: `AGENTS(.override)?.md`, `CLAUDE(.local)?.md`,
+`^.github/`, `^.conary/`, and `(^|/)CODEOWNERS$`.
 
 Labels `r2` and `review` (case-insensitive) raise a change's class or request
 a review round; they can never lower classification. A policy file is
