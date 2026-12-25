@@ -180,3 +180,72 @@ See [`.github/workflows/gate.yml`](../.github/workflows/gate.yml),
 [`.github/workflows/conary-land.yml`](../.github/workflows/conary-land.yml),
 [`.github/workflows/gate-review-trigger.yml`](../.github/workflows/gate-review-trigger.yml),
 and [`.conary/policy.json`](../.conary/policy.json) for Conary's live setup.
+
+## Closed-loop red-trunk rollback (`cn undo --since-green` and `.github/workflows/conary-auto-undo.yml`)
+
+Autonomous landing is paired with stateless, forward-revert rollback whenever
+the default branch goes red:
+
+### CLI usage
+
+```sh
+cn undo --since-green \
+  --repo owner/repo \
+  --default-branch main \
+  --trunk "$FAILED_SHA" \
+  --check cargo \
+  --ignore-status conary/gate \
+  --reason "cargo workflow failed on main" \
+  --markdown-out "$RUNNER_TEMP/rollback.md"
+```
+
+`cn undo --since-green` walks first-parent history on the default branch via
+GitHub's REST API (no local clone, daemon, or ledger required), finds the most
+recent green commit within `--max-commits` (default 20, max 100), creates a
+forward revert commit restoring that exact tree on `conary/undo-green/<trunk12>-<green12>`
+(never rewriting history), merges live trunk if trunk moved concurrently, and
+opens an idempotent rollback PR listing every culprit commit and PR since the
+last green commit.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Success (`status` in JSON is `already-green`, `dry-run`, `opened`, `existing`, or `already-attempted`). |
+| `65` | Refused safely without writing (e.g., trunk is not red, trunk moved away from `--trunk`, trunk is already a Conary rollback commit, no green commit found within `--max-commits`, or trees are identical). |
+| `75` | Transient GitHub API failure (retryable). |
+| `1` | Unexpected or post-write failure (e.g., a rollback branch was written before a follow-up step failed). |
+
+### Loop protection & idempotency
+
+- **No rollback-of-rollback loops.** Commits carrying a `Conary-Undo-Green:`
+  trailer or merged from `conary/undo-green/*` are refused automatically.
+- **Deterministic branch & PR identity.** Each `(trunk, green)` pair maps to a
+  single branch (`conary/undo-green/<trunk12>-<green12>`) and embeds
+  `<!-- conary-undo-green: <trunk>..<green> -->` in the PR body. Re-running
+  returns `existing` for an open rollback PR and `already-attempted` if that
+  rollback was already merged or closed.
+
+### Reusable workflow (`.github/workflows/conary-auto-undo.yml`)
+
+Repositories can automate red-trunk recovery by calling
+[`.github/workflows/conary-auto-undo.yml`](../.github/workflows/conary-auto-undo.yml)
+pinned to a default-branch commit of `FieldmouseWorks/Conary`:
+
+- **Default-branch boundary & zero repo checkout.** Refuses any ref other than
+  `refs/heads/<default-branch>`, installs a verified `cn` binary in
+  `$RUNNER_TEMP`, and runs `cn undo --since-green` purely against GitHub's API
+  with serialized concurrency (`cancel-in-progress: false`).
+- **Conflict handoff.** When concurrent trunk commits conflict with the revert
+  (`status == "opened"` and `conflicts == true`), `conary-auto-undo.yml`
+  creates or updates a single bot-owned GitHub Issue (keyed by
+  `<!-- conary-undo-conflict: <trunk>..<green> -->` and verified against the
+  rollback PR creator's numeric account ID) linking the rollback PR, culprit
+  commits/PRs, and conflict-resolution steps.
+- **Token note.** Pass a GitHub App installation token (with `contents: write`,
+  `pull-requests: write`, `issues: write`, `checks: read`, `statuses: read`)
+  via `secrets.CONARY_UNDO_TOKEN` so newly opened rollback PRs trigger CI and
+  `conary/gate` workflows (GitHub suppresses PR events created by the default
+  `GITHUB_TOKEN`).
+
+See [`.github/workflows/auto-undo.yml`](../.github/workflows/auto-undo.yml) for
+Conary's dogfooded trigger (enabled by setting repository variable
+`CONARY_AUTO_UNDO=true`).

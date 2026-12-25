@@ -58,7 +58,8 @@ Conary provides the signed ledger (`cn init`/`sync`/`ingest`/`backfill`/`verify`
 `cn class`, `cn policy`, `cn gate`, `cn undo`, and `cn attest`.
 
 Details of standalone Linux setup live in [docs/standalone.md](docs/standalone.md),
-and the zero-daemon GitHub PR merge gate lives in [docs/gate.md](docs/gate.md).
+and the zero-daemon GitHub PR merge gate, exact-tree autonomous landing, and
+closed-loop red-trunk rollback live in [docs/gate.md](docs/gate.md).
 
 ## Trying it
 

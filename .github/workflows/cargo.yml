@@ -117,7 +117,7 @@ jobs:
         id: tool
         shell: bash
         env:
-          CN_SOURCE_REF: "10c7b368ad138964bd77796aee60fceddccf8fa1"
+          CN_SOURCE_REF: "562319f04238206857f84b8574a05ea3f578dd36"
         run: |
           set -euo pipefail
           src="$RUNNER_TEMP/conary-judge-src"
@@ -194,7 +194,7 @@ jobs:
       contents: read
       id-token: write
       attestations: write
-    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@1e63ff7ca54aa4de6a1e1d4b732e1a349a575c83
+    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@562319f04238206857f84b8574a05ea3f578dd36
     with:
       jobs: ${{ toJSON(needs) }}
       from-pinned-source: true
@@ -206,7 +206,7 @@ jobs:
       contents: read
       id-token: write
       attestations: write
-    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@1e63ff7ca54aa4de6a1e1d4b732e1a349a575c83
+    uses: FieldmouseWorks/Conary/.github/workflows/attest.yml@562319f04238206857f84b8574a05ea3f578dd36
     with:
       jobs: ${{ toJSON(needs) }}
       negative-result: ${{ needs.negative.outputs.result }}

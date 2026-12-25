@@ -1,0 +1,62 @@
+# Dogfooded closed-loop red-trunk rollback on FieldmouseWorks/Conary.
+# Runs strictly from the default branch when `cargo` CI fails on a push to
+# `main` (gated on repository variable `CONARY_AUTO_UNDO == 'true'`), or via
+# manual `workflow_dispatch` on `main` (defaulting to dry-run).
+name: auto-undo
+on:
+  workflow_run:
+    workflows: ["cargo"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      trunk:
+        description: "Optional expected red trunk commit SHA (defaults to live main)"
+        required: false
+        type: string
+        default: ""
+      reason:
+        description: "Operational reason recorded in the rollback PR"
+        required: false
+        type: string
+        default: "manual red-trunk rollback"
+      dry-run:
+        description: "Plan rollback without opening branches, PRs, or issues"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  undo:
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      && (
+        github.event_name == 'workflow_dispatch'
+        || (
+          vars.CONARY_AUTO_UNDO == 'true'
+          && github.event.workflow_run.event == 'push'
+          && github.event.workflow_run.head_branch == github.event.repository.default_branch
+          && github.event.workflow_run.conclusion == 'failure'
+        )
+      )
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      checks: read
+      statuses: read
+      actions: read
+    uses: ./.github/workflows/conary-auto-undo.yml
+    with:
+      trunk: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || inputs.trunk }}
+      reason: ${{ github.event_name == 'workflow_run' && format('cargo workflow failed on {0} (run {1})', github.event.repository.default_branch, github.event.workflow_run.id) || inputs.reason }}
+      checks: "cargo"
+      ignore-checks: "gate / gate,gate / land,gate / resolve,gate-review-trigger / signal,auto-undo / undo"
+      ignore-statuses: "conary/gate"
+      dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run || false }}
+      open-conflict-issue: true
+      fail-on-refusal: ${{ github.event_name == 'workflow_dispatch' }}
+    secrets:
+      undo-token: ${{ secrets.CONARY_UNDO_TOKEN }}
