@@ -281,6 +281,20 @@ jobs:
             cmd+=(--dry-run)
           fi
 
+          reject_multiline() {
+            local name="$1"
+            local val="$2"
+            if [[ "$val" == *$'\n'* ]] || [[ "$val" == *$'\r'* ]]; then
+              echo "${name} must be a single-line value" >&2
+              exit 1
+            fi
+          }
+
+          reject_multiline "checks" "${INPUT_CHECKS:-}"
+          reject_multiline "ignore-checks" "${INPUT_IGNORE_CHECKS:-}"
+          reject_multiline "ignore-statuses" "${INPUT_IGNORE_STATUSES:-}"
+          reject_multiline "pr-labels" "${INPUT_PR_LABELS:-}"
+
           add_csv_flag() {
             local flag="$1"
             local raw="$2"
@@ -298,6 +312,56 @@ jobs:
           add_csv_flag "--check" "$INPUT_CHECKS"
           add_csv_flag "--ignore-check" "$INPUT_IGNORE_CHECKS"
           add_csv_flag "--ignore-status" "$INPUT_IGNORE_STATUSES"
+
+          gh_retry() {
+            local attempt=1
+            local max_attempts=3
+            local delay=2
+            local out rc
+            while true; do
+              set +e
+              out="$(gh "$@")"
+              rc=$?
+              set -e
+              if [ "$rc" -eq 0 ]; then
+                printf '%s\n' "$out"
+                return 0
+              fi
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                return "$rc"
+              fi
+              echo "gh api failed (attempt ${attempt}/${max_attempts}, exit ${rc}); retrying in ${delay}s..." >&2
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
+
+          gh_retry_stdin() {
+            local payload="$1"
+            shift
+            local attempt=1
+            local max_attempts=3
+            local delay=2
+            local out rc
+            while true; do
+              set +e
+              out="$(gh "$@" <<< "$payload")"
+              rc=$?
+              set -e
+              if [ "$rc" -eq 0 ]; then
+                printf '%s\n' "$out"
+                return 0
+              fi
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                return "$rc"
+              fi
+              echo "gh api write failed (attempt ${attempt}/${max_attempts}, exit ${rc}); retrying in ${delay}s..." >&2
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
 
           write_outputs() {
             local st="$1" pr="$2" url="$3" conflicts="$4" tr="$5" gr="$6" br="$7" issue="$8"
@@ -398,22 +462,51 @@ jobs:
               fi
             done
             if [ "$(jq 'length' <<< "$labels_json")" -gt 0 ]; then
-              if ! gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${pr_num}/labels" \
-                --input - <<< "$(jq -cn --argjson labels "$labels_json" '{labels: $labels}')" >/dev/null; then
+              label_payload="$(jq -cn --argjson labels "$labels_json" '{labels: $labels}')"
+              if ! gh_retry_stdin "$label_payload" api -X POST "repos/${GITHUB_REPOSITORY}/issues/${pr_num}/labels" --input - >/dev/null; then
                 echo "::warning::Failed to apply labels ${labels_json} to rollback PR #${pr_num}" >&2
               fi
             fi
           fi
 
-          # Conflict handoff: when a newly opened rollback PR conflicts with
-          # concurrent trunk commits, create or update a single idempotent
-          # issue owned by the same actor that opened the rollback PR.
-          if [ "$status" = "opened" ] && [ "$conflicts" = "true" ] && [ "$INPUT_OPEN_CONFLICT_ISSUE" = "true" ]; then
+          # Reconcile conflict state on `existing` rollback PRs so a prior
+          # transient failure while opening the conflict-handoff issue recovers
+          # cleanly on retry.
+          pr_json=""
+          if [ "$status" = "existing" ] && [ "$INPUT_OPEN_CONFLICT_ISSUE" = "true" ] && [ -n "$pr_num" ]; then
+            pr_json="$(gh_retry api "repos/${GITHUB_REPOSITORY}/pulls/${pr_num}")"
+            existing_conflicting="$(jq -r '
+              def marker_conflicts:
+                ((.body // "")
+                  | split("\n")
+                  | map(select(startswith("<!-- conary-undo-green: ") and endswith(" -->")))
+                  | last // "") as $line
+                | if $line == "" then false
+                  else (($line | ltrimstr("<!-- conary-undo-green: ") | rtrimstr(" -->") | fromjson? | .conflicts) == true)
+                  end;
+              if (.mergeable == false) or (.mergeable_state == "dirty") or marker_conflicts then
+                "true"
+              else
+                "false"
+              end
+            ' <<< "$pr_json")"
+            if [ "$existing_conflicting" = "true" ]; then
+              conflicts="true"
+            fi
+          fi
+
+          # Conflict handoff: when an opened or reconciled existing rollback PR
+          # conflicts with concurrent trunk commits, create or update a single
+          # idempotent issue owned by the same actor that opened the rollback PR.
+          if { [ "$status" = "opened" ] || [ "$status" = "existing" ]; } && [ "$conflicts" = "true" ] && [ "$INPUT_OPEN_CONFLICT_ISSUE" = "true" ]; then
             if [ -z "$pr_num" ] || [ -z "$out_trunk" ] || [ -z "$out_green" ]; then
               echo "cannot open conflict handoff issue without pr, trunk, and green" >&2
               exit 1
             fi
-            actor_id="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr_num}" --jq '.user.id')"
+            if [ -z "$pr_json" ]; then
+              pr_json="$(gh_retry api "repos/${GITHUB_REPOSITORY}/pulls/${pr_num}")"
+            fi
+            actor_id="$(jq -r '.user.id // empty' <<< "$pr_json")"
             if ! [[ "$actor_id" =~ ^[0-9]+$ ]]; then
               echo "failed to resolve authenticated actor id from rollback PR #${pr_num}" >&2
               exit 1
@@ -476,20 +569,25 @@ jobs:
           EOF
             )"
 
-            open_issues="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100")"
-            existing_issue="$(jq -rs --argjson uid "$actor_id" --arg marker "$marker" '
+            open_issues="$(gh_retry api --paginate "repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100")"
+            existing_issue="$(jq -rs --argjson uid "$actor_id" --arg marker "$marker" --arg pr_cell "| Rollback PR | #${pr_num} (" '
               add // []
-              | map(select(.pull_request == null and (.user.id == $uid) and ((.body // "") | contains($marker))))
+              | map(select(
+                  .pull_request == null
+                  and (.user.id == $uid)
+                  and (((.body // "") | split("\n")[0] | rtrimstr("\r")) == $marker)
+                  and ((.body // "") | contains($pr_cell))
+                ))
               | .[0].number // empty
             ' <<< "$open_issues")"
 
             payload="$(jq -cn --arg title "$issue_title" --arg body "$issue_body" '{title: $title, body: $body}')"
             if [ -n "$existing_issue" ]; then
-              conflict_issue_url="$(gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/${existing_issue}" \
-                --input - <<< "$payload" --jq '.html_url')"
+              conflict_issue_url="$(gh_retry_stdin "$payload" api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/${existing_issue}" \
+                --input - --jq '.html_url')"
             else
-              conflict_issue_url="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/issues" \
-                --input - <<< "$payload" --jq '.html_url')"
+              conflict_issue_url="$(gh_retry_stdin "$payload" api -X POST "repos/${GITHUB_REPOSITORY}/issues" \
+                --input - --jq '.html_url')"
             fi
             if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -n "$conflict_issue_url" ]; then
               echo "Conflict handoff issue: ${conflict_issue_url}" >> "$GITHUB_STEP_SUMMARY"

@@ -50,10 +50,13 @@ jobs:
       actions: read
     uses: ./.github/workflows/conary-auto-undo.yml
     with:
-      trunk: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || inputs.trunk }}
-      reason: ${{ github.event_name == 'workflow_run' && format('cargo workflow failed on {0} (run {1})', github.event.repository.default_branch, github.event.workflow_run.id) || inputs.reason }}
+      # On workflow_run, inspect live default branch rather than pinning the
+      # triggering head_sha so overlapping failures queued under concurrency
+      # never discard a newer red trunk commit.
+      trunk: ${{ github.event_name == 'workflow_dispatch' && inputs.trunk || '' }}
+      reason: ${{ github.event_name == 'workflow_run' && format('cargo workflow failed on {0} (triggered by run {1})', github.event.repository.default_branch, github.event.workflow_run.id) || inputs.reason }}
       checks: "cargo"
-      ignore-checks: "gate / gate,gate / land,gate / resolve,gate-review-trigger / signal,auto-undo / undo"
+      ignore-checks: "gate / gate,gate / land,gate / resolve,gate-review-trigger / signal,undo / undo"
       ignore-statuses: "conary/gate"
       dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run || false }}
       open-conflict-issue: true

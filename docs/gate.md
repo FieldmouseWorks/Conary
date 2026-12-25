@@ -219,10 +219,10 @@ last green commit.
 - **No rollback-of-rollback loops.** Commits carrying a `Conary-Undo-Green:`
   trailer or merged from `conary/undo-green/*` are refused automatically.
 - **Deterministic branch & PR identity.** Each `(trunk, green)` pair maps to a
-  single branch (`conary/undo-green/<trunk12>-<green12>`) and embeds
-  `<!-- conary-undo-green: <trunk>..<green> -->` in the PR body. Re-running
-  returns `existing` for an open rollback PR and `already-attempted` if that
-  rollback was already merged or closed.
+  single branch (`conary/undo-green/<trunk12>-<green12>`) and embeds a JSON
+  marker `<!-- conary-undo-green: {"trunk":...,"green":...,"green_tree":...,"resulting_tree":...,"commits":[...],"prs":[...],"conflicts":...} -->`
+  in the PR body. Re-running returns `existing` for an open rollback PR and
+  `already-attempted` if that rollback was already merged or closed.
 
 ### Reusable workflow (`.github/workflows/conary-auto-undo.yml`)
 
@@ -233,18 +233,26 @@ pinned to a default-branch commit of `FieldmouseWorks/Conary`:
 - **Default-branch boundary & zero repo checkout.** Refuses any ref other than
   `refs/heads/<default-branch>`, installs a verified `cn` binary in
   `$RUNNER_TEMP`, and runs `cn undo --since-green` purely against GitHub's API
-  with serialized concurrency (`cancel-in-progress: false`).
-- **Conflict handoff.** When concurrent trunk commits conflict with the revert
-  (`status == "opened"` and `conflicts == true`), `conary-auto-undo.yml`
-  creates or updates a single bot-owned GitHub Issue (keyed by
-  `<!-- conary-undo-conflict: <trunk>..<green> -->` and verified against the
-  rollback PR creator's numeric account ID) linking the rollback PR, culprit
-  commits/PRs, and conflict-resolution steps.
-- **Token note.** Pass a GitHub App installation token (with `contents: write`,
-  `pull-requests: write`, `issues: write`, `checks: read`, `statuses: read`)
-  via `secrets.CONARY_UNDO_TOKEN` so newly opened rollback PRs trigger CI and
-  `conary/gate` workflows (GitHub suppresses PR events created by the default
-  `GITHUB_TOKEN`).
+  with serialized concurrency (`cancel-in-progress: false`). For `workflow_run`
+  triggers, leave `trunk` empty so queued runs always reconcile the live
+  default branch rather than dropping a newer failing commit under GitHub
+  Actions' single-pending-job concurrency queue.
+- **Conflict handoff & retry reconciliation.** When concurrent trunk commits
+  conflict with the revert (`status == "opened"` with `conflicts == true`, or
+  `status == "existing"` whose PR marker/mergeability reports conflicts),
+  `conary-auto-undo.yml` retries transient GitHub API errors and creates or
+  updates a single bot-owned GitHub Issue (requiring an exact first-line
+  `<!-- conary-undo-conflict: <trunk>..<green> -->` marker, matching rollback
+  PR reference, and matching numeric PR creator `.user.id`) linking the
+  rollback PR, culprit commits/PRs, and conflict-resolution steps.
+- **Token note.** Mint a short-lived GitHub App installation token per job
+  (installation tokens expire after one hour; grant `contents: write`,
+  `pull-requests: write`, `issues: write`, `checks: read`, `statuses: read`) or
+  use a fine-grained PAT via `secrets.CONARY_UNDO_TOKEN` so newly opened
+  rollback PRs trigger CI and `conary/gate` workflows without manual approval
+  gates (GitHub suppresses PR events created by the default `GITHUB_TOKEN`, and
+  repository settings that require maintainer approval for outside-collaborator
+  PR workflows do not apply to a repository-installed App bot).
 
 See [`.github/workflows/auto-undo.yml`](../.github/workflows/auto-undo.yml) for
 Conary's dogfooded trigger (enabled by setting repository variable
