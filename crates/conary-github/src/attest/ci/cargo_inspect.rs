@@ -34,7 +34,7 @@ pub use self::tree::{
     RustcInvocation, extract_target_triples, hash_file_blake3, host_target_triple,
     parse_rustc_invocation, read_config_log, resolve_configured_runners, target_runner_env_var,
 };
-use self::tree::{materialize_tree, write_rustc_wrapper, write_rustdoc_list_wrapper};
+use self::tree::{materialize_tree, read_mir_log, write_rustc_wrapper, write_rustdoc_list_wrapper};
 pub use self::verify::verify_snapshots;
 use super::{Plan, Result, git, oid, repo_root};
 
@@ -119,17 +119,22 @@ pub fn inspect_tree_with_args(
         let target_kinds = workspace_target_kinds(&meta);
 
         let prod_target = work.path().join(format!("target-prod-{idx}"));
+        let prod_cfg_log = work.path().join(format!("prod-cfg-{idx}.log"));
         let prod_mir = run_cargo_prod_build(
             ws_root,
             &canonical_root,
             &prod_target,
             &mir_wrapper,
+            &prod_cfg_log,
             locked,
             cargo_args,
             &pkg_dirs,
             &target_kinds,
             &mut snap,
         )?;
+        // Release production build artifacts before starting test compilation
+        // so both full target directories do not consume `/tmp` at once.
+        let _ = std::fs::remove_dir_all(&prod_target);
 
         let test_target = work.path().join(format!("target-test-{idx}"));
         let cfg_log = work.path().join(format!("test-cfg-{idx}.log"));
@@ -389,6 +394,7 @@ fn run_cargo_prod_build(
     canonical_root: &Path,
     target_dir: &Path,
     mir_wrapper: &Path,
+    cfg_log: &Path,
     locked: bool,
     cargo_args: &[String],
     pkg_dirs: &BTreeMap<String, PathBuf>,
@@ -398,7 +404,7 @@ fn run_cargo_prod_build(
     if !target_kinds.has_lib && !target_kinds.has_bins && !target_kinds.has_examples {
         return Ok(BTreeMap::new());
     }
-    let mut cmd = cargo_cmd(ws_root, Some(target_dir), Some(mir_wrapper), None);
+    let mut cmd = cargo_cmd(ws_root, Some(target_dir), Some(mir_wrapper), Some(cfg_log));
     cmd.args(["build", "--workspace", "--message-format=json"]);
     if target_kinds.has_lib {
         cmd.arg("--lib");
@@ -417,11 +423,12 @@ fn run_cargo_prod_build(
     if !out.status.success() {
         return Err(format!(
             "cargo build failed while inspecting production Cargo inputs: {}",
-            String::from_utf8_lossy(&out.stderr)
+            format_cargo_json_failure(&out)
         )
         .into());
     }
 
+    let mir_map = read_mir_log(cfg_log, ws_root, canonical_root);
     let mut prod_mir: BTreeMap<TargetKey, BTreeMap<String, String>> = BTreeMap::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -468,7 +475,9 @@ fn run_cargo_prod_build(
                         target_deps.insert(rel);
                     }
                 }
-                if let Some(mir_path) = artifact_mir_file(&msg)
+                let mir_path = artifact_mir_file(&msg)
+                    .or_else(|| lookup_mir_path(&mir_map, &msg, &key, false, canonical_root));
+                if let Some(mir_path) = mir_path
                     && let Ok(txt) = std::fs::read_to_string(&mir_path)
                 {
                     let blocks = parse_mir_blocks(&txt, canonical_root, target_dir);
@@ -514,11 +523,12 @@ fn run_cargo_test_inspect(
     if !out.status.success() {
         return Err(format!(
             "cargo test --no-run failed while inspecting Rust tests: {}",
-            String::from_utf8_lossy(&out.stderr)
+            format_cargo_json_failure(&out)
         )
         .into());
     }
 
+    let mir_map = read_mir_log(cfg_log, ws_root, canonical_root);
     let stderr = String::from_utf8_lossy(&out.stderr);
     let libtest_suffixes = parse_libtest_extra_filenames(&stderr);
 
@@ -579,7 +589,9 @@ fn run_cargo_test_inspect(
             .as_deref()
             .is_some_and(|s| libtest_suffixes.contains(s));
         if !is_libtest {
-            if let Some(mir_path) = artifact_mir_file(&msg)
+            let mir_path = artifact_mir_file(&msg)
+                .or_else(|| lookup_mir_path(&mir_map, &msg, &key, true, canonical_root));
+            if let Some(mir_path) = mir_path
                 && let Ok(txt) = std::fs::read_to_string(&mir_path)
             {
                 let blocks = parse_mir_blocks(&txt, canonical_root, target_dir);
@@ -604,7 +616,9 @@ fn run_cargo_test_inspect(
             snap.ignored_tests.insert((key.clone(), name));
         }
 
-        if let Some(mir_path) = artifact_mir_file(&msg)
+        let mir_path = artifact_mir_file(&msg)
+            .or_else(|| lookup_mir_path(&mir_map, &msg, &key, true, canonical_root));
+        if let Some(mir_path) = mir_path
             && let Ok(txt) = std::fs::read_to_string(&mir_path)
         {
             let test_blocks = parse_mir_blocks(&txt, canonical_root, target_dir);
@@ -621,6 +635,39 @@ fn run_cargo_test_inspect(
         }
     }
     Ok(())
+}
+
+fn lookup_mir_path(
+    mir_map: &BTreeMap<(String, bool, String), PathBuf>,
+    msg: &serde_json::Value,
+    key: &TargetKey,
+    is_test: bool,
+    canonical_root: &Path,
+) -> Option<PathBuf> {
+    let crate_name = key.name.replace('-', "_");
+    let src_rel = artifact_src_rel(msg, canonical_root)?;
+    mir_map.get(&(crate_name, is_test, src_rel)).cloned()
+}
+
+fn format_cargo_json_failure(out: &std::process::Output) -> String {
+    let mut rendered = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if msg.get("reason").and_then(|v| v.as_str()) == Some("compiler-message")
+            && msg.pointer("/message/level").and_then(|v| v.as_str()) == Some("error")
+            && let Some(text) = msg.pointer("/message/rendered").and_then(|v| v.as_str())
+        {
+            rendered.push(text.trim().to_owned());
+        }
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if rendered.is_empty() {
+        stderr.into_owned()
+    } else {
+        format!("{}\n{}", rendered.join("\n"), stderr)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1819,3 +1819,37 @@ fn round44_custom_harness_mir_slash_doc_attr_config_features_and_scoping() {
         );
     }
 }
+
+#[test]
+fn binary_prod_mir_is_resolved_so_main_rs_edits_are_not_misclassified_as_test_only() {
+    let toml = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    let (dir, base) = cargo_repo(&[
+        ("Cargo.toml", toml),
+        (
+            "src/main.rs",
+            "fn answer() -> i32 { 1 }\nfn main() { println!(\"{}\", answer()); }\n#[cfg(test)]\nmod tests;\n",
+        ),
+        (
+            "src/tests.rs",
+            "#[test]\nfn baseline() { assert_eq!(super::answer(), 1); }\n",
+        ),
+    ]);
+    write_files(
+        dir.path(),
+        &[
+            (
+                "src/main.rs",
+                "fn answer() -> i32 { 2 }\nfn main() { println!(\"{}\", answer()); }\n#[cfg(test)]\nmod tests;\n",
+            ),
+            (
+                "src/tests.rs",
+                "#[test]\nfn baseline() { assert_eq!(super::answer(), 2); }\n",
+            ),
+        ],
+    );
+    let head = commit(dir.path());
+    let p = plan(dir.path(), &base, &head).unwrap();
+    assert!(p.tree.is_some());
+    cargo_inspect::verify_plan(dir.path(), &p)
+        .expect("production binary main.rs edit with updated tests.rs must verify cleanly");
+}
