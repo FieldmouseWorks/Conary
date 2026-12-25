@@ -73,16 +73,11 @@ impl Cli {
     }
 }
 
-#[derive(clap::Args)]
-struct Remote {
+#[derive(clap::Args, Clone)]
+struct ApiRemote {
     /// The GitHub API's root.
     #[arg(long, env = "GITHUB_API_URL", default_value = "https://api.github.com")]
     api: String,
-    /// The repository, as owner/name, whose ref anchors the ledger: `init`
-    /// makes it, and every write checks the log against it first and moves
-    /// it on after.
-    #[arg(long, env = "CONARY_ANCHOR_REPO")]
-    anchor_repo: String,
     /// A command that prints a token for the repository it's given (as
     /// OWNER/NAME, its last argument), for when each repository's can
     /// differ: a GitHub App's are one owner's each. It's split on whitespace
@@ -95,9 +90,18 @@ struct Remote {
 }
 
 #[derive(clap::Args)]
-struct GithubArgs {
+struct Remote {
     #[command(flatten)]
-    remote: Remote,
+    api: ApiRemote,
+    /// The repository, as owner/name, whose ref anchors the ledger: `init`
+    /// makes it, and every write checks the log against it first and moves
+    /// it on after.
+    #[arg(long, env = "CONARY_ANCHOR_REPO")]
+    anchor_repo: String,
+}
+
+#[derive(clap::Args, Clone)]
+struct GithubOpts {
     /// Accounts whose review markers are reviews and whose statuses are
     /// landing decisions when `own-context` is set, as LOGIN:ID (a
     /// comma-separated list), matched by numeric id: e.g. SLUG[bot]:ACCOUNT_ID.
@@ -130,6 +134,14 @@ struct GithubArgs {
         value_delimiter = ','
     )]
     session_links: Vec<Repo>,
+}
+
+#[derive(clap::Args)]
+struct GithubArgs {
+    #[command(flatten)]
+    remote: Remote,
+    #[command(flatten)]
+    opts: GithubOpts,
     #[command(flatten)]
     trust: trust::TrustArgs,
 }
@@ -241,7 +253,7 @@ enum Command {
     /// with what came after opens all the same, for its conflict to be
     /// resolved; one that conflicts with the others' is left out, for an
     /// undo of its own. Run again, it finds those PRs rather than open more.
-    #[command(group(clap::ArgGroup::new("what").required(true).args(["change", "actor", "since"])))]
+    #[command(group(clap::ArgGroup::new("what").required(true).args(["change", "actor", "since", "since_green"])))]
     Undo {
         /// Why this undo is needed. Recorded permanently: no secrets or
         /// prompt text. For a red run, include its URL, checks and first error.
@@ -256,11 +268,25 @@ enum Command {
         /// milliseconds since the Unix epoch.
         #[arg(long, requires = "repo")]
         since: Option<i64>,
-        /// The repo `--since` reverts, as OWNER/NAME.
-        #[arg(long, requires = "since")]
+        /// The repo `--since` or `--since-green` reverts, as OWNER/NAME.
+        #[arg(long, conflicts_with_all = ["change", "actor"])]
         repo: Option<Repo>,
         #[command(flatten)]
-        github: GithubArgs,
+        since_green: undo_cmd::SinceGreenArgs,
+        #[command(flatten)]
+        api: ApiRemote,
+        /// The repository, as owner/name, whose ref anchors the ledger
+        /// (required for ledger-backed undo; omitted for `--since-green`).
+        #[arg(
+            long,
+            env = "CONARY_ANCHOR_REPO",
+            required_unless_present = "since_green"
+        )]
+        anchor_repo: Option<String>,
+        #[command(flatten)]
+        github_opts: GithubOpts,
+        #[command(flatten)]
+        trust: trust::TrustArgs,
     },
     /// A PR's class at a head, and the evidence it needs: what the class
     /// policy says of the files that revision changes, raised by the PR's
@@ -496,7 +522,7 @@ fn run(cli: &Cli) -> Result<()> {
             }
         }
         Command::Init { remote } => {
-            let api = Api::new(&remote.api, tokens(remote)?);
+            let api = Api::new(&remote.api.api, tokens(remote)?);
             let ledger = cli.ledger();
             let made = anchor::init(&ledger, &log::key_path(&ledger), &api, &remote.anchor_repo)?;
             let seq = made.anchor.map_or(0, |a| a.seq);
@@ -516,7 +542,7 @@ fn run(cli: &Cli) -> Result<()> {
         Command::Verify { remote, full } => {
             let ledger = cli.ledger();
             let key = log::load_public_key(&log::public_path(&log::key_path(&ledger)))?;
-            let api = Api::new(&remote.api, tokens(remote)?);
+            let api = Api::new(&remote.api.api, tokens(remote)?);
             let (anchor, read) =
                 anchor::verify_log(&ledger, &key, &api, &remote.anchor_repo, *full)?;
             let seq = anchor.map_or(0, |a| a.seq);
@@ -545,8 +571,36 @@ fn run(cli: &Cli) -> Result<()> {
             actor,
             since,
             repo,
-            github,
+            since_green,
+            api,
+            anchor_repo,
+            github_opts,
+            trust,
         } => {
+            if since_green.since_green {
+                let repo = repo
+                    .as_ref()
+                    .ok_or("--repo OWNER/NAME is required with --since-green")?;
+                return undo_cmd::run_since_green(
+                    cli,
+                    &api.api,
+                    api.token_command.as_deref(),
+                    repo,
+                    reason.clone(),
+                    since_green,
+                );
+            }
+            let github = GithubArgs {
+                remote: Remote {
+                    api: api.clone(),
+                    anchor_repo: anchor_repo
+                        .clone()
+                        .ok_or("--anchor-repo is required for ledger-backed undo")?,
+                },
+                opts: github_opts.clone(),
+                trust: trust.clone(),
+            };
+            let github = &github;
             let (mut a, api, config) = write(cli, github, None)?;
             let got = match (change, actor, since.zip(repo.as_ref())) {
                 (Some(change), ..) => {
@@ -688,7 +742,7 @@ pub(crate) fn open_index(cli: &Cli) -> Result<Option<LedgerIndex>> {
 
 fn tokens(remote: &Remote) -> Result<Tokens> {
     choose_tokens(
-        remote.token_command.as_deref(),
+        remote.api.token_command.as_deref(),
         std::env::var("GH_TOKEN").ok().as_deref(),
         std::env::var("GITHUB_TOKEN").ok().as_deref(),
     )
@@ -746,17 +800,18 @@ fn writer(
         Cache::open_for(cli.cache_dir.as_deref(), &cli.ledger()),
         "cn",
     );
-    let api = Api::new(&github.remote.api, tokens(&github.remote)?)
+    let api = Api::new(&github.remote.api.api, tokens(&github.remote)?)
         .with_store(cache.map(|c| c.etags(Scope::Ledger)));
-    let review_adapter = match github.review_adapter.as_deref() {
+    let review_adapter = match github.opts.review_adapter.as_deref() {
         Some(spec) => conary_github::reviews::ReviewAdapter::parse(spec)?,
         None => conary_github::reviews::ReviewAdapter::default(),
     };
     let config = Config {
-        reviewers: github.reviewers.iter().collect(),
-        review_authors: github.review_authors.iter().collect(),
+        reviewers: github.opts.reviewers.iter().collect(),
+        review_authors: github.opts.review_authors.iter().collect(),
         review_adapter,
         own_contexts: github
+            .opts
             .own_contexts
             .iter()
             .map(|c| c.trim())
@@ -788,7 +843,7 @@ fn write_notes(api: &Api, a: &Anchored, github: &GithubArgs, repo: &Repo) -> Res
 
 /// Whether `repo`'s notes may link sessions.
 fn links(github: &GithubArgs, repo: &Repo) -> Links {
-    if github.session_links.contains(repo) {
+    if github.opts.session_links.contains(repo) {
         Links::Kept
     } else {
         Links::Left

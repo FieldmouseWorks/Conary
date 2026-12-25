@@ -498,3 +498,57 @@ fn writer_subcommands_accept_trust_flags_and_fail_closed_on_bad_producer_keys() 
             .is_none()
     );
 }
+
+#[test]
+fn undo_since_green_cli_flags_parse_and_validate() {
+    // Valid stateless red-trunk rollback invocation parses cleanly.
+    let parsed = Cli::try_parse_from([
+        "cn",
+        "undo",
+        "--since-green",
+        "--repo",
+        "FieldmouseWorks/Conary",
+        "--reason",
+        "cargo CI failed on main",
+        "--check",
+        "cargo",
+        "--ignore-check",
+        "gate / gate",
+        "--max-commits",
+        "10",
+        "--dry-run",
+    ]);
+    assert!(
+        parsed.is_ok(),
+        "expected --since-green to parse: {:?}",
+        parsed.err()
+    );
+
+    // `--since-green` without `--repo` must be rejected.
+    assert!(
+        Cli::try_parse_from([
+            "cn",
+            "undo",
+            "--since-green",
+            "--reason",
+            "cargo CI failed on main",
+        ])
+        .is_err()
+    );
+
+    // `--since-green` conflicts with `--since` and positional `change`.
+    assert!(
+        Cli::try_parse_from([
+            "cn",
+            "undo",
+            "--since-green",
+            "--since",
+            "1000",
+            "--repo",
+            "FieldmouseWorks/Conary",
+            "--reason",
+            "cargo CI failed on main",
+        ])
+        .is_err()
+    );
+}

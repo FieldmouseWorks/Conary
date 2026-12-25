@@ -13,6 +13,7 @@ mod hub;
 mod index;
 mod ledger;
 mod sync;
+mod undo_since_green;
 
 /// Write an executable script in a short-lived child so this multithreaded
 /// test process never holds a writable fd on a file another thread's
