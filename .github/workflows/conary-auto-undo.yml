@@ -384,6 +384,157 @@ jobs:
             } >> "$GITHUB_OUTPUT"
           }
 
+          ensure_conflict_issue() {
+            local pr_num="$1" pr_url="$2" out_branch="$3" out_trunk="$4" out_green="$5"
+            local actor_id="$6" culprit_lines="$7" failure_lines="$8" issue_reason="$9"
+
+            local marker short_trunk short_green issue_title safe_reason issue_body payload
+            marker="<!-- conary-undo-conflict: ${out_trunk}..${out_green} -->"
+            short_trunk="${out_trunk:0:12}"
+            short_green="${out_green:0:12}"
+            issue_title="Rollback conflict on ${default_branch}: ${short_trunk} -> ${short_green} (PR #${pr_num})"
+            safe_reason="$(printf '%s' "$issue_reason" | tr '\r\n' '  ' | sed 's/|/\\|/g')"
+            issue_body="$(cat <<EOF
+          ${marker}
+          ### Conflict handoff required for automatic red-trunk rollback
+
+          Conary opened rollback PR #${pr_num} (${pr_url}) to restore \`${default_branch}\` from red trunk \`${short_trunk}\` back to last-known-green commit \`${short_green}\`, but concurrent commits landed on \`${default_branch}\` conflicted with the revert.
+
+          | Field | Value |
+          |---|---|
+          | Rollback PR | #${pr_num} (${pr_url}) |
+          | Rollback Branch | \`${out_branch}\` |
+          | Red Trunk | \`${out_trunk}\` |
+          | Target Green | \`${out_green}\` |
+          | Reason | ${safe_reason} |
+
+          #### Failing checks observed on red trunk
+          ${failure_lines}
+
+          #### Landed commits since last green
+          ${culprit_lines}
+
+          #### How to resolve
+          \`\`\`sh
+          git fetch origin "${default_branch}" "${out_branch}"
+          git checkout "${out_branch}"
+          git merge "origin/${default_branch}"
+          # resolve conflicts so trunk returns to green, then push:
+          git push origin "${out_branch}"
+          \`\`\`
+          EOF
+            )"
+            payload="$(jq -cn --arg title "$issue_title" --arg body "$issue_body" '{title: $title, body: $body}')"
+
+            # Re-check open actor-owned issues on every retry attempt so a lost
+            # POST response after server-side creation converges via PATCH
+            # instead of creating a duplicate issue.
+            local attempt=1 max_attempts=3 delay=2 open_issues existing_issue url rc
+            while true; do
+              open_issues="$(gh_retry api --paginate "repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100")"
+              existing_issue="$(jq -rs --argjson uid "$actor_id" --arg marker "$marker" --arg pr_cell "| Rollback PR | #${pr_num} (" '
+                add // []
+                | map(select(
+                    .pull_request == null
+                    and (.user.id == $uid)
+                    and (((.body // "") | split("\n")[0] | rtrimstr("\r")) == $marker)
+                    and ((.body // "") | contains($pr_cell))
+                  ))
+                | .[0].number // empty
+              ' <<< "$open_issues")"
+              set +e
+              if [ -n "$existing_issue" ]; then
+                url="$(gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/${existing_issue}" --input - --jq '.html_url' <<< "$payload")"
+              else
+                url="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/issues" --input - --jq '.html_url' <<< "$payload")"
+              fi
+              rc=$?
+              set -e
+              if [ "$rc" -eq 0 ] && [ -n "$url" ]; then
+                printf '%s\n' "$url"
+                return 0
+              fi
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                return "${rc:-1}"
+              fi
+              echo "conflict handoff issue write failed (attempt ${attempt}/${max_attempts}, exit ${rc}); re-checking issues in ${delay}s..." >&2
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
+
+          reconcile_open_conflict_prs() {
+            local skip_pr="${1:-}"
+            [ "$INPUT_OPEN_CONFLICT_ISSUE" = "true" ] || return 0
+            [ "$INPUT_DRY_RUN" != "true" ] || return 0
+            local open_prs conflicted_lines line r_pr r_url r_branch r_trunk r_green r_uid r_commits r_url_out
+            open_prs="$(gh_retry api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=${default_branch}&per_page=100")"
+            conflicted_lines="$(jq -rs --arg skip "$skip_pr" --arg repo "$GITHUB_REPOSITORY" '
+              add // []
+              | map(
+                  select(
+                    ((.head.ref // "") | startswith("conary/undo-green/"))
+                    and ((.head.repo.full_name // "") == $repo)
+                  )
+                  | . as $pr
+                  | (((.body // "")
+                      | split("\n")
+                      | map(rtrimstr("\r"))
+                      | map(select(startswith("<!-- conary-undo-green: ") and endswith(" -->")))
+                      | last // "") as $mline
+                    | if $mline == "" then empty
+                      else
+                        ($mline | ltrimstr("<!-- conary-undo-green: ") | rtrimstr(" -->") | fromjson? // null) as $m
+                        | select(
+                            $m != null
+                            and ($m.conflicts == true)
+                            and (($m.trunk // "") | test("^[0-9a-f]{40}$|^[0-9a-f]{64}$"))
+                            and (($m.green // "") | test("^[0-9a-f]{40}$|^[0-9a-f]{64}$"))
+                            and ($pr.head.ref == ("conary/undo-green/" + ($m.trunk[0:12]) + "-" + ($m.green[0:12])))
+                            and (($pr.number | tostring) != $skip)
+                            and (($pr.user.id | type) == "number")
+                          )
+                        | {
+                            pr: $pr.number,
+                            url: $pr.html_url,
+                            branch: $pr.head.ref,
+                            trunk: $m.trunk,
+                            green: $m.green,
+                            uid: $pr.user.id,
+                            commits: ($m.commits // []),
+                            prs: ($m.prs // [])
+                          }
+                      end)
+                )
+              | .[] | @json
+            ' <<< "$open_prs")"
+            [ -z "$conflicted_lines" ] && return 0
+            while IFS= read -r line; do
+              [ -z "$line" ] && continue
+              r_pr="$(jq -r '.pr' <<< "$line")"
+              r_url="$(jq -r '.url' <<< "$line")"
+              r_branch="$(jq -r '.branch' <<< "$line")"
+              r_trunk="$(jq -r '.trunk' <<< "$line")"
+              r_green="$(jq -r '.green' <<< "$line")"
+              r_uid="$(jq -r '.uid' <<< "$line")"
+              r_commits="$(jq -r '
+                if (.commits | length) == 0 then "- (none recorded)"
+                else .commits[] | "- `\(.[0:12])`"
+                end
+              ' <<< "$line")"
+              r_url_out="$(ensure_conflict_issue "$r_pr" "$r_url" "$r_branch" "$r_trunk" "$r_green" "$r_uid" "$r_commits" "- (see rollback PR #${r_pr})" "reconciled open conflicted rollback PR")"
+              if [ -z "$conflict_issue_url" ]; then
+                conflict_issue_url="$r_url_out"
+              fi
+              if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -n "$r_url_out" ]; then
+                echo "Reconciled conflict handoff issue (PR #${r_pr}): ${r_url_out}" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            done <<< "$conflicted_lines"
+          }
+
+          conflict_issue_url=""
+
           set +e
           "${cmd[@]}" > "$json_file" 2> "$err_file"
           rc=$?
@@ -392,7 +543,8 @@ jobs:
           if [ "$rc" -eq 65 ]; then
             refusal_msg="$(cat "$err_file")"
             echo "cn undo --since-green refused (exit 65): ${refusal_msg}" >&2
-            write_outputs "refused" "" "" "false" "$trunk" "" "" ""
+            reconcile_open_conflict_prs ""
+            write_outputs "refused" "" "" "false" "$trunk" "" "" "$conflict_issue_url"
             if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
               {
                 echo "### Conary Auto-Undo: refused"
@@ -444,7 +596,6 @@ jobs:
           out_trunk="$(jq -r '.trunk // ""' "$json_file")"
           out_green="$(jq -r '.green // ""' "$json_file")"
           out_branch="$(jq -r '.rollback_branch // ""' "$json_file")"
-          conflict_issue_url=""
 
           if [ -s "$md_file" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
             cat "$md_file" >> "$GITHUB_STEP_SUMMARY"
@@ -479,6 +630,7 @@ jobs:
               def marker_conflicts:
                 ((.body // "")
                   | split("\n")
+                  | map(rtrimstr("\r"))
                   | map(select(startswith("<!-- conary-undo-green: ") and endswith(" -->")))
                   | last // "") as $line
                 | if $line == "" then false
@@ -495,9 +647,8 @@ jobs:
             fi
           fi
 
-          # Conflict handoff: when an opened or reconciled existing rollback PR
-          # conflicts with concurrent trunk commits, create or update a single
-          # idempotent issue owned by the same actor that opened the rollback PR.
+          # Conflict handoff for the current opened/existing rollback PR.
+          handled_pr=""
           if { [ "$status" = "opened" ] || [ "$status" = "existing" ]; } && [ "$conflicts" = "true" ] && [ "$INPUT_OPEN_CONFLICT_ISSUE" = "true" ]; then
             if [ -z "$pr_num" ] || [ -z "$out_trunk" ] || [ -z "$out_green" ]; then
               echo "cannot open conflict handoff issue without pr, trunk, and green" >&2
@@ -511,11 +662,6 @@ jobs:
               echo "failed to resolve authenticated actor id from rollback PR #${pr_num}" >&2
               exit 1
             fi
-            marker="<!-- conary-undo-conflict: ${out_trunk}..${out_green} -->"
-            short_trunk="${out_trunk:0:12}"
-            short_green="${out_green:0:12}"
-            issue_title="Rollback conflict on ${default_branch}: ${short_trunk} -> ${short_green} (PR #${pr_num})"
-
             culprit_lines="$(jq -r '
               if (.commits // [] | length) == 0 then
                 "- (none recorded)"
@@ -536,62 +682,16 @@ jobs:
                 .failures[] | "- `\(.)`"
               end
             ' "$json_file")"
-
-            safe_reason="$(printf '%s' "$reason" | tr '\r\n' '  ' | sed 's/|/\\|/g')"
-            issue_body="$(cat <<EOF
-          ${marker}
-          ### Conflict handoff required for automatic red-trunk rollback
-
-          Conary opened rollback PR #${pr_num} (${pr_url}) to restore \`${default_branch}\` from red trunk \`${short_trunk}\` back to last-known-green commit \`${short_green}\`, but concurrent commits landed on \`${default_branch}\` conflicted with the revert.
-
-          | Field | Value |
-          |---|---|
-          | Rollback PR | #${pr_num} (${pr_url}) |
-          | Rollback Branch | \`${out_branch}\` |
-          | Red Trunk | \`${out_trunk}\` |
-          | Target Green | \`${out_green}\` |
-          | Reason | ${safe_reason} |
-
-          #### Failing checks observed on red trunk
-          ${failure_lines}
-
-          #### Landed commits since last green
-          ${culprit_lines}
-
-          #### How to resolve
-          \`\`\`sh
-          git fetch origin "${default_branch}" "${out_branch}"
-          git checkout "${out_branch}"
-          git merge "origin/${default_branch}"
-          # resolve conflicts so trunk returns to green, then push:
-          git push origin "${out_branch}"
-          \`\`\`
-          EOF
-            )"
-
-            open_issues="$(gh_retry api --paginate "repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100")"
-            existing_issue="$(jq -rs --argjson uid "$actor_id" --arg marker "$marker" --arg pr_cell "| Rollback PR | #${pr_num} (" '
-              add // []
-              | map(select(
-                  .pull_request == null
-                  and (.user.id == $uid)
-                  and (((.body // "") | split("\n")[0] | rtrimstr("\r")) == $marker)
-                  and ((.body // "") | contains($pr_cell))
-                ))
-              | .[0].number // empty
-            ' <<< "$open_issues")"
-
-            payload="$(jq -cn --arg title "$issue_title" --arg body "$issue_body" '{title: $title, body: $body}')"
-            if [ -n "$existing_issue" ]; then
-              conflict_issue_url="$(gh_retry_stdin "$payload" api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/${existing_issue}" \
-                --input - --jq '.html_url')"
-            else
-              conflict_issue_url="$(gh_retry_stdin "$payload" api -X POST "repos/${GITHUB_REPOSITORY}/issues" \
-                --input - --jq '.html_url')"
-            fi
+            conflict_issue_url="$(ensure_conflict_issue "$pr_num" "$pr_url" "$out_branch" "$out_trunk" "$out_green" "$actor_id" "$culprit_lines" "$failure_lines" "$reason")"
+            handled_pr="$pr_num"
             if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -n "$conflict_issue_url" ]; then
               echo "Conflict handoff issue: ${conflict_issue_url}" >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
+
+          # Also reconcile any earlier open conflicted `conary/undo-green/*` PR
+          # (independent of current trunk) whose handoff issue was dropped by a
+          # prior transient failure after trunk moved.
+          reconcile_open_conflict_prs "$handled_pr"
 
           write_outputs "$status" "$pr_num" "$pr_url" "$conflicts" "$out_trunk" "$out_green" "$out_branch" "$conflict_issue_url"

@@ -249,10 +249,10 @@ pinned to a default-branch commit of `FieldmouseWorks/Conary`:
   (installation tokens expire after one hour; grant `contents: write`,
   `pull-requests: write`, `issues: write`, `checks: read`, `statuses: read`) or
   use a fine-grained PAT via `secrets.CONARY_UNDO_TOKEN` so newly opened
-  rollback PRs trigger CI and `conary/gate` workflows without manual approval
-  gates (GitHub suppresses PR events created by the default `GITHUB_TOKEN`, and
-  repository settings that require maintainer approval for outside-collaborator
-  PR workflows do not apply to a repository-installed App bot).
+  rollback PRs trigger CI and `conary/gate` workflows automatically without
+  manual approval (PR `opened`, `synchronize`, and `reopened` workflow runs
+  triggered by the default `GITHUB_TOKEN` require manual approval in GitHub
+  Actions rather than running automatically).
 
 See [`.github/workflows/auto-undo.yml`](../.github/workflows/auto-undo.yml) for
 Conary's dogfooded trigger (enabled by setting repository variable
