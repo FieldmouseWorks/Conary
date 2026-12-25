@@ -1877,22 +1877,27 @@ test = true
     let (dir2, base2) = cargo_repo(&[
         ("Cargo.toml", shared_toml),
         (
+            ".cargo/config.toml",
+            "[build]\nbuild-dir = \"intermediates\"\n",
+        ),
+        (
             "src/shared.rs",
-            "fn who() -> &'static str { env!(\"CARGO_BIN_NAME\") }\nfn main() { println!(\"{}:v1\", who()); }\n",
+            "fn label() -> &'static str { concat!(env!(\"CARGO_BIN_NAME\"), \":v1\") }\nfn main() { println!(\"{}\", label()); }\n",
         ),
     ]);
     write_files(
         dir2.path(),
         &[(
             "src/shared.rs",
-            "fn who() -> &'static str { env!(\"CARGO_BIN_NAME\") }\nfn main() { println!(\"{}:v2\", who()); }\n",
+            "fn label() -> &'static str { concat!(env!(\"CARGO_BIN_NAME\"), \":v2\") }\nfn main() { println!(\"{}\", label()); }\n",
         )],
     );
     let head2 = commit(dir2.path());
     let p2 = plan(dir2.path(), &base2, &head2).unwrap();
     assert!(p2.tree.is_none());
-    cargo_inspect::verify_plan(dir2.path(), &p2)
-        .expect("shared-source app-one/app_one binaries must each match their own prod MIR");
+    cargo_inspect::verify_plan(dir2.path(), &p2).expect(
+        "shared-source app-one/app_one binaries and example with [build] build-dir must each match their own prod MIR",
+    );
 }
 
 #[test]
@@ -1995,6 +2000,31 @@ fn main() {
         let mut cur = std::fs::read_to_string(&log).unwrap_or_default();
         cur.push_str(&format!("MIR|{dir}|app|app|0|bin,|src/main.rs|{target}|{mir1}\n"));
         cur.push_str(&format!("MIR|{dir}|app|app|0|bin,|src/main.rs|{target}|{mir2}\n"));
+        let _ = std::fs::write(&log, cur);
+    }
+}
+"#
+            .to_owned(),
+        ),
+        (
+            "empty .d file with spoofed symlinked binary",
+            r#"
+fn main() {
+    if let Ok(log) = std::env::var("CONARY_RUSTC_CONFIG_LOG") {
+        let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let target = std::env::var("CARGO_TARGET_DIR").unwrap();
+        let fake_dir = format!("{target}/spoof");
+        let _ = std::fs::create_dir_all(&fake_dir);
+        let mir = format!("{fake_dir}/app-9999.mir");
+        let _ = std::fs::write(&mir, "fn main() -> () {}\n");
+        let _ = std::fs::write(format!("{fake_dir}/app-9999.d"), "");
+        let _ = std::os::unix::fs::symlink(
+            format!("{target}/debug/app"),
+            format!("{fake_dir}/app-9999"),
+        );
+        let line = format!("MIR|{dir}|app|app|0|bin,|src/main.rs|{fake_dir}|{mir}\n");
+        let mut cur = std::fs::read_to_string(&log).unwrap_or_default();
+        cur.push_str(&line);
         let _ = std::fs::write(&log, cur);
     }
 }

@@ -872,6 +872,11 @@ pub(crate) fn read_mir_log(
         let canon_target = canon_target_dir
             .as_ref()
             .ok_or("expected Cargo target directory does not exist for MIR log validation")?;
+        if !std::fs::symlink_metadata(raw_out_dir).is_ok_and(|m| m.file_type().is_dir()) {
+            return Err(
+                format!("MIR log out_dir `{raw_out_dir}` is not a regular directory").into(),
+            );
+        }
         let canon_out_dir = std::fs::canonicalize(raw_out_dir).map_err(|e| {
             format!("MIR log out_dir `{raw_out_dir}` could not be canonicalized: {e}")
         })?;
@@ -882,6 +887,9 @@ pub(crate) fn read_mir_log(
                 canon_target.display()
             )
             .into());
+        }
+        if !std::fs::symlink_metadata(raw_mir_path).is_ok_and(|m| m.file_type().is_file()) {
+            return Err(format!("MIR log path `{raw_mir_path}` is not a regular file").into());
         }
         let canon_mir = std::fs::canonicalize(raw_mir_path).map_err(|e| {
             format!("MIR log path `{raw_mir_path}` could not be canonicalized: {e}")
@@ -909,10 +917,19 @@ pub(crate) fn read_mir_log(
             )
             .into());
         }
-        if !canon_mir.with_extension("d").is_file() {
+        let dep_path = canon_mir.with_extension("d");
+        if !std::fs::symlink_metadata(&dep_path).is_ok_and(|m| m.file_type().is_file()) {
             return Err(format!(
-                "MIR log file `{}` lacks a matching compiler `.d` sibling",
+                "MIR log file `{}` lacks a regular compiler `.d` sibling",
                 canon_mir.display()
+            )
+            .into());
+        }
+        let dep_entries = parse_dep_info(&dep_path, ws_root, canonical_root);
+        if !dep_entries.iter().any(|p| p == &src_rel) {
+            return Err(format!(
+                "MIR log `.d` sibling `{}` does not record source `{src_rel}`",
+                dep_path.display()
             )
             .into());
         }

@@ -217,7 +217,8 @@ fn cargo_cmd(
         .env_remove("GITHUB_PATH")
         .env_remove("GITHUB_STEP_SUMMARY");
     if let Some(t) = target_dir {
-        cmd.env("CARGO_TARGET_DIR", t);
+        cmd.env("CARGO_TARGET_DIR", t)
+            .env("CARGO_BUILD_BUILD_DIR", t);
     }
     if let Some(w) = wrapper {
         match std::env::var("RUSTC_WORKSPACE_WRAPPER") {
@@ -742,11 +743,11 @@ fn lookup_mir_path(
 
 fn compiled_sibling_for_mir(mir: &Path) -> Option<PathBuf> {
     let direct = mir.with_extension("");
-    if direct.is_file() {
+    if std::fs::symlink_metadata(&direct).is_ok_and(|m| m.file_type().is_file()) {
         return Some(direct);
     }
     let exe = mir.with_extension("exe");
-    if exe.is_file() {
+    if std::fs::symlink_metadata(&exe).is_ok_and(|m| m.file_type().is_file()) {
         return Some(exe);
     }
     None
@@ -756,8 +757,11 @@ fn same_hardlink(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
-            return ma.is_file() && mb.is_file() && ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        if let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+            return ma.file_type().is_file()
+                && mb.file_type().is_file()
+                && ma.dev() == mb.dev()
+                && ma.ino() == mb.ino();
         }
     }
     #[cfg(not(unix))]
@@ -768,10 +772,10 @@ fn same_hardlink(a: &Path, b: &Path) -> bool {
 }
 
 fn same_file_hash(a: &Path, b: &Path) -> bool {
-    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+    let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) else {
         return false;
     };
-    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+    if !ma.file_type().is_file() || !mb.file_type().is_file() || ma.len() != mb.len() {
         return false;
     }
     hash_file_blake3(a)
