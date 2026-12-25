@@ -333,6 +333,7 @@ pub(super) fn write_rustc_wrapper(dir: &Path, emit_mir: bool) -> Result<PathBuf>
          out_dir=\"\"\n\
          extra_fn=\"\"\n\
          src_file=\"\"\n\
+         ctypes=\"\"\n\
          cfgs=\"\"\n\
          cg=\"\"\n\
          nl='\n'\n\
@@ -348,6 +349,7 @@ pub(super) fn write_rustc_wrapper(dir: &Path, emit_mir: bool) -> Result<PathBuf>
                cfg) cfgs=\"${{cfgs}}${{arg}}${{nl}}\" ;;\n\
                target) target=\"$arg\" ;;\n\
                out_dir) out_dir=\"$arg\" ;;\n\
+               crate_type) ctypes=\"${{ctypes}}${{arg}}${{nl}}\" ;;\n\
                unstable) cg=\"${{cg}}Z:${{arg}},\" ;;\n\
                codegen)\n\
                  case \"$arg\" in\n\
@@ -373,6 +375,8 @@ pub(super) fn write_rustc_wrapper(dir: &Path, emit_mir: bool) -> Result<PathBuf>
              --target=*) target=\"${{arg#--target=}}\" ;;\n\
              --out-dir) expect=out_dir ;;\n\
              --out-dir=*) out_dir=\"${{arg#--out-dir=}}\" ;;\n\
+             --crate-type) expect=crate_type ;;\n\
+             --crate-type=*) ctypes=\"${{ctypes}}${{arg#--crate-type=}}${{nl}}\" ;;\n\
              -C|--codegen) expect=codegen ;;\n\
              -Cextra-filename=*) extra_fn=\"${{arg#-Cextra-filename=}}\" ;;\n\
              --codegen=extra-filename=*) extra_fn=\"${{arg#--codegen=extra-filename=}}\" ;;\n\
@@ -385,16 +389,17 @@ pub(super) fn write_rustc_wrapper(dir: &Path, emit_mir: bool) -> Result<PathBuf>
              -O) cg=\"${{cg}}C:opt-level=2,\" ;;\n\
              -g) cg=\"${{cg}}C:debuginfo=2,\" ;;\n\
              @*) cg=\"${{cg}}ARGFILE:${{arg#@}},\" ;;\n\
-             --crate-type|--emit|--extern|--error-format|--json|--check-cfg|--remap-path-prefix|--cap-lints|--color|--diagnostic-width|-L|-l|-o|-A|-W|-D|-F|--allow|--warn|--deny|--forbid|--force-warn|--sysroot) expect=skip ;;\n\
+             --emit|--extern|--error-format|--json|--check-cfg|--remap-path-prefix|--cap-lints|--color|--diagnostic-width|-L|-l|-o|-A|-W|-D|-F|--allow|--warn|--deny|--forbid|--force-warn|--sysroot) expect=skip ;;\n\
              -*) ;;\n\
              *.rs) if [ -z \"$src_file\" ]; then src_file=\"$arg\"; fi ;;\n\
            esac\n\
          done\n\
          if [ \"$is_crate\" = 1 ] && [ -n \"$log\" ] && [ \"$crate\" != \"___\" ]; then\n\
            sorted_cfgs=\"$(printf '%s' \"$cfgs\" | LC_ALL=C sort -u | tr '\\n' ',')\"\n\
+           sorted_ctypes=\"$(printf '%s' \"$ctypes\" | LC_ALL=C sort -u | tr '\\n' ',')\"\n\
            printf 'CFG|%s|%s|%s|%s|%s|%s\\n' \"$crate\" \"$is_test\" \"$edition\" \"$target\" \"$sorted_cfgs\" \"$cg\" >> \"$log\"\n\
            if [ \"$add_mir\" = 1 ] && [ -n \"$out_dir\" ]; then\n\
-             printf 'MIR|%s|%s|%s|%s/%s%s.mir\\n' \"$crate\" \"$is_test\" \"$src_file\" \"$out_dir\" \"$crate\" \"$extra_fn\" >> \"$log\"\n\
+             printf 'MIR|%s|%s|%s|%s|%s|%s|%s|%s/%s%s.mir\\n' \"${{CARGO_MANIFEST_DIR:-}}\" \"${{CARGO_BIN_NAME:-}}\" \"$crate\" \"$is_test\" \"$sorted_ctypes\" \"$src_file\" \"$out_dir\" \"$out_dir\" \"$crate\" \"$extra_fn\" >> \"$log\"\n\
            fi\n\
          fi\n\
          if [ -n \"$prev\" ]; then\n\
@@ -468,47 +473,6 @@ pub fn read_config_log(path: &Path) -> BTreeSet<String> {
         .map(str::trim)
         .filter_map(|l| l.strip_prefix("CFG|").map(str::to_owned))
         .collect()
-}
-
-/// Read `MIR|<crate>|<is_test>|<src_file>|<mir_path>` entries recorded by
-/// `mir-wrap.sh` so binary/example `.mir` files emitted under `deps/` or
-/// `build/<pkg>/<hash>/out/` are resolved reliably even when Cargo's artifact
-/// `filenames` only list the copied final executable.
-pub(super) fn read_mir_log(
-    path: &Path,
-    ws_root: &Path,
-    canonical_root: &Path,
-) -> std::collections::BTreeMap<(String, bool, String), PathBuf> {
-    let mut out = std::collections::BTreeMap::new();
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return out;
-    };
-    for line in text.lines() {
-        let Some(rest) = line.trim().strip_prefix("MIR|") else {
-            continue;
-        };
-        let parts: Vec<&str> = rest.splitn(4, '|').collect();
-        if parts.len() != 4 {
-            continue;
-        }
-        let crate_name = parts[0].to_owned();
-        let is_test = parts[1] == "1";
-        let raw_src = parts[2];
-        let mir_path = PathBuf::from(parts[3]);
-        if !mir_path.is_file() {
-            continue;
-        }
-        let src_full = if Path::new(raw_src).is_absolute() {
-            PathBuf::from(raw_src)
-        } else {
-            ws_root.join(raw_src)
-        };
-        let src_rel = super::parse::lexical_to_rel(&src_full, canonical_root)
-            .or_else(|| super::parse::canonicalize_to_rel(raw_src, ws_root, canonical_root))
-            .unwrap_or_else(|| raw_src.to_owned());
-        out.insert((crate_name, is_test, src_rel), mir_path);
-    }
-    out
 }
 
 /// Detect the active `rustc` host target triple (e.g. `x86_64-unknown-linux-gnu`).

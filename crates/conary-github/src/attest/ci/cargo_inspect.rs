@@ -23,18 +23,18 @@ pub use self::model::{
 };
 
 use self::parse::{
-    artifact_dep_files, artifact_mir_file, artifact_src_canon_rel, artifact_src_rel,
+    MirLogKey, artifact_dep_files, artifact_mir_file, artifact_src_canon_rel, artifact_src_rel,
     artifact_target_key, canonicalize_to_rel, collect_build_script_inputs, extra_filename_suffix,
     is_harness_plumbing, lexical_to_rel, list_libtest_executable, parse_dep_info,
-    parse_libtest_extra_filenames, parse_mir_blocks, record_path_and_symlink_prefixes,
-    strip_doctest_line_number,
+    parse_libtest_extra_filenames, parse_mir_blocks, read_mir_log,
+    record_path_and_symlink_prefixes, strip_doctest_line_number,
 };
 pub use self::parse::{doctest_display_key, normalize_slash_path};
 pub use self::tree::{
     RustcInvocation, extract_target_triples, hash_file_blake3, host_target_triple,
     parse_rustc_invocation, read_config_log, resolve_configured_runners, target_runner_env_var,
 };
-use self::tree::{materialize_tree, read_mir_log, write_rustc_wrapper, write_rustdoc_list_wrapper};
+use self::tree::{materialize_tree, write_rustc_wrapper, write_rustdoc_list_wrapper};
 pub use self::verify::verify_snapshots;
 use super::{Plan, Result, git, oid, repo_root};
 
@@ -428,7 +428,7 @@ fn run_cargo_prod_build(
         .into());
     }
 
-    let mir_map = read_mir_log(cfg_log, ws_root, canonical_root);
+    let mir_map = read_mir_log(cfg_log, ws_root, canonical_root, target_dir)?;
     let mut prod_mir: BTreeMap<TargetKey, BTreeMap<String, String>> = BTreeMap::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -475,8 +475,10 @@ fn run_cargo_prod_build(
                         target_deps.insert(rel);
                     }
                 }
-                let mir_path = artifact_mir_file(&msg)
-                    .or_else(|| lookup_mir_path(&mir_map, &msg, &key, false, canonical_root));
+                let mir_path = match artifact_mir_file(&msg) {
+                    Some(p) => Some(p),
+                    None => lookup_mir_path(&mir_map, &msg, &key, false, false, canonical_root)?,
+                };
                 if let Some(mir_path) = mir_path
                     && let Ok(txt) = std::fs::read_to_string(&mir_path)
                 {
@@ -528,7 +530,7 @@ fn run_cargo_test_inspect(
         .into());
     }
 
-    let mir_map = read_mir_log(cfg_log, ws_root, canonical_root);
+    let mir_map = read_mir_log(cfg_log, ws_root, canonical_root, target_dir)?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     let libtest_suffixes = parse_libtest_extra_filenames(&stderr);
 
@@ -589,8 +591,10 @@ fn run_cargo_test_inspect(
             .as_deref()
             .is_some_and(|s| libtest_suffixes.contains(s));
         if !is_libtest {
-            let mir_path = artifact_mir_file(&msg)
-                .or_else(|| lookup_mir_path(&mir_map, &msg, &key, true, canonical_root));
+            let mir_path = match artifact_mir_file(&msg) {
+                Some(p) => Some(p),
+                None => lookup_mir_path(&mir_map, &msg, &key, true, false, canonical_root)?,
+            };
             if let Some(mir_path) = mir_path
                 && let Ok(txt) = std::fs::read_to_string(&mir_path)
             {
@@ -616,8 +620,10 @@ fn run_cargo_test_inspect(
             snap.ignored_tests.insert((key.clone(), name));
         }
 
-        let mir_path = artifact_mir_file(&msg)
-            .or_else(|| lookup_mir_path(&mir_map, &msg, &key, true, canonical_root));
+        let mir_path = match artifact_mir_file(&msg) {
+            Some(p) => Some(p),
+            None => lookup_mir_path(&mir_map, &msg, &key, true, true, canonical_root)?,
+        };
         if let Some(mir_path) = mir_path
             && let Ok(txt) = std::fs::read_to_string(&mir_path)
         {
@@ -638,15 +644,161 @@ fn run_cargo_test_inspect(
 }
 
 fn lookup_mir_path(
-    mir_map: &BTreeMap<(String, bool, String), PathBuf>,
+    mir_map: &BTreeMap<MirLogKey, Vec<PathBuf>>,
     msg: &serde_json::Value,
     key: &TargetKey,
-    is_test: bool,
+    profile_test: bool,
+    is_test_flag: bool,
     canonical_root: &Path,
-) -> Option<PathBuf> {
+) -> Result<Option<PathBuf>> {
     let crate_name = key.name.replace('-', "_");
-    let src_rel = artifact_src_rel(msg, canonical_root)?;
-    mir_map.get(&(crate_name, is_test, src_rel)).cloned()
+    let Some(src_rel) = artifact_src_rel(msg, canonical_root) else {
+        return Ok(None);
+    };
+    let is_bin_like = key.kind.iter().any(|k| k == "bin" || k == "example");
+    let bin_name = if is_bin_like {
+        key.name.clone()
+    } else {
+        String::new()
+    };
+    let crate_types = if profile_test {
+        Vec::new()
+    } else {
+        let mut types: Vec<String> = msg
+            .pointer("/target/crate_types")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        types.sort();
+        types.dedup();
+        types
+    };
+    let lookup = MirLogKey {
+        manifest_rel: key.manifest_rel.clone(),
+        bin_name,
+        crate_name,
+        is_test: is_test_flag,
+        crate_types,
+        src_rel,
+    };
+    let Some(candidates) = mir_map.get(&lookup) else {
+        return Ok(None);
+    };
+    let artifacts: Vec<&Path> = msg
+        .get("filenames")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(Path::new))
+                .collect()
+        })
+        .unwrap_or_default();
+    if artifacts.is_empty() {
+        return Ok(None);
+    }
+
+    // Bind to the exact compiled Cargo artifact emitted beside each `.mir` file
+    // (works across both Cargo <1.100 `deps/`/`examples/` and Cargo 1.100+
+    // `build/<pkg>/<hash>/out/` layouts). Prefer exact hardlink `(dev, ino)`
+    // match, falling back to identical BLAKE3 content match on copy-only FS.
+    let mut hardlink_matches: Vec<PathBuf> = Vec::new();
+    let mut hash_matches: Vec<PathBuf> = Vec::new();
+    for mir in candidates {
+        let Some(compiled) = compiled_sibling_for_mir(mir) else {
+            continue;
+        };
+        if artifacts.iter().any(|art| same_hardlink(art, &compiled)) {
+            hardlink_matches.push(mir.clone());
+        } else if artifacts.iter().any(|art| same_file_hash(art, &compiled)) {
+            hash_matches.push(mir.clone());
+        }
+    }
+
+    let mut matched = if !hardlink_matches.is_empty() {
+        hardlink_matches
+    } else {
+        hash_matches
+    };
+    if matched.len() > 1 {
+        let narrowed = narrow_mir_by_target_kind(&matched, key);
+        if narrowed.len() == 1 {
+            matched = narrowed;
+        }
+    }
+    match matched.len() {
+        0 => Ok(None),
+        1 => Ok(matched.into_iter().next()),
+        n => Err(format!(
+            "ambiguous MIR log lookup for target `{}` ({}): {n} records matched artifact",
+            key.name, key.manifest_rel
+        )
+        .into()),
+    }
+}
+
+fn compiled_sibling_for_mir(mir: &Path) -> Option<PathBuf> {
+    let direct = mir.with_extension("");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let exe = mir.with_extension("exe");
+    if exe.is_file() {
+        return Some(exe);
+    }
+    None
+}
+
+fn same_hardlink(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return ma.is_file() && mb.is_file() && ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+    }
+    false
+}
+
+fn same_file_hash(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return false;
+    }
+    hash_file_blake3(a)
+        .zip(hash_file_blake3(b))
+        .is_some_and(|(ha, hb)| ha == hb)
+}
+
+fn narrow_mir_by_target_kind(candidates: &[PathBuf], key: &TargetKey) -> Vec<PathBuf> {
+    let is_example = key.kind.iter().any(|k| k == "example");
+    let kind_prefix = if is_example { "example" } else { "bin" };
+    let fp_name = format!("{kind_prefix}-{}", key.name);
+    candidates
+        .iter()
+        .filter(|mir| {
+            let Some(out_dir) = mir.parent() else {
+                return false;
+            };
+            if let Some(unit_dir) = out_dir.parent()
+                && unit_dir.join("fingerprint").join(&fp_name).is_file()
+            {
+                return true;
+            }
+            let in_examples = out_dir.file_name().and_then(|n| n.to_str()) == Some("examples");
+            in_examples == is_example
+        })
+        .cloned()
+        .collect()
 }
 
 fn format_cargo_json_failure(out: &std::process::Output) -> String {
