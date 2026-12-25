@@ -385,17 +385,49 @@ jobs:
           }
 
           current_actor_id="null"
-          set +e
-          maybe_uid="$(gh api user --jq '.id' 2>/dev/null)"
-          uid_rc=$?
-          set -e
-          if [ "$uid_rc" -eq 0 ] && [[ "$maybe_uid" =~ ^[0-9]+$ ]]; then
-            current_actor_id="$maybe_uid"
-          fi
+          current_actor_resolved="false"
+
+          resolve_current_actor_id() {
+            if [ "$current_actor_resolved" = "true" ]; then
+              return 0
+            fi
+            local attempt=1 max_attempts=3 delay=2 out err rc
+            while true; do
+              set +e
+              out="$(gh api user --jq '.id' 2>"$work/user_err.txt")"
+              rc=$?
+              set -e
+              err="$(cat "$work/user_err.txt" 2>/dev/null || true)"
+              if [ "$rc" -eq 0 ]; then
+                if [[ "$out" =~ ^[0-9]+$ ]]; then
+                  current_actor_id="$out"
+                  current_actor_resolved="true"
+                  return 0
+                fi
+                echo "unexpected non-numeric response from gh api user: ${out}" >&2
+                return 1
+              fi
+              if grep -Eq '(HTTP[[:space:]]+403|HTTP/[0-9.]+[[:space:]]+403|Resource not accessible by integration)' <<< "$err"; then
+                current_actor_id="null"
+                current_actor_resolved="true"
+                return 0
+              fi
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                echo "failed to resolve current token actor via gh api user after ${max_attempts} attempts: ${err}" >&2
+                return 1
+              fi
+              echo "gh api user failed transiently (attempt ${attempt}/${max_attempts}, exit ${rc}); retrying in ${delay}s..." >&2
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
 
           ensure_conflict_issue() {
             local pr_num="$1" pr_url="$2" out_branch="$3" out_trunk="$4" out_green="$5"
             local actor_id="$6" culprit_lines="$7" failure_lines="$8" issue_reason="$9"
+
+            resolve_current_actor_id || return 1
 
             local marker short_trunk short_green issue_title safe_reason issue_body payload
             marker="<!-- conary-undo-conflict: ${out_trunk}..${out_green} -->"
