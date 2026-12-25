@@ -1873,6 +1873,10 @@ path = \"src/shared.rs\"
 name = \"app_one\"
 path = \"src/shared.rs\"
 test = true
+
+[[bin]]
+name = \"noext\"
+path = \"src/noext\"
 ";
     let (dir2, base2) = cargo_repo(&[
         ("Cargo.toml", shared_toml),
@@ -1884,13 +1888,23 @@ test = true
             "src/shared.rs",
             "fn label() -> &'static str { concat!(env!(\"CARGO_BIN_NAME\"), \":v1\") }\nfn main() { println!(\"{}\", label()); }\n",
         ),
+        (
+            "src/noext",
+            "fn value() -> i32 { 1 }\nfn main() { println!(\"{}\", value()); }\n",
+        ),
     ]);
     write_files(
         dir2.path(),
-        &[(
-            "src/shared.rs",
-            "fn label() -> &'static str { concat!(env!(\"CARGO_BIN_NAME\"), \":v2\") }\nfn main() { println!(\"{}\", label()); }\n",
-        )],
+        &[
+            (
+                "src/shared.rs",
+                "fn label() -> &'static str { concat!(env!(\"CARGO_BIN_NAME\"), \":v2\") }\nfn main() { println!(\"{}\", label()); }\n",
+            ),
+            (
+                "src/noext",
+                "fn value() -> i32 { 2 }\nfn main() { println!(\"{}\", value()); }\n",
+            ),
+        ],
     );
     let head2 = commit(dir2.path());
     let p2 = plan(dir2.path(), &base2, &head2).unwrap();
@@ -2026,6 +2040,19 @@ fn main() {
         let mut cur = std::fs::read_to_string(&log).unwrap_or_default();
         cur.push_str(&line);
         let _ = std::fs::write(&log, cur);
+    }
+}
+"#
+            .to_owned(),
+        ),
+        (
+            "unlogged spoofed MIR sibling next to copied binary",
+            r#"
+fn main() {
+    if let Ok(target) = std::env::var("CARGO_TARGET_DIR") {
+        let debug_dir = format!("{target}/debug");
+        let _ = std::fs::create_dir_all(&debug_dir);
+        let _ = std::fs::write(format!("{debug_dir}/app.mir"), "fn main() -> () {}\n");
     }
 }
 "#

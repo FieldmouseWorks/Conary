@@ -476,10 +476,7 @@ fn run_cargo_prod_build(
                         target_deps.insert(rel);
                     }
                 }
-                let mir_path = match artifact_mir_file(&msg) {
-                    Some(p) => Some(p),
-                    None => lookup_mir_path(&mir_map, &msg, &key, false, false, canonical_root)?,
-                };
+                let mir_path = lookup_mir_path(&mir_map, &msg, &key, false, false, canonical_root)?;
                 if let Some(mir_path) = mir_path
                     && let Ok(txt) = std::fs::read_to_string(&mir_path)
                 {
@@ -592,10 +589,7 @@ fn run_cargo_test_inspect(
             .as_deref()
             .is_some_and(|s| libtest_suffixes.contains(s));
         if !is_libtest {
-            let mir_path = match artifact_mir_file(&msg) {
-                Some(p) => Some(p),
-                None => lookup_mir_path(&mir_map, &msg, &key, true, false, canonical_root)?,
-            };
+            let mir_path = lookup_mir_path(&mir_map, &msg, &key, true, false, canonical_root)?;
             if let Some(mir_path) = mir_path
                 && let Ok(txt) = std::fs::read_to_string(&mir_path)
             {
@@ -621,10 +615,7 @@ fn run_cargo_test_inspect(
             snap.ignored_tests.insert((key.clone(), name));
         }
 
-        let mir_path = match artifact_mir_file(&msg) {
-            Some(p) => Some(p),
-            None => lookup_mir_path(&mir_map, &msg, &key, true, true, canonical_root)?,
-        };
+        let mir_path = lookup_mir_path(&mir_map, &msg, &key, true, true, canonical_root)?;
         if let Some(mir_path) = mir_path
             && let Ok(txt) = std::fs::read_to_string(&mir_path)
         {
@@ -656,7 +647,13 @@ fn lookup_mir_path(
     let Some(src_rel) = artifact_src_rel(msg, canonical_root) else {
         return Ok(None);
     };
-    let is_bin_like = key.kind.iter().any(|k| k == "bin" || k == "example");
+    let is_bin_like = key.kind.iter().any(|k| k == "bin")
+        || (key.kind.iter().any(|k| k == "example")
+            && (profile_test
+                || msg
+                    .pointer("/target/crate_types")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| arr.iter().any(|c| c.as_str() == Some("bin")))));
     let bin_name = if is_bin_like {
         key.name.clone()
     } else {
@@ -686,7 +683,28 @@ fn lookup_mir_path(
         crate_types,
         src_rel,
     };
-    let Some(candidates) = mir_map.get(&lookup) else {
+    let candidates = mir_map.get(&lookup);
+    if let Some(sib) = artifact_mir_file(msg) {
+        if !std::fs::symlink_metadata(&sib).is_ok_and(|m| m.file_type().is_file()) {
+            return Err(format!(
+                "MIR sibling `{}` for target `{}` is not a regular file",
+                sib.display(),
+                key.name
+            )
+            .into());
+        }
+        let canon_sib = std::fs::canonicalize(&sib)?;
+        if candidates.is_some_and(|c| c.contains(&canon_sib)) {
+            return Ok(Some(canon_sib));
+        }
+        return Err(format!(
+            "MIR sibling `{}` for target `{}` was not recorded by the compiler wrapper",
+            canon_sib.display(),
+            key.name
+        )
+        .into());
+    }
+    let Some(candidates) = candidates else {
         return Ok(None);
     };
     let artifacts: Vec<&Path> = msg
@@ -793,10 +811,12 @@ fn narrow_mir_by_target_kind(candidates: &[PathBuf], key: &TargetKey) -> Vec<Pat
             let Some(out_dir) = mir.parent() else {
                 return false;
             };
-            if let Some(unit_dir) = out_dir.parent()
-                && unit_dir.join("fingerprint").join(&fp_name).is_file()
-            {
-                return true;
+            if let Some(unit_dir) = out_dir.parent() {
+                let fp_dir = unit_dir.join("fingerprint");
+                if std::fs::symlink_metadata(&fp_dir).is_ok_and(|m| m.file_type().is_dir()) {
+                    return std::fs::symlink_metadata(fp_dir.join(&fp_name))
+                        .is_ok_and(|m| m.file_type().is_file());
+                }
             }
             let in_examples = out_dir.file_name().and_then(|n| n.to_str()) == Some("examples");
             in_examples == is_example

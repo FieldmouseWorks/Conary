@@ -153,7 +153,7 @@ pub fn parse_rustc_invocation(args: &[String]) -> RustcInvocation {
                 | "--sysroot"
         ) {
             expect = Some("skip");
-        } else if !arg.starts_with('-') && arg.ends_with(".rs") && inv.src_file.is_empty() {
+        } else if !arg.starts_with('-') && !arg.starts_with('@') && inv.src_file.is_empty() {
             inv.src_file = arg.clone();
         }
     }
@@ -391,7 +391,7 @@ pub(super) fn write_rustc_wrapper(dir: &Path, emit_mir: bool) -> Result<PathBuf>
              @*) cg=\"${{cg}}ARGFILE:${{arg#@}},\" ;;\n\
              --emit|--extern|--error-format|--json|--check-cfg|--remap-path-prefix|--cap-lints|--color|--diagnostic-width|-L|-l|-o|-A|-W|-D|-F|--allow|--warn|--deny|--forbid|--force-warn|--sysroot) expect=skip ;;\n\
              -*) ;;\n\
-             *.rs) if [ -z \"$src_file\" ]; then src_file=\"$arg\"; fi ;;\n\
+             *) if [ -z \"$src_file\" ]; then src_file=\"$arg\"; fi ;;\n\
            esac\n\
          done\n\
          if [ \"$is_crate\" = 1 ] && [ -n \"$log\" ] && [ \"$crate\" != \"___\" ]; then\n\
@@ -441,7 +441,7 @@ pub(super) fn write_rustdoc_list_wrapper(dir: &Path) -> Result<PathBuf> {
              --crate-name=*) crate=\"${{arg#--crate-name=}}\" ;;\n\
              --edition|--crate-type|--color|--test-run-directory|--test-runtool|--test-runtool-arg|--test-args|--extern|--error-format|--json|--check-cfg|--cfg|-L|-C|--codegen|-Z|-A|-W|-D|-F|--target|--out-dir|--sysroot) expect=skip ;;\n\
              -*) ;;\n\
-             *.rs) if [ -z \"$src_file\" ]; then src_file=\"$arg\"; fi ;;\n\
+             *) if [ -z \"$src_file\" ]; then src_file=\"$arg\"; fi ;;\n\
            esac\n\
          done\n\
          if [ -z \"$log\" ] || [ \"$is_test\" != 1 ]; then\n\
