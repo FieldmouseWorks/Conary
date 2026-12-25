@@ -384,6 +384,15 @@ jobs:
             } >> "$GITHUB_OUTPUT"
           }
 
+          current_actor_id="null"
+          set +e
+          maybe_uid="$(gh api user --jq '.id' 2>/dev/null)"
+          uid_rc=$?
+          set -e
+          if [ "$uid_rc" -eq 0 ] && [[ "$maybe_uid" =~ ^[0-9]+$ ]]; then
+            current_actor_id="$maybe_uid"
+          fi
+
           ensure_conflict_issue() {
             local pr_num="$1" pr_url="$2" out_branch="$3" out_trunk="$4" out_green="$5"
             local actor_id="$6" culprit_lines="$7" failure_lines="$8" issue_reason="$9"
@@ -424,24 +433,39 @@ jobs:
           \`\`\`
           EOF
             )"
-            payload="$(jq -cn --arg title "$issue_title" --arg body "$issue_body" '{title: $title, body: $body}')"
+            payload="$(jq -cn --arg title "$issue_title" --arg body "$issue_body" '{title: $title, body: $body}')" || return 1
 
-            # Re-check open actor-owned issues on every retry attempt so a lost
-            # POST response after server-side creation converges via PATCH
-            # instead of creating a duplicate issue.
+            # Re-check open issues on every retry attempt so a lost POST
+            # response after server-side creation converges via PATCH instead
+            # of creating a duplicate issue. Propagate lookup/parse failures
+            # explicitly (never fall through to a blind POST).
             local attempt=1 max_attempts=3 delay=2 open_issues existing_issue url rc
             while true; do
-              open_issues="$(gh_retry api --paginate "repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100")"
-              existing_issue="$(jq -rs --argjson uid "$actor_id" --arg marker "$marker" --arg pr_cell "| Rollback PR | #${pr_num} (" '
+              if ! open_issues="$(gh_retry api --paginate "repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100")"; then
+                echo "failed to list open issues before conflict handoff; refusing blind POST" >&2
+                return 1
+              fi
+              if ! existing_issue="$(jq -rs \
+                --argjson uid "$actor_id" \
+                --argjson cur_uid "$current_actor_id" \
+                --arg marker "$marker" \
+                --arg pr_cell "| Rollback PR | #${pr_num} (" '
                 add // []
                 | map(select(
                     .pull_request == null
-                    and (.user.id == $uid)
+                    and (
+                      (.user.id == $uid)
+                      or ($cur_uid != null and .user.id == $cur_uid)
+                      or ((.user.type // "") == "Bot")
+                    )
                     and (((.body // "") | split("\n")[0] | rtrimstr("\r")) == $marker)
                     and ((.body // "") | contains($pr_cell))
                   ))
                 | .[0].number // empty
-              ' <<< "$open_issues")"
+              ' <<< "$open_issues")"; then
+                echo "failed to parse open issues JSON; refusing blind POST" >&2
+                return 1
+              fi
               set +e
               if [ -n "$existing_issue" ]; then
                 url="$(gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/${existing_issue}" --input - --jq '.html_url' <<< "$payload")"
@@ -469,8 +493,11 @@ jobs:
             [ "$INPUT_OPEN_CONFLICT_ISSUE" = "true" ] || return 0
             [ "$INPUT_DRY_RUN" != "true" ] || return 0
             local open_prs conflicted_lines line r_pr r_url r_branch r_trunk r_green r_uid r_commits r_url_out
-            open_prs="$(gh_retry api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=${default_branch}&per_page=100")"
-            conflicted_lines="$(jq -rs --arg skip "$skip_pr" --arg repo "$GITHUB_REPOSITORY" '
+            if ! open_prs="$(gh_retry api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=${default_branch}&per_page=100")"; then
+              echo "failed to list open pull requests for conflict handoff reconciliation" >&2
+              return 1
+            fi
+            if ! conflicted_lines="$(jq -rs --arg skip "$skip_pr" --arg repo "$GITHUB_REPOSITORY" '
               add // []
               | map(
                   select(
@@ -508,22 +535,27 @@ jobs:
                       end)
                 )
               | .[] | @json
-            ' <<< "$open_prs")"
+            ' <<< "$open_prs")"; then
+              echo "failed to parse open pull requests JSON" >&2
+              return 1
+            fi
             [ -z "$conflicted_lines" ] && return 0
             while IFS= read -r line; do
               [ -z "$line" ] && continue
-              r_pr="$(jq -r '.pr' <<< "$line")"
-              r_url="$(jq -r '.url' <<< "$line")"
-              r_branch="$(jq -r '.branch' <<< "$line")"
-              r_trunk="$(jq -r '.trunk' <<< "$line")"
-              r_green="$(jq -r '.green' <<< "$line")"
-              r_uid="$(jq -r '.uid' <<< "$line")"
+              r_pr="$(jq -r '.pr' <<< "$line")" || return 1
+              r_url="$(jq -r '.url' <<< "$line")" || return 1
+              r_branch="$(jq -r '.branch' <<< "$line")" || return 1
+              r_trunk="$(jq -r '.trunk' <<< "$line")" || return 1
+              r_green="$(jq -r '.green' <<< "$line")" || return 1
+              r_uid="$(jq -r '.uid' <<< "$line")" || return 1
               r_commits="$(jq -r '
                 if (.commits | length) == 0 then "- (none recorded)"
                 else .commits[] | "- `\(.[0:12])`"
                 end
-              ' <<< "$line")"
-              r_url_out="$(ensure_conflict_issue "$r_pr" "$r_url" "$r_branch" "$r_trunk" "$r_green" "$r_uid" "$r_commits" "- (see rollback PR #${r_pr})" "reconciled open conflicted rollback PR")"
+              ' <<< "$line")" || return 1
+              if ! r_url_out="$(ensure_conflict_issue "$r_pr" "$r_url" "$r_branch" "$r_trunk" "$r_green" "$r_uid" "$r_commits" "- (see rollback PR #${r_pr})" "reconciled open conflicted rollback PR")"; then
+                return 1
+              fi
               if [ -z "$conflict_issue_url" ]; then
                 conflict_issue_url="$r_url_out"
               fi
