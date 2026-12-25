@@ -855,10 +855,53 @@ fn undo_since_green_round1_hardening_recovery_utf8_merges_and_status_codes() {
     let out = run_cn(&api, &["--reason", "no-op concurrent merge"]);
     assert_eq!(out.status.code(), Some(1));
 
-    // 6. P2-5: Blank --check is refused upfront (exit 65).
-    let (api, _) = start_server(MockState::new());
-    let out = run_cn(&api, &["--reason", "blank check", "--check", "  "]);
-    assert_eq!(out.status.code(), Some(65));
+    // Concurrent trunk moved back to green (HTTP 204 Merged::Already) must also
+    // refuse with exit 1 and open no PR because trees are identical.
+    let mut st = MockState::new();
+    st.add_commit(&hex('1'), &hex('a'), None, "good");
+    st.add_commit(&hex('2'), &hex('b'), Some(&hex('1')), "bad");
+    st.set_branch("main", &hex('2'));
+    st.move_trunk_on_create = Some(hex('1'));
+    st.merge_status = Some(204);
+    st.add_check(
+        &hex('1'),
+        1,
+        "cargo",
+        "completed",
+        Some("success"),
+        "github-actions",
+    );
+    st.add_check(
+        &hex('2'),
+        2,
+        "cargo",
+        "completed",
+        Some("failure"),
+        "github-actions",
+    );
+    let (api, shared) = start_server(st);
+    let out = run_cn(&api, &["--reason", "already merged no-op"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(shared.lock().unwrap().opened.is_empty());
+
+    // 6. P2-5: Blank --check, --ignore-check, and --ignore-status are refused
+    //    upfront (exit 65) BEFORE any GitHub request (503 server would exit 75).
+    let mut st = MockState::new();
+    st.fail_with_503 = true;
+    let (api, _) = start_server(st);
+    for (flag, val) in [
+        ("--check", "  "),
+        ("--ignore-check", ""),
+        ("--ignore-status", " "),
+    ] {
+        let out = run_cn(&api, &["--reason", "blank flag", flag, val]);
+        assert_eq!(
+            out.status.code(),
+            Some(65),
+            "expected upfront exit 65 for {flag} {val:?}, got {:?}",
+            out.status.code()
+        );
+    }
 
     // 7. Multi-parent merge walks first-parent only + HTTP 503 maps to exit 75.
     let mut st = MockState::new();

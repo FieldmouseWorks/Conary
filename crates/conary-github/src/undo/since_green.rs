@@ -550,19 +550,21 @@ where
                         "GitHub returned invalid merged tree OID `{tree}` on `{rollback_branch}`"
                     )));
                 }
-                let live_trunk_tree = branches.tree(repo_str, &live_trunk)?;
-                if tree == live_trunk_tree {
-                    return Err(SinceGreenError::PostWriteFailure(format!(
-                        "merging concurrent `{default_branch}` ({}) into `{rollback_branch}` left no rollback diff (tree `{}`)",
-                        short(&live_trunk),
-                        short(&tree)
-                    )));
-                }
                 commit_sha = sha;
                 resulting_tree = tree;
             }
             Merged::Already => {}
             Merged::Conflict => conflicts = true,
+        }
+        if !conflicts {
+            let live_trunk_tree = branches.tree(repo_str, &live_trunk)?;
+            if resulting_tree == live_trunk_tree {
+                return Err(SinceGreenError::PostWriteFailure(format!(
+                    "concurrent `{default_branch}` ({}) already matches rollback tree `{}`; no rollback diff remains",
+                    short(&live_trunk),
+                    short(&resulting_tree)
+                )));
+            }
         }
     }
 
