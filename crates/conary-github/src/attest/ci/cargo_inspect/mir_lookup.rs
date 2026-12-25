@@ -89,9 +89,9 @@ pub(super) fn lookup_mir_path(
         };
         let conflicting = cands.iter().any(|other| {
             *other != canon_sib
-                && compiled_sibling_for_mir(other).is_some_and(|compiled| {
-                    artifacts.iter().any(|art| same_hardlink(art, &compiled))
-                        || (artifacts.iter().any(|art| same_file_hash(art, &compiled))
+                && compiled_siblings_for_mir(other).iter().any(|compiled| {
+                    artifacts.iter().any(|art| same_hardlink(art, compiled))
+                        || (artifacts.iter().any(|art| same_file_hash(art, compiled))
                             && !narrow_mir_by_target_kind(std::slice::from_ref(other), key)
                                 .is_empty())
                 })
@@ -122,12 +122,19 @@ pub(super) fn lookup_mir_path(
     let mut hardlink_matches: Vec<PathBuf> = Vec::new();
     let mut hash_matches: Vec<PathBuf> = Vec::new();
     for mir in candidates {
-        let Some(compiled) = compiled_sibling_for_mir(mir) else {
+        let compiled_list = compiled_siblings_for_mir(mir);
+        if compiled_list.is_empty() {
             continue;
-        };
-        if artifacts.iter().any(|art| same_hardlink(art, &compiled)) {
+        }
+        if compiled_list
+            .iter()
+            .any(|compiled| artifacts.iter().any(|art| same_hardlink(art, compiled)))
+        {
             hardlink_matches.push(mir.clone());
-        } else if artifacts.iter().any(|art| same_file_hash(art, &compiled)) {
+        } else if compiled_list
+            .iter()
+            .any(|compiled| artifacts.iter().any(|art| same_file_hash(art, compiled)))
+        {
             hash_matches.push(mir.clone());
         }
     }
@@ -163,16 +170,26 @@ pub(super) fn lookup_mir_path(
     }
 }
 
-fn compiled_sibling_for_mir(mir: &Path) -> Option<PathBuf> {
-    let direct = mir.with_extension("");
-    if std::fs::symlink_metadata(&direct).is_ok_and(|m| m.file_type().is_file()) {
-        return Some(direct);
+fn compiled_siblings_for_mir(mir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Some(parent) = mir.parent() else {
+        return out;
+    };
+    let Some(stem) = mir.file_stem().and_then(|s| s.to_str()) else {
+        return out;
+    };
+    let mut push_if_regular = |p: PathBuf| {
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
+            out.push(p);
+        }
+    };
+    push_if_regular(parent.join(stem));
+    push_if_regular(parent.join(format!("{stem}.exe")));
+    for ext in ["rlib", "rmeta", "so", "dylib", "a", "dll"] {
+        push_if_regular(parent.join(format!("lib{stem}.{ext}")));
+        push_if_regular(parent.join(format!("{stem}.{ext}")));
     }
-    let exe = mir.with_extension("exe");
-    if std::fs::symlink_metadata(&exe).is_ok_and(|m| m.file_type().is_file()) {
-        return Some(exe);
-    }
-    None
+    out
 }
 
 fn same_hardlink(a: &Path, b: &Path) -> bool {

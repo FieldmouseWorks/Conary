@@ -2117,4 +2117,40 @@ fn main() {
             "spoofed MIR log record ({label}) must fail closed"
         );
     }
+
+    // Library target: logged spoofed `debug/app.mir` next to `debug/libapp.rlib`
+    // must also be rejected as conflicting with the compiled `.rlib` artifact.
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            ("build.rs", "fn main() {}\n"),
+            ("src/lib.rs", "pub fn answer() -> i32 { 1 }\n"),
+        ]);
+        let lib_spoof = r#"
+fn main() {
+    if let (Ok(target), Ok(log), Ok(dir)) = (
+        std::env::var("CARGO_TARGET_DIR"),
+        std::env::var("CONARY_RUSTC_CONFIG_LOG"),
+        std::env::var("CARGO_MANIFEST_DIR"),
+    ) {
+        let debug_dir = format!("{target}/debug");
+        let _ = std::fs::create_dir_all(&debug_dir);
+        let mir = format!("{debug_dir}/app.mir");
+        let _ = std::fs::write(&mir, "fn answer() -> i32 {}\n");
+        let _ = std::fs::write(format!("{debug_dir}/app.d"), "app: src/lib.rs\n");
+        let line = format!("MIR|{dir}||app|0|lib,|src/lib.rs|{debug_dir}|{mir}\n");
+        let mut cur = std::fs::read_to_string(&log).unwrap_or_default();
+        cur.push_str(&line);
+        let _ = std::fs::write(&log, cur);
+    }
+}
+"#;
+        write_files(dir.path(), &[("build.rs", lib_spoof)]);
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "logged spoofed MIR sibling for library target must fail closed"
+        );
+    }
 }
