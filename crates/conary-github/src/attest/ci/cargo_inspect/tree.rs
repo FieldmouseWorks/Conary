@@ -153,7 +153,7 @@ pub fn parse_rustc_invocation(args: &[String]) -> RustcInvocation {
                 | "--sysroot"
         ) {
             expect = Some("skip");
-        } else if !arg.starts_with('-') && arg.ends_with(".rs") && inv.src_file.is_empty() {
+        } else if !arg.starts_with('-') && !arg.starts_with('@') && inv.src_file.is_empty() {
             inv.src_file = arg.clone();
         }
     }
@@ -330,6 +330,10 @@ pub(super) fn write_rustc_wrapper(dir: &Path, emit_mir: bool) -> Result<PathBuf>
          is_test=0\n\
          edition=\"\"\n\
          target=\"\"\n\
+         out_dir=\"\"\n\
+         extra_fn=\"\"\n\
+         src_file=\"\"\n\
+         ctypes=\"\"\n\
          cfgs=\"\"\n\
          cg=\"\"\n\
          nl='\n'\n\
@@ -344,10 +348,13 @@ pub(super) fn write_rustc_wrapper(dir: &Path, emit_mir: bool) -> Result<PathBuf>
                edition) edition=\"$arg\" ;;\n\
                cfg) cfgs=\"${{cfgs}}${{arg}}${{nl}}\" ;;\n\
                target) target=\"$arg\" ;;\n\
+               out_dir) out_dir=\"$arg\" ;;\n\
+               crate_type) ctypes=\"${{ctypes}}${{arg}}${{nl}}\" ;;\n\
                unstable) cg=\"${{cg}}Z:${{arg}},\" ;;\n\
                codegen)\n\
                  case \"$arg\" in\n\
-                   extra-filename=*|metadata=*|incremental=*|linker=*|link-arg=*|link-args=*) ;;\n\
+                   extra-filename=*) extra_fn=\"${{arg#extra-filename=}}\" ;;\n\
+                   metadata=*|incremental=*|linker=*|link-arg=*|link-args=*) ;;\n\
                    *) cg=\"${{cg}}C:${{arg}},\" ;;\n\
                  esac ;;\n\
                skip) ;;\n\
@@ -366,9 +373,15 @@ pub(super) fn write_rustc_wrapper(dir: &Path, emit_mir: bool) -> Result<PathBuf>
              --cfg=*) cfgs=\"${{cfgs}}${{arg#--cfg=}}${{nl}}\" ;;\n\
              --target) expect=target ;;\n\
              --target=*) target=\"${{arg#--target=}}\" ;;\n\
+             --out-dir) expect=out_dir ;;\n\
+             --out-dir=*) out_dir=\"${{arg#--out-dir=}}\" ;;\n\
+             --crate-type) expect=crate_type ;;\n\
+             --crate-type=*) ctypes=\"${{ctypes}}${{arg#--crate-type=}}${{nl}}\" ;;\n\
              -C|--codegen) expect=codegen ;;\n\
-             -Cextra-filename=*|-Cmetadata=*|-Cincremental=*|-Clinker=*|-Clink-arg=*|-Clink-args=*) ;;\n\
-             --codegen=extra-filename=*|--codegen=metadata=*|--codegen=incremental=*|--codegen=linker=*|--codegen=link-arg=*|--codegen=link-args=*) ;;\n\
+             -Cextra-filename=*) extra_fn=\"${{arg#-Cextra-filename=}}\" ;;\n\
+             --codegen=extra-filename=*) extra_fn=\"${{arg#--codegen=extra-filename=}}\" ;;\n\
+             -Cmetadata=*|-Cincremental=*|-Clinker=*|-Clink-arg=*|-Clink-args=*) ;;\n\
+             --codegen=metadata=*|--codegen=incremental=*|--codegen=linker=*|--codegen=link-arg=*|--codegen=link-args=*) ;;\n\
              -C*) cg=\"${{cg}}C:${{arg#-C}},\" ;;\n\
              --codegen=*) cg=\"${{cg}}C:${{arg#--codegen=}},\" ;;\n\
              -Z) expect=unstable ;;\n\
@@ -376,12 +389,18 @@ pub(super) fn write_rustc_wrapper(dir: &Path, emit_mir: bool) -> Result<PathBuf>
              -O) cg=\"${{cg}}C:opt-level=2,\" ;;\n\
              -g) cg=\"${{cg}}C:debuginfo=2,\" ;;\n\
              @*) cg=\"${{cg}}ARGFILE:${{arg#@}},\" ;;\n\
-             --crate-type|--emit|--out-dir|--extern|--error-format|--json|--check-cfg|--remap-path-prefix|--cap-lints|--color|--diagnostic-width|-L|-l|-o|-A|-W|-D|-F|--allow|--warn|--deny|--forbid|--force-warn|--sysroot) expect=skip ;;\n\
+             --emit|--extern|--error-format|--json|--check-cfg|--remap-path-prefix|--cap-lints|--color|--diagnostic-width|-L|-l|-o|-A|-W|-D|-F|--allow|--warn|--deny|--forbid|--force-warn|--sysroot) expect=skip ;;\n\
+             -*) ;;\n\
+             *) if [ -z \"$src_file\" ]; then src_file=\"$arg\"; fi ;;\n\
            esac\n\
          done\n\
          if [ \"$is_crate\" = 1 ] && [ -n \"$log\" ] && [ \"$crate\" != \"___\" ]; then\n\
            sorted_cfgs=\"$(printf '%s' \"$cfgs\" | LC_ALL=C sort -u | tr '\\n' ',')\"\n\
+           sorted_ctypes=\"$(printf '%s' \"$ctypes\" | LC_ALL=C sort -u | tr '\\n' ',')\"\n\
            printf 'CFG|%s|%s|%s|%s|%s|%s\\n' \"$crate\" \"$is_test\" \"$edition\" \"$target\" \"$sorted_cfgs\" \"$cg\" >> \"$log\"\n\
+           if [ \"$add_mir\" = 1 ] && [ -n \"$out_dir\" ]; then\n\
+             printf 'MIR|%s|%s|%s|%s|%s|%s|%s|%s/%s%s.mir\\n' \"${{CARGO_MANIFEST_DIR:-}}\" \"${{CARGO_BIN_NAME:-}}\" \"$crate\" \"$is_test\" \"$sorted_ctypes\" \"$src_file\" \"$out_dir\" \"$out_dir\" \"$crate\" \"$extra_fn\" >> \"$log\"\n\
+           fi\n\
          fi\n\
          if [ -n \"$prev\" ]; then\n\
            if [ \"$add_mir\" = 1 ]; then exec \"$prev\" \"$@\" --emit=mir; else exec \"$prev\" \"$@\"; fi\n\
@@ -422,7 +441,7 @@ pub(super) fn write_rustdoc_list_wrapper(dir: &Path) -> Result<PathBuf> {
              --crate-name=*) crate=\"${{arg#--crate-name=}}\" ;;\n\
              --edition|--crate-type|--color|--test-run-directory|--test-runtool|--test-runtool-arg|--test-args|--extern|--error-format|--json|--check-cfg|--cfg|-L|-C|--codegen|-Z|-A|-W|-D|-F|--target|--out-dir|--sysroot) expect=skip ;;\n\
              -*) ;;\n\
-             *.rs) if [ -z \"$src_file\" ]; then src_file=\"$arg\"; fi ;;\n\
+             *) if [ -z \"$src_file\" ]; then src_file=\"$arg\"; fi ;;\n\
            esac\n\
          done\n\
          if [ -z \"$log\" ] || [ \"$is_test\" != 1 ]; then\n\

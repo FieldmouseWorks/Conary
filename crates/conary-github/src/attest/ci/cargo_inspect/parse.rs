@@ -778,3 +778,179 @@ fn normalize_mir_line(line: &str, normalize_test_desc_spans: bool) -> String {
     }
     out
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct MirLogKey {
+    pub(crate) manifest_rel: String,
+    pub(crate) bin_name: String,
+    pub(crate) crate_name: String,
+    pub(crate) is_test: bool,
+    pub(crate) crate_types: Vec<String>,
+    pub(crate) src_rel: String,
+}
+
+/// Read and strictly validate `MIR|<manifest_dir>|<bin_name>|<crate>|<is_test>|<crate_types>|<src_file>|<out_dir>|<mir_path>`
+/// entries recorded by `mir-wrap.sh`. Rejects malformed records, non-`.mir`
+/// paths, paths outside `expected_target_dir`, missing `.d` dep-info siblings,
+/// and duplicate `(key, out_dir)` entries so binary/example `.mir` lookup fails
+/// closed.
+pub(crate) fn read_mir_log(
+    path: &Path,
+    ws_root: &Path,
+    canonical_root: &Path,
+    expected_target_dir: &Path,
+) -> Result<BTreeMap<MirLogKey, Vec<PathBuf>>> {
+    let mut out: BTreeMap<MirLogKey, Vec<PathBuf>> = BTreeMap::new();
+    let mut seen_out_dirs: BTreeSet<(MirLogKey, PathBuf)> = BTreeSet::new();
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e.into()),
+    };
+    let canon_target_dir = std::fs::canonicalize(expected_target_dir).ok();
+    for line in text.lines() {
+        let Some(rest) = line.trim_end_matches('\r').strip_prefix("MIR|") else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split('|').collect();
+        if parts.len() != 8 {
+            return Err(format!(
+                "malformed MIR log entry (expected 8 fields, got {}): `{line}`",
+                parts.len()
+            )
+            .into());
+        }
+        let manifest_dir = parts[0];
+        let bin_name = parts[1];
+        let crate_name = parts[2];
+        let is_test = match parts[3] {
+            "0" => false,
+            "1" => true,
+            other => {
+                return Err(
+                    format!("malformed MIR log test flag `{other}` for `{crate_name}`").into(),
+                );
+            }
+        };
+        let mut crate_types: Vec<String> = parts[4]
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        crate_types.sort();
+        crate_types.dedup();
+        let raw_src = parts[5];
+        let raw_out_dir = parts[6];
+        let raw_mir_path = parts[7];
+
+        if manifest_dir.is_empty()
+            || crate_name.is_empty()
+            || crate_name.contains('/')
+            || crate_name.contains('\\')
+            || crate_name.contains("..")
+            || raw_src.is_empty()
+            || raw_out_dir.is_empty()
+            || raw_mir_path.is_empty()
+        {
+            return Err(format!("malformed MIR log record fields in `{line}`").into());
+        }
+        let manifest_abs = Path::new(manifest_dir).join("Cargo.toml");
+        let manifest_rel =
+            canonicalize_to_rel(&manifest_abs.to_string_lossy(), ws_root, canonical_root)
+                .ok_or_else(|| {
+                    format!("MIR log manifest `{manifest_dir}` is outside workspace root")
+                })?;
+        let src_full = if Path::new(raw_src).is_absolute() {
+            PathBuf::from(raw_src)
+        } else {
+            ws_root.join(raw_src)
+        };
+        let src_rel = lexical_to_rel(&src_full, canonical_root)
+            .or_else(|| canonicalize_to_rel(raw_src, ws_root, canonical_root))
+            .ok_or_else(|| format!("MIR log source `{raw_src}` is outside workspace root"))?;
+
+        let canon_target = canon_target_dir
+            .as_ref()
+            .ok_or("expected Cargo target directory does not exist for MIR log validation")?;
+        if !std::fs::symlink_metadata(raw_out_dir).is_ok_and(|m| m.file_type().is_dir()) {
+            return Err(
+                format!("MIR log out_dir `{raw_out_dir}` is not a regular directory").into(),
+            );
+        }
+        let canon_out_dir = std::fs::canonicalize(raw_out_dir).map_err(|e| {
+            format!("MIR log out_dir `{raw_out_dir}` could not be canonicalized: {e}")
+        })?;
+        if !canon_out_dir.is_dir() || !canon_out_dir.starts_with(canon_target) {
+            return Err(format!(
+                "MIR log out_dir `{}` escapes target directory `{}`",
+                canon_out_dir.display(),
+                canon_target.display()
+            )
+            .into());
+        }
+        if !std::fs::symlink_metadata(raw_mir_path).is_ok_and(|m| m.file_type().is_file()) {
+            return Err(format!("MIR log path `{raw_mir_path}` is not a regular file").into());
+        }
+        let canon_mir = std::fs::canonicalize(raw_mir_path).map_err(|e| {
+            format!("MIR log path `{raw_mir_path}` could not be canonicalized: {e}")
+        })?;
+        if !canon_mir.is_file()
+            || canon_mir.extension().and_then(|e| e.to_str()) != Some("mir")
+            || canon_mir.parent() != Some(canon_out_dir.as_path())
+            || !canon_mir.starts_with(canon_target)
+        {
+            return Err(format!(
+                "MIR log path `{}` is not a valid `.mir` file inside `{}`",
+                canon_mir.display(),
+                canon_out_dir.display()
+            )
+            .into());
+        }
+        let stem = canon_mir
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or("MIR log path has non-UTF-8 stem")?;
+        if stem != crate_name && !stem.starts_with(&format!("{crate_name}-")) {
+            return Err(format!(
+                "MIR log file `{}` does not match crate `{crate_name}`",
+                canon_mir.display()
+            )
+            .into());
+        }
+        let dep_path = canon_mir.with_extension("d");
+        if !std::fs::symlink_metadata(&dep_path).is_ok_and(|m| m.file_type().is_file()) {
+            return Err(format!(
+                "MIR log file `{}` lacks a regular compiler `.d` sibling",
+                canon_mir.display()
+            )
+            .into());
+        }
+        let dep_entries = parse_dep_info(&dep_path, ws_root, canonical_root);
+        if !dep_entries.iter().any(|p| p == &src_rel) {
+            return Err(format!(
+                "MIR log `.d` sibling `{}` does not record source `{src_rel}`",
+                dep_path.display()
+            )
+            .into());
+        }
+
+        let key = MirLogKey {
+            manifest_rel,
+            bin_name: bin_name.to_owned(),
+            crate_name: crate_name.to_owned(),
+            is_test,
+            crate_types,
+            src_rel,
+        };
+        if !seen_out_dirs.insert((key.clone(), canon_out_dir.clone())) {
+            return Err(format!(
+                "ambiguous duplicate MIR log entry for `{}` in `{}`",
+                key.crate_name,
+                canon_out_dir.display()
+            )
+            .into());
+        }
+        out.entry(key).or_default().push(canon_mir);
+    }
+    Ok(out)
+}

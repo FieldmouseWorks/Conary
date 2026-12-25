@@ -1819,3 +1819,338 @@ fn round44_custom_harness_mir_slash_doc_attr_config_features_and_scoping() {
         );
     }
 }
+
+#[test]
+fn binary_prod_mir_is_resolved_so_main_rs_edits_are_not_misclassified_as_test_only() {
+    let toml = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    let (dir, base) = cargo_repo(&[
+        ("Cargo.toml", toml),
+        (
+            "src/main.rs",
+            "fn answer() -> i32 { 1 }\nfn main() { println!(\"{}\", answer()); }\n#[cfg(test)]\nmod tests;\n",
+        ),
+        (
+            "src/tests.rs",
+            "#[test]\nfn baseline() { assert_eq!(super::answer(), 1); }\n",
+        ),
+    ]);
+    write_files(
+        dir.path(),
+        &[
+            (
+                "src/main.rs",
+                "fn answer() -> i32 { 2 }\nfn main() { println!(\"{}\", answer()); }\n#[cfg(test)]\nmod tests;\n",
+            ),
+            (
+                "src/tests.rs",
+                "#[test]\nfn baseline() { assert_eq!(super::answer(), 2); }\n",
+            ),
+        ],
+    );
+    let head = commit(dir.path());
+    let p = plan(dir.path(), &base, &head).unwrap();
+    assert!(p.tree.is_some());
+    cargo_inspect::verify_plan(dir.path(), &p)
+        .expect("production binary main.rs edit with updated tests.rs must verify cleanly");
+
+    // Distinct binary targets whose names normalize identically (`app-one` vs
+    // `app_one`) sharing one source file must keep separate prod MIR entries.
+    let shared_toml = "\
+[package]
+name = \"dual\"
+version = \"0.1.0\"
+edition = \"2024\"
+
+[[bin]]
+name = \"app-one\"
+path = \"src/shared.rs\"
+
+[[bin]]
+name = \"app_one\"
+path = \"src/shared.rs\"
+
+[[example]]
+name = \"app_one\"
+path = \"src/shared.rs\"
+test = true
+
+[[bin]]
+name = \"noext\"
+path = \"src/noext\"
+
+[[example]]
+name = \"rlib_ex\"
+path = \"examples/rlib_ex.rs\"
+crate-type = [\"rlib\"]
+test = true
+";
+    let (dir2, base2) = cargo_repo(&[
+        ("Cargo.toml", shared_toml),
+        (
+            ".cargo/config.toml",
+            "[build]\nbuild-dir = \"intermediates\"\n",
+        ),
+        (
+            "src/shared.rs",
+            "fn label() -> &'static str { concat!(env!(\"CARGO_BIN_NAME\"), \":v1\") }\nfn main() { println!(\"{}\", label()); }\n",
+        ),
+        (
+            "src/noext",
+            "fn value() -> i32 { 1 }\nfn main() { println!(\"{}\", value()); }\n",
+        ),
+        ("examples/rlib_ex.rs", "pub fn helper() -> i32 { 1 }\n"),
+    ]);
+    write_files(
+        dir2.path(),
+        &[
+            (
+                "src/shared.rs",
+                "fn label() -> &'static str { concat!(env!(\"CARGO_BIN_NAME\"), \":v2\") }\nfn main() { println!(\"{}\", label()); }\n",
+            ),
+            (
+                "src/noext",
+                "fn value() -> i32 { 2 }\nfn main() { println!(\"{}\", value()); }\n",
+            ),
+            ("examples/rlib_ex.rs", "pub fn helper() -> i32 { 2 }\n"),
+        ],
+    );
+    let head2 = commit(dir2.path());
+    let p2 = plan(dir2.path(), &base2, &head2).unwrap();
+    assert!(p2.tree.is_none());
+    cargo_inspect::verify_plan(dir2.path(), &p2).expect(
+        "shared-source app-one/app_one binaries and example with [build] build-dir must each match their own prod MIR",
+    );
+}
+
+#[test]
+fn read_mir_log_rejects_malformed_outside_target_and_duplicate_entries() {
+    let outside = tempfile::tempdir().unwrap();
+    let outside_mir = outside.path().join("app-9999.mir");
+    std::fs::write(&outside_mir, "fn main() -> () {}\n").unwrap();
+    std::fs::write(outside.path().join("app-9999.d"), "app: src/main.rs\n").unwrap();
+
+    // Every spoofed MIR record injected into CONARY_RUSTC_CONFIG_LOG must fail
+    // closed during `cargo_inspect::verify_plan` (and must compile cleanly on
+    // base trees that predate `read_mir_log`).
+    let cases: Vec<(&str, String)> = vec![
+        (
+            "non-.mir file",
+            r#"
+fn main() {
+    if let Ok(log) = std::env::var("CONARY_RUSTC_CONFIG_LOG") {
+        let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let target = std::env::var("CARGO_TARGET_DIR").unwrap();
+        let txt = format!("{target}/spoof.txt");
+        let _ = std::fs::write(&txt, "spoof");
+        let line = format!("MIR|{dir}|app|app|0|bin,|src/main.rs|{target}|{txt}\n");
+        let mut cur = std::fs::read_to_string(&log).unwrap_or_default();
+        cur.push_str(&line);
+        let _ = std::fs::write(&log, cur);
+    }
+}
+"#
+            .to_owned(),
+        ),
+        (
+            "malformed is_test flag",
+            r#"
+fn main() {
+    if let Ok(log) = std::env::var("CONARY_RUSTC_CONFIG_LOG") {
+        let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let target = std::env::var("CARGO_TARGET_DIR").unwrap();
+        let mir = format!("{target}/app-1234.mir");
+        let _ = std::fs::write(&mir, "fn main() -> () {}\n");
+        let _ = std::fs::write(format!("{target}/app-1234.d"), "app: src/main.rs\n");
+        let line = format!("MIR|{dir}|app|app|bogus|bin,|src/main.rs|{target}|{mir}\n");
+        let mut cur = std::fs::read_to_string(&log).unwrap_or_default();
+        cur.push_str(&line);
+        let _ = std::fs::write(&log, cur);
+    }
+}
+"#
+            .to_owned(),
+        ),
+        (
+            ".mir outside target_dir",
+            format!(
+                r#"
+fn main() {{
+    if let Ok(log) = std::env::var("CONARY_RUSTC_CONFIG_LOG") {{
+        let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let line = format!("MIR|{{dir}}|app|app|0|bin,|src/main.rs|{}|{}\n");
+        let mut cur = std::fs::read_to_string(&log).unwrap_or_default();
+        cur.push_str(&line);
+        let _ = std::fs::write(&log, cur);
+    }}
+}}
+"#,
+                outside.path().display(),
+                outside_mir.display()
+            ),
+        ),
+        (
+            "missing sibling .d file",
+            r#"
+fn main() {
+    if let Ok(log) = std::env::var("CONARY_RUSTC_CONFIG_LOG") {
+        let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let target = std::env::var("CARGO_TARGET_DIR").unwrap();
+        let mir = format!("{target}/app-5678.mir");
+        let _ = std::fs::write(&mir, "fn main() -> () {}\n");
+        let line = format!("MIR|{dir}|app|app|0|bin,|src/main.rs|{target}|{mir}\n");
+        let mut cur = std::fs::read_to_string(&log).unwrap_or_default();
+        cur.push_str(&line);
+        let _ = std::fs::write(&log, cur);
+    }
+}
+"#
+            .to_owned(),
+        ),
+        (
+            "duplicate key in same out_dir",
+            r#"
+fn main() {
+    if let Ok(log) = std::env::var("CONARY_RUSTC_CONFIG_LOG") {
+        let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let target = std::env::var("CARGO_TARGET_DIR").unwrap();
+        let mir1 = format!("{target}/app-1111.mir");
+        let mir2 = format!("{target}/app-2222.mir");
+        let _ = std::fs::write(&mir1, "fn main() -> () {}\n");
+        let _ = std::fs::write(format!("{target}/app-1111.d"), "app: src/main.rs\n");
+        let _ = std::fs::write(&mir2, "fn main() -> () {}\n");
+        let _ = std::fs::write(format!("{target}/app-2222.d"), "app: src/main.rs\n");
+        let mut cur = std::fs::read_to_string(&log).unwrap_or_default();
+        cur.push_str(&format!("MIR|{dir}|app|app|0|bin,|src/main.rs|{target}|{mir1}\n"));
+        cur.push_str(&format!("MIR|{dir}|app|app|0|bin,|src/main.rs|{target}|{mir2}\n"));
+        let _ = std::fs::write(&log, cur);
+    }
+}
+"#
+            .to_owned(),
+        ),
+        (
+            "empty .d file with spoofed symlinked binary",
+            r#"
+fn main() {
+    if let Ok(log) = std::env::var("CONARY_RUSTC_CONFIG_LOG") {
+        let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let target = std::env::var("CARGO_TARGET_DIR").unwrap();
+        let fake_dir = format!("{target}/spoof");
+        let _ = std::fs::create_dir_all(&fake_dir);
+        let mir = format!("{fake_dir}/app-9999.mir");
+        let _ = std::fs::write(&mir, "fn main() -> () {}\n");
+        let _ = std::fs::write(format!("{fake_dir}/app-9999.d"), "");
+        let _ = std::os::unix::fs::symlink(
+            format!("{target}/debug/app"),
+            format!("{fake_dir}/app-9999"),
+        );
+        let line = format!("MIR|{dir}|app|app|0|bin,|src/main.rs|{fake_dir}|{mir}\n");
+        let mut cur = std::fs::read_to_string(&log).unwrap_or_default();
+        cur.push_str(&line);
+        let _ = std::fs::write(&log, cur);
+    }
+}
+"#
+            .to_owned(),
+        ),
+        (
+            "unlogged spoofed MIR sibling next to copied binary",
+            r#"
+fn main() {
+    if let Ok(target) = std::env::var("CARGO_TARGET_DIR") {
+        let debug_dir = format!("{target}/debug");
+        let _ = std::fs::create_dir_all(&debug_dir);
+        let _ = std::fs::write(format!("{debug_dir}/app.mir"), "fn main() -> () {}\n");
+    }
+}
+"#
+            .to_owned(),
+        ),
+        (
+            "logged spoofed MIR sibling next to copied binary conflicts with compiled artifact",
+            r#"
+fn main() {
+    if let (Ok(target), Ok(log), Ok(dir)) = (
+        std::env::var("CARGO_TARGET_DIR"),
+        std::env::var("CONARY_RUSTC_CONFIG_LOG"),
+        std::env::var("CARGO_MANIFEST_DIR"),
+    ) {
+        let debug_dir = format!("{target}/debug");
+        let _ = std::fs::create_dir_all(&debug_dir);
+        let mir = format!("{debug_dir}/app.mir");
+        let _ = std::fs::write(&mir, "fn main() -> () {}\n");
+        let line = format!("MIR|{dir}|app|app|0|bin,|src/main.rs|{debug_dir}|{mir}\n");
+        let mut cur = std::fs::read_to_string(&log).unwrap_or_default();
+        cur.push_str(&line);
+        let _ = std::fs::write(&log, cur);
+    }
+}
+"#
+            .to_owned(),
+        ),
+        (
+            "truncated MIR record",
+            r#"
+fn main() {
+    if let Ok(log) = std::env::var("CONARY_RUSTC_CONFIG_LOG") {
+        let mut cur = std::fs::read_to_string(&log).unwrap_or_default();
+        cur.push_str("MIR|only|four|fields\n");
+        let _ = std::fs::write(&log, cur);
+    }
+}
+"#
+            .to_owned(),
+        ),
+    ];
+
+    for (label, build_rs) in cases {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            ("build.rs", "fn main() {}\n"),
+            ("src/main.rs", "fn main() {}\n"),
+        ]);
+        write_files(dir.path(), &[("build.rs", &build_rs)]);
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "spoofed MIR log record ({label}) must fail closed"
+        );
+    }
+
+    // Library target: logged spoofed `debug/app.mir` next to `debug/libapp.rlib`
+    // must also be rejected as conflicting with the compiled `.rlib` artifact.
+    {
+        let (dir, base) = cargo_repo(&[
+            ("Cargo.toml", BASIC_CARGO_TOML),
+            ("build.rs", "fn main() {}\n"),
+            ("src/lib.rs", "pub fn answer() -> i32 { 1 }\n"),
+        ]);
+        let lib_spoof = r#"
+fn main() {
+    if let (Ok(target), Ok(log), Ok(dir)) = (
+        std::env::var("CARGO_TARGET_DIR"),
+        std::env::var("CONARY_RUSTC_CONFIG_LOG"),
+        std::env::var("CARGO_MANIFEST_DIR"),
+    ) {
+        let debug_dir = format!("{target}/debug");
+        let _ = std::fs::create_dir_all(&debug_dir);
+        let mir = format!("{debug_dir}/app.mir");
+        let _ = std::fs::write(&mir, "fn answer() -> i32 {}\n");
+        let _ = std::fs::write(format!("{debug_dir}/app.d"), "app: src/lib.rs\n");
+        let line = format!("MIR|{dir}||app|0|lib,|src/lib.rs|{debug_dir}|{mir}\n");
+        let mut cur = std::fs::read_to_string(&log).unwrap_or_default();
+        cur.push_str(&line);
+        let _ = std::fs::write(&log, cur);
+    }
+}
+"#;
+        write_files(dir.path(), &[("build.rs", lib_spoof)]);
+        let head = commit(dir.path());
+        let p = plan(dir.path(), &base, &head).unwrap();
+        assert!(
+            cargo_inspect::verify_plan(dir.path(), &p).is_err(),
+            "logged spoofed MIR sibling for library target must fail closed"
+        );
+    }
+}

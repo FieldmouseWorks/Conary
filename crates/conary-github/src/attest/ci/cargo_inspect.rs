@@ -12,22 +12,23 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod doc_surface;
+mod mir_lookup;
 mod model;
 mod parse;
 mod tree;
 mod verify;
 
+use self::mir_lookup::lookup_mir_path;
 pub use self::model::{
     CargoVerification, DocTargetExpectation, DocTargetKey, TargetExpectation, TargetKey,
     TreeSnapshot,
 };
 
 use self::parse::{
-    artifact_dep_files, artifact_mir_file, artifact_src_canon_rel, artifact_src_rel,
-    artifact_target_key, canonicalize_to_rel, collect_build_script_inputs, extra_filename_suffix,
-    is_harness_plumbing, lexical_to_rel, list_libtest_executable, parse_dep_info,
-    parse_libtest_extra_filenames, parse_mir_blocks, record_path_and_symlink_prefixes,
-    strip_doctest_line_number,
+    artifact_dep_files, artifact_src_canon_rel, artifact_src_rel, artifact_target_key,
+    canonicalize_to_rel, collect_build_script_inputs, extra_filename_suffix, is_harness_plumbing,
+    lexical_to_rel, list_libtest_executable, parse_dep_info, parse_libtest_extra_filenames,
+    parse_mir_blocks, read_mir_log, record_path_and_symlink_prefixes, strip_doctest_line_number,
 };
 pub use self::parse::{doctest_display_key, normalize_slash_path};
 pub use self::tree::{
@@ -119,17 +120,22 @@ pub fn inspect_tree_with_args(
         let target_kinds = workspace_target_kinds(&meta);
 
         let prod_target = work.path().join(format!("target-prod-{idx}"));
+        let prod_cfg_log = work.path().join(format!("prod-cfg-{idx}.log"));
         let prod_mir = run_cargo_prod_build(
             ws_root,
             &canonical_root,
             &prod_target,
             &mir_wrapper,
+            &prod_cfg_log,
             locked,
             cargo_args,
             &pkg_dirs,
             &target_kinds,
             &mut snap,
         )?;
+        // Release production build artifacts before starting test compilation
+        // so both full target directories do not consume `/tmp` at once.
+        let _ = std::fs::remove_dir_all(&prod_target);
 
         let test_target = work.path().join(format!("target-test-{idx}"));
         let cfg_log = work.path().join(format!("test-cfg-{idx}.log"));
@@ -212,7 +218,8 @@ fn cargo_cmd(
         .env_remove("GITHUB_PATH")
         .env_remove("GITHUB_STEP_SUMMARY");
     if let Some(t) = target_dir {
-        cmd.env("CARGO_TARGET_DIR", t);
+        cmd.env("CARGO_TARGET_DIR", t)
+            .env("CARGO_BUILD_BUILD_DIR", t);
     }
     if let Some(w) = wrapper {
         match std::env::var("RUSTC_WORKSPACE_WRAPPER") {
@@ -389,6 +396,7 @@ fn run_cargo_prod_build(
     canonical_root: &Path,
     target_dir: &Path,
     mir_wrapper: &Path,
+    cfg_log: &Path,
     locked: bool,
     cargo_args: &[String],
     pkg_dirs: &BTreeMap<String, PathBuf>,
@@ -398,7 +406,7 @@ fn run_cargo_prod_build(
     if !target_kinds.has_lib && !target_kinds.has_bins && !target_kinds.has_examples {
         return Ok(BTreeMap::new());
     }
-    let mut cmd = cargo_cmd(ws_root, Some(target_dir), Some(mir_wrapper), None);
+    let mut cmd = cargo_cmd(ws_root, Some(target_dir), Some(mir_wrapper), Some(cfg_log));
     cmd.args(["build", "--workspace", "--message-format=json"]);
     if target_kinds.has_lib {
         cmd.arg("--lib");
@@ -417,11 +425,12 @@ fn run_cargo_prod_build(
     if !out.status.success() {
         return Err(format!(
             "cargo build failed while inspecting production Cargo inputs: {}",
-            String::from_utf8_lossy(&out.stderr)
+            format_cargo_json_failure(&out)
         )
         .into());
     }
 
+    let mir_map = read_mir_log(cfg_log, ws_root, canonical_root, target_dir)?;
     let mut prod_mir: BTreeMap<TargetKey, BTreeMap<String, String>> = BTreeMap::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -468,7 +477,8 @@ fn run_cargo_prod_build(
                         target_deps.insert(rel);
                     }
                 }
-                if let Some(mir_path) = artifact_mir_file(&msg)
+                let mir_path = lookup_mir_path(&mir_map, &msg, &key, false, false, canonical_root)?;
+                if let Some(mir_path) = mir_path
                     && let Ok(txt) = std::fs::read_to_string(&mir_path)
                 {
                     let blocks = parse_mir_blocks(&txt, canonical_root, target_dir);
@@ -514,11 +524,12 @@ fn run_cargo_test_inspect(
     if !out.status.success() {
         return Err(format!(
             "cargo test --no-run failed while inspecting Rust tests: {}",
-            String::from_utf8_lossy(&out.stderr)
+            format_cargo_json_failure(&out)
         )
         .into());
     }
 
+    let mir_map = read_mir_log(cfg_log, ws_root, canonical_root, target_dir)?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     let libtest_suffixes = parse_libtest_extra_filenames(&stderr);
 
@@ -579,7 +590,8 @@ fn run_cargo_test_inspect(
             .as_deref()
             .is_some_and(|s| libtest_suffixes.contains(s));
         if !is_libtest {
-            if let Some(mir_path) = artifact_mir_file(&msg)
+            let mir_path = lookup_mir_path(&mir_map, &msg, &key, true, false, canonical_root)?;
+            if let Some(mir_path) = mir_path
                 && let Ok(txt) = std::fs::read_to_string(&mir_path)
             {
                 let blocks = parse_mir_blocks(&txt, canonical_root, target_dir);
@@ -604,7 +616,8 @@ fn run_cargo_test_inspect(
             snap.ignored_tests.insert((key.clone(), name));
         }
 
-        if let Some(mir_path) = artifact_mir_file(&msg)
+        let mir_path = lookup_mir_path(&mir_map, &msg, &key, true, true, canonical_root)?;
+        if let Some(mir_path) = mir_path
             && let Ok(txt) = std::fs::read_to_string(&mir_path)
         {
             let test_blocks = parse_mir_blocks(&txt, canonical_root, target_dir);
@@ -621,6 +634,27 @@ fn run_cargo_test_inspect(
         }
     }
     Ok(())
+}
+
+fn format_cargo_json_failure(out: &std::process::Output) -> String {
+    let mut rendered = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if msg.get("reason").and_then(|v| v.as_str()) == Some("compiler-message")
+            && msg.pointer("/message/level").and_then(|v| v.as_str()) == Some("error")
+            && let Some(text) = msg.pointer("/message/rendered").and_then(|v| v.as_str())
+        {
+            rendered.push(text.trim().to_owned());
+        }
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if rendered.is_empty() {
+        stderr.into_owned()
+    } else {
+        format!("{}\n{}", rendered.join("\n"), stderr)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
