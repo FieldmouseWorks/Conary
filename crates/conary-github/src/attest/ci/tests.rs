@@ -1877,6 +1877,12 @@ test = true
 [[bin]]
 name = \"noext\"
 path = \"src/noext\"
+
+[[example]]
+name = \"rlib_ex\"
+path = \"examples/rlib_ex.rs\"
+crate-type = [\"rlib\"]
+test = true
 ";
     let (dir2, base2) = cargo_repo(&[
         ("Cargo.toml", shared_toml),
@@ -1892,6 +1898,7 @@ path = \"src/noext\"
             "src/noext",
             "fn value() -> i32 { 1 }\nfn main() { println!(\"{}\", value()); }\n",
         ),
+        ("examples/rlib_ex.rs", "pub fn helper() -> i32 { 1 }\n"),
     ]);
     write_files(
         dir2.path(),
@@ -1904,6 +1911,7 @@ path = \"src/noext\"
                 "src/noext",
                 "fn value() -> i32 { 2 }\nfn main() { println!(\"{}\", value()); }\n",
             ),
+            ("examples/rlib_ex.rs", "pub fn helper() -> i32 { 2 }\n"),
         ],
     );
     let head2 = commit(dir2.path());
@@ -2053,6 +2061,28 @@ fn main() {
         let debug_dir = format!("{target}/debug");
         let _ = std::fs::create_dir_all(&debug_dir);
         let _ = std::fs::write(format!("{debug_dir}/app.mir"), "fn main() -> () {}\n");
+    }
+}
+"#
+            .to_owned(),
+        ),
+        (
+            "logged spoofed MIR sibling next to copied binary conflicts with compiled artifact",
+            r#"
+fn main() {
+    if let (Ok(target), Ok(log), Ok(dir)) = (
+        std::env::var("CARGO_TARGET_DIR"),
+        std::env::var("CONARY_RUSTC_CONFIG_LOG"),
+        std::env::var("CARGO_MANIFEST_DIR"),
+    ) {
+        let debug_dir = format!("{target}/debug");
+        let _ = std::fs::create_dir_all(&debug_dir);
+        let mir = format!("{debug_dir}/app.mir");
+        let _ = std::fs::write(&mir, "fn main() -> () {}\n");
+        let line = format!("MIR|{dir}|app|app|0|bin,|src/main.rs|{debug_dir}|{mir}\n");
+        let mut cur = std::fs::read_to_string(&log).unwrap_or_default();
+        cur.push_str(&line);
+        let _ = std::fs::write(&log, cur);
     }
 }
 "#
