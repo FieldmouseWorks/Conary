@@ -1,0 +1,79 @@
+{
+  "conary": "note v1",
+  "change": "7p2rm3xvg7hvrznq90dze0c3hb",
+  "repo": {
+    "owner": "FieldmouseWorks",
+    "name": "Conary"
+  },
+  "pr": 851,
+  "url": "https://github.com/FieldmouseWorks/Conary/pull/851",
+  "summary": "workflows, docs: add reusable red-trunk auto-undo workflow and refresh cn pins",
+  "task": null,
+  "author": {
+    "kind": "agent",
+    "login": "TusanHomichi",
+    "id": 41281403,
+    "session": "t3:f4529f1c-3984-4459-95ba-26f409bacd5d"
+  },
+  "landing": {
+    "revision": "0521caa0e1d9e6aa07fd5b7fd95fcd5af2d9f0d35e095061a158be130366015e",
+    "before": "562319f04238206857f84b8574a05ea3f578dd36",
+    "after": "2d4ab58c8534973eec1fae0bc7fc9169cf06a436",
+    "by": {
+      "kind": "merge",
+      "login": "TusanHomichi",
+      "id": 41281403
+    },
+    "at": 1798162495000
+  },
+  "evidence": [
+    {
+      "kind": "ci",
+      "check": "cargo",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/51702001385/job/159825585957"
+    },
+    {
+      "kind": "ci",
+      "check": "changes",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/51702001385/job/159825526740"
+    },
+    {
+      "kind": "ci",
+      "check": "house",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/51702001374/job/159825418065"
+    },
+    {
+      "kind": "ci",
+      "check": "house/title (#851)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/51702001374"
+    },
+    {
+      "kind": "ci",
+      "check": "house/file-size (#851)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/51702001374"
+    },
+    {
+      "kind": "ci",
+      "check": "house/branch (#851)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/51702001374"
+    },
+    {
+      "kind": "ci",
+      "check": "house/mention (#851)",
+      "result": "pass",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/51702001374"
+    },
+    {
+      "kind": "ci",
+      "check": "conary/gate",
+      "result": "fail",
+      "source": "https://github.com/FieldmouseWorks/Conary/actions/runs/51702443764"
+    }
+  ]
+}
