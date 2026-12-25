@@ -148,7 +148,7 @@ jobs:
         run: |
           set -euo pipefail
           # Hardcoded trusted commit on FieldmouseWorks/Conary main (never caller-supplied).
-          pinned_source_ref="10c7b368ad138964bd77796aee60fceddccf8fa1"
+          pinned_source_ref="562319f04238206857f84b8574a05ea3f578dd36"
           work="$RUNNER_TEMP/conary-gate-tool"
           rm -rf "$work"
           mkdir -p "$work"

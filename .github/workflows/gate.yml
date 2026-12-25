@@ -140,7 +140,7 @@ jobs:
       approvers: ${{ vars.CONARY_APPROVERS || '' }}
       positive-checks: ${{ vars.CONARY_POSITIVE_CHECKS || '' }}
       judgment-checks: ${{ vars.CONARY_JUDGMENT_CHECKS || '' }}
-      ignore-checks: "gate / gate,gate / land,gate / resolve,gate-review-trigger / signal"
+      ignore-checks: "gate / gate,gate / land,gate / resolve,gate-review-trigger / signal,undo / undo"
       ignore-statuses: "conary/gate"
       status-context: "conary/gate"
       post-comment: true
@@ -170,7 +170,7 @@ jobs:
       allow-approved: ${{ vars.CONARY_AUTO_MERGE_APPROVED == 'true' }}
       merge-method: ${{ vars.CONARY_MERGE_METHOD || 'squash' }}
       status-context: "conary/gate"
-      ignore-checks: "gate / gate,gate / land,gate / resolve,gate-review-trigger / signal"
+      ignore-checks: "gate / gate,gate / land,gate / resolve,gate-review-trigger / signal,undo / undo"
       ignore-statuses: "conary/gate"
     secrets:
       producer-keys-json: ${{ secrets.CONARY_PRODUCER_KEYS_JSON }}
